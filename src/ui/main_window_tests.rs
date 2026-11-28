@@ -3319,6 +3319,30 @@ fn batch908_pane_tree_scroll_is_stable_across_selection_and_async_rows() {
 }
 
 #[test]
+fn batch1142_closed_tree_cache_prunes_without_touching_open_or_pending_branches(){
+    let (root,ctx,mut app)=fixture("tree-prune");
+    let active=app.panes[0].path.clone();
+    let hidden=app.panes[0].show_hidden;
+    app.settings.set_flag("ShowLeftFolderTree",true);
+    app.panes[0].tree_open.insert(active.clone());
+    let pending=root.join("pending");
+    let old=root.join("closed-old");
+    let recent=root.join("closed-recent");
+    for path in [&active,&pending,&old,&recent]{app.tree_cache.insert((path.clone(),hidden),vec![]);}
+    for path in [&active,&pending,&old]{app.tree_cache_fetched.insert((path.clone(),hidden),Instant::now()-Duration::from_secs(120));}
+    app.tree_cache_fetched.insert((recent.clone(),hidden),Instant::now());
+    app.tree_requests.insert((pending.clone(),hidden),123);
+    let revision=app.tree_cache_revision;
+    app.prune_closed_tree_cache();
+    assert!(!app.tree_cache.contains_key(&(old,hidden)));
+    assert!(app.tree_cache.contains_key(&(active,hidden)));
+    assert!(app.tree_cache.contains_key(&(pending,hidden)));
+    assert!(app.tree_cache.contains_key(&(recent,hidden)));
+    assert_ne!(app.tree_cache_revision,revision);
+    drop(app);drop(ctx);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn batch909_tree_refresh_preserves_rows_and_rejects_superseded_replies() {
     use ndr::shell_tree::{ShellNode, Special};
     let (root,ctx,mut app)=fixture("tree-refresh-no-collapse");

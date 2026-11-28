@@ -160,7 +160,7 @@ impl App {
         false
     }
 
-    fn open_shot_sample(&mut self, kind: &str) {
+    pub(super) fn open_shot_sample(&mut self, kind: &str) {
         let folder = self.profile.join("shot");
         let _ = std::fs::create_dir_all(folder.join("a"));
         let _ = std::fs::create_dir_all(folder.join("b"));

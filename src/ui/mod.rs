@@ -973,6 +973,9 @@ pub struct App {
     /// the tree's hidden view (+0x3f8 bit 4) and rebuilds it, this is kept separately per panel hidden view.
     tree_cache: HashMap<(PathBuf, bool), Vec<ndr::shell_tree::ShellNode>>,
     tree_cache_revision: u64,
+    tree_cache_fetched: HashMap<(PathBuf,bool),Instant>,
+    folder_browse_cache: Option<folder_tree_dialog::WarmTree>,
+    folder_tree_writer: Option<folder_tree_dialog::TreeWriter>,
     /// Desktop root of the panel folder tree (read on first paint).
     shell_desktop: Option<ndr::shell_tree::ShellNode>,
     /// The panel folder tree that has keyboard focus (that panel number). None when the list or another panel is clicked.
@@ -1346,6 +1349,9 @@ impl App {
             image_requests: HashMap::new(),
             tree_cache: HashMap::new(),
             tree_cache_revision: 0,
+            tree_cache_fetched: HashMap::new(),
+            folder_browse_cache: None,
+            folder_tree_writer: None,
             shell_desktop: None,
             tree_focus: None,
             tree_requests: HashMap::new(),
@@ -1593,14 +1599,17 @@ impl App {
         });
     }
     fn poll(&mut self, ctx: &egui::Context) {
+        if self.folder_browse_cache.as_ref().is_some_and(|c|c.expired()){self.folder_browse_cache=None;}
+        if self.folder_browse_cache.is_some(){ctx.request_repaint_after(Duration::from_secs(30));}
         // Observe a newly-started foreground job before consuming its
         // completion event, even for very short copy/move operations.
         self.sync_folder_size_activity();
         if self.folder_size_prune_at.elapsed() >= Duration::from_secs(30) {
             self.prune_folder_observations();
+            self.prune_closed_tree_cache();
             self.folder_size_prune_at = Instant::now();
         }
-        if !self.folder_size_cache.is_empty() {
+        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
         }
         let mut auth_panes = std::mem::take(&mut self.auth_pending);
@@ -1619,6 +1628,7 @@ impl App {
             if let Some((revision, items)) = panes::DriveListCache::update_since(&self.drive_list, self.drive_list_seen) {
                 self.drive_list_seen = revision;
                 self.update_destination_drives(&items);
+                self.update_folder_tree_drives(&items);
                 if self.settings.flag("ShowDriveList", true) {
                     for index in 0..self.panes.len() {
                         if self.panes[index].remote.is_none() && self.panes[index].archive.is_none() && self.panes[index].vault.is_none() {

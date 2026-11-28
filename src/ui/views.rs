@@ -1533,10 +1533,46 @@ impl App {
         let key = (path, hidden);
         if self.tree_requests.get(&key) != Some(&request) { return; }
         self.tree_requests.remove(&key);
+        self.tree_cache_fetched.insert(key.clone(),Instant::now());
         if self.tree_cache.get(&key) != Some(&directories) {
             self.tree_cache.insert(key, directories);
             self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
         }
+    }
+
+    /// Keep active/visible shell branches, but bound disposable closed
+    /// observations. No changes to the Windows Shell namespace semantics.
+    pub(super) fn prune_closed_tree_cache(&mut self){
+        use ndr::shell_tree::key_identity;
+        self.tree_cache_fetched.retain(|key,_|self.tree_cache.contains_key(key));
+        if self.tree_cache.is_empty(){return}
+        let mut protected=HashSet::new();
+        for (i,pane) in self.panes.iter().enumerate(){
+            if !self.settings.flag(if i==0{"ShowLeftFolderTree"}else{"ShowRightFolderTree"},false){continue}
+            protected.extend(pane.tree_open.iter().map(|p|(key_identity(p),pane.show_hidden)));
+            let first=pane.tree_first.min(pane.tree_rows.len());
+            let end=first.saturating_add(pane.tree_page).saturating_add(2).min(pane.tree_rows.len());
+            protected.extend(pane.tree_rows[first..end].iter().map(|(node,..)|(key_identity(&node.key),pane.show_hidden)));
+            protected.insert((key_identity(&pane.path),pane.show_hidden));
+        }
+        let weight=|nodes:&Vec<ndr::shell_tree::ShellNode>|nodes.iter().fold(nodes.capacity()*std::mem::size_of::<ndr::shell_tree::ShellNode>(),|n,node|{
+            n.saturating_add(node.name.capacity()).saturating_add(node.key.capacity()).saturating_add(node.path.as_ref().map_or(0,PathBuf::capacity))
+        });
+        let mut total=0usize;let mut retired=Vec::new();
+        let now=Instant::now();
+        for (key,nodes) in &self.tree_cache{
+            let bytes=weight(nodes);total=total.saturating_add(bytes);
+            if self.tree_requests.contains_key(key)||protected.contains(&(key_identity(&key.0),key.1)){continue}
+            retired.push((self.tree_cache_fetched.get(key).copied().unwrap_or(now),bytes,key.clone()));
+        }
+        retired.sort_by_key(|(at,..)|*at);
+        let mut changed=false;
+        for (at,bytes,key) in retired{
+            if total<=16*1024*1024&&self.tree_cache.len()<=512&&now.saturating_duration_since(at)<Duration::from_secs(60){break}
+            if self.tree_cache.remove(&key).is_some(){total=total.saturating_sub(bytes);changed=true;}
+            self.tree_cache_fetched.remove(&key);
+        }
+        if changed{self.tree_cache_revision=self.tree_cache_revision.wrapping_add(1);}
     }
 
     pub(super) fn refresh_tree_children(&mut self, path: &Path) {

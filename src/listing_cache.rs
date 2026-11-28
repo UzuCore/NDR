@@ -129,6 +129,14 @@ impl ChangeWatch {
         Ok(Some(changed))
     }
     fn clean(&mut self)->bool{matches!(self.poll(),Ok(None))}
+    /// Observe the pending request without consuming or rearming it. A
+    /// folder-tree reader must never steal a pane's structural journal.
+    fn still_pending(&self)->bool{
+        if !self.pending{return false}
+        let mut bytes=0;
+        unsafe{GetOverlappedResult(self.file.as_raw_handle(),&*self.overlapped,&mut bytes,0)==0
+            && GetLastError()==ERROR_IO_INCOMPLETE}
+    }
 }
 impl Drop for ChangeWatch{
     fn drop(&mut self){
@@ -644,6 +652,33 @@ fn link_weight(linked:&HashSet<OsString>)->usize{
         .saturating_add(linked.iter().map(|n|n.capacity()).sum::<usize>())
 }
 impl ListingCache {
+    /// Borrow only complete, all-attributes physical directory snapshots.
+    /// Shell display names and namespace nodes are intentionally not derived
+    /// from this cache. The visible-only pane snapshot excludes SYSTEM too,
+    /// while F10 excludes only HIDDEN, so it is never a valid substitute.
+    /// No notification is consumed, no revision is advanced and no I/O
+    /// occurs under the shared lock except the nonblocking event query.
+    pub fn current_folder_names(&self,path:&Path,show_hidden:bool,cancel:&AtomicBool)->Option<Vec<String>>{
+        if cancel.load(Ordering::Relaxed)||!supported_local_path(path){return None}
+        fsops::ensure_plain_path(path).ok()?;
+        let identity=native::folder_size_identity(path)?;
+        let key=(path.to_owned(),true);
+        let (revision,names)={
+            let store=self.store.lock().ok()?;
+            let snapshot=store.items.get(&key)?;
+            if snapshot.identity!=identity||snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
+            let names:Vec<_>=snapshot.entries.iter()
+                .filter(|e|e.is_dir&&e.attributes&FILE_ATTRIBUTE_REPARSE_POINT==0&&(show_hidden||e.attributes&FILE_ATTRIBUTE_HIDDEN==0))
+                .map(|e|e.name.to_string_lossy().into_owned()).collect();
+            (snapshot.revision,names)
+        };
+        if cancel.load(Ordering::Relaxed)||fsops::ensure_plain_path(path).is_err()||native::folder_size_identity(path)!=Some(identity){return None}
+        let store=self.store.lock().ok()?;
+        let snapshot=store.items.get(&key)?;
+        if snapshot.revision!=revision||snapshot.identity!=identity||!snapshot.watch.still_pending(){return None}
+        Some(names)
+    }
+
     /// Only one cache owner per path. Overlapping requests still enumerate
     /// independently, but cannot overwrite a newer snapshot or duplicate it.
     fn begin(&self,key:CacheKey)->Option<(Lease<'_>,Option<Snapshot>)>{
@@ -1135,6 +1170,40 @@ mod tests{
             snapshot.created=Instant::now()-MAX_AGE-Duration::from_secs(1);
         }
         cache.expire();assert_eq!(cache.report()["entries"],0);
+        drop(cache);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch1101_folder_names_borrow_preserves_pane_notifications(){
+        let root=std::env::temp_dir().join(format!("ndr-tree-shared-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir(root.join("hidden")).unwrap();
+        native::set_attributes(&root.join("hidden"),false,true).unwrap();
+        fs::write(root.join("ordinary.txt"),b"x").unwrap();
+        let cache=ListingCache::default();let cancel=AtomicBool::new(false);
+        cache.read_revision(&root,false,false,true,&cancel,None).unwrap();
+        assert!(cache.current_folder_names(&root,false,&cancel).is_none());
+        let first=cache.read_revision(&root,true,false,true,&cancel,None).unwrap();
+        assert!(first.revision.is_some(),"local fixture must support the directory journal");
+        assert_eq!(cache.current_folder_names(&root,false,&cancel).unwrap(),vec!["a"]);
+        let mut all=cache.current_folder_names(&root,true,&cancel).unwrap();all.sort();
+        assert_eq!(all,vec!["a","hidden"]);
+        fs::write(root.join("new.txt"),b"new").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(cache.current_folder_names(&root,true,&cancel).is_none());
+        let read=cache.read_revision(&root,true,true,true,&cancel,first.revision).unwrap();
+        assert!(read.partial&&read.structural,"F10 must not consume the pane journal");
+        assert!(read.entries.iter().any(|e|e.name=="new.txt"&&!e.is_dir));
+        fs::create_dir(root.join("b")).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(cache.current_folder_names(&root,true,&cancel).is_none());
+        let refreshed=cache.read_revision(&root,true,true,true,&cancel,read.revision).unwrap();
+        assert!(!refreshed.partial,"directory edits use the original safe full fallback");
+        assert!(refreshed.entries.iter().any(|e|e.name=="b"&&e.is_dir));
+        let mut names=cache.current_folder_names(&root,false,&cancel).unwrap();names.sort();
+        assert_eq!(names,vec!["a","b"]);
+        cancel.store(true,Ordering::Relaxed);
+        assert!(cache.current_folder_names(&root,true,&cancel).is_none());
         drop(cache);fs::remove_dir_all(root).unwrap();
     }
 

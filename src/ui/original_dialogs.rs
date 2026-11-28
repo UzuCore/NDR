@@ -487,6 +487,9 @@ impl App {
             return;
         }
         let mut current = self.original_dialogs.pop().expect("a dialog is open");
+        if let DialogKind::FolderTree(form)=&mut current.kind{
+            self.folder_browse_cache=form.finish_tree();
+        }
         if let Some(callback) = current.on_result.take() {
             callback(self, result, ctx);
         }
@@ -603,6 +606,7 @@ impl App {
         let mut folder_compare_action = None;
         let mut favorites_action = None;
         let mut folder_tree_action = None;
+        let mut folder_tree_changed = None;
         let tree_colors = matches!(dialog.kind, DialogKind::FolderTree(_)).then(|| super::folder_tree_dialog::TreeColors::read(&self.settings));
         if let DialogKind::FolderTree(form) = &mut dialog.kind {
             if form.drive_icons.len() != form.drives.len() {
@@ -997,6 +1001,7 @@ impl App {
                     };
                     let colors = tree_colors.unwrap_or_else(|| super::folder_tree_dialog::TreeColors::read(&self.settings));
                     folder_tree_action = super::folder_tree_dialog::folder_tree_ui(ui, form, &self.language_pack, &colors, size, !waiting, &tree_icons);
+                    folder_tree_changed=form.changed_branch.take();
                 }
                 DialogKind::Comparison(form) => {
                     // FolderComparisonWindow: 1120×700 (shrunk on a small screen).
@@ -1142,6 +1147,7 @@ impl App {
         if let Some(action) = favorites_action {
             return self.favorites_action(action, ctx);
         }
+        if let Some(path)=folder_tree_changed{self.refresh_tree_children(&path);}
         if let Some(action) = folder_tree_action {
             return self.folder_tree_action(action, ctx);
         }

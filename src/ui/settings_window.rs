@@ -260,7 +260,7 @@ fn original_pages(built: Vec<Vec<Row>>, language: &compat::Language, _ko: bool) 
     ]);
     let tree = vec![
         take("TreeWindowMatchesMainSize", l("Caption.chkTreeMainWndSize", "Open folder tree window with size of main window")),
-        take("SaveFolderTreeState", l("Caption.chkTreeFileInRoot", "Save folder tree data file in root folders of each drive")),
+        take("SaveFolderTreeState", Some(language.localized("NDR.UI_SETTINGS_SAVE_THE_FOLDER_TREE_80D264", "폴더 트리 펼침 상태 저장 (NDR 사용자 설정에 보관)", "Save the folder tree expansion state (in NDR user settings)"))),
         take("ShowHiddenFoldersInTree", l("Caption.chkTreeShowHidden", "Show Hidden Folders")),
         take("ShowFolderTreeIcons", l("Caption.chkTreeShowIcon", "Show Icon")),
         take("FolderTreeItemWidth", l("Caption.lItemWidth", "Folder Name Width:")),

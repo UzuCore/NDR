@@ -2559,6 +2559,41 @@ fn compact_archive_formats_and_scroll_preserve_real_zip_bytes() {
 /// Original miFolderTreeClick 0x43c81a -> FUN_0040ca90 -> TfFolderTree: selects the initial path (scans drives when there is no tree file),
 /// moves with the arrows (ArrowKey 0x7e7c3c: Down = next item on the same level), Enter (btnOk Default) = move the current pane to that path. Saves the tree file on close.
 #[test]
+fn batch1010_f10_drive_and_search_backgrounds_follow_tree_theme(){
+    let (root,ctx,mut app)=fixture("foldertree-theme","en");
+    for theme in ndr::styles::THEMES{
+        app.settings.set_text("Theme",theme);
+        app.apply_preferences(&ctx);
+        app.open_shot_sample("foldertree-search-many");
+        let colors=super::folder_tree_dialog::TreeColors::read(&app.settings);
+        let raw=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,720.))),..Default::default()};
+        let DialogKind::FolderTree(form)=&mut app.original_dialogs.last_mut().unwrap().kind else {panic!("folder tree")};
+        let language=&app.language_pack;
+        let mut draw=|ctx:&egui::Context|{egui::CentralPanel::default().show(ctx,|ui|{
+            super::folder_tree_dialog::folder_tree_ui(ui,form,language,&colors,egui::vec2(800.,600.),true,&[]);
+        });};
+        let _=ctx.run(raw.clone(),&mut draw);
+        let output=ctx.run(raw,&mut draw);
+        let drive_back=colors.back.lerp_to_gamma(super::views::tree_glyph_color(colors.back,false),0.06);
+        let mut drive=0;let mut search=0;
+        fn visit(s:&egui::Shape,drive_back:Color32,back:Color32,drive:&mut usize,search:&mut usize){
+            match s{
+                egui::Shape::Vec(v)=>for s in v{visit(s,drive_back,back,drive,search);},
+                egui::Shape::Rect(r)=>{
+                    if r.fill==drive_back&&(r.rect.width()-43.).abs()<1.&&r.rect.height()>40.{*drive+=1;}
+                    if r.fill==back&&(r.rect.width()-533.).abs()<2.&&r.rect.height()>40.{*search+=1;}
+                }
+                _=>{}
+            }
+        }
+        for shape in &output.shapes{visit(&shape.shape,drive_back,colors.back,&mut drive,&mut search);}
+        assert!(drive>0&&search>0,"{theme} drive={drive} search={search}");
+        app.answer_dialog(DialogResult::FolderTree(None),&ctx);
+    }
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn folder_tree_window_follows_the_original_tffoldertree() {
     let (root, ctx, mut app) = fixture("foldertree", "ko");
     // This test exercises grandchildren regardless of the absolute depth
@@ -2639,7 +2674,7 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
     assert!(app.original_dialogs.is_empty(), "Enter = btnOk(Default)");
     wait_listing(&mut app, &ctx);
     assert_eq!(app.panes[0].path, drive.join("x").join("b"));
-    let saved: Vec<_> = fs::read_dir(root.join("profile").join("treedata")).unwrap().flatten().collect();
+    let saved: Vec<_> = fs::read_dir(root.join("profile").join("cache").join("folder_tree")).unwrap().flatten().collect();
     assert_eq!(saved.len(), 1, "SaveTree on close");
     fs::remove_dir_all(root).unwrap();
 }
