@@ -2614,8 +2614,8 @@ impl App {
     /// Apply bounded ordinary-file insert/delete/rename edits without
     /// regenerating all row texts or performing another directory read.
     /// The native ordered-file comparator and verified old revision are required.
-    /// Ambiguous collation ties, unsupported groups, filters, and maximum-width
-    /// contraction without a proven surviving maximum use a full refresh.
+    /// Ambiguous collation ties, unsupported groups and filters use a full
+    /// refresh. A lost column maximum can be remeasured on bounded lists.
     fn apply_structural_listing(&mut self,index:usize,revision:u64,plan:LocalListingPlan,
         partial:PartialLocalListing,changed:Vec<Entry>,field_plan:FieldMaxPlan,mut fm:FieldMax)->bool{
         use std::cmp::Ordering as Cmp;
@@ -2674,8 +2674,8 @@ impl App {
             let target=pos-removed.partition_point(|&i|i<pos)+offset;
             inserts.push((target,source));
         }
-        // Measure only edited cells. Preserve exact width averages, and
-        // fall back if removing the last known maximum requires a rescan.
+        // Measure edited cells first. If the last known maximum disappears,
+        // remeasure just that column using the existing display cache.
         const FIELDS:[usize;5]=[0,1,3,4,6];
         let mut texts=Vec::with_capacity((removed.len()+changed.len())*5);
         fn row_texts(entry:&Entry,cells:super::cell_rows::CellRowRef<'_>)->[String;5]{
@@ -2693,9 +2693,10 @@ impl App {
             for f in 0..5{new_max[f]=new_max[f].max(w[f]);}
         }
         if fm.name_sum>16_000_000.0||fm.ext_sum>16_000_000.0{return false}
+        let mut remeasured=[false;7];
         for (&row,w) in removed.iter().zip(old_widths.chunks_exact(5)){
             for (j,&field) in FIELDS.iter().enumerate(){
-                if w[j]>0.0&&w[j]>=fm.max[field]&&new_max[j]<fm.max[field]{
+                if !remeasured[field]&&w[j]>0.0&&w[j]>=fm.max[field]&&new_max[j]<fm.max[field]{
                     let eligible=|i:usize,e:&Entry|removed.binary_search(&i).is_err()&&!e.drive&&
                         (field!=1||!e.is_dir)&&(field!=3||(!e.is_dir&&e.size>0));
                     // Distinct numbered filenames often have the same
@@ -2716,7 +2717,29 @@ impl App {
                     }
                     let measured=self.gdi_list_widths(&candidates).is_some_and(|values|values.contains(&max));
                     let remains=measured||pane.entries.iter().enumerate().any(|(i,e)|eligible(i,e)&&pane.view.cells.cell(i,field)==text);
-                    if !remains{return false}
+                    if !remains{
+                        // A unique widest description/extension may depend
+                        // on the Windows file associations and font. Do not
+                        // require another equal-width cell to exist. Bound
+                        // the synchronous work; larger lists keep the safe
+                        // worker refresh path. Match measure_field_block's
+                        // eligibility and date-gap rules exactly.
+                        if old_len>FIELD_MEASURE_ROWS{return false}
+                        let mut distinct=HashSet::<&str>::new();
+                        for (i,e) in pane.entries.iter().enumerate(){
+                            if eligible(i,e){distinct.insert(pane.view.cells.cell(i,field).as_ref());}
+                        }
+                        let mut texts:Vec<std::borrow::Cow<'_,str>>=distinct.into_iter().map(|s|{
+                            if field==4&&s.contains(ndr::listing::LIST_DATE_TIME_GAP){
+                                std::borrow::Cow::Owned(s.replace(ndr::listing::LIST_DATE_TIME_GAP,"  "))
+                            }else{std::borrow::Cow::Borrowed(s)}
+                        }).collect();
+                        if field==3{texts.extend(field_plan.size_labels(&pane.entries).into_iter().map(std::borrow::Cow::Owned));}
+                        let Some(measured)=self.gdi_list_widths(&texts)else{return false};
+                        if measured.len()!=texts.len(){return false}
+                        fm.max[field]=measured.into_iter().fold(new_max[j],f32::max);
+                        remeasured[field]=true;
+                    }
                 }
             }
             fm.name_sum-=w[0];

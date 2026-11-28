@@ -4637,6 +4637,46 @@ fn batch801_grouped_structural_patch_matches_full_order_cells_headers_and_marks(
 }
 
 #[test]
+fn batch1000_structural_patch_remeasures_a_disappearing_unique_maximum(){
+    let (root,ctx,mut app)=fixture("structural-width-contraction");
+    let left=root.join("left");
+    for i in 0..4096{fs::write(left.join(format!("ordinary-{i:05}.txt")),[1u8;100]).unwrap();}
+    let widest=format!("{}.{}","W".repeat(64),"W".repeat(28));
+    fs::write(left.join(&widest),[1u8;100]).unwrap();
+    app.settings.set_flag("ShowDriveList",false);
+    app.settings.set_text("LeftSortMode","Name");
+    app.settings.set_text("LeftGroupMode","Extension");
+    app.refresh(0);wait(&mut app,&ctx);
+    let before=app.panes[0].prepared_field_max.as_ref().unwrap().2;
+    let keep=left.join("a.txt");
+    let row=app.panes[0].entries.iter().position(|e|e.path==keep).unwrap();
+    let name=app.panes[0].view.cells.cell(row,0).clone();
+    app.panes[0].cursor=row;app.panes[0].selected.insert(row);
+    fs::remove_file(left.join(&widest)).unwrap();
+    let plan=panes::LocalListingPlan::capture(&app,0);
+    app.panes[0].local_snapshot=Some(panes::DisplayedSnapshot{revision:1,
+        content_revision:app.panes[0].thumb_content_revision,plan:plan.clone(),day:chrono::Local::now().date_naive()});
+    let descriptions=app.panes[0].descriptions.clone();
+    let drive_infos=app.panes[0].drive_infos.clone();
+    let mut partial=plan.prepare_partial(&left,&[],&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
+    partial.structural=true;partial.removed=vec![widest.into()];
+    let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(vec![]),prepared:None,
+        cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],
+        skipped_device_names:0,descriptions,drive_infos};
+    assert!(app.apply_partial_listing_inner(listing),"unique maximum must not force a full directory read");
+    let pane=&app.panes[0];let row=pane.entries.iter().position(|e|e.path==keep).unwrap();
+    assert_eq!(pane.cursor,row);assert!(pane.selected.contains(&row));
+    assert!(Arc::ptr_eq(&name,pane.view.cells.cell(row,0)));
+    let measured=pane.prepared_field_max.as_ref().unwrap().2;
+    assert!(measured.max[0]<before.max[0]&&measured.max[1]<before.max[1]);
+    let cells=pane.view.cells.clone();
+    app.refresh(0);wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].prepared_field_max.as_ref().unwrap().2,measured);
+    assert_eq!(app.panes[0].view.cells,cells);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn batch961_size_and_month_groups_move_edited_rows_like_full_sort(){
     let (root,ctx,mut app)=fixture("group-size-month");
     let left=root.join("left");
