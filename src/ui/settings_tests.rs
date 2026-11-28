@@ -704,6 +704,37 @@ fn list_font_style_picks_the_styled_font_file_like_the_original() {
 }
 
 #[test]
+fn skin_color_page_and_export_follow_active_palette(){
+    let (root,ctx,mut app)=fixture("skin-colors-page","en");
+    for theme in ndr::styles::THEMES{
+        app.apply_theme(theme);
+        app.dispatch("options",&ctx);
+        let form=app.settings_form().unwrap();
+        for (i,(key,_)) in ndr::styles::DEFAULT_ELEMENTS.iter().enumerate(){
+            assert_eq!(super::settings_window::basic_color(&form.draft,i).as_deref(),ndr::styles::theme_element_color(theme,key));
+        }
+        let ext=super::settings_window::parse_extension_colors(&text_of(&mut app,"ExtensionColors")).unwrap();
+        let expected=ndr::settings::default_extension_palette(theme);
+        let ext:serde_json::Map<String,serde_json::Value>=ext.into_iter().map(|(k,v)|(k,serde_json::Value::String(v))).collect();
+        assert_eq!(ext,expected);
+        let path=root.join(format!("{theme}.col"));
+        PICK.with(|p|*p.borrow_mut()=Some(path.clone()));
+        app.settings_action(SettingsAction::ExportColors,&ctx);
+        let map=ndr::styles::ColorMap::load(&path).unwrap();
+        assert_eq!(map.elements.len(),20);
+        assert_eq!(map.extensions.len(),85);
+        for (key,_) in ndr::styles::DEFAULT_ELEMENTS{
+            assert_eq!(map.element(key),ndr::styles::theme_element_color(theme,key).and_then(ndr::styles::parse_color));
+        }
+        for (ext,c) in expected{
+            assert_eq!(map.extensions.get(&ext).copied(),c.as_str().and_then(ndr::styles::parse_color));
+        }
+        app.settings_action(SettingsAction::Cancel,&ctx);
+    }
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn batch1292_classic_dialog_and_file_map_contrast_are_independent(){
     let (root,ctx,mut app)=fixture("classic-contrast","en");
     let ratio=|a:Color32,b:Color32|ndr::styles::contrast_ratio([a.r(),a.g(),a.b(),255],[b.r(),b.g(),b.b(),255]);

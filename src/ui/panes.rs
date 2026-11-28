@@ -1863,15 +1863,9 @@ impl App {
         let y = item_bottom + (line_space / 2.0).floor() - 0.5;
         painter.round_to_pixel_center(y)
     }
-    /// Line color of the original SetShowGridColumn (+0x386)/SetShowGridRow (+0x387): GetBasic(13) NXLINE. When not using a color map, the theme's separator color.
-    pub(super) fn grid_line_color(&self, ui: &egui::Ui) -> Color32 {
-        let (_, nexus) = self.color_maps();
-        nexus
-            .and_then(|map| map.get("NXLINE"))
-            .and_then(|v| v.as_str())
-            .and_then(ndr::styles::parse_color)
-            .map(|[r, g, b, _]| Color32::from_rgb(r, g, b))
-            .unwrap_or(ui.visuals().widgets.noninteractive.bg_stroke.color)
+    /// The grid and color settings use the same active NXLINE role.
+    pub(super) fn grid_line_color(&self, _ui:&egui::Ui)->Color32{
+        self.basic_list_color("NXLINE")
     }
     /// C# SortPaneItems + ReorderPane: reorder by the pane settings (sort mode, descending, folder sort, logical sort, grouping),
     /// keeping the selection and cursor on the same items.
@@ -2095,10 +2089,9 @@ impl App {
                     }
                 }
                 let mut list_ui = outer.new_child(egui::UiBuilder::new().id_salt("ndr-pane-list").max_rect(egui::Rect::from_min_max(egui::pos2(full.left() + tree_width + splitter, full.top()), full.max)).layout(egui::Layout::top_down(egui::Align::Min)));
-                // Classic dialogs use their own light palette. Paint the
-                // file list with its actual (possibly imported) background
-                // rather than letting a custom file map recolor every dialog.
-                if ndr::styles::canonical_theme_name(&self.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+                // All skins paint the list with the active file palette,
+                // independent of the surrounding chrome and dialog colors.
+                {
                     let back=self.basic_list_color("NXBACK");
                     let fore=self.basic_list_color("NXFORE");
                     let muted=self.basic_list_color("NXATTR");

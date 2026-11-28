@@ -4181,7 +4181,7 @@ fn outgoing_drag_reset_retires_only_initiating_button_before_new_input() {
 }
 
 #[test]
-fn default_theme_list_colors_match_nexus_and_old_cyan_profile_is_normalized() {
+fn skin_default_list_colors_switch_and_old_cyan_profile_is_normalized() {
     let (root, _ctx, mut app) = fixture("nexus-default-palette");
     app.settings.set_flag("UseNexusFileColorMap", false);
     app.apply_theme("GitHub");
@@ -4189,7 +4189,14 @@ fn default_theme_list_colors_match_nexus_and_old_cyan_profile_is_normalized() {
     let colors = ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXSELECT"];
     let palette: Vec<_> = colors.iter().map(|c| app.basic_list_color(c)).collect();
     app.apply_theme("Nexus");
-    assert_eq!(a, app.panes[0].view.colors);
+    assert_ne!(a, app.panes[0].view.colors);
+    assert_ne!(palette,colors.iter().map(|c|app.basic_list_color(c)).collect::<Vec<_>>());
+    let nexus=app.panes[0].view.colors.clone();
+    app.apply_theme("Classic");
+    assert_ne!(nexus,app.panes[0].view.colors);
+    assert_ne!(a,app.panes[0].view.colors);
+    app.apply_theme("GitHub");
+    assert_eq!(a,app.panes[0].view.colors);
     assert_eq!(palette,colors.iter().map(|c|app.basic_list_color(c)).collect::<Vec<_>>());
     app.settings.set_text("Theme","Cyan");
     app.settings.normalize();

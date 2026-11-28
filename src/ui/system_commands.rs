@@ -426,7 +426,10 @@ impl App {
         let theme = ndr::styles::canonical_theme_name(theme);
         self.settings.set_text("Theme", theme);
         self.dark = theme_palette(theme).dark();
-        for index in 0..self.panes.len() { self.compute_view(index); }
+        for index in 0..self.panes.len() {
+            if self.side_text(index,"SortMode","Name")=="Color"{self.sort_pane(index);}
+            else{self.compute_view(index);}
+        }
         self.preferences_dirty = true;
         self.save();
     }

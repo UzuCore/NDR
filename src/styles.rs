@@ -76,18 +76,28 @@ pub fn default_element_color(key: &str) -> Option<&'static str> {
     DEFAULT_ELEMENTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| *value)
 }
 
-// GitHub keeps its chrome, backgrounds, separators and dark tree palette.
-// The file-list roles themselves share Nexus defaults, including attributes,
-// size, selection and unrecognized file extensions.
-const GITHUB_SURFACE_ELEMENTS: &[(&str, &str)] = &[
-    ("NXBACK", "0D1117"), ("NXLINE", "30363D"),
+// Each skin has a complete role palette. The historical default table above
+// also remains the key ordering and fallback for legacy imported .col files.
+const GITHUB_ELEMENTS: &[(&str, &str)] = &[
+    ("NXBACK", "0D1117"), ("NXFORE", "E6EDF3"),
+    ("NXFOLDER", "79C0FF"), ("NXDRIVE", "D2A8FF"),
+    ("NXREADONLY", "E3B341"), ("NXHIDDEN", "FF7B72"),
+    ("NXDESC", "8BABC7"), ("NXMB", "F0883E"), ("NXGB", "FF7B72"),
+    ("NXSIZE", "A0ABB7"), ("NXTIME", "8B949E"), ("NXATTR", "A0ABB7"),
+    ("NXSELECT", "58A6FF"), ("NXLINE", "30363D"),
     ("NXTBACK", "0D1117"), ("NXTFORE", "E6EDF3"),
     ("NXTOPENED", "80BBFA"), ("NXTFOCUSED", "79C0FF"),
     ("NXTLINE", "46515E"), ("NXTHINT", "A0ABB7"),
 ];
 
-// Classic is a light file manager, not light chrome around a dark list.
-// Keep Nexus and GitHub's original file classification palette unchanged.
+// Preserve the Nexus file classification palette; its tree is dark too.
+const NEXUS_TREE_ELEMENTS: &[(&str, &str)] = &[
+    ("NXTBACK", "101112"), ("NXTFORE", "C6C7C9"),
+    ("NXTOPENED", "EF7070"), ("NXTFOCUSED", "80A6ED"),
+    ("NXTLINE", "494A4D"), ("NXTHINT", "A1A2A5"),
+];
+
+// Classic uses its own light file and tree palette.
 const CLASSIC_ELEMENTS: &[(&str, &str)] = &[
     ("NXBACK", "FAFAFB"), ("NXFORE", "191A1B"),
     ("NXFOLDER", "AE2929"), ("NXDRIVE", "39438D"),
@@ -134,9 +144,9 @@ pub fn readable_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
 /// Theme defaults are only used when a user override does not supply the role.
 pub fn theme_element_color(theme: &str, key: &str) -> Option<&'static str> {
     let elements=match canonical_theme_name(theme){
-        "GitHub"=>GITHUB_SURFACE_ELEMENTS,
+        "GitHub"=>GITHUB_ELEMENTS,
         "Classic"=>CLASSIC_ELEMENTS,
-        _=>&[],
+        _=>NEXUS_TREE_ELEMENTS,
     };
     if let Some((_, color)) = elements.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
         return Some(*color);
@@ -169,14 +179,27 @@ fn batch1291_classic_defaults_and_display_contrast(){
         assert!(contrast_ratio(adjusted,bg)>=4.5);
     }
     assert_eq!(theme_element_color("Nexus","NXFORE"),Some("C6C7C9"));
-    assert_eq!(theme_element_color("GitHub","NXFOLDER"),Some("EF4242"));
+    assert_eq!(theme_element_color("GitHub","NXFOLDER"),Some("79C0FF"));
 }
 
 #[test]
-fn default_theme_shares_nexus_file_and_folder_roles_and_migrates_cyan() {
-    for (key, _) in DEFAULT_ELEMENTS.iter().take(14) {
-        if matches!(*key, "NXBACK" | "NXLINE") { continue; }
-        assert_eq!(theme_element_color(DEFAULT_THEME, key), theme_element_color("Nexus", key), "{key}");
+fn skin_palettes_are_independent_and_migrate_cyan() {
+    for (key, _) in DEFAULT_ELEMENTS {
+        for theme in THEMES {
+            assert!(theme_element_color(theme,key).and_then(parse_color).is_some(),"{theme} {key}");
+        }
+    }
+    for key in ["NXBACK","NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXSIZE","NXTIME","NXATTR","NXSELECT","NXLINE","NXTBACK"]{
+        let colors=THEMES.map(|theme|theme_element_color(theme,key));
+        assert_ne!(colors[0],colors[1],"{key}");
+        assert_ne!(colors[0],colors[2],"{key}");
+        assert_ne!(colors[1],colors[2],"{key}");
+    }
+    for theme in THEMES{
+        let bg=parse_color(theme_element_color(theme,"NXTBACK").unwrap()).unwrap();
+        for key in ["NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
+            assert!(contrast_ratio(parse_color(theme_element_color(theme,key).unwrap()).unwrap(),bg)>=4.5,"{theme} {key}");
+        }
     }
     assert_eq!(theme_element_color(DEFAULT_THEME, "NXBACK"), Some("0D1117"));
     assert_eq!(canonical_theme_name(" Cyan "), DEFAULT_THEME);

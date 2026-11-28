@@ -1,7 +1,7 @@
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 /// Default file list (pane) font size (ListFontSize, pixels). User decision: 16 px (the original default\nexusfile.ini has "Segoe UI",9 = 12 px).
 pub const DEFAULT_LIST_FONT_PIXELS: f64 = 16.;
@@ -93,8 +93,49 @@ impl Settings {
             .unwrap_or(default)
     }
     pub fn set_text(&mut self, key: &str, value: impl Into<String>) {
-        self.values
-            .insert(key.to_owned(), Value::String(value.into()));
+        let value=value.into();
+        // All live/programmatic skin switches go through the same palette
+        // transition. Old-profile migration below runs before schema 7.
+        if key=="Theme" && self.integer("SchemaVersion",0)>=7 && self.values.contains_key("Theme"){
+            self.select_theme(&value);
+        }else{
+            self.values.insert(key.to_owned(),Value::String(value));
+        }
+    }
+
+    /// Keep the active legacy fields for .col editing/export and older
+    /// readers. Only an edited palette needs a saved per-skin snapshot.
+    pub fn select_theme(&mut self,theme:&str){
+        let current=crate::styles::canonical_theme_name(&self.text("Theme",crate::styles::DEFAULT_THEME));
+        let next=crate::styles::canonical_theme_name(theme);
+        if current==next{
+            self.values.insert("Theme".into(),json!(next));
+            return;
+        }
+        let extensions=self.values.get("ExtensionColors").and_then(Value::as_object).cloned()
+            .unwrap_or_else(||default_extension_palette(current));
+        let elements=self.values.get("NexusFileColorMapValues").and_then(Value::as_object).cloned().unwrap_or_default();
+        let enabled=self.flag("UseNexusFileColorMap",false);
+        let mut stored=self.values.get("SkinColorOverrides").and_then(Value::as_object).cloned().unwrap_or_default();
+        if !enabled&&elements.is_empty()&&extensions==default_extension_palette(current){
+            stored.remove(current);
+        }else{
+            stored.insert(current.into(),json!({
+                "ExtensionColors":extensions,
+                "NexusFileColorMapValues":elements,
+                "UseNexusFileColorMap":enabled
+            }));
+        }
+        let target=stored.get(next);
+        let extensions=target.and_then(|s|s.get("ExtensionColors")).and_then(Value::as_object).cloned()
+            .unwrap_or_else(||default_extension_palette(next));
+        let elements=target.and_then(|s|s.get("NexusFileColorMapValues")).and_then(Value::as_object).cloned().unwrap_or_default();
+        let enabled=target.and_then(|s|s.get("UseNexusFileColorMap")).and_then(Value::as_bool).unwrap_or(false);
+        self.values.insert("Theme".into(),json!(next));
+        self.values.insert("ExtensionColors".into(),Value::Object(extensions));
+        self.values.insert("NexusFileColorMapValues".into(),Value::Object(elements));
+        self.values.insert("UseNexusFileColorMap".into(),json!(enabled));
+        self.values.insert("SkinColorOverrides".into(),Value::Object(stored));
     }
     pub fn set_flag(&mut self, key: &str, value: bool) {
         self.values.insert(key.to_owned(), Value::Bool(value));
@@ -320,6 +361,7 @@ impl Settings {
                 .unwrap_or_default();
             self.values.insert(key.into(), json!(values));
         }
+        let missing_extensions=!self.values.get("ExtensionColors").is_some_and(Value::is_object);
         for key in [
             "ExternalPrograms",
             "ExternalArchiveArgumentTemplates",
@@ -332,22 +374,22 @@ impl Settings {
             "LastFoldersByDrive",
             "ExtensionColors",
             "NexusFileColorMapValues",
+            "SkinColorOverrides",
         ] {
             if !self.values.get(key).is_some_and(Value::is_object) {
                 self.values.insert(key.into(), json!({}));
             }
         }
-        // Replace only build-16's complete built-in set; customized or
-        // deliberately empty color maps keep every saved value.
-        let extensions = self.values.get("ExtensionColors").and_then(Value::as_object);
-        if (original_schema < 4 && extensions.is_some_and(Map::is_empty))
-            || (original_schema < 6 && extensions.is_some_and(is_build16_default_palette))
-        {
-            let colors: Map<String, Value> = crate::listing::DEFAULT_EXTENSION_COLORS
-                .iter()
-                .flat_map(|(color, extensions)| extensions.iter().map(move |e| (format!(".{e}"), json!(color))))
-                .collect();
-            self.values.insert("ExtensionColors".into(), Value::Object(colors));
+        // Migrate only exact historical stock palettes. An edited or
+        // intentionally empty map stays attached to the currently chosen
+        // skin. Explicit imported base roles are never discarded.
+        let extensions=self.values.get("ExtensionColors").and_then(Value::as_object);
+        let no_import=!self.flag("UseNexusFileColorMap",false)
+            && self.values.get("NexusFileColorMapValues").and_then(Value::as_object).is_some_and(Map::is_empty);
+        if missing_extensions || (original_schema<4 && extensions.is_some_and(Map::is_empty))
+            || (original_schema<7 && no_import && extensions.is_some_and(is_legacy_stock_palette)){
+            let colors=default_extension_palette(&self.text("Theme",crate::styles::DEFAULT_THEME));
+            self.values.insert("ExtensionColors".into(),Value::Object(colors));
         }
         for (key, default) in [
             ("LastDestination", ""),
@@ -550,19 +592,107 @@ const BUILD16_EXTENSION_SWATCHES: [&str; 14] = [
     "#F2AB82", "#B6D668", "#7BD28A", "#EAAA72", "#7CB6CC", "#81B5E2", "#EFC961",
 ];
 
-fn is_build16_default_palette(map: &Map<String, Value>) -> bool {
-    let groups = crate::listing::DEFAULT_EXTENSION_COLORS;
-    groups.len() == BUILD16_EXTENSION_SWATCHES.len()
-        && map.len() == groups.iter().map(|(_, extensions)| extensions.len()).sum::<usize>()
-        && groups.iter().zip(BUILD16_EXTENSION_SWATCHES).all(|((_, extensions), color)| {
-            extensions.iter().all(|ext| {
-                map.get(&format!(".{ext}")).and_then(Value::as_str) == Some(color)
-            })
-        })
+// r126 used the same memberships with these exact swatches. Match the
+// entire map, not just a few sample extensions, before migrating.
+const R126_EXTENSION_SWATCHES:[&str;14]=[
+    "#E10000","#D857EA","#408080","#808080","#804000","#FF00FF","#8080FF",
+    "#FF8040","#EFF41C","#00FF40","#D65A36","#0B8AB5","#5FA7DC","#808000",
+];
+const GITHUB_EXTENSION_SWATCHES:[&str;14]=[
+    "#FF7B72","#D2A8FF","#7EE787","#8B949E","#E3B341","#BC8CFF","#79C0FF",
+    "#FFA657","#F2CC60","#3FB950","#F0883E","#56D4DD","#A5D6FF","#D29922",
+];
+const CLASSIC_EXTENSION_SWATCHES:[&str;14]=[
+    "#A12626","#7936A5","#22665B","#56595E","#865315","#8C258B","#4248A3",
+    "#9B4A19","#695908","#176D36","#A2432B","#17637E","#245C8D","#71610D",
+];
+
+fn extension_palette(swatches:Option<&[&str;14]>)->Map<String,Value>{
+    crate::listing::DEFAULT_EXTENSION_COLORS.iter().enumerate()
+        .flat_map(|(i,(nexus,exts))|{
+            let color=swatches.map_or(*nexus,|s|s[i]);
+            exts.iter().map(move |e|(format!(".{e}"),json!(color)))
+        }).collect()
+}
+
+pub fn default_extension_palette(theme:&str)->Map<String,Value>{
+    match crate::styles::canonical_theme_name(theme){
+        "GitHub"=>extension_palette(Some(&GITHUB_EXTENSION_SWATCHES)),
+        "Classic"=>extension_palette(Some(&CLASSIC_EXTENSION_SWATCHES)),
+        _=>extension_palette(None),
+    }
+}
+
+fn is_legacy_stock_palette(map:&Map<String,Value>)->bool{
+    map==&extension_palette(None)
+        ||map==&extension_palette(Some(&BUILD16_EXTENSION_SWATCHES))
+        ||map==&extension_palette(Some(&R126_EXTENSION_SWATCHES))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skin_defaults_migrate_exact_legacy_sets_and_keep_edits(){
+        for theme in crate::styles::THEMES{
+            let defaults=default_extension_palette(theme);
+            assert_eq!(defaults.len(),85);
+            for old in [extension_palette(None),extension_palette(Some(&BUILD16_EXTENSION_SWATCHES)),extension_palette(Some(&R126_EXTENSION_SWATCHES))]{
+                let mut s=Settings{values:serde_json::from_value(json!({"SchemaVersion":6,"Theme":theme,"ExtensionColors":old})).unwrap()};
+                s.normalize();
+                assert_eq!(s.values["ExtensionColors"],Value::Object(defaults.clone()));
+                let once=s.values.clone();s.normalize();assert_eq!(s.values,once);
+            }
+            if theme!="Nexus"{
+                let bg=crate::styles::theme_element_color(theme,"NXBACK").and_then(crate::styles::parse_color).unwrap();
+                for color in defaults.values(){
+                    let c=crate::styles::parse_color(color.as_str().unwrap()).unwrap();
+                    assert!(crate::styles::contrast_ratio(c,bg)>=5.5,"{theme} {color}");
+                }
+            }
+        }
+        let mut custom=extension_palette(Some(&R126_EXTENSION_SWATCHES));
+        custom.insert(".jpg".into(),json!("#123456"));
+        let mut s=Settings{values:serde_json::from_value(json!({"SchemaVersion":6,"Theme":"Classic","ExtensionColors":custom})).unwrap()};
+        s.normalize();assert_eq!(s.values["ExtensionColors"],Value::Object(custom));
+        let mut imported=Settings{values:serde_json::from_value(json!({"SchemaVersion":6,"Theme":"GitHub","UseNexusFileColorMap":true,"NexusFileColorMapValues":{"NXBACK":"112233"},"ExtensionColors":extension_palette(None)})).unwrap()};
+        imported.normalize();assert_eq!(imported.values["ExtensionColors"],Value::Object(extension_palette(None)));
+    }
+
+    #[test]
+    fn skin_palette_overrides_survive_switch_restart_and_empty_maps(){
+        let mut s=Settings::default();
+        let github=default_extension_palette("GitHub");
+        assert_eq!(s.values["ExtensionColors"],Value::Object(github.clone()));
+        s.set_text("Theme","Classic");
+        assert_eq!(s.values["ExtensionColors"],Value::Object(default_extension_palette("Classic")));
+        s.values.insert("ExtensionColors".into(),json!({}));
+        s.values.insert("NexusFileColorMapValues".into(),json!({"NXFORE":"010203"}));
+        s.set_flag("UseNexusFileColorMap",false);
+        s.set_text("Theme","Black");
+        assert_eq!(s.text("Theme",""),"Nexus");
+        assert_eq!(s.values["ExtensionColors"],Value::Object(default_extension_palette("Nexus")));
+        s.values.insert("ExtensionColors".into(),json!({".zip":"#ABCDEF"}));
+        s.values.insert("NexusFileColorMapValues".into(),json!({"NXBACK":"123456"}));
+        s.set_flag("UseNexusFileColorMap",true);
+        s.set_text("Theme","GitHub");
+        assert_eq!(s.values["ExtensionColors"],Value::Object(github));
+        assert!(!s.flag("UseNexusFileColorMap",false));
+        assert!(s.values["NexusFileColorMapValues"].as_object().unwrap().is_empty());
+        let root=std::env::temp_dir().join(format!("ndr-skin-palette-restart-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path=root.join("settings.json");s.save(&path).unwrap();
+        let mut s=Settings::load(&path).unwrap();
+        s.set_text("Theme","Classic");
+        assert_eq!(s.values["ExtensionColors"],json!({}));
+        assert_eq!(s.values["NexusFileColorMapValues"],json!({"NXFORE":"010203"}));
+        assert!(!s.flag("UseNexusFileColorMap",true));
+        s.set_text("Theme","Nexus");
+        assert_eq!(s.values["ExtensionColors"],json!({".zip":"#ABCDEF"}));
+        assert_eq!(s.values["NexusFileColorMapValues"],json!({"NXBACK":"123456"}));
+        assert!(s.flag("UseNexusFileColorMap",false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn nexus_migrates_only_the_complete_unedited_build16_swatch_set() {
         let build16: Map<String, Value> = crate::listing::DEFAULT_EXTENSION_COLORS.iter()
@@ -638,8 +768,8 @@ mod tests {
         // New profiles use the GitHub theme and the standard NDR file categories.
         let fresh = Settings::default();
         assert_eq!(fresh.text("Theme", ""), "GitHub");
-        assert_eq!(fresh.values["ExtensionColors"][".zip"], "#808005");
-        assert_eq!(fresh.values["ExtensionColors"][".jpg"], "#D658E6");
+        assert_eq!(fresh.values["ExtensionColors"][".zip"], "#D29922");
+        assert_eq!(fresh.values["ExtensionColors"][".jpg"], "#D2A8FF");
         assert_eq!(fresh.values["ExtensionColors"].as_object().unwrap().len(), 85);
         // Default pane (file list) font 16 px. Original points (MulDiv(size, 96, 72)): 12pt = 16px, 9pt = 12px.
         assert_eq!(fresh.values["ListFontSize"].as_f64(), Some(16.0));

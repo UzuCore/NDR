@@ -68,8 +68,9 @@ pub(super) fn basic_color_index(row: usize) -> Option<usize> {
 /// Base colors from the settings (NexusFileColorMapValues, otherwise the .col defaults). "RRGGBB".
 pub(super) fn basic_color(draft: &ndr::settings::Settings, index: usize) -> Option<String> {
     let (key, default) = ndr::styles::DEFAULT_ELEMENTS.get(index)?;
-    let stored = object(draft, "NexusFileColorMapValues").get(*key).and_then(|v| v.as_str()).map(|v| v.trim_start_matches('#').to_owned());
-    Some(stored.filter(|v| v.len() == 6).unwrap_or_else(|| ndr::styles::theme_element_color(&draft.text("Theme", ndr::styles::DEFAULT_THEME), key).unwrap_or(default).to_owned()))
+    let stored=draft.flag("UseNexusFileColorMap",false).then(||draft.values.get("NexusFileColorMapValues")
+        .and_then(|m|m.get(*key)).and_then(Value::as_str).and_then(ndr::styles::parse_color)).flatten();
+    Some(stored.map(|[r,g,b,_]|format!("{r:02X}{g:02X}{b:02X}")).unwrap_or_else(||ndr::styles::theme_element_color(&draft.text("Theme",ndr::styles::DEFAULT_THEME),key).unwrap_or(default).to_owned()))
 }
 
 /// lbExtColor entries of the original TNXFileColorMap: extensions of one color on one row ("TXT;DOC", color), in first-appearance color order of the ExtensionColors text (".txt=#RRGGBB; ...").
@@ -1230,6 +1231,10 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             put_left(ui, at(12.0, 395.0, 175.0, 36.0), egui::Label::new(captions[6].replace('&', "")).wrap());
             // "Apply NexusFile .col color table", only in the C# version (the original always applies it): below the extension list.
             put_check(ui, &mut form.tabs[tab], "UseNexusFileColorMap", at(193.0, 397.0, 265.0, 17.0));
+            if let Some(Row::Check{value,..})=form.row_mut("UseNexusFileColorMap"){
+                let enabled=*value;
+                form.draft.set_flag("UseNexusFileColorMap",enabled);
+            }
             form.color_selected = color_selected;
         }
         // tsOption: checkboxes (24, 16/38/61/84/107/129/152/175, 198/224), lDefDelBtn (46,253) cbDefDelBtn (46,270 101), lESC (24,310) cbESC (24,327 145).
@@ -2035,7 +2040,9 @@ impl App {
             Ok(colors) => colors,
             Err(error) => return fail(self, error),
         };
-        let elements = object(&form.draft, "NexusFileColorMapValues");
+        let elements:Map<String,Value>=ndr::styles::DEFAULT_ELEMENTS.iter().enumerate()
+            .filter_map(|(i,(key,_))|basic_color(&form.draft,i).map(|color|((*key).to_owned(),json!(color))))
+            .collect();
         let col = self.catalog("NDR.UI_SETTINGS_COLOR_FILTER_COL", "NexusFile 색상표 (*.col)", "NexusFile color map (*.col)");
         let json = self.catalog("NDR.UI_SETTINGS_COLOR_FILTER_JSON", "NDR 색상표 (*.json)", "NDR color map (*.json)");
         let filters = [(col.as_str(), "*.col"), (json.as_str(), "*.json")];

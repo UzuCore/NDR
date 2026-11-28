@@ -328,32 +328,7 @@ impl App {
                 visuals.window_fill = rgba(color);
             }
         }
-        // Imported file-list colors are not dialog colors. Keep Classic
-        // chrome and dialogs light even when the pane uses a custom map.
-        if ndr::styles::canonical_theme_name(&theme)!="Classic"&&self.settings.flag("UseNexusFileColorMap", false) {
-            if let Some(map) = self
-                .settings
-                .values
-                .get("NexusFileColorMapValues")
-                .and_then(|v| v.as_object())
-            {
-                if let Some(color) = map
-                    .get("NXBACK")
-                    .and_then(|v| v.as_str())
-                    .and_then(ndr::styles::parse_color)
-                {
-                    visuals.panel_fill = rgba(color);
-                    visuals.extreme_bg_color = rgba(color);
-                }
-                if let Some(color) = map
-                    .get("NXFORE")
-                    .and_then(|v| v.as_str())
-                    .and_then(ndr::styles::parse_color)
-                {
-                    visuals.override_text_color = Some(rgba(color));
-                }
-            }
-        }
+        // The pane owns the file palette. Keep dialog chrome skin-specific.
         ctx.set_visuals(visuals);
         // Original and C# ListFont (font name) plus the original style (ListFontStyle, TFontStyles: 1 bold, 2 italic): only when they change,
         // the font file of that face ("name Bold" etc., otherwise the nearest or regular face) is read and the "list" family rebuilt (the normal font when not found).
