@@ -430,7 +430,7 @@ fn priority_rank(entry: &Entry) -> u8 {
 }
 
 /// Comparator for the ordinary-file ordered branches of sort_group.
-/// Insertion is valid only for these modes and no grouping. Exact ties
+/// Used within an exact group order for these modes. Exact ties
 /// must fall back because the original full ordering is stable.
 pub fn compare_ordered_files(a:&Entry,b:&Entry,options:&SortOptions)->Ordering{
     debug_assert!(!a.is_dir&&!b.is_dir&&!a.drive&&!b.drive);
@@ -728,6 +728,48 @@ pub fn group_key(entry: &Entry, mode: &str, folder_category_mode: &str) -> Strin
     group_key_cow(entry, mode, folder_category_mode).into_owned()
 }
 
+/// Consecutive exact input keys (common in a grouped list) do not need
+/// another allocation or local-time conversion. This does not assume
+/// that entries are sorted or that distinct strings compare equal.
+pub struct GroupKeyStream<'a> {
+    mode: &'a str,
+    category: &'a str,
+    previous: Option<GroupInput<'a>>,
+    key: Cow<'static, str>,
+}
+#[derive(PartialEq)]
+enum GroupInput<'a> {
+    Folder,
+    Extension(&'a str),
+    Size(u64),
+    Time(Option<std::time::SystemTime>),
+    Other,
+}
+impl<'a> GroupKeyStream<'a> {
+    pub fn new(mode: &'a str, category: &'a str) -> Self {
+        Self { mode, category, previous: None, key: Cow::Borrowed("") }
+    }
+    /// Return the exact current key and whether its caption changed.
+    pub fn advance(&mut self, entry: &'a Entry) -> (&str, bool) {
+        let input = if entry.is_dir { GroupInput::Folder } else {
+            match self.mode {
+                "Extension" | "Category" => GroupInput::Extension(list_extension(&entry.name)),
+                "Size" => GroupInput::Size(entry.size),
+                "Time" => GroupInput::Time(entry.modified),
+                _ => GroupInput::Other,
+            }
+        };
+        if self.previous.as_ref() == Some(&input) {
+            return (&self.key, false);
+        }
+        let next = group_key_cow(entry, self.mode, self.category);
+        let changed = self.previous.is_none() || next != self.key;
+        self.key = next;
+        self.previous = Some(input);
+        (&self.key, changed)
+    }
+}
+
 /// Borrow fixed captions instead of allocating the same key for every row.
 pub fn group_key_cow(entry: &Entry, mode: &str, folder_category_mode: &str) -> Cow<'static, str> {
     if entry.is_dir {
@@ -780,11 +822,30 @@ fn group_rank(key: &str) -> u8 {
     }
 }
 
+/// Exact group-order comparison used by the stable full sort. Equal
+/// collation keys must retain the underlying folder/file ordering.
+pub fn compare_group_keys(a: &str,b: &str,descending: bool)->Ordering {
+    group_rank(a).cmp(&group_rank(b)).then_with(||{
+        let order=compare_text(a,b,false);
+        if descending{order.reverse()}else{order}
+    })
+}
+
 /// End of SortPaneItems: with grouping, sorts stably again by group key order (rank, then culture comparison, reversed for descending groups).
 pub fn sort_groups(entries: &mut [Entry], mode: &str, folder_category_mode: &str, descending: bool) {
     if mode == "None" || entries.len() < 2 {
         return;
     }
+    // Each interned group ID is bounded by the row count. Ordinary
+    // directories need only 4 bytes per row for this temporary mapping.
+    if u32::try_from(entries.len()).is_ok() {
+        sort_groups_ids::<u32>(entries, mode, folder_category_mode, descending);
+    } else {
+        sort_groups_ids::<usize>(entries, mode, folder_category_mode, descending);
+    }
+}
+
+fn sort_groups_ids<I: WordOffset>(entries: &mut [Entry], mode: &str, folder_category_mode: &str, descending: bool) {
     // Many rows belong to the same group. Compare each distinct group using
     // Windows collation, then reorder the rows by inexpensive numeric ranks.
     let mut groups = Vec::new();
@@ -795,7 +856,7 @@ pub fn sort_groups(entries: &mut [Entry], mode: &str, folder_category_mode: &str
     // directories with unique timestamps.
     let mut time_groups = HashMap::new();
     const TIME_GROUP_LIMIT: usize = 4096;
-    let row_groups: Vec<usize> = entries.iter().map(|e| {
+    let row_groups: Vec<I> = entries.iter().map(|e| {
         let mut intern = || {
             let key = group_key_cow(e, mode, folder_category_mode);
             *ids.entry(key).or_insert_with_key(|key| {
@@ -804,7 +865,7 @@ pub fn sort_groups(entries: &mut [Entry], mode: &str, folder_category_mode: &str
                 id
             })
         };
-        if !e.is_dir && matches!(mode, "Category" | "Extension") {
+        let id = if !e.is_dir && matches!(mode, "Category" | "Extension") {
             *extensions.entry(list_extension(&e.name)).or_insert_with(&mut intern)
         } else if !e.is_dir && mode == "Time" {
             if let Some(&id) = time_groups.get(&e.modified) { id }
@@ -815,7 +876,8 @@ pub fn sort_groups(entries: &mut [Entry], mode: &str, folder_category_mode: &str
             }
         } else {
             intern()
-        }
+        };
+        I::from_offset(id)
     }).collect();
     if groups.len() == 1 {
         return;
@@ -839,21 +901,21 @@ pub fn sort_groups(entries: &mut [Entry], mode: &str, folder_category_mode: &str
     // Once the exact culture ranks are known, a stable counting pass is
     // sufficient. Equal collation ranks retain input order, even if their
     // spellings differ. An already grouped list needs no permutation.
-    if row_groups.windows(2).all(|w|rank[w[0]]<=rank[w[1]]){return;}
+    if row_groups.windows(2).all(|w|rank[w[0].offset()]<=rank[w[1].offset()]){return;}
     let mut offsets=vec![0usize;groups.len()];
-    for &id in &row_groups{offsets[rank[id]]+=1;}
+    for &id in &row_groups{offsets[rank[id.offset()]]+=1;}
     let mut next=0;
     for offset in &mut offsets{let count=*offset;*offset=next;next+=count;}
     if let Ok(count)=u32::try_from(entries.len()){
         let mut order=vec![0u32;count as usize];
         for (row,&id) in row_groups.iter().enumerate(){
-            let dest=&mut offsets[rank[id]];order[*dest]=row as u32;*dest+=1;
+            let dest=&mut offsets[rank[id.offset()]];order[*dest]=row as u32;*dest+=1;
         }
         apply_small_order(entries,&mut order);
     }else{
         let mut order=vec![0usize;entries.len()];
         for (row,&id) in row_groups.iter().enumerate(){
-            let dest=&mut offsets[rank[id]];order[*dest]=row;*dest+=1;
+            let dest=&mut offsets[rank[id.offset()]];order[*dest]=row;*dest+=1;
         }
         apply_order(entries,&mut order);
     }
@@ -1515,6 +1577,68 @@ mod tests {
             eprintln!("Group sort 20k {mode}: previous={old:?}, optimized={new:?}, speedup={:.2}x",
                 old.as_secs_f64() / new.as_secs_f64());
         }
+    }
+
+    #[test]
+    fn batch951_group_key_stream_matches_uncached_keys(){
+        let mut rows=Vec::new();
+        for i in 0..2400usize{
+            let mut e=entry(&format!("file-{i:05}{}",[".txt",".TXT",".zip",".ts",".\u{0130}",""][i/7%6]),i%19==0,(i%6) as u64*1024,0);
+            e.modified=if i%29==0{None}else{Some(std::time::UNIX_EPOCH+Duration::from_secs(1609459200+86400*(i/37) as u64))};
+            rows.push(e);
+        }
+        for mode in ["None","Extension","Category","Size","Time"]{
+            for category in ["Auto","Category"]{
+                let mut keys=GroupKeyStream::new(mode,category);
+                let mut previous=None;
+                for e in &rows{
+                    let expected=group_key_cow(e,mode,category);
+                    let (actual,changed)=keys.advance(e);
+                    assert_eq!(actual,expected);
+                    assert_eq!(changed,previous.as_ref()!=Some(&expected));
+                    previous=Some(expected);
+                }
+                for desc in [false,true]{
+                    let mut wide=rows.clone();let mut compact=rows.clone();
+                    sort_groups_ids::<usize>(&mut wide,mode,category,desc);
+                    sort_groups_ids::<u32>(&mut compact,mode,category,desc);
+                    assert!(wide.iter().zip(&compact).all(|(a,b)|a.path==b.path));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="explicit million-record memory and group order benchmark"]
+    fn batch951_million_record_group_indices_and_date_stream(){
+        let mut rows:Vec<_>=(0..1_000_000usize).map(|i|{
+            let mut e=entry(&format!("file-{i:07}.{}",["txt","jpg","zip"][i%3]),false,(i%7) as u64*1024,0);
+            e.modified=Some(std::time::UNIX_EPOCH+Duration::from_secs(1609459200+86400*(i/5000) as u64));
+            e
+        }).collect();
+        let mut compact=rows.clone();
+        let at=std::time::Instant::now();
+        sort_groups_ids::<usize>(&mut rows,"Extension","Auto",false);
+        let wide_ms=at.elapsed().as_secs_f64()*1000.;
+        let at=std::time::Instant::now();
+        sort_groups_ids::<u32>(&mut compact,"Extension","Auto",false);
+        let compact_ms=at.elapsed().as_secs_f64()*1000.;
+        assert!(rows.iter().zip(&compact).all(|(a,b)|a.path==b.path));
+        drop(compact);
+        let at=std::time::Instant::now();
+        let mut old=0usize;let mut prev=None;
+        for e in &rows{
+            let key=group_key_cow(e,"Time","Auto");
+            if prev.as_ref()!=Some(&key){old+=1;prev=Some(key);}
+        }
+        let old_ms=at.elapsed().as_secs_f64()*1000.;
+        let at=std::time::Instant::now();
+        let mut stream=GroupKeyStream::new("Time","Auto");let mut new=0;
+        for e in &rows{new+=usize::from(stream.advance(e).1);}
+        let new_ms=at.elapsed().as_secs_f64()*1000.;
+        assert_eq!(old,new);
+        println!("B951 rows={} wide_group_ms={wide_ms:.3} compact_group_ms={compact_ms:.3} old_index_bytes={} new_index_bytes={} old_dates_ms={old_ms:.3} stream_dates_ms={new_ms:.3} group_boundaries={new}",
+            rows.len(),rows.len()*std::mem::size_of::<usize>(),rows.len()*std::mem::size_of::<u32>());
     }
 
     #[test]

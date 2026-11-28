@@ -1576,6 +1576,8 @@ pub fn ensure_plain_path(path: &Path) -> Result<(), String> {
 /// Validate all existing path components and return the already checked leaf.
 pub(crate) fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     let mut metadata = None;
+    #[cfg(windows)]
+    let mut wide = Vec::new();
     for (index, p) in path.ancestors().enumerate() {
         // Only the leaf needs full Metadata (size, timestamps, permissions).
         // On Windows, querying every existing ancestor with symlink_metadata
@@ -1589,7 +1591,7 @@ pub(crate) fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, String
         // method. This does NOT cache ancestor safety between files.
         #[cfg(windows)]
         if index != 0 {
-            check_plain_ancestor_windows(p)?;
+            check_plain_ancestor_windows(p, &mut wide)?;
             continue;
         }
         match fs::symlink_metadata(p) {
@@ -1606,11 +1608,12 @@ pub(crate) fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, String
 }
 
 #[cfg(windows)]
-fn check_plain_ancestor_windows(path: &Path) -> Result<(), String> {
+fn check_plain_ancestor_windows(path: &Path, wide: &mut Vec<u16>) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    wide.clear();
+    wide.extend(path.as_os_str().encode_wide().chain(Some(0)));
     // SAFETY: wide is NUL-terminated and valid until the synchronous API
     // returns. Do not follow/reuse a previously validated ancestor.
     let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
@@ -2510,7 +2513,10 @@ impl Job {
             return Ok(Disposition::Skipped);
         }
         #[cfg(windows)]
-        for parent in p.ancestors().skip(1) { check_plain_ancestor_windows(parent)?; }
+        {
+            let mut wide = Vec::new();
+            for parent in p.ancestors().skip(1) { check_plain_ancestor_windows(parent, &mut wide)?; }
+        }
         #[cfg(not(windows))]
         if let Some(parent)=p.parent(){ensure_plain_path(parent)?;}
         let m = match fs::symlink_metadata(p) {

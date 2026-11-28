@@ -108,8 +108,29 @@ impl<T> WakeSender<T> {
     }
 }
 
-/// Original TNXShellChangeNotify constructor (0x7b3304): Delay(+0x40) = 0x5dc = 1500ms.
-const FOLDER_CHANGE_DELAY: Duration = Duration::from_millis(1500);
+/// Coalesce short bursts without making every ordinary edit wait 1.5s.
+/// Six additional delays at most: a continuous burst cannot starve refresh.
+const FOLDER_CHANGE_DELAY: Duration = Duration::from_millis(200);
+const FOLDER_CHANGE_RESTART_LIMIT: u32 = 6;
+const FOLDER_CHANGE_BUSY_RETRY: Duration = Duration::from_millis(100);
+fn folder_change_due(now:Instant, previous:Option<(Instant,u32)>)->Option<(Instant,u32)>{
+    match previous {
+        None=>Some((now+FOLDER_CHANGE_DELAY,0)),
+        Some((_,restarts)) if restarts<FOLDER_CHANGE_RESTART_LIMIT=>Some((now+FOLDER_CHANGE_DELAY,restarts+1)),
+        kept=>kept,
+    }
+}
+
+#[test]
+fn batch716_folder_change_debounce_bounds_burst_and_does_not_starve(){
+    let start=Instant::now();
+    let mut due=folder_change_due(start,None);
+    assert_eq!(due,Some((start+FOLDER_CHANGE_DELAY,0)));
+    for i in 1..=30{
+        due=folder_change_due(start+Duration::from_millis(i*100),due);
+    }
+    assert_eq!(due,Some((start+Duration::from_millis(800),6)));
+}
 
 pub(super) fn resource_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("NDR_RESOURCE_DIR") {
@@ -244,6 +265,12 @@ struct Pane {
     tree_page: usize,
     tree_first: usize,
     tree_scroll_to: bool,
+    /// Actual scroll viewport excluding bars, and row stride.
+    tree_viewport: egui::Vec2,
+    tree_offset: egui::Vec2,
+    tree_row_height: f32,
+    /// Stable horizontal extent for virtualized rows.
+    tree_width: Option<(String, f32)>,
     /// Original TNXShellChangeNotify (+0x374): the local folder being watched and the flag to stop its watcher thread.
     watch: Option<(PathBuf, Arc<AtomicBool>)>,
     /// When to re-read after a change notification and how many times it has been deferred meanwhile (original Delay 1500ms, defers again up to 20 times).
@@ -370,6 +397,10 @@ impl Pane {
             tree_page: 10,
             tree_first: 0,
             tree_scroll_to: false,
+            tree_viewport: egui::Vec2::ZERO,
+            tree_offset: egui::Vec2::ZERO,
+            tree_row_height: 0.0,
+            tree_width: None,
             watch: None,
             change_due: None,
             reveal: false,
@@ -745,6 +776,7 @@ enum AsyncResult {
         path: PathBuf,
         /// Whether hidden folders were read too (hidden view may differ per panel).
         hidden: bool,
+        request: u64,
         directories: Vec<ndr::shell_tree::ShellNode>,
     },
     /// Original TNXShellChangeNotify thread notification (ThreadNotification 0x7b3830): the folder that panel was watching changed.
@@ -945,7 +977,8 @@ pub struct App {
     shell_desktop: Option<ndr::shell_tree::ShellNode>,
     /// The panel folder tree that has keyboard focus (that panel number). None when the list or another panel is clicked.
     tree_focus: Option<usize>,
-    tree_requests: HashSet<(PathBuf, bool)>,
+    tree_requests: HashMap<(PathBuf, bool), u64>,
+    tree_request_sequence: u64,
     msgboxes: Vec<msgbox::MsgBox>,
     msgbox_serial: u64,
     msgbox_icons: HashMap<u16, egui::TextureHandle>,
@@ -995,6 +1028,12 @@ pub struct App {
     /// Number of frames in the startup check that took longer than 50ms.
     smoke_slow_frames: u32,
     smoke_initial_max_ms: f64,
+    // Bounded, isolated smoke diagnostics; ordinary sessions never fill them.
+    smoke_frame_samples_ms: Vec<f64>,
+    smoke_before_diagnostics_ms: Vec<f64>,
+    smoke_diagnostics_ms: Vec<f64>,
+    smoke_listing_trace: Vec<serde_json::Value>,
+    smoke_listing_painted: usize,
     smoke_partial_lists: u64,
     smoke_listing_timing: [Option<[u64;7]>;2],
     smoke_first_listing_ms:[Option<u64>;2],
@@ -1309,7 +1348,8 @@ impl App {
             tree_cache_revision: 0,
             shell_desktop: None,
             tree_focus: None,
-            tree_requests: HashSet::new(),
+            tree_requests: HashMap::new(),
+            tree_request_sequence: 0,
             msgboxes: Vec::new(),
             msgbox_serial: 0,
             msgbox_icons: HashMap::new(),
@@ -1358,6 +1398,11 @@ impl App {
             smoke_slowest_frame_ms: 0.0,
             smoke_slow_frames: 0,
             smoke_initial_max_ms: 0.0,
+            smoke_frame_samples_ms: Vec::new(),
+            smoke_before_diagnostics_ms: Vec::new(),
+            smoke_diagnostics_ms: Vec::new(),
+            smoke_listing_trace: Vec::new(),
+            smoke_listing_painted: 0,
             smoke_partial_lists: 0,
             smoke_listing_timing:[None,None],
             smoke_first_listing_ms:[None,None],
@@ -1590,18 +1635,21 @@ impl App {
     }
 
     /// Original FUN_00486694 (location changed): for a local folder, TNXShellChangeNotify.SetFolder(that folder)/SetActive(1); for archive/FTP/My PC, SetActive(0).
-    /// After a change notification, once Delay (1500ms) passes, OnChange = FUN_00487c8c -> FUN_00487ce8(panel, 1, 1, "") (re-read the same folder).
+    /// After the bounded debounce, reread the same folder.
     fn update_folder_watches(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         for index in 0..self.panes.len() {
             let wanted = self.watch_wanted(index);
-            if self.panes[index].watch.as_ref().map(|(p, _)| p) != wanted.as_ref() {
-                self.arm_folder_watch(index, wanted.clone(), ctx);
+            let watching = wanted.is_some();
+            if self.panes[index].watch.as_ref().map(|(p, _)| p.as_path()) != wanted {
+                let owned=wanted.map(Path::to_path_buf);
+                self.arm_folder_watch(index, owned, ctx);
             }
             if let Some((due, _)) = self.panes[index].change_due {
                 if due <= now {
                     if self.panes[index].loading {
-                        self.panes[index].change_due = Some((now + FOLDER_CHANGE_DELAY, 0));
+                        self.panes[index].change_due = Some((now + FOLDER_CHANGE_BUSY_RETRY, FOLDER_CHANGE_RESTART_LIMIT));
+                        ctx.request_repaint_after(FOLDER_CHANGE_BUSY_RETRY);
                     } else {
                         self.panes[index].change_due = None;
                         // When re-reading due to a change notification, preserve the typed quick-search text (the original FUN_00487ce8 does not touch the search text).
@@ -1612,7 +1660,7 @@ impl App {
                 } else {
                     ctx.request_repaint_after(due - now);
                 }
-            } else if wanted.is_some() && !self.folder_auto_busy {
+            } else if watching && !self.folder_auto_busy {
                 // A write through another hard-link name need not notify
                 // this directory. Only panes with observed links poll.
                 if let Some(due)=self.panes[index].link_recheck {
@@ -1628,9 +1676,9 @@ impl App {
     }
 
     /// Folder to watch: if watching is on and it is a local folder (not archive/FTP/My PC), that folder.
-    fn watch_wanted(&self, index: usize) -> Option<PathBuf> {
+    fn watch_wanted(&self, index: usize) -> Option<&Path> {
         let pane = &self.panes[index];
-        (self.watch_folders && pane.vault.is_none() && pane.archive.is_none() && pane.remote.is_none() && !panes::is_drives(&pane.path)).then(|| pane.path.clone())
+        (self.watch_folders && pane.vault.is_none() && pane.archive.is_none() && pane.remote.is_none() && !panes::is_drives(&pane.path)).then_some(pane.path.as_path())
     }
 
     /// Stop the current watch (original FreeThread) and, if `wanted` exists, open a new watcher thread (original ResetThread -> FindFirstChangeNotificationW).
@@ -1656,7 +1704,7 @@ impl App {
         }
     }
 
-    /// Original ThreadNotification (0x7b3830): on the first notification, start the Delay (1500ms) timer; if more arrive while the timer runs, defer again up to 20 times.
+    /// Keep the original coalescing semantics, but use the shorter bounded delay.
     /// Notifications from a stopped old watch (the one before the new watch opened on re-read) are discarded.
     pub(super) fn folder_changed(&mut self, index: usize, path: &Path, watch: &Arc<AtomicBool>) {
         let Some(pane) = self.panes.get_mut(index) else { return };
@@ -1664,11 +1712,7 @@ impl App {
             return;
         }
         let now = Instant::now();
-        pane.change_due = match pane.change_due {
-            None => Some((now + FOLDER_CHANGE_DELAY, 0)),
-            Some((_, restarts)) if restarts < 20 => Some((now + FOLDER_CHANGE_DELAY, restarts + 1)),
-            kept => kept,
-        };
+        pane.change_due = folder_change_due(now,pane.change_due);
     }
     /// Puts one result of the listing thread into the pane (shared by poll and the waiting refresh, like the original).
     fn apply_listing(&mut self, listing: Listing, auth_panes: &mut Vec<usize>) {
@@ -1944,6 +1988,12 @@ impl App {
     }
     fn record_listing_timing(&mut self,index:usize,timing:[u64;6],applying:Instant){
         self.smoke_listing_timing[index]=Some([timing[0],timing[1],timing[2],timing[3],timing[4],timing[5],applying.elapsed().as_micros() as u64]);
+        if self.options.smoke_seconds.is_some()&&self.options.report.is_some()&&self.smoke_listing_trace.len()<256{
+            let unix_us=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
+            let pane=&self.panes[index];
+            self.smoke_listing_trace.push(serde_json::json!({"pane":index,"frame":self.frames,
+                "count":pane.entries.len()-pane.drive_count(),"applyUnixUs":unix_us}));
+        }
         if self.smoke_first_listing_ms[index].is_none(){
             self.smoke_first_listing_ms[index]=Some(self.started.elapsed().as_millis() as u64);
         }
@@ -1998,9 +2048,8 @@ impl App {
                 AsyncResult::Image { key, image, cancel } => {
                     self.finish_thumbnail(ctx,key,cancel,image);
                 }
-                AsyncResult::Tree { path, hidden, directories } => {
-                    self.tree_cache.insert((path, hidden), directories);
-                    self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
+                AsyncResult::Tree { path, hidden, request, directories } => {
+                    self.apply_tree_children(path, hidden, request, directories);
                 }
                 AsyncResult::FolderChanged { pane, path, watch, queued } => {
                     queued.store(false, Ordering::Release);
@@ -2164,7 +2213,8 @@ impl App {
                         ctx.request_repaint_after(Duration::from_secs(3));
                     }
                     self.overlay_icons.insert(path, texture);
-                    ctx.request_repaint();
+                    // The result already woke this frame; the new texture is
+                    // consumed below during drawing. No unconditional extra frame.
                 }
                 AsyncResult::Drives(generation, drives) => {
                     if generation == self.drive_cache_generation {
@@ -2376,7 +2426,7 @@ pub(super) fn list_text(text: impl Into<String>, style: u8) -> RichText {
 /// Apply the underline and strikeout bits to the actual measured tree
 /// text bounds, including selected rows and ancestor hints.
 pub(super) fn tree_text_effects(painter: &egui::Painter, drawn: egui::Rect, color: Color32, style: u8) {
-    let stroke = egui::Stroke::new(1.0, color);
+    let stroke = egui::Stroke::new(1.0_f32, color);
     if style & 4 != 0 { painter.hline(drawn.x_range(), drawn.bottom() - 1.5, stroke); }
     if style & 8 != 0 { painter.hline(drawn.x_range(), drawn.center().y, stroke); }
 }
@@ -2864,6 +2914,7 @@ impl eframe::App for App {
         self.completion_toasts_ui(ctx);
         self.fade_menus(ctx);
         if let Some(seconds) = self.options.smoke_seconds {
+            let diagnostic_start=Instant::now();
             if self.options.report.is_some() {
                 for (trace, pane) in self.smoke_folder_labels.iter_mut().zip(&self.panes) {
                     trace.sample(pane,self.started.elapsed());
@@ -2881,6 +2932,20 @@ impl eframe::App for App {
             }
             // Keep the historical metric and record initial frames too.
             let ms = frame_started.elapsed().as_secs_f64() * 1000.0;
+            if self.options.report.is_some(){
+                if self.smoke_frame_samples_ms.len()<8192 {
+                    self.smoke_frame_samples_ms.push(ms);
+                    self.smoke_before_diagnostics_ms.push(diagnostic_start.duration_since(frame_started).as_secs_f64()*1000.0);
+                    self.smoke_diagnostics_ms.push(diagnostic_start.elapsed().as_secs_f64()*1000.0);
+                }
+                if self.smoke_listing_painted<self.smoke_listing_trace.len(){
+                    let unix_us=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
+                    for event in &mut self.smoke_listing_trace[self.smoke_listing_painted..]{
+                        event["drawCompleteUnixUs"]=unix_us.into();
+                    }
+                    self.smoke_listing_painted=self.smoke_listing_trace.len();
+                }
+            }
             if self.frames <= 3 { self.smoke_initial_max_ms = self.smoke_initial_max_ms.max(ms); }
             if self.frames > 3 {
                 self.smoke_slowest_frame_ms = self.smoke_slowest_frame_ms.max(ms);
@@ -2911,6 +2976,10 @@ impl eframe::App for App {
                         "paneSummary":self.panes.each_ref().map(|p|p.summary.as_ref().map(|s|serde_json::json!({"bytes":s.bytes,"files":s.files,"folders":s.folders}))),"listingCache":self.listing_cache.report(),"startup":self.smoke_startup,"loadedMs":self.smoke_loaded_ms,"tipWindow":self.smoke_tip_window,"viewportPoints":[viewport.width(),viewport.height()],"nativePixelsPerPoint":native_scale,"pixelsPerPoint":ctx.pixels_per_point(),"folderSizes":[folder_stats(&self.panes[0]),folder_stats(&self.panes[1])],"folderLabelTrace":self.smoke_folder_labels.each_ref().map(FolderLabelTrace::report),"folderCacheEntries":self.folder_size_cache.len(),"folderCacheWatches":self.folder_size_cache.values().filter(|v|v.watch.is_some()).count()});
                     report["folderRows"]=serde_json::json!(self.panes.each_ref().map(|p|p.folder_sizes.iter().map(|(path,label)|
                         serde_json::json!({"path":path.to_string_lossy(),"label":label,"bytes":p.folder_bytes.get(path),"hintBytes":p.folder_hint_bytes.get(path),"pending":p.folder_auto_pending.contains_key(path)||p.folder_manual_pending.contains_key(path)})).collect::<Vec<_>>()));
+                    report["frameSamplesMs"]=serde_json::json!(self.smoke_frame_samples_ms);
+                    report["frameBeforeDiagnosticsMs"]=serde_json::json!(self.smoke_before_diagnostics_ms);
+                    report["frameDiagnosticsMs"]=serde_json::json!(self.smoke_diagnostics_ms);
+                    report["listingTrace"]=serde_json::json!(self.smoke_listing_trace);
                     report["folderVisible"]=serde_json::json!(self.panes.each_ref().map(|p|{
                         let mut paths:Vec<_>=p.folder_auto_visible.iter().collect();paths.sort();
                         paths.into_iter().map(|path|serde_json::json!({"path":path.to_string_lossy(),"label":p.folder_size_display(path),"bytes":p.folder_bytes.get(path),"hintBytes":p.folder_hint_bytes.get(path)})).collect::<Vec<_>>()

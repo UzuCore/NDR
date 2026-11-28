@@ -309,7 +309,6 @@ pub fn gdi_text_widths<S: AsRef<str>>(face: &str, pixels: i32, style: u8, texts:
     // The screen DC with the font selected, created only when a character is missing from the cache.
     let mut gdi: Option<(HDC, HFONT, *mut core::ffi::c_void)> = None;
     let mut failed = false;
-    let name = wide(face);
     let mut result = Vec::with_capacity(texts.len());
     for text in texts {
         let text=text.as_ref();
@@ -335,6 +334,7 @@ pub fn gdi_text_widths<S: AsRef<str>>(face: &str, pixels: i32, style: u8, texts:
             // SAFETY: NUL-terminated face name; the font and the screen DC are released after the loop; the character is passed with its UTF-16 length.
             let width = unsafe {
                 if gdi.is_none() && !failed {
+                    let name=wide(face);
                     let font = CreateFontW(-pixels, 0, 0, 0, if style & 1 != 0 { 700 } else { 400 }, (style & 2 != 0) as u32, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0, name.as_ptr());
                     if font.is_null() {
                         failed = true;

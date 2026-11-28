@@ -52,7 +52,7 @@ pub(super) struct CachedThumbnail {
 }
 
 impl App {
-    pub(super) fn thumbnail_for(&mut self, ctx: &egui::Context, entry: &Entry, side: u32) -> Option<egui::TextureHandle> {
+    pub(super) fn thumbnail_for(&mut self, _ctx: &egui::Context, entry: &Entry, side: u32) -> Option<egui::TextureHandle> {
         let key = ThumbnailKey::new(entry, side);
         let now = Instant::now();
         if let Some(cached) = self.images.get_mut(&key) {
@@ -66,7 +66,6 @@ impl App {
         if self.thumbnail_tx.is_none() {
             let (tx,rx)=mpsc::sync_channel::<ThumbnailRequest>(THUMBNAIL_PENDING_LIMIT);
             let result = self.async_tx.clone();
-            let repaint = ctx.clone();
             thread::spawn(move || {
                 for ThumbnailRequest{key,cancel} in rx {
                     let image=if !cancel.load(Ordering::Relaxed)&&key.still_current(){
@@ -74,7 +73,6 @@ impl App {
                         if !cancel.load(Ordering::Relaxed)&&key.still_current(){image}else{Err("Thumbnail request expired".into())}
                     }else{Err("Thumbnail request expired".into())};
                     if result.send(AsyncResult::Image{key,cancel,image}).is_err(){break}
-                    repaint.request_repaint_after(Duration::from_millis(16));
                 }
             });
             self.thumbnail_tx = Some(tx);
@@ -391,7 +389,6 @@ impl App {
         if self.overlay_tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, u8)>();
             let (with_overlay, plain, results) = (self.system.overlay_icon, self.system.path_icon, self.async_tx.clone());
-            let repaint = self.egui_ctx.clone();
             thread::spawn(move || {
                 native::com_sta_init();
                 for (path, mode) in rx {
@@ -403,7 +400,6 @@ impl App {
                     if results.send(AsyncResult::OverlayIcon { path, image }).is_err() {
                         break;
                     }
-                    repaint.request_repaint_after(Duration::from_millis(16));
                 }
             });
             self.overlay_tx = Some(tx);
@@ -1014,7 +1010,7 @@ impl App {
             let identity = key_identity(&node.key);
             let open = expanded.contains(&identity);
             let children = app.tree_cache.get(&(node.key.clone(), hidden));
-            let expandable = node.has_children && !children.is_some_and(|items| items.is_empty());
+            let expandable = children.map_or(node.has_children, |items| !items.is_empty());
             positions.entry(identity).or_insert(rows.len());
             rows.push((node.clone(), depth, expandable, open));
             if depth > 32 || !open {
@@ -1036,6 +1032,7 @@ impl App {
         pane.tree_rows_key = Some((self.tree_cache_revision, hidden, pane.tree_open.clone()));
         pane.tree_row_positions = positions;
         pane.tree_rows = Arc::clone(&rows);
+        pane.tree_width = None;
         for key in missing {
             self.request_tree_children(index, &key);
         }
@@ -1059,19 +1056,21 @@ impl App {
         // SetPath: when the location changes, expand from the desktop down to that folder (My Computer → drives → …) and scroll so that row is visible.
         // Original SetPathFromID (0x7ee894, reached from SetPath 0x7ee768 via the Desktop's ParseDisplayName): skipped while already updating or when the selected folder is that folder; otherwise expands
         // every ancestor node that exists (FolderExists), selects the target (or the deepest ancestor found) and makes it visible.
-        let mut reveal = false;
         if local && self.panes[index].tree_synced.as_ref() != Some(&path) {
-            let mut expanded: HashSet<String> = self.panes[index].tree_open.iter()
-                .map(|key| ndr::shell_tree::key_identity(key)).collect();
-            for key in ndr::shell_tree::ancestors(&path) {
-                if expanded.insert(ndr::shell_tree::key_identity(&key)) {
-                    self.panes[index].tree_open.insert(key);
+            if !self.panes[index].tree_row_positions.contains_key(&ndr::shell_tree::key_identity(&path)) {
+                let mut expanded: HashSet<String> = self.panes[index].tree_open.iter()
+                    .map(|key| ndr::shell_tree::key_identity(key)).collect();
+                for key in ndr::shell_tree::ancestors(&path) {
+                    if expanded.insert(ndr::shell_tree::key_identity(&key)) {
+                        self.panes[index].tree_open.insert(key);
+                    }
                 }
             }
             self.panes[index].tree_synced = Some(path.clone());
             self.panes[index].tree_selected = None;
-            reveal = true;
+            self.panes[index].tree_scroll_to = true;
         }
+        let old_rows = Arc::clone(&self.panes[index].tree_rows);
         let rows = self.cached_pane_tree_rows(index);
         let font = egui::FontId::new(self.tree_font_size, egui::FontFamily::Name(super::TREE_FONT_FAMILY.into()));
         let row_height = (ui.fonts_mut(|f| f.row_height(&font)).ceil() + 2.0).max(18.0);
@@ -1079,6 +1078,8 @@ impl App {
         let inner_rect = rect.with_max_x(rect.right() - 1.0);
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("ndr-pane-tree", index)).max_rect(inner_rect).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+        // show_rows includes the parent spacing in its virtualized stride.
+        child.spacing_mut().item_spacing.y = 0.0;
         let mut picked: Option<ShellNode> = None;
         let mut toggled: Option<PathBuf> = None;
         let mut label_click: Option<PathBuf> = None;
@@ -1088,75 +1089,69 @@ impl App {
         let mut drop_rows: Vec<(usize, egui::Rect, PathBuf)> = Vec::new();
         let mut tree_rows_for_drop: Vec<(usize, egui::Rect, PathBuf, PathBuf, bool)> = Vec::new();
         // While the subfolders are still being read there is no selected row, so defer scrolling until that row appears.
-        let reveal_id = egui::Id::new(("ndr-pane-tree-reveal", index));
-        let reveal = reveal || ui.ctx().data(|d| d.get_temp::<bool>(reveal_id)).unwrap_or(false);
         let selected_key = self.panes[index].tree_selected.clone().or_else(|| local.then(|| path.clone()));
         let selected_line = selected_key.as_ref().and_then(|key| self.panes[index].tree_row_positions.get(&ndr::shell_tree::key_identity(key)).copied());
-        ui.ctx().data_mut(|d| d.insert_temp(reveal_id, reveal && selected_line.is_none()));
         let mut area = egui::ScrollArea::both().id_salt(("ndr-pane-tree-scroll", index)).auto_shrink([false, false]).max_height(rect.height());
-        if let (true, Some(line)) = (reveal, selected_line) {
-            // TreeView expansion (TVM_EXPAND) scrolls so the expanded folder's items fit, which puts the parent at the top when they overflow (the
-            // captured original shows "로컬 디스크 (D:)" as the first row); then the target is made visible. Previously the target was centered
-            // and the view scrolled one level right.
-            let depth = rows[line].1;
-            let page = ((rect.height() / row_height).floor() as usize).max(1);
-            let mut top = self.panes[index].tree_first;
-            if let Some(parent) = (0..line).rev().find(|&i| rows[i].1 + 1 == depth) {
-                let end = (parent + 1..rows.len()).find(|&i| rows[i].1 <= rows[parent].1).unwrap_or(rows.len()) - 1;
-                if end + 1 - parent > page || parent < top {
-                    top = parent;
-                } else if end >= top + page {
-                    top = end + 1 - page;
-                }
-            }
-            if line < top {
-                top = line;
-            } else if line >= top + page {
-                top = line + 1 - page;
-            }
-            let item_left = (depth as f32 - 1.0) * TREE_INDENT + 21.0;
-            let horizontal = if item_left > rect.width() - 60.0 { (item_left - rect.width() / 2.0).max(0.0) } else { 0.0 };
-            area = area.vertical_scroll_offset(top as f32 * row_height).horizontal_scroll_offset(horizontal);
-        } else if let (true, Some(line)) = (std::mem::take(&mut self.panes[index].tree_scroll_to), selected_line) {
-            // If the keyboard-moved row is outside the visible range (last frame), scroll only enough to reach that edge (like TTreeView).
-            let (first, page) = (self.panes[index].tree_first, self.panes[index].tree_page.max(1));
-            if line < first {
-                area = area.vertical_scroll_offset(line as f32 * row_height);
-            } else if line >= first + page {
-                area = area.vertical_scroll_offset(((line + 1) as f32 * row_height - rect.height()).max(0.0));
-            }
-        } else if self.panes[index].tree_drag_scroll != 0 {
-            // Original tree drop effect (0x48e790) scroll indicator + TNXDropTarget.DoTargetScroll(0x7b1e04): WM_VSCROLL one line.
-            let dy = std::mem::take(&mut self.panes[index].tree_drag_scroll) as f32;
-            let current = egui::scroll_area::State::load(ui.ctx(), child.make_persistent_id(egui::Id::new(("ndr-pane-tree-scroll", index)))).map_or(self.panes[index].tree_first as f32 * row_height, |s| s.offset.y);
-            area = area.vertical_scroll_offset((current + dy * row_height).max(0.0));
+        let scroll_id = child.make_persistent_id(egui::Id::new(("ndr-pane-tree-scroll", index)));
+        let previous = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(egui::Vec2::ZERO, |s| s.offset);
+        let pane = &mut self.panes[index];
+        let mut offset = previous;
+        let viewport = if pane.tree_viewport == egui::Vec2::ZERO {
+            (inner_rect.size() - egui::Vec2::splat(17.0)).max(egui::Vec2::splat(1.0))
+        } else { pane.tree_viewport.min(inner_rect.size()).max(egui::Vec2::splat(1.0)) };
+        // Keep the top node and fractional offset when shell results change
+        // the flattened row positions above the viewport.
+        if pane.tree_row_height > 0.0 && (!Arc::ptr_eq(&old_rows, &rows) || pane.tree_row_height != row_height) {
+            offset.y = tree_anchored_offset(&old_rows, &pane.tree_row_positions, previous.y, pane.tree_row_height, row_height);
         }
-        let mut visible = 0..0;
+        if pane.tree_drag_scroll != 0 {
+            offset.y = (offset.y + std::mem::take(&mut pane.tree_drag_scroll) as f32 * row_height).max(0.0);
+        } else if pane.tree_scroll_to {
+            if let Some(line) = selected_line {
+                offset.y = tree_reveal_axis(offset.y, viewport.y, line as f32 * row_height, row_height);
+                let left = ((rows[line].1 as f32 - 1.0) * TREE_INDENT + 21.0).max(0.0);
+                offset.x = tree_reveal_axis(offset.x, viewport.x, left, 42.0_f32.min(viewport.x));
+                pane.tree_scroll_to = false;
+            }
+        }
+        if offset.x != previous.x { area = area.horizontal_scroll_offset(offset.x); }
+        if offset.y != previous.y { area = area.vertical_scroll_offset(offset.y); }
+        // Avoid horizontal extent jumping as long labels leave the
+        // virtualized viewport. For huge trees learn widths incrementally.
+        let font_key = self.tree_font_name.as_deref().unwrap_or_default();
+        let width_key = format!("{font_key}|{}|{}", font.size, child.pixels_per_point());
+        let mut content_width = pane.tree_width.as_ref().filter(|(key, _)| key == &width_key).map_or(0.0, |(_, width)| *width);
+        if pane.tree_width.as_ref().is_none_or(|(key, _)| key != &width_key) && rows.len() <= 2048 {
+            content_width = child.fonts_mut(|fonts| rows.iter().map(|(node, depth, ..)| {
+                let galley = fonts.layout_no_wrap(node.name.clone(), font.clone(), Color32::PLACEHOLDER);
+                (*depth as f32 - 1.0) * TREE_INDENT + 48.0 + galley.size().x
+            }).fold(0.0_f32, f32::max));
+        }
         // Original TNXShellTreeView is a Windows TreeView with system scroll bars. Captured on Windows 11: a 17 px 0xF0F0F0 track with a 1 px white
         // edge toward the items and a 2 px 0x858585 thumb line 8 px in (7 px from the outer edge), horizontal bar alike. egui solid bars give the
         // thumb and the reserved width; the track is painted behind them below. Previously the tree used egui's floating bars (hidden until hovered).
-        const TREE_TRACK: Color32 = Color32::from_rgb(0xF0, 0xF0, 0xF0);
-        const TREE_THUMB: Color32 = Color32::from_rgb(0x85, 0x85, 0x85);
+        let (track, thumb, edge) = tree_scroll_colors(background);
+        let glyphs = [tree_glyph_color(background, false), tree_glyph_color(background, true)];
         {
             let style = child.style_mut();
-            style.spacing.scroll = egui::style::ScrollStyle { floating: false, bar_width: 2.0, bar_inner_margin: 8.0, bar_outer_margin: 7.0, handle_min_length: 17.0, ..egui::style::ScrollStyle::solid() };
-            style.visuals.extreme_bg_color = TREE_TRACK;
+            style.spacing.scroll = egui::style::ScrollStyle { floating: false, bar_width: 2.0, bar_inner_margin: 8.0, bar_outer_margin: 7.0, handle_min_length: 17.0, foreground_color: false, ..egui::style::ScrollStyle::solid() };
+            style.visuals.extreme_bg_color = track;
             for state in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active] {
-                state.bg_fill = TREE_THUMB;
+                state.bg_fill = thumb;
                 state.corner_radius = egui::CornerRadius::same(1);
             }
         }
         let track_slot = child.painter().add(egui::Shape::Noop);
         let scrolled = area.show_rows(&mut child, row_height, rows.len(), |ui, range| {
-            visible = range.clone();
-            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_min_width(content_width);
             for (line, (node, depth, expandable, open)) in rows[range.clone()].iter().enumerate() {
                 let galley = ui.painter().layout_no_wrap(node.name.clone(), font.clone(), Color32::PLACEHOLDER);
                 // Layout measured in the running original (TTreeView Indent 19): the button cell is the level's first 19 px (glyph centered),
                 // the 16 px icon starts 21 px in, the text 42 px in. FUN_0048da38 turns ShowRoot off (FUN_006c9330(tree, 0)), so the root
                 // (desktop) has no button cell and level d starts at (d - 1) x 19. Previously 16 px levels from the root, the icon at 17, the text at 36.
                 let indent = (*depth as f32 - 1.0) * TREE_INDENT;
-                let width = (indent + 42.0 + galley.size().x + 6.0).max(ui.available_width());
+                content_width = content_width.max(indent + 48.0 + galley.size().x);
+                let width = content_width.max(ui.available_width());
                 let (row, response) = ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::click());
                 let selected = selected_line == Some(range.start + line)
                     // Original FUN_0048eb0c: while dragging, the node under the pointer is the DropTarget (TreeView draws it highlighted like the selected item).
@@ -1176,7 +1171,7 @@ impl App {
                     // The themed chevrons of the captured original: collapsed ">" 4 x 8 px, expanded "v" 8 x 4 px, 1 px strokes (tree_glyph_color).
                     let c = egui::pos2(arrow.center().x.floor() + 0.5, arrow.center().y.floor() + 1.5);
                     let points = if open { vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(0.0, 2.0), c + egui::vec2(4.0, -2.0)] } else { vec![c + egui::vec2(-2.0, -4.0), c + egui::vec2(2.0, 0.0), c + egui::vec2(-2.0, 4.0)] };
-                    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(1.2_f32, tree_glyph_color(background, open))));
+                    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(1.4_f32, glyphs[usize::from(open)])));
                 }
                 if let Some(icon) = self.shell_node_icon(ui.ctx(), node) {
                     // Original InitNode (0x7ed85c): a ghosted folder (hidden) gets Cut = true, which TTreeView draws with the dimmed icon.
@@ -1207,7 +1202,7 @@ impl App {
                 if response.clicked() && !editing {
                     let on_arrow = response.interact_pointer_pos().is_some_and(|p| arrow.contains(p));
                     let on_label = response.interact_pointer_pos().is_some_and(|p| text_rect.contains(p));
-                    if on_arrow && expandable {
+                    if on_arrow && expandable && *depth > 0 {
                         toggled = Some(node.key.clone());
                     } else if selected && on_label && tree_renamable(node) && !response.double_clicked() {
                         // TreeView: clicking the text of an already-selected item again starts label editing after the double-click interval passes.
@@ -1218,7 +1213,7 @@ impl App {
                 }
                 if response.double_clicked() {
                     label_double = true;
-                    if expandable {
+                    if expandable || open {
                         toggled = Some(node.key.clone());
                     }
                 }
@@ -1234,6 +1229,7 @@ impl App {
                     }
                 }
             }
+            ui.set_min_width(content_width);
         });
         {
             let inner = scrolled.inner_rect;
@@ -1241,15 +1237,15 @@ impl App {
             let bar = 17.0;
             let mut shapes = Vec::new();
             if vertical {
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + bar, inner.bottom())), 0.0, TREE_TRACK));
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + 1.0, inner.bottom())), 0.0, Color32::WHITE));
+                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + bar, inner.bottom())), 0.0, track));
+                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + 1.0, inner.bottom())), 0.0, edge));
             }
             if horizontal {
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + bar)), 0.0, TREE_TRACK));
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + 1.0)), 0.0, Color32::WHITE));
+                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + bar)), 0.0, track));
+                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + 1.0)), 0.0, edge));
             }
             if vertical && horizontal {
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_size(inner.right_bottom(), egui::vec2(bar, bar)), 0.0, TREE_TRACK));
+                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_size(inner.right_bottom(), egui::vec2(bar, bar)), 0.0, track));
             }
             child.painter().set(track_slot, egui::Shape::Vec(shapes));
         }
@@ -1271,8 +1267,12 @@ impl App {
         {
             let pane = &mut self.panes[index];
             pane.tree_rect = Some(rect);
-            pane.tree_first = visible.start;
-            pane.tree_page = ((rect.height() / row_height).floor() as usize).max(1);
+            pane.tree_first = ((scrolled.state.offset.y / row_height).floor() as usize).min(rows.len().saturating_sub(1));
+            pane.tree_viewport = scrolled.inner_rect.size();
+            pane.tree_offset = scrolled.state.offset;
+            pane.tree_row_height = row_height;
+            pane.tree_width = Some((width_key, content_width));
+            pane.tree_page = ((pane.tree_viewport.y / row_height).floor() as usize).max(1);
         }
         let ctx = ui.ctx().clone();
         if let Some(commit) = tree_edit_end {
@@ -1298,6 +1298,9 @@ impl App {
         if let Some(node) = picked {
             self.tree_focus = Some(index);
             self.tree_select(index, &node, &ctx);
+            // Mouse selection is already on screen, including clicks on
+            // a long label that the user horizontally scrolled to read.
+            self.panes[index].tree_scroll_to = false;
         }
     }
 
@@ -1340,7 +1343,13 @@ impl App {
             }
             Special::None => {
                 if let Some(folder) = node.path.clone().filter(|p| !same_key(p, &self.panes[index].path)) {
-                    self.navigate(index, folder, true);
+                    self.navigate(index, folder.clone(), true);
+                    if self.panes[index].archive.is_none() && self.panes[index].remote.is_none() && same_key(&self.panes[index].path, &folder) {
+                        self.panes[index].tree_synced = Some(self.panes[index].path.clone());
+                    } else {
+                        self.panes[index].tree_selected = None;
+                        self.panes[index].tree_scroll_to = false;
+                    }
                 }
             }
         }
@@ -1396,7 +1405,7 @@ impl App {
             (rest.is_empty() || rest.starts_with('\\')).then(|| PathBuf::from(format!("{}{rest}", target.to_string_lossy())))
         };
         self.tree_cache.retain(|(key, _), _| !same_key(key, &parent) && moved(key).is_none());
-        self.tree_requests.retain(|(key, _)| !same_key(key, &parent) && moved(key).is_none());
+        self.tree_requests.retain(|(key, _), _| !same_key(key, &parent) && moved(key).is_none());
         self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
         for i in 0..self.panes.len() {
             let open: Vec<PathBuf> = self.panes[i].tree_open.iter().cloned().collect();
@@ -1456,8 +1465,8 @@ impl App {
             Some(egui::Key::PageUp) => Some(at.saturating_sub(page - 1)),
             Some(egui::Key::PageDown) => Some((at + page - 1).min(last)),
             Some(egui::Key::ArrowLeft) => {
-                let (node, depth, expandable, open) = &rows[at];
-                if *expandable && *open {
+                let (node, depth, _, open) = &rows[at];
+                if *open {
                     let key = node.key.clone();
                     self.tree_toggle(index, &key, ctx);
                     return true;
@@ -1475,7 +1484,7 @@ impl App {
             }
             Some(egui::Key::Plus | egui::Key::Minus) => {
                 let (node, _, expandable, open) = &rows[at];
-                if *expandable && (*open == (key == Some(egui::Key::Minus))) {
+                if (*expandable || *open) && (*open == (key == Some(egui::Key::Minus))) {
                     let key = node.key.clone();
                     self.tree_toggle(index, &key, ctx);
                 }
@@ -1501,16 +1510,63 @@ impl App {
 
     /// Read the tree's child shell folders separately (hidden folders follow that pane's hidden view, original FUN_0048da38 +0x3f8 bit 4).
     pub(super) fn request_tree_children(&mut self, index: usize, key: &Path) {
-        let show_hidden = self.panes[index].show_hidden;
-        if !self.tree_requests.insert((key.to_path_buf(), show_hidden)) {
+        self.request_tree_children_for(key, self.panes[index].show_hidden);
+    }
+
+    fn request_tree_children_for(&mut self, key: &Path, show_hidden: bool) {
+        let cache_key = (key.to_path_buf(), show_hidden);
+        if self.tree_requests.contains_key(&cache_key) {
             return;
         }
+        self.tree_request_sequence = self.tree_request_sequence.wrapping_add(1);
+        let request = self.tree_request_sequence;
+        self.tree_requests.insert(cache_key, request);
         let path = key.to_path_buf();
         let tx = self.async_tx.clone();
         thread::spawn(move || {
             let directories = ndr::shell_tree::children(&path, show_hidden);
-            let _ = tx.send(AsyncResult::Tree { path, hidden: show_hidden, directories });
+            let _ = tx.send(AsyncResult::Tree { path, hidden: show_hidden, request, directories });
         });
+    }
+
+    pub(super) fn apply_tree_children(&mut self, path: PathBuf, hidden: bool, request: u64, directories: Vec<ndr::shell_tree::ShellNode>) {
+        let key = (path, hidden);
+        if self.tree_requests.get(&key) != Some(&request) { return; }
+        self.tree_requests.remove(&key);
+        if self.tree_cache.get(&key) != Some(&directories) {
+            self.tree_cache.insert(key, directories);
+            self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn refresh_tree_children(&mut self, path: &Path) {
+        use ndr::shell_tree::same_key;
+        let mut affected: HashSet<_> = self.tree_cache.keys().chain(self.tree_requests.keys())
+            .filter(|(key, _)| same_key(key, path)).cloned().collect();
+        // A selected leaf can acquire its first child during a file
+        // operation. Refresh its shell hint even if never expanded.
+        let identity = ndr::shell_tree::key_identity(path);
+        let mut displayed = HashSet::new();
+        for (index, pane) in self.panes.iter().enumerate() {
+            if !self.settings.flag(if index == 0 {"ShowLeftFolderTree"} else {"ShowRightFolderTree"}, false) { continue; }
+            if let Some((node, ..)) = pane.tree_row_positions.get(&identity).and_then(|&row| pane.tree_rows.get(row)) {
+                let key = (node.key.clone(), pane.show_hidden);
+                displayed.insert(key.clone());
+                affected.insert(key);
+            }
+        }
+        for key in affected {
+            let visible = displayed.contains(&key) || self.panes.iter().enumerate().any(|(index, pane)|
+                pane.show_hidden == key.1 && self.settings.flag(if index == 0 {"ShowLeftFolderTree"} else {"ShowRightFolderTree"}, false)
+                && pane.tree_open.iter().any(|open| same_key(open, &key.0)));
+            // Superseded replies cannot overwrite the refreshed tree.
+            self.tree_requests.remove(&key);
+            if visible {
+                self.request_tree_children_for(&key.0, key.1);
+            } else if self.tree_cache.remove(&key).is_some() {
+                self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
+            }
+        }
     }
 }
 
@@ -1532,12 +1588,66 @@ pub(super) fn tree_selection_colors(background: Color32, fore: Color32, highligh
     (boxed, text)
 }
 
-/// Expand glyph color of the themed tree on `background`: the captured original shows a collapsed ">" as 0x8B and an expanded "v" as 0x1B on
-/// black, i.e. 0xA6 at 84 % and 0x26 at 72 % coverage.
+/// Use the actual list background, not the OS light/dark theme.
+fn tree_contrast_ink(background: Color32) -> Color32 {
+    let linear = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(background.r()) + 0.7152 * linear(background.g()) + 0.0722 * linear(background.b());
+    if luminance > 0.179 { Color32::BLACK } else { Color32::WHITE }
+}
+
+fn tree_mix(background: Color32, ink: Color32, alpha: f32) -> Color32 {
+    let mix = |bg: u8, fg: u8| (f32::from(bg) * (1.0 - alpha) + f32::from(fg) * alpha).round() as u8;
+    Color32::from_rgb(mix(background.r(), ink.r()), mix(background.g(), ink.g()), mix(background.b(), ink.b()))
+}
+
+pub(super) fn tree_scroll_colors(background: Color32) -> (Color32, Color32, Color32) {
+    let ink = tree_contrast_ink(background);
+    // Preserve the original thin solid scrollbar geometry, but no
+    // hard-coded white track/edge in dark or customized palettes.
+    (tree_mix(background, ink, 0.07), tree_mix(background, ink, 0.56), tree_mix(background, ink, 0.18))
+}
+
 pub(super) fn tree_glyph_color(background: Color32, open: bool) -> Color32 {
-    let (c, a) = if open { (0x26 as f32, 0.72) } else { (0xA6 as f32, 0.84) };
-    let mix = |bg: u8| (c * a + bg as f32 * (1.0 - a)).round() as u8;
-    Color32::from_rgb(mix(background.r()), mix(background.g()), mix(background.b()))
+    tree_mix(background, tree_contrast_ink(background), if open { 0.94 } else { 0.86 })
+}
+
+/// Minimal pixel adjustment to reveal the requested span. An already
+/// visible row stays exactly where it is, including fractional offsets.
+pub(super) fn tree_reveal_axis(offset: f32, viewport: f32, start: f32, length: f32) -> f32 {
+    let length = length.min(viewport);
+    if start < offset { start.max(0.0) }
+    else if start + length > offset + viewport { (start + length - viewport).max(0.0) }
+    else { offset }
+}
+
+pub(super) fn tree_anchored_offset(old: &[(ndr::shell_tree::ShellNode, usize, bool, bool)],
+    positions: &HashMap<String, usize>, offset: f32, old_stride: f32, new_stride: f32) -> f32 {
+    if old.is_empty() || old_stride <= 0.0 { return offset; }
+    let first = ((offset / old_stride).floor() as usize).min(old.len() - 1);
+    let fraction = (offset / old_stride - first as f32).clamp(0.0, 1.0);
+    if let Some(&new) = positions.get(&ndr::shell_tree::key_identity(&old[first].0.key)) {
+        return (new as f32 + fraction) * new_stride;
+    }
+    // A collapsed/deleted top node: use the closest surviving ancestor.
+    let mut depth = old[first].1;
+    for (node, d, ..) in old[..first].iter().rev() {
+        if *d < depth {
+            if let Some(&new) = positions.get(&ndr::shell_tree::key_identity(&node.key)) {
+                return new as f32 * new_stride;
+            }
+            depth = *d;
+        }
+    }
+    // Removed top-level sibling: keep the next surviving row, if any.
+    for (node, ..) in &old[first + 1..] {
+        if let Some(&new) = positions.get(&ndr::shell_tree::key_identity(&node.key)) {
+            return new as f32 * new_stride;
+        }
+    }
+    0.0
 }
 
 
@@ -1554,7 +1664,38 @@ mod tests {
         assert_eq!(tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, false), (None, Color32::WHITE));
         // Other backgrounds keep the tree font color.
         assert_eq!(tree_selection_colors(Color32::WHITE, Color32::from_rgb(1, 2, 3), highlight, false).1, Color32::from_rgb(1, 2, 3));
-        assert_eq!((tree_glyph_color(Color32::BLACK, false), tree_glyph_color(Color32::BLACK, true)), (Color32::from_gray(0x8B), Color32::from_gray(0x1B)));
+        // The old black-on-black open arrow is intentionally superseded.
+        assert!(tree_glyph_color(Color32::BLACK, false).r() >= 200);
+        assert!(tree_glyph_color(Color32::BLACK, true).r() >= 230);
+    }
+
+    #[test]
+    fn batch906_tree_scroll_and_both_chevrons_follow_actual_background() {
+        let luminance = |c: Color32| {
+            let linear = |v: u8| { let v = f32::from(v) / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+        };
+        for bg in (0..=255).map(Color32::from_gray).chain([Color32::from_rgb(22,27,34), Color32::from_rgb(240,244,245), Color32::from_rgb(20,80,120)]) {
+            let (track, thumb, edge) = tree_scroll_colors(bg);
+            assert_ne!(track, thumb); assert_ne!(track, edge);
+            if bg.r() < 60 && bg.g() < 60 && bg.b() < 60 {
+                assert!(track.r() < 80 && track.g() < 80 && track.b() < 80);
+            }
+            for open in [false, true] {
+                let a = luminance(bg);
+                let b = luminance(tree_glyph_color(bg, open));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0, "{bg:?} {open}");
+            }
+        }
+    }
+
+    #[test]
+    fn batch907_tree_reveal_preserves_fractional_scroll_and_only_moves_at_edge() {
+        assert_eq!(tree_reveal_axis(123.5, 100.0, 140.0, 18.0), 123.5);
+        assert_eq!(tree_reveal_axis(123.5, 100.0, 120.0, 18.0), 120.0);
+        assert_eq!(tree_reveal_axis(123.5, 100.0, 216.0, 18.0), 134.0);
+        assert_eq!(tree_reveal_axis(31.0, 200.0, 60.0, 42.0), 31.0);
+        assert_eq!(tree_reveal_axis(0.0, 30.0, 90.0, 42.0), 90.0);
     }
 
     /// A fake font where each glyph is 10px and only '.' is 2px.

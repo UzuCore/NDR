@@ -1684,17 +1684,18 @@ fn folder_size_worker(shared: FolderSizeQueue, tx: WakeSender<AsyncResult>, ctx:
                 if quick&&(media!=native::FolderSizeMedia::Fast||job.prior.is_some()){
                     defer_folder_job(queue,job,&stats);continue
                 }
-                let watch = if job.track { native::FolderSizeWatch::open(&job.path).map(Arc::new) } else { None };
+                let mut watch = if job.track { native::FolderSizeWatch::open(&job.path).map(Arc::new) } else { None };
                 let identity=if watch.is_none()&&job.track{native::folder_size_identity(&job.path)}else{None};
                 let promoted=if !quick&&job.automatic&&job.prior.is_none(){
                     watch.as_ref().and_then(|w|engine.reuse_checkpoint(&job.path,&job.cancel,w))
                 }else{None};
                 let mut promoted_audit=None;
+                let quick_deadline=Instant::now()+Duration::from_millis(60);
                 let (summary, work) = if let Some((summary,measured))=promoted{
                     promoted_audit=Some(measured);
                     (summary,ScanWork{visited:0,reused:1,root_stable:true})
                 }else if quick{
-                    let result=watch.as_ref().and_then(|w|ScanEngine::quick_scan(&job.path,&job.cancel,w,256,Duration::from_millis(60)));
+                    let result=watch.as_ref().and_then(|w|ScanEngine::quick_scan(&job.path,&job.cancel,w,256,quick_deadline.saturating_duration_since(Instant::now())));
                     let Some(result)=result else{defer_folder_job(queue,job,&stats);continue};
                     stats.quick_completed.fetch_add(1,Ordering::Relaxed);
                     result
@@ -1708,6 +1709,10 @@ fn folder_size_worker(shared: FolderSizeQueue, tx: WakeSender<AsyncResult>, ctx:
                     let work = ScanWork { visited: summary.files + summary.folders, reused: 0, root_stable: true };
                     (summary, work)
                 };
+                let (summary,work)=if let Some(w)=watch.as_mut().filter(|_|job.automatic&&media==native::FolderSizeMedia::Fast){
+                    let (limit,deadline)=if quick{(256,quick_deadline)}else{(1024,Instant::now()+Duration::from_millis(60))};
+                    ScanEngine::retry_link_observation(&job.path,&job.cancel,w,(summary,work),limit,deadline)
+                }else{(summary,work)};
                 // The scan engine already validated the root identity after
                 // enumeration and before committing child checkpoints.
                 let stable = work.root_stable && watch.as_ref().is_none_or(|watch| watch.matches_path(&job.path))

@@ -20,6 +20,7 @@ pub(super) struct PreparedStartup {
     pub(super) prepare_ms:u64,
 }
 
+#[derive(Clone)]
 pub(super) struct PreparedListFont{
     pub(super) key:String,
     pub(super) data:Option<(&'static [u8],u32)>,
@@ -124,6 +125,12 @@ impl PreparedStartup {
         });
         let tree_font=(!cfg!(test)).then(||{
             let (face,style,size,key)=tree_font_config(&settings,&language);
+            // Common configuration: both panes use the same font. The
+            // prepared value contains only immutable mapped font bytes and
+            // GDI-derived measurements for this exact font key.
+            if let Some(font)=list_font.as_ref().filter(|font|font.key==key){
+                return font.clone();
+            }
             prepare_list_font(&face,style,size,key,native::font_file)
         });
         Self { profile, settings, error, language, dual, panes_init: [left, right], resources, language_pack, toolbar,
@@ -179,6 +186,17 @@ impl StartupApp {
         ctx.set_visuals(system_commands::palette_visuals(&palette));
         // Style the hidden native window before eframe reveals the loading frame.
         if let Some(hwnd) = hwnd {
+            // Off-screen QA windows must never activate another desktop
+            // session's foreground. winit's initial active=false does not
+            // cover the later native show operation on Windows.
+            // This is intentionally limited to non-taskbar smoke runs.
+            if options.smoke_seconds.is_some() && !options.smoke_taskbar {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE};
+                unsafe {
+                    let style = GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE);
+                    SetWindowLongPtrW(hwnd as _, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
+                }
+            }
             // egui-winit sets ICON_SMALL from the viewport PNG, but not
             // ICON_BIG on Windows. Use the embedded executable icon for
             // the taskbar and Alt+Tab before the first visible frame.

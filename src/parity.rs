@@ -219,16 +219,60 @@ pub fn matches_filter(pattern: &str, name: &str) -> bool {
 
 /// Parse the list mask once instead of once per row.
 pub struct CompiledFilter {
-    masks: Vec<Vec<Token>>,
+    masks: Vec<CompiledMask>,
+}
+struct CompiledMask{
+    tokens:Vec<Token>,
+    ascii:Option<AsciiMask>,
+}
+enum AsciiMask{
+    All,Exact(Vec<u8>),Prefix(Vec<u8>),Suffix(Vec<u8>),Contains(Vec<u8>),
+}
+impl AsciiMask{
+    fn compile(tokens:&[Token])->Option<Self>{
+        if tokens.is_empty(){return None}
+        if tokens.iter().all(|t|*t==Token::Star){return Some(Self::All)}
+        let leading=tokens.first()==Some(&Token::Star);
+        let trailing=tokens.last()==Some(&Token::Star);
+        let middle=&tokens[usize::from(leading)..tokens.len()-usize::from(trailing)];
+        let bytes=middle.iter().map(|t|match t{
+            Token::Char(c) if c.is_ascii()=>Some(*c as u8),
+            _=>None,
+        }).collect::<Option<Vec<u8>>>()?;
+        if bytes.is_empty(){return None}
+        Some(match (leading,trailing){
+            (false,false)=>Self::Exact(bytes),(false,true)=>Self::Prefix(bytes),
+            (true,false)=>Self::Suffix(bytes),(true,true)=>Self::Contains(bytes),
+        })
+    }
+    fn matches(&self,name:&[u8])->bool{
+        if name.is_empty(){return false}
+        match self{
+            Self::All=>true,
+            Self::Exact(p)=>name.eq_ignore_ascii_case(p),
+            Self::Prefix(p)=>name.get(..p.len()).is_some_and(|s|s.eq_ignore_ascii_case(p)),
+            Self::Suffix(p)=>name.len().checked_sub(p.len()).is_some_and(|n|name[n..].eq_ignore_ascii_case(p)),
+            Self::Contains(p)=>name.windows(p.len()).any(|s|s.eq_ignore_ascii_case(p)),
+        }
+    }
 }
 impl CompiledFilter {
     pub fn new(pattern: &str) -> Self {
         Self {
-            masks: pattern.split(';').map(str::trim).filter(|mask| !mask.is_empty()).map(expression_tokens).collect(),
+            masks: pattern.split(';').map(str::trim).filter(|mask| !mask.is_empty()).map(|mask|{
+                let tokens=expression_tokens(mask);
+                let ascii=AsciiMask::compile(&tokens);
+                CompiledMask{tokens,ascii}
+            }).collect(),
         }
     }
     pub fn matches(&self, name: &str) -> bool {
-        self.masks.is_empty() || self.masks.iter().any(|mask| match_tokens(mask, name))
+        if self.masks.is_empty(){return true}
+        let ascii=name.is_ascii();
+        self.masks.iter().any(|mask|{
+            if ascii&&let Some(fast)=&mask.ascii{fast.matches(name.as_bytes())}
+            else{match_tokens(&mask.tokens,name)}
+        })
     }
 }
 
@@ -520,6 +564,25 @@ mod tests {
                 assert_eq!(compiled.matches(name), old_filter(&mask, name), "filter={mask:?}, name={name:?}");
                 assert_eq!(super::matches_simple_expression(&mask, name), filter_reference(&mask, name), "expression={mask:?}, name={name:?}");
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit compiled-mask comparison"]
+    fn batch771_ascii_mask_benchmark(){
+        let names:Vec<_>=(0..100_000).map(|i|format!("file-{i:06}.{}",["txt","csv","log","png","zip"][i%5])).collect();
+        let pattern="*.TXT;file-03????.csv;*.zip;file-000001.log;*123*";
+        let reference:Vec<_>=pattern.split(';').map(expression_tokens).collect();
+        let filter=CompiledFilter::new(pattern);
+        for _ in 0..3{
+            let t=std::time::Instant::now();
+            let old:Vec<_>=names.iter().enumerate().filter_map(|(i,n)|reference.iter().any(|p|match_tokens(p,n)).then_some(i)).collect();
+            let before=t.elapsed();
+            let t=std::time::Instant::now();
+            let new:Vec<_>=names.iter().enumerate().filter_map(|(i,n)|filter.matches(n).then_some(i)).collect();
+            let after=t.elapsed();
+            assert_eq!(old,new);
+            println!("B771 names={} matched={} old_us={} new_us={}",names.len(),new.len(),before.as_micros(),after.as_micros());
         }
     }
 

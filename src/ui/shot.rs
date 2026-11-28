@@ -58,7 +58,7 @@ impl App {
             }
         }
         // The pane folder tree reads the shell namespace separately, so the shot waits until expanded items are read.
-        let tree_waiting = kind == "panetree" && self.tree_requests.iter().any(|key| !self.tree_cache.contains_key(key));
+        let tree_waiting = kind == "panetree" && !self.tree_requests.is_empty();
         // About is live, so capture its first measured CPU sample rather
         // than the initial not-yet-sampled placeholder.
         let about_waiting = self.msgboxes.iter().any(|b| b.program_icon && !b.text.lines().any(|l| l.starts_with("CPU: ") && l.ends_with('%'))) && self.started.elapsed() < Duration::from_secs(3);

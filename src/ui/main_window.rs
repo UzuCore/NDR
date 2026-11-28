@@ -58,8 +58,9 @@ pub(super) fn summarize(entries: &[Entry]) -> PaneSummary {
     let mut summary = PaneSummary::default();
     // Preserve first spelling while aggregating in O(N) even when every
     // entry has a different extension. ASCII folding matches the old key.
-    let mut extension_indices: HashMap<String,usize> = HashMap::new();
+    let mut extension_indices: HashMap<std::borrow::Cow<'_,str>,usize> = HashMap::new();
     let mut extensions:Vec<(String,usize)>=Vec::new();
+    let mut last:Option<(&str,usize)>=None;
     // Original FUN_0048aa30 counts with FUN_007d2f80 every item of kind 1 and 3, so ".." is counted as a folder ("5 폴더" for four folders,
     // seen in the running original). Fixed: ".." (and drive items) are not counted.
     for entry in entries {
@@ -73,17 +74,43 @@ pub(super) fn summarize(entries: &[Entry]) -> PaneSummary {
         summary.files += 1;
         summary.bytes = summary.bytes.saturating_add(entry.size);
         let extension=ndr::parity::list_extension(&entry.name);
+        if let Some((_,i))=last.filter(|(ext,_)|*ext==extension){
+            extensions[i].1+=1;
+            continue;
+        }
         // Fold ASCII only (the original used eq_ignore_ascii_case). Use
         // a borrowed lookup for the usual lowercase extensions.
         let key=if extension.bytes().any(|c|c.is_ascii_uppercase()){
             std::borrow::Cow::Owned(extension.to_ascii_lowercase())
         }else{std::borrow::Cow::Borrowed(extension)};
-        if let Some(&i)=extension_indices.get(key.as_ref()){extensions[i].1+=1;}
-        else{extension_indices.insert(key.into_owned(),extensions.len());extensions.push((extension.to_owned(),1));}
+        let i=if let Some(&i)=extension_indices.get(key.as_ref()){extensions[i].1+=1;i}
+        else{let i=extensions.len();extension_indices.insert(key,i);extensions.push((extension.to_owned(),1));i};
+        last=Some((extension,i));
     }
     extensions.sort_by_cached_key(|(name,count)|(std::cmp::Reverse(*count),name.to_lowercase()));
     summary.extensions = extensions;
     summary
+}
+
+#[test]
+fn batch831_summary_preserves_first_extension_spelling_and_totals(){
+    let entries:Vec<_>=(0..2000).map(|i|Entry{
+        path:PathBuf::from(format!("file-{i}")),
+        name:format!("file-{i}{}",[".TXT",".txt",".PNG",".png",".\u{00df}",".\u{0130}",""][i/9%7]),
+        is_dir:i%41==0,size:i as u64,modified:None,hidden:false,attributes:0,drive:i%89==0
+    }).collect();
+    let actual=summarize(&entries);
+    let mut expected=PaneSummary::default();
+    for entry in &entries{
+        if entry.drive||entry.is_parent(){continue}
+        if entry.is_dir{expected.folders+=1;continue}
+        expected.files+=1;expected.bytes=expected.bytes.saturating_add(entry.size);
+        let ext=ndr::parity::list_extension(&entry.name);
+        if let Some((_,count))=expected.extensions.iter_mut().find(|(old,_)|old.eq_ignore_ascii_case(ext)){*count+=1;}
+        else{expected.extensions.push((ext.to_owned(),1));}
+    }
+    expected.extensions.sort_by_cached_key(|(name,count)|(std::cmp::Reverse(*count),name.to_lowercase()));
+    assert_eq!((actual.folders,actual.files,actual.bytes,actual.extensions),(expected.folders,expected.files,expected.bytes,expected.extensions));
 }
 
 /// Full contiguous selection is exactly the existing pane summary.

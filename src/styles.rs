@@ -270,8 +270,10 @@ pub fn tcolor_sort_key(color: Rgba) -> u32 {
 }
 #[derive(Clone, Debug)]
 pub struct Skin {
-    pub values: BTreeMap<String, String>,
-    pub colors: BTreeMap<String, Rgba>,
+    // A loaded skin is immutable. Repainting several panes/toolbars must
+    // not duplicate the complete INI and color tables on each clone.
+    pub values: std::sync::Arc<BTreeMap<String, String>>,
+    pub colors: std::sync::Arc<BTreeMap<String, Rgba>>,
     directory: PathBuf,
     theme: &'static str,
 }
@@ -314,8 +316,8 @@ impl Skin {
         Ok(Self {
             directory,
             theme: theme_name,
-            values,
-            colors,
+            values: std::sync::Arc::new(values),
+            colors: std::sync::Arc::new(colors),
         })
     }
     pub fn theme_name(&self) -> &'static str {
@@ -468,6 +470,33 @@ mod tests {
         assert_eq!(map.element("NXHIDDEN"), default_element_color("NXHIDDEN").and_then(parse_color), "a system color keeps the NDR default");
         assert_eq!(map.extension("exe"), Some([0, 0xFF, 0, 255]));
     }
+    #[test]
+    fn batch706_skin_clones_share_immutable_tables(){
+        let skin=Skin::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins"),"Nexus").unwrap();
+        let other=skin.clone();
+        assert!(std::sync::Arc::ptr_eq(&skin.values,&other.values));
+        assert!(std::sync::Arc::ptr_eq(&skin.colors,&other.colors));
+        assert_eq!(skin.theme_name(),other.theme_name());
+    }
+
+    #[test]
+    #[ignore = "explicit theme clone comparison"]
+    fn batch706_skin_clone_benchmark(){
+        let skin=Skin::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins"),"Nexus").unwrap();
+        for _ in 0..3{
+            let t=std::time::Instant::now();
+            for _ in 0..10000{
+                std::hint::black_box((skin.values.as_ref().clone(),skin.colors.as_ref().clone()));
+            }
+            let old=t.elapsed();
+            let t=std::time::Instant::now();
+            for _ in 0..10000{
+                std::hint::black_box(skin.clone());
+            }
+            println!("B706 keys={} old_us={} new_us={}",skin.values.len()+skin.colors.len(),old.as_micros(),t.elapsed().as_micros());
+        }
+    }
+
     #[test]
     fn bundled_black_skin_values_load() {
         let skin = Skin::load(

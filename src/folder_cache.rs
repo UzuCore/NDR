@@ -217,6 +217,27 @@ impl ScanEngine {
         }
         Some((summary,work))
     }
+    /// On NTFS, querying a stale hard-link filename can refresh its index
+    /// and signal FILE_NOTIFY_CHANGE_SIZE during our own read. Never reset
+    /// or trust that signalled watch. A small scan may be repeated once,
+    /// under a fresh watch on the same object and the original time budget.
+    /// Large/unstable/error results retain the normal deferred retry path.
+    pub fn retry_link_observation(path:&Path,cancel:&AtomicBool,
+        watch:&mut std::sync::Arc<FolderSizeWatch>, initial:(FolderSizeSummary,ScanWork),
+        limit:usize,deadline:Instant)->(FolderSizeSummary,ScanWork){
+        let (summary,work)=&initial;
+        if work.root_stable||!summary.errors.is_empty()||summary.links.is_empty()
+            ||summary.link_overflow||work.visited>limit as u64
+            ||cancel.load(Ordering::Relaxed)||Instant::now()>=deadline{return initial}
+        let Some(fresh)=FolderSizeWatch::open(path) else{return initial};
+        if fresh.identity()!=watch.identity(){return initial}
+        let Some((next,mut next_work))=Self::quick_scan(path,cancel,&fresh,limit,
+            deadline.saturating_duration_since(Instant::now())) else{return initial};
+        if !next_work.root_stable||!next.errors.is_empty()||next.link_overflow{return initial}
+        next_work.visited=next_work.visited.saturating_add(work.visited);
+        *watch=std::sync::Arc::new(fresh);
+        (next,next_work)
+    }
     /// A child measured while scanning its parent is already a complete
     /// proof. Opening that child as a new visible root need not rescan it.
     /// Return the original measurement time, never renew the audit age.
@@ -374,8 +395,13 @@ mod tests {
         fs::write(&source,vec![2u8;4096]).unwrap();
         for i in 0..80{fs::write(large.join(format!("{i}.bin")),[0u8;1]).unwrap();}
         let cancel=AtomicBool::new(false);
-        let watch=FolderSizeWatch::open(&small).unwrap();
-        let (summary,work)=ScanEngine::quick_scan(&small,&cancel,&watch,16,Duration::from_secs(5)).unwrap();
+        let mut watch=std::sync::Arc::new(FolderSizeWatch::open(&small).unwrap());
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let first=ScanEngine::quick_scan(&small,&cancel,&watch,16,Duration::from_secs(5)).unwrap();
+        let original=watch.clone();
+        let invalidated=!first.1.root_stable;
+        let (summary,work)=ScanEngine::retry_link_observation(&small,&cancel,&mut watch,first,16,deadline);
+        if invalidated{assert!(!original.unchanged());assert!(!std::sync::Arc::ptr_eq(&original,&watch));}
         assert!(work.root_stable&&summary.errors.is_empty());assert_eq!(summary.total_bytes,4096);
         fs::write(&source,vec![3u8;8192]).unwrap();assert!(!watch.reusable(&small));
         let large_watch=FolderSizeWatch::open(&large).unwrap();
@@ -383,7 +409,7 @@ mod tests {
         assert!(ScanEngine::quick_scan(&large,&cancel,&large_watch,1000,Duration::ZERO).is_none());
         cancel.store(true,Ordering::Relaxed);
         assert!(ScanEngine::quick_scan(&small,&cancel,&watch,16,Duration::from_secs(5)).is_none());
-        drop((watch,large_watch));fs::remove_dir_all(base).unwrap();
+        drop((watch,original,large_watch));fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -441,8 +467,9 @@ mod tests {
         fs::write(&a,vec![2;32768]).unwrap();
         for i in 0..160{fs::write(branch.join(format!("{i}.bin")),[1u8;10]).unwrap();}
         let cancel=AtomicBool::new(false);let mut engine=ScanEngine::default();
-        let watch=FolderSizeWatch::open(&root).unwrap();
-        let (first,work)=engine.scan(&root,&cancel,true,&watch).unwrap();
+        let mut watch=std::sync::Arc::new(FolderSizeWatch::open(&root).unwrap());
+        let initial=engine.scan(&root,&cancel,true,&watch).unwrap();
+        let (first,work)=ScanEngine::retry_link_observation(&root,&cancel,&mut watch,initial,1024,Instant::now()+Duration::from_secs(5));
         assert!(work.root_stable&&first.errors.is_empty());
         assert_eq!(first.total_bytes,34368);assert_eq!(first.links.len(),1);
         assert_eq!(folder_size_summary(&[root.clone()],&cancel).unwrap().total_bytes,34368);
@@ -455,6 +482,28 @@ mod tests {
         assert_eq!(next.total_bytes,67136);
         assert!(new_watch.reusable(&root));
         drop((watch,new_watch,engine));fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn batch641_link_retry_never_accepts_replaced_root_or_cancelled_scan(){
+        let base=fixture("retry-identity");
+        let root=base.join("root");fs::create_dir(&root).unwrap();
+        let source=base.join("source");fs::write(&source,[1u8;8]).unwrap();
+        fs::hard_link(&source,root.join("alias")).unwrap();
+        let cancel=AtomicBool::new(false);
+        let mut watch=std::sync::Arc::new(FolderSizeWatch::open(&root).unwrap());
+        let (summary,mut work)=ScanEngine::quick_scan(&root,&cancel,&watch,16,Duration::from_secs(5)).unwrap();
+        assert_eq!(summary.links.len(),1);
+        fs::rename(&root,base.join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        work.root_stable=false;
+        let original=watch.clone();
+        let initial=ScanEngine::retry_link_observation(&root,&cancel,&mut watch,(summary,work),16,Instant::now()+Duration::from_secs(5));
+        assert!(!initial.1.root_stable);assert!(std::sync::Arc::ptr_eq(&watch,&original));
+        cancel.store(true,Ordering::Relaxed);
+        let result=ScanEngine::retry_link_observation(&root,&cancel,&mut watch,initial,16,Instant::now()+Duration::from_secs(5));
+        assert!(!result.1.root_stable);assert!(std::sync::Arc::ptr_eq(&watch,&original));
+        drop((watch,original));fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

@@ -219,21 +219,57 @@ trait TransferStream: Read + Write {
         self.flush()
     }
 }
-struct SdkData<T>(T);
+struct SdkData<T> {
+    stream: Option<T>,
+    finish: fn(T)->std::io::Result<()>,
+}
 impl<T: Read> Read for SdkData<T> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(b)
+        self.stream.as_mut().expect("live FTP data stream").read(b)
     }
 }
 impl<T: Write> Write for SdkData<T> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.write(b)
+        self.stream.as_mut().expect("live FTP data stream").write(b)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.stream.as_mut().expect("live FTP data stream").flush()
     }
 }
-impl<T: Read + Write> TransferStream for SdkData<T> {}
+impl<T: Read + Write> TransferStream for SdkData<T> {
+    fn finish_write(&mut self)->std::io::Result<()>{
+        self.flush()?;
+        (self.finish)(self.stream.take().expect("live FTP data stream"))
+    }
+}
+
+// After TLS close_notify, don't drop a Windows TCP socket with unread
+// peer shutdown records/session tickets: Winsock can send RST and discard
+// queued upload data. Half-close the write side and drain only transport
+// shutdown bytes under a fixed deadline/size cap. No received bytes are
+// accepted as file data; the authenticated FTP control reply and SIZE
+// check are still required before publication.
+fn finish_tls_transport(socket:&TcpStream)->std::io::Result<()>{
+    socket.shutdown(Shutdown::Write)?;
+    let deadline=Instant::now()+TIMEOUT;
+    let mut buf=[0u8;4096];
+    let mut total=0usize;
+    let mut reader=socket;
+    loop {
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"FTP TLS data close timed out"))}
+        socket.set_read_timeout(Some(remaining))?;
+        match reader.read(&mut buf){
+            Ok(0)=>return Ok(()),
+            Ok(n)=>{
+                total+=n;
+                if total>64*1024{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"FTP TLS shutdown exceeded limit"))}
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+            Err(e)=>return Err(e),
+        }
+    }
+}
 
 struct Ftp {
     stream: FtpControl,
@@ -282,7 +318,8 @@ impl TransferStream for Wire {
     fn finish_write(&mut self) -> std::io::Result<()> {
         self.flush()?;
         if let Self::Secure(stream) = self {
-            stream.shutdown().map_err(std::io::Error::other)?;
+            stream.shutdown()?;
+            finish_tls_transport(stream.get_ref())?;
         }
         Ok(())
     }
@@ -295,6 +332,77 @@ struct EncodedFtp {
     encoding: &'static encoding_rs::Encoding,
     tls: Option<native_tls::TlsConnector>,
     host: String,
+}
+
+// Append multiline reply rows directly to the response buffer. Retain
+// exact byte decoding, line boundaries, reply termination and size limit.
+fn read_reply_tail(reader: &mut impl BufRead, bytes: &mut Vec<u8>, terminator: &[u8],
+    mut log: impl FnMut(&[u8])) -> FtpResult<()> {
+    loop {
+        let start=bytes.len();
+        if reader.read_until(b'\n',bytes).map_err(FtpError::ConnectionError)?==0 {
+            return Err(FtpError::BadResponse);
+        }
+        let line=&bytes[start..];
+        let finished=line.starts_with(terminator);
+        log(line);
+        if bytes.len()>1024*1024{return Err(FtpError::BadResponse)}
+        if finished{return Ok(())}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch671_reply_tail_preserves_raw_bytes_boundaries_and_limits(){
+    let mut reader=std::io::Cursor::new(b"first\r\n220-other\r\n\xc7\xd1\xb1\xdb\r\n220 done\r\n200 next\r\n");
+    let mut bytes=b"220-start\r\n".to_vec();
+    let mut logged=Vec::new();
+    read_reply_tail(&mut reader,&mut bytes,b"220 ",|line|logged.push(line.to_vec())).unwrap();
+    assert_eq!(bytes,b"220-start\r\nfirst\r\n220-other\r\n\xc7\xd1\xb1\xdb\r\n220 done\r\n");
+    assert_eq!(logged.len(),4);
+    assert_eq!(logged[2],b"\xc7\xd1\xb1\xdb\r\n");
+    let mut next=String::new();reader.read_line(&mut next).unwrap();
+    assert_eq!(next,"200 next\r\n");
+    let mut truncated=std::io::Cursor::new(b"missing\n");
+    assert!(read_reply_tail(&mut truncated,&mut Vec::new(),b"220 ",|_|{}).is_err());
+    let mut oversized=vec![b'x';1024*1024];oversized.extend_from_slice(b"\n220 done\n");
+    assert!(read_reply_tail(&mut std::io::Cursor::new(oversized),&mut Vec::new(),b"220 ",|_|{}).is_err());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit multiline reply allocation measurement"]
+fn batch671_reply_tail_benchmark(){
+    use std::{hint::black_box,time::Instant};
+    let mut payload=b"directory feature entry\r\n".repeat(4096);
+    payload.extend_from_slice(b"220 done\r\n");
+    for _ in 0..3{
+        let t=Instant::now();
+        let mut old_len=0;
+        for _ in 0..50{
+            let mut reader=std::io::Cursor::new(&payload);
+            let mut bytes=Vec::new();
+            loop {
+                let mut line=Vec::new();
+                assert_ne!(reader.read_until(b'\n',&mut line).unwrap(),0);
+                let done=line.starts_with(b"220 ");
+                bytes.extend_from_slice(&line);
+                if done{break}
+            }
+            assert_eq!(bytes,payload);old_len+=black_box(bytes.len());
+        }
+        let before=t.elapsed();
+        let t=Instant::now();
+        let mut new_len=0;
+        for _ in 0..50{
+            let mut bytes=Vec::new();
+            read_reply_tail(&mut std::io::Cursor::new(&payload),&mut bytes,b"220 ",|_|{}).unwrap();
+            assert_eq!(bytes,payload);new_len+=black_box(bytes.len());
+        }
+        let after=t.elapsed();
+        assert_eq!(new_len,old_len);
+        println!("B671 lines=4097 iterations=50 old_us={} new_us={} bytes={new_len}",before.as_micros(),after.as_micros());
+    }
 }
 
 impl EncodedFtp {
@@ -355,26 +463,9 @@ impl EncodedFtp {
             .map_err(|_| FtpError::BadResponse)?;
         if bytes[3] == b'-' {
             let terminator = format!("{code:03} ");
-            loop {
-                let mut line = Vec::new();
-                if self
-                    .control
-                    .read_until(b'\n', &mut line)
-                    .map_err(FtpError::ConnectionError)?
-                    == 0
-                {
-                    return Err(FtpError::BadResponse);
-                }
-                let finished = line.starts_with(terminator.as_bytes());
-                protocol_log(|log| log.received(&self.encoding.decode_without_bom_handling(&line).0));
-                bytes.extend_from_slice(&line);
-                if bytes.len() > 1024 * 1024 {
-                    return Err(FtpError::BadResponse);
-                }
-                if finished {
-                    break;
-                }
-            }
+            let encoding=self.encoding;
+            read_reply_tail(&mut self.control,&mut bytes,terminator.as_bytes(),
+                |line|protocol_log(|log|log.received(&encoding.decode_without_bom_handling(line).0)))?;
         } else if bytes[3] != b' ' {
             return Err(FtpError::BadResponse);
         }
@@ -668,7 +759,16 @@ impl FtpControl {
                 }
                 .map_err(err)?;
                 set_timeout(data.get_ref())?;
-                Ok(Box::new(SdkData(data)))
+                Ok(Box::new(SdkData{stream:Some(data),finish:|data: suppaftp::DataStream<_>|{
+                    if matches!(&data,suppaftp::DataStream::Ssl(_)){
+                        // The SDK's TLS wrapper sends close_notify in Drop.
+                        // Retain a transport reference so dropping the wrapper
+                        // cannot abort the socket before the peer closes.
+                        let socket=data.get_ref().try_clone()?;
+                        drop(data);
+                        finish_tls_transport(&socket)
+                    }else{drop(data);Ok(())}
+                }}))
             }
             Self::Encoded(ftp) => Ok(Box::new(
                 ftp.passive_data(&format!("{verb} {path}")).map_err(err)?,
@@ -2160,9 +2260,12 @@ impl Client {
                 let mut data = ftp.data("STOR", remote)?;
                 let copied = copy_cancel_reporting(&mut input, &mut data, cancel, offset, Some(meta.len().saturating_sub(offset)), report)?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                ftp.stream.finalize_put_stream(data).map_err(err)?;
+                ftp.stream.finalize_put_stream(data).map_err(|e|format!("FTP data completion: {e}"))?;
                 if offset + copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
+                }
+                if ftp.stream.size(remote).map_err(err)? as u64!=meta.len(){
+                    return Err("Resumed upload size verification failed".into());
                 }
                 if let Err(error) = ftp.stream.set_mtime(remote, source_mtime) {
                     if !matches!(error, FtpError::UnexpectedResponse(_)) {
@@ -2328,9 +2431,12 @@ impl Client {
                 let mut data = ftp.data("STOR", &temporary)?;
                 let copied = copy_cancel_reporting(&mut input, &mut data, cancel, 0, Some(meta.len()), report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
-                ftp.stream.finalize_put_stream(data).map_err(err)?;
+                ftp.stream.finalize_put_stream(data).map_err(|e|format!("FTP data completion: {e}"))?;
                 if copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
+                }
+                if ftp.stream.size(&temporary).map_err(err)? as u64!=copied{
+                    return Err("Upload size verification failed".into());
                 }
                 if let Err(error) = ftp.stream.set_mtime(&temporary, source_mtime) {
                     if !matches!(error, FtpError::UnexpectedResponse(_)) {
@@ -3125,6 +3231,12 @@ if protocol in ('ftp', 'ftps', 'ftp-euc-kr', 'ftps-euc-kr'):
     handler.abstracted_fs = LinkFS
     base_handler = handler
     class Handler(base_handler):
+        def on_file_received(self,p):
+            marker=os.path.join(root,'truncate-next-upload')
+            if os.path.exists(marker):
+                os.unlink(marker)
+                with open(p,'r+b') as f: f.truncate(max(0,os.path.getsize(p)-1))
+            return super().on_file_received(p)
         def ftp_PWD(self,line):
             marker=os.path.join(root,'drop-next-pwd')
             if os.path.exists(marker):
@@ -3866,6 +3978,21 @@ else:
                 client.close().unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "owned localhost integration; requires Python, pyftpdlib, paramiko, cryptography and pyOpenSSL"]
+    fn batch731_ftp_upload_rejects_truncated_acknowledged_data() {
+        let fixture=Fixture::start("ftp");
+        let mut client=Client::connect(&fixture.config("ftp")).unwrap();
+        let source=fixture.root.join("source");
+        fs::write(&source,b"new verified bytes").unwrap();
+        fs::write(fixture.root.join("destination"),b"original").unwrap();
+        fs::write(fixture.root.join("truncate-next-upload"),b"").unwrap();
+        let error=client.upload(&source,"/destination",&AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("size verification failed"),"{error}");
+        assert_eq!(fs::read(fixture.root.join("destination")).unwrap(),b"original");
+        assert_eq!(fs::read(source).unwrap(),b"new verified bytes");
     }
 
     #[test]

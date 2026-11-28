@@ -48,7 +48,7 @@ pub enum Special {
     RecycleBin,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellNode {
     pub key: PathBuf,
     /// Display name (SHGDN_INFOLDER | SHGDN_NORMAL).

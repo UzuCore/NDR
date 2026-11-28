@@ -477,6 +477,25 @@ impl ViewPlan {
             extension_colors: app.color_maps().0.cloned(), group_labels,
         }
     }
+    // Full views and structural patches use the same sparse header
+    // builder, including the parent row and exact localized captions.
+    pub(super) fn build_group_rows(&self,entries:&[Entry],mut rows:DetailRows,cancel:Option<&AtomicBool>)->Option<DetailRows>{
+        let grouped=self.group_mode!="None"&&self.show_group_name;
+        rows.reset_headers(entries.len(),grouped);
+        if !grouped{return Some(rows)}
+        let mut keys=ndr::listing::GroupKeyStream::new(&self.group_mode,&self.category_mode);
+        for (row,entry) in entries.iter().enumerate(){
+            if row%128==0&&cancel.is_some_and(|c|c.load(Ordering::Relaxed)){return None}
+            if !entry.drive{
+                let (key,changed)=keys.advance(entry);
+                if changed{
+                    let label=ndr::listing::group_caption_key(key).0;
+                    rows.push_header_at(row,self.group_labels.get(label).cloned().unwrap_or_else(||label.to_owned()));
+                }
+            }
+        }
+        Some(rows)
+    }
 }
 
 pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &HashMap<String, String>,
@@ -484,12 +503,12 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
     sftp_modes: Option<(String, Arc<HashMap<String, u32>>)>, ftp_permissions: Option<(String, Arc<HashMap<String, String>>)>,
     local: bool, detect_vault: bool, mut view: PaneView, cancel: Option<&AtomicBool>) -> Option<PaneView> {
     let ViewPlan { attach, case, date_format, time_format, use_age, age_labels, unit, thousands,
-        folder_size_text, vault_type, folder_type, group_mode, category_mode, show_group_name,
-        show_file_type, folder, drive, fore, extension_colors, group_labels } = plan;
+        folder_size_text, vault_type, folder_type,
+        show_file_type, folder, drive, fore, extension_colors, .. } = plan;
     // Presentation plans own localization and extension-color maps.
     // Borrow those maps rather than deep-cloning them on every build.
-    let (attach, case, use_age, thousands, show_group_name, show_file_type, folder, drive, fore) =
-        (*attach, *case, *use_age, *thousands, *show_group_name, *show_file_type, *folder, *drive, *fore);
+    let (attach, case, use_age, thousands, show_file_type, folder, drive, fore) =
+        (*attach, *case, *use_age, *thousands, *show_file_type, *folder, *drive, *fore);
     let basic = move |key: &str| match key {
         "NXFOLDER" => folder, "NXDRIVE" => drive, _ => fore,
     };
@@ -514,8 +533,7 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
     let count = entries.len();
     view.cells.reset_for_build(count,local && !sensitive);
     view.colors.reset(count);
-    let grouped = group_mode != "None" && show_group_name;
-    view.rows.reset(count,grouped);
+    view.rows=plan.build_group_rows(entries,view.rows,cancel)?;
     let now = std::time::SystemTime::now();
     let mut date_texts = CellCache::<_,Arc<str>>::default();
     let mut size_texts = CellCache::<_,Arc<str>>::default();
@@ -528,17 +546,8 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
     let mut extension_cells=HashMap::<&str,ExtDisplay>::new();
     let mut last_extension:Option<(&str,ExtDisplay)>=None;
     let mut attr_cells=HashMap::<u32,Arc<str>>::new();
-    let mut previous = None;
     for (row, entry) in entries.iter().enumerate() {
         if row % 128 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return None; }
-        if grouped && !entry.drive {
-            let key = ndr::listing::group_key_cow(entry, &group_mode, &category_mode);
-            if previous.as_ref() != Some(&key) {
-                view.rows.push(DetailRow::Header(group_labels.get(ndr::listing::group_caption_key(&key).0).cloned().unwrap_or_else(|| ndr::listing::group_caption_key(&key).0.to_owned())));
-                previous = Some(key);
-            }
-        }
-        if grouped { view.rows.push(DetailRow::Item(row)); }
         if entry.drive {
             // Original DrawListItem kind 4: the drive name (item+8) after "%s:". Other cells (extension, size, date, attributes, description) are not drawn.
             let label = drive_infos.get(&entry.path).map(|(name, _, _)| name.as_str()).unwrap_or("");

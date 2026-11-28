@@ -2854,7 +2854,7 @@ fn middle_click_moves_the_cursor_like_the_original() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// Original TNXShellChangeNotify (pane +0x374): when another program creates a file in the current folder, that folder is reread after Delay(1500 ms).
+/// External edits are coalesced under the new 200ms bounded debounce.
 #[test]
 fn panes_refresh_after_outside_changes_like_tnxshellchangenotify() {
     let (root, ctx, mut app) = fixture("change-notify");
@@ -2871,7 +2871,7 @@ fn panes_refresh_after_outside_changes_like_tnxshellchangenotify() {
         app.poll(&ctx);
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(started.elapsed() >= std::time::Duration::from_millis(1400), "refreshed after the 1500 ms delay, not at once");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(180), "still coalesces external changes instead of refreshing immediately");
     app.watch_folders = false;
     app.poll(&ctx);
     assert!(app.panes[0].watch.is_none(), "watching stops when disabled");
@@ -3236,6 +3236,193 @@ fn benchmark_cached_tree_rows_during_repaints() {
     );
     assert!(app.tree_requests.is_empty());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch908_pane_tree_scroll_is_stable_across_selection_and_async_rows() {
+    use ndr::shell_tree::{ShellNode, Special, key_identity};
+    let (root, ctx, mut app) = fixture("tree-scroll-stable");
+    let base = root.join("tree");
+    fs::create_dir_all(&base).unwrap();
+    let make_node = |path: PathBuf, has_children: bool| ShellNode {
+        name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        key: path.clone(), path: Some(path), has_children, special: Special::None, ghosted: false,
+    };
+    let branches: Vec<_> = (0..64).map(|i| base.join(format!("folder-{i:02}-a-very-long-tree-name"))).collect();
+    for path in &branches { fs::create_dir_all(path).unwrap(); }
+    let hidden = app.panes[0].show_hidden;
+    app.settings.set_flag("ShowLeftFolderTree", true);
+    app.shell_desktop = Some(make_node(base.clone(), true));
+    app.tree_cache.insert((base.clone(), hidden), branches.iter().cloned().map(|p| make_node(p, true)).collect());
+    app.panes[0].tree_open.insert(base.clone());
+    app.panes[0].path = branches[24].clone();
+    app.panes[0].tree_synced = Some(branches[24].clone());
+    app.panes[0].tree_selected = Some(branches[24].clone());
+    app.panes[0].tree_scroll_to = true;
+    let rect = egui::Rect::from_min_size(egui::pos2(8.0,8.0),egui::vec2(190.0,220.0));
+    let draw_tree = |app: &mut App, events: Vec<egui::Event>| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.,650.))), events, ..Default::default() };
+        app.tree_drop_rows.clear();
+        app.folder_rows.clear();
+        ctx.run(raw, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.pane_tree_ui(ui,0,rect)); })
+    };
+    for _ in 0..5 { let _ = draw_tree(&mut app, vec![]); }
+    let first = app.panes[0].tree_first;
+    let stride = app.panes[0].tree_row_height;
+    let before = app.panes[0].tree_offset;
+    assert!(first > 0 && stride >= 18.0, "first={first}, stride={stride}");
+    // External navigation to a fully visible row (e.g. address bar) must
+    // preserve the exact vertical position, not re-center its parent.
+    let visible_row = first + 2;
+    let visible = app.panes[0].tree_rows[visible_row].0.key.clone();
+    app.panes[0].path = visible.clone();
+    let _ = draw_tree(&mut app, vec![]);
+    assert!((app.panes[0].tree_offset.y - before.y).abs() < 0.01);
+    assert_eq!(app.panes[0].tree_synced.as_ref(), Some(&visible));
+    // Select an adjacent visible folder with real pointer input.
+    let clicked = app.panes[0].tree_rows[visible_row+1].0.key.clone();
+    let click_pos = app.tree_drop_rows.iter().find(|(_,_,p,_,_)|p==&clicked).unwrap().1.center();
+    let _ = draw_tree(&mut app, vec![egui::Event::PointerMoved(click_pos),egui::Event::PointerButton{pos:click_pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()}]);
+    let _ = draw_tree(&mut app, vec![egui::Event::PointerButton{pos:click_pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}]);
+    wait(&mut app,&ctx);
+    let _ = draw_tree(&mut app,vec![]);
+    assert_eq!(app.panes[0].path,clicked);
+    assert_eq!(app.panes[0].tree_offset,before,"clicking a visible label must not jump");
+    // Insert children above the viewport; the same top node should remain
+    // at the same fractional row offset after asynchronous completion.
+    let old_top = app.panes[0].tree_rows[first].0.key.clone();
+    let old_fraction = before.y / stride - first as f32;
+    let branch = branches[1].clone();
+    app.panes[0].tree_open.insert(branch.clone());
+    app.tree_cache.insert((branch.clone(), hidden), (0..5).map(|i| make_node(branch.join(format!("sub-{i}")), false)).collect());
+    app.tree_cache_revision += 1;
+    let _ = draw_tree(&mut app, vec![]);
+    let next = &app.panes[0];
+    let new_top = *next.tree_row_positions.get(&key_identity(&old_top)).unwrap();
+    assert_eq!(new_top, first + 5);
+    assert!((next.tree_offset.y - (new_top as f32 + old_fraction)*stride).abs() < 0.1);
+    // Keyboard or external navigation below the visible viewport reveals
+    // only the edge. It must use the actual inner height (bars excluded).
+    app.panes[0].tree_selected = Some(branches[50].clone());
+    app.panes[0].tree_scroll_to = true;
+    let _ = draw_tree(&mut app, vec![]);
+    let p = &app.panes[0];
+    let target = *p.tree_row_positions.get(&key_identity(&branches[50])).unwrap();
+    let bottom = (target+1) as f32 * p.tree_row_height;
+    assert!((p.tree_offset.y + p.tree_viewport.y - bottom).abs() < 1.0);
+    // Cached long labels contribute a stable horizontal extent even
+    // while a different vertical slice is displayed.
+    let width = p.tree_width.clone().unwrap().1;
+    let _ = draw_tree(&mut app, vec![]);
+    assert_eq!(app.panes[0].tree_width.as_ref().unwrap().1, width);
+    drop(app); fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch909_tree_refresh_preserves_rows_and_rejects_superseded_replies() {
+    use ndr::shell_tree::{ShellNode, Special};
+    let (root,ctx,mut app)=fixture("tree-refresh-no-collapse");
+    let left=app.panes[0].path.clone();
+    let inner=left.join("folder");
+    let node=|p:&Path,has_children| ShellNode{key:p.to_path_buf(),name:p.file_name().unwrap_or_default().to_string_lossy().into_owned(),path:Some(p.to_path_buf()),has_children,special:Special::None,ghosted:false};
+    let key=(left.clone(),app.panes[0].show_hidden);
+    let children=vec![node(&inner,false)];
+    app.settings.set_flag("ShowLeftFolderTree",true);
+    app.shell_desktop=Some(node(&left,true));
+    app.panes[0].tree_open.insert(left.clone());
+    app.tree_cache.insert(key.clone(),children.clone());
+    let before=app.cached_pane_tree_rows(0);
+    app.tree_requests.insert(key.clone(),41);
+    app.tree_request_sequence=41;
+    app.refresh_tree_children(&left);
+    let request=*app.tree_requests.get(&key).expect("refresh queued");
+    assert_ne!(request,41);
+    assert_eq!(app.tree_cache.get(&key),Some(&children));
+    assert!(Arc::ptr_eq(&before,&app.cached_pane_tree_rows(0)));
+    app.apply_tree_children(left.clone(),key.1,41,vec![]);
+    assert_eq!(app.tree_cache.get(&key),Some(&children));
+    assert_eq!(app.tree_requests.get(&key),Some(&request));
+    // Identical reply must not trigger another full tree rebuild.
+    app.apply_tree_children(left.clone(),key.1,request,children);
+    assert!(app.tree_requests.is_empty());
+    assert!(Arc::ptr_eq(&before,&app.cached_pane_tree_rows(0)));
+    // Actual stale reply from the worker must be ignored too.
+    app.poll(&ctx);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch910_tree_rendered_controls_and_first_child_refresh() {
+    use ndr::shell_tree::{ShellNode, Special, key_identity};
+    let (root,ctx,mut app)=fixture("tree-controls");
+    let base=root.join("tree");
+    let branch=base.join("00-open-branch");
+    let leaf=base.join("01-leaf");
+    fs::create_dir_all(branch.join("child")).unwrap();
+    fs::create_dir_all(&leaf).unwrap();
+    let node=|path:&Path,has_children| ShellNode{key:path.to_path_buf(),name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),path:Some(path.to_path_buf()),has_children,special:Special::None,ghosted:false};
+    let hidden=app.panes[0].show_hidden;
+    app.settings.set_flag("ShowLeftFolderTree",true);
+    app.shell_desktop=Some(node(&base,true));
+    let mut siblings=vec![node(&branch,true),node(&leaf,false)];
+    for i in 0..32 {siblings.push(node(&base.join(format!("long-folder-{i:03}-long-enough-to-scroll")),true));}
+    app.tree_cache.insert((base.clone(),hidden),siblings);
+    app.tree_cache.insert((branch.clone(),hidden),vec![node(&branch.join("child"),false)]);
+    app.panes[0].tree_open.extend([base.clone(),branch.clone()]);
+    app.panes[0].path=base.clone();
+    app.panes[0].tree_synced=Some(base.clone());
+    let rect=egui::Rect::from_min_size(egui::pos2(8.,8.),egui::vec2(190.,220.));
+    let draw=|app:&mut App,events|{
+        app.tree_drop_rows.clear();app.folder_rows.clear();
+        ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.,650.))),events,..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|app.pane_tree_ui(ui,0,rect));
+        })
+    };
+    fn scan(shape:&egui::Shape,open:Color32,closed:Color32,track:Color32,counts:&mut [usize;4]) {
+        match shape {
+            egui::Shape::Vec(shapes)=>for shape in shapes{scan(shape,open,closed,track,counts);},
+            egui::Shape::Path(p) if p.points.len()==3=>{
+                let [a,b,c]=[p.points[0],p.points[1],p.points[2]];
+                if p.stroke.color==egui::epaint::ColorMode::Solid(open)&&b.y>a.y&&b.y>c.y{counts[0]+=1;}
+                if p.stroke.color==egui::epaint::ColorMode::Solid(closed)&&b.x>a.x&&b.x>c.x{counts[1]+=1;}
+            },
+            egui::Shape::Rect(r) if r.fill==track=>{
+                if r.rect.height()>r.rect.width()*3. {counts[2]+=1;}
+                if r.rect.width()>r.rect.height()*3. {counts[3]+=1;}
+            },
+            _=>{}
+        }
+    }
+    for theme in ndr::styles::THEMES {
+        app.settings.set_text("Theme",theme);
+        app.apply_preferences(&ctx);
+        for _ in 0..4 {let _=draw(&mut app,vec![]);}
+        let frame=draw(&mut app,vec![]);
+        let bg=app.basic_list_color("NXBACK");
+        let (track,..)=super::views::tree_scroll_colors(bg);
+        let mut counts=[0;4];
+        for s in &frame.shapes {scan(&s.shape,super::views::tree_glyph_color(bg,true),super::views::tree_glyph_color(bg,false),track,&mut counts);}
+        assert!(counts.iter().all(|&n|n>0),"{theme}: open, closed, vertical, horizontal {counts:?}");
+        let row=app.tree_drop_rows.iter().find(|(_,_,p,_,_)|p==&branch).unwrap().1;
+        let pos=egui::pos2(rect.left()+9.5,row.center().y);
+        let click=|app:&mut App,pressed| draw(app,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()}]);
+        let _=click(&mut app,true);let _=click(&mut app,false);
+        let _=draw(&mut app,vec![]);
+        assert!(!app.panes[0].tree_open.contains(&branch),"{theme}: visible collapse button");
+        let _=click(&mut app,true);let _=click(&mut app,false);
+        let _=draw(&mut app,vec![]);
+        assert!(app.panes[0].tree_open.contains(&branch),"{theme}: visible expand button");
+    }
+    let row=app.panes[0].tree_row_positions[&key_identity(&leaf)];
+    assert!(!app.panes[0].tree_rows[row].2);
+    let child=leaf.join("first-child");fs::create_dir_all(&child).unwrap();
+    app.refresh_tree_children(&leaf);
+    let request=app.tree_requests[&(leaf.clone(),hidden)];
+    app.apply_tree_children(leaf.clone(),hidden,request,vec![node(&child,false)]);
+    let rows=app.cached_pane_tree_rows(0);
+    let row=app.panes[0].tree_row_positions[&key_identity(&leaf)];
+    assert!(rows[row].2&&!rows[row].3,"first child appears without forcing a branch open");
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -4377,6 +4564,142 @@ fn structural_partial_insert_rename_remove_matches_full_view_and_selection(){
         if new.is_some(){
             let row=app.panes[0].entries.iter().position(|e|e.path==keep).unwrap();
             app.panes[0].cursor=row;app.panes[0].selected.insert(row);
+        }
+    }
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch801_grouped_structural_patch_matches_full_order_cells_headers_and_marks(){
+    let (root,ctx,mut app)=fixture("grouped-structural");
+    let left=root.join("left");
+    for i in 0..4096{
+        fs::write(left.join(format!("ordinary-{i:05}.{}",if i%2==0{"txt"}else{"jpg"})),[1u8;100]).unwrap();
+    }
+    fs::write(left.join("very-long-name-that-keeps-the-column-maximum.verylongextension"),[1u8;10000]).unwrap();
+    fs::create_dir(left.join("group-folder")).unwrap();
+    app.settings.set_flag("ShowDriveList",false);
+    app.settings.set_text("LeftSortMode","Name");
+    app.settings.set_text("SizeUnit","B");
+    for mode in ["Extension","Category"]{
+        for desc in [false,true]{
+            app.settings.set_text("LeftGroupMode",mode);
+            app.settings.set_flag("LeftGroupDescending",desc);
+            app.settings.set_flag("LeftSortDescending",desc);
+            app.settings.set_text("LeftFolderCategoryMode","Name");
+            app.refresh(0);wait(&mut app,&ctx);
+            let keep=left.join("ordinary-02000.txt");
+            let initial_len=app.panes[0].entries.len();
+            for (new,removed) in [(Some("small.zip"),None),(Some("small.jpg"),Some("small.zip")),(None,Some("small.jpg"))]{
+                let row=app.panes[0].entries.iter().position(|e|e.path==keep).unwrap();
+                app.panes[0].selected.clear();
+                app.panes[0].cursor=row;app.panes[0].selected.insert(row);
+                let name_cell=app.panes[0].view.cells.cell(row,0).clone();
+                match (new,removed){
+                    (Some(n),None)=>fs::write(left.join(n),[1u8;100]).unwrap(),
+                    (Some(n),Some(o))=>fs::rename(left.join(o),left.join(n)).unwrap(),
+                    (None,Some(o))=>fs::remove_file(left.join(o)).unwrap(),
+                    _=>unreachable!(),
+                }
+                let plan=panes::LocalListingPlan::capture(&app,0);
+                app.panes[0].local_snapshot=Some(panes::DisplayedSnapshot{revision:1,
+                    content_revision:app.panes[0].thumb_content_revision,plan:plan.clone(),day:chrono::Local::now().date_naive()});
+                let changed:Vec<_>=fsops::list_dir(&left,false).unwrap().into_iter().filter(|e|new==Some(e.name.as_str())).collect();
+                let descriptions=app.panes[0].descriptions.clone();
+                let drive_infos=app.panes[0].drive_infos.clone();
+                let mut partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
+                partial.structural=true;
+                partial.removed=removed.into_iter().map(std::ffi::OsString::from).collect();
+                let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(changed),prepared:None,
+                    cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],
+                    skipped_device_names:0,descriptions,drive_infos};
+                assert!(app.apply_partial_listing_inner(listing),"{mode}/{desc}/{new:?}/{removed:?}");
+                let pane=&app.panes[0];
+                let row=pane.entries.iter().position(|e|e.path==keep).unwrap();
+                assert_eq!(pane.cursor,row);
+                assert!(pane.selected.contains(&row));
+                assert!(Arc::ptr_eq(&name_cell,pane.view.cells.cell(row,0)));
+                assert_eq!(pane.entries.len(),initial_len+usize::from(new.is_some()));
+                let cells=pane.view.cells.clone();
+                let headers=pane.view.rows.clone();
+                let field=pane.prepared_field_max.as_ref().unwrap().2;
+                let order:Vec<_>=pane.entries.iter().map(|e|(e.path.clone(),e.size,e.modified,e.attributes)).collect();
+                app.refresh(0);wait(&mut app,&ctx);
+                let pane=&app.panes[0];
+                assert_eq!(pane.view.cells,cells);
+                assert_eq!(pane.view.rows.visible(0..pane.view.rows.len()).collect::<Vec<_>>(),headers.visible(0..headers.len()).collect::<Vec<_>>());
+                assert_eq!(pane.prepared_field_max.as_ref().unwrap().2,field);
+                assert_eq!(pane.entries.iter().map(|e|(e.path.clone(),e.size,e.modified,e.attributes)).collect::<Vec<_>>(),order);
+            }
+        }
+    }
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch961_size_and_month_groups_move_edited_rows_like_full_sort(){
+    let (root,ctx,mut app)=fixture("group-size-month");
+    let left=root.join("left");
+    let older=filetime::FileTime::from_unix_time(1609459200,0);
+    let newer=filetime::FileTime::from_unix_time(1654041600,0);
+    for i in 0..4096{
+        let path=left.join(format!("ordinary-{i:05}.txt"));
+        fs::write(&path,[1u8;100]).unwrap();
+        filetime::set_file_mtime(&path,older).unwrap();
+    }
+    let sentinel=left.join("very-long-name-that-keeps-the-column-maximum.verylongextension");
+    fs::File::create(&sentinel).unwrap().set_len(10_000_000).unwrap();
+    filetime::set_file_mtime(&sentinel,newer).unwrap();
+    let keep=left.join("ordinary-02000.txt");
+    let changed_path=left.join("ordinary-00001.txt");
+    app.settings.set_flag("ShowDriveList",false);
+    app.settings.set_flag("UseDateAge",false);
+    app.settings.set_text("SizeUnit","B");
+    for group in ["Size","Time"]{
+        for sort in ["Name","Size","Modified"]{
+            for desc in [false,true]{
+                fs::write(&changed_path,[1u8;100]).unwrap();
+                filetime::set_file_mtime(&changed_path,older).unwrap();
+                app.settings.set_text("LeftGroupMode",group);
+                app.settings.set_text("LeftSortMode",sort);
+                app.settings.set_flag("LeftGroupDescending",desc);
+                app.settings.set_flag("LeftSortDescending",!desc);
+                app.refresh(0);wait(&mut app,&ctx);
+                let pane=&mut app.panes[0];
+                let marked=pane.entries.iter().position(|e|e.path==changed_path).unwrap();
+                let keep_row=pane.entries.iter().position(|e|e.path==keep).unwrap();
+                pane.cursor=marked;pane.selected.clear();pane.selected.extend([marked,keep_row]);
+                let keep_cell=pane.view.cells.cell(keep_row,0).clone();
+                fs::write(&changed_path,[2u8;2048]).unwrap();
+                filetime::set_file_mtime(&changed_path,newer).unwrap();
+                let plan=panes::LocalListingPlan::capture(&app,0);
+                assert!(plan.supports_partial());
+                app.panes[0].local_snapshot=Some(panes::DisplayedSnapshot{revision:1,
+                    content_revision:app.panes[0].thumb_content_revision,plan:plan.clone(),day:chrono::Local::now().date_naive()});
+                let changed:Vec<_>=fsops::list_dir(&left,false).unwrap().into_iter().filter(|e|e.path==changed_path).collect();
+                let descriptions=app.panes[0].descriptions.clone();
+                let drive_infos=app.panes[0].drive_infos.clone();
+                let partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
+                let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(changed),prepared:None,
+                    cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],skipped_device_names:0,descriptions,drive_infos};
+                assert!(app.apply_partial_listing_inner(listing),"{group}/{sort}/{desc}");
+                let pane=&app.panes[0];
+                let marked=pane.entries.iter().position(|e|e.path==changed_path).unwrap();
+                let keep_row=pane.entries.iter().position(|e|e.path==keep).unwrap();
+                assert_eq!(pane.cursor,marked);
+                assert!(pane.selected.contains(&marked)&&pane.selected.contains(&keep_row));
+                assert!(Arc::ptr_eq(&keep_cell,pane.view.cells.cell(keep_row,0)));
+                let cells=pane.view.cells.clone();
+                let headers=pane.view.rows.clone();
+                let field=pane.prepared_field_max.as_ref().unwrap().2;
+                let order:Vec<_>=pane.entries.iter().map(|e|(e.path.clone(),e.size,e.modified,e.attributes)).collect();
+                app.refresh(0);wait(&mut app,&ctx);
+                let pane=&app.panes[0];
+                assert_eq!(pane.view.cells,cells,"{group}/{sort}/{desc}");
+                assert_eq!(pane.view.rows.visible(0..pane.view.rows.len()).collect::<Vec<_>>(),headers.visible(0..headers.len()).collect::<Vec<_>>());
+                assert_eq!(pane.prepared_field_max.as_ref().unwrap().2,field);
+                assert_eq!(pane.entries.iter().map(|e|(e.path.clone(),e.size,e.modified,e.attributes)).collect::<Vec<_>>(),order);
+            }
         }
     }
     drop(app);fs::remove_dir_all(root).unwrap();

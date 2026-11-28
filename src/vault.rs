@@ -47,6 +47,28 @@ pub struct VaultItem {
 }
 impl Drop for VaultItem { fn drop(&mut self) { self.name.zeroize(); } }
 
+// Already lowercase ASCII needs no extra decrypted-name allocation.
+// Other names retain Rust's exact Unicode lowercase semantics and the
+// same zeroizing temporary storage as before.
+#[cfg(test)]
+enum VaultListKey<'a> {
+    Borrowed(&'a str),
+    Owned(Zeroizing<String>),
+}
+#[cfg(test)]
+impl<'a> VaultListKey<'a> {
+    fn new(name: &'a str) -> Self {
+        if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            Self::Borrowed(name)
+        } else {
+            Self::Owned(Zeroizing::new(name.to_lowercase()))
+        }
+    }
+    fn as_str(&self) -> &str {
+        match self { Self::Borrowed(name) => name, Self::Owned(name) => name.as_str() }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Block { offset: u64, size: u32 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1530,6 +1552,46 @@ mod tests {
             std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&root).unwrap();root
     }
+    #[test]
+    fn batch661_vault_list_keys_preserve_unicode_order_and_ties() {
+        let names = ["plain.txt","PLAIN.TXT","\u{d55c}\u{ae00}.txt","\u{130}","\u{39f}\u{3a3}",
+            "\u{df}","Stra\u{df}e","\u{212a}","k","", "a-2.bin","a-10.bin"];
+        for name in names {
+            let key = VaultListKey::new(name);
+            assert_eq!(key.as_str(),name.to_lowercase());
+        }
+        let mut old: Vec<_> = names.iter().enumerate().map(|(id,s)|(id,Zeroizing::new(s.to_lowercase()))).collect();
+        let mut new: Vec<_> = names.iter().enumerate().map(|(id,s)|(id,VaultListKey::new(s))).collect();
+        old.sort_unstable_by(|a,b|a.1.as_str().cmp(b.1.as_str()).then_with(||a.0.cmp(&b.0)));
+        new.sort_unstable_by(|a,b|a.1.as_str().cmp(b.1.as_str()).then_with(||a.0.cmp(&b.0)));
+        assert!(old.iter().map(|v|v.0).eq(new.iter().map(|v|v.0)));
+        assert!(matches!(VaultListKey::new("file-1.txt"),VaultListKey::Borrowed(_)));
+        assert!(matches!(VaultListKey::new("FILE-1.txt"),VaultListKey::Owned(_)));
+    }
+
+    #[test]
+    #[ignore = "explicit vault name-key sort measurement"]
+    fn batch661_vault_list_keys_benchmark() {
+        let names:Vec<_>=(0..50_000).rev().map(|i|match i%10 {
+            0=>format!("FILE-{i:05}.TXT"),
+            1=>format!("\u{d55c}\u{ae00}-{i:05}.txt"),
+            _=>format!("file-{i:05}.txt"),
+        }).collect();
+        for _ in 0..3 {
+            let t=Instant::now();
+            let mut old:Vec<_>=names.iter().enumerate().map(|(id,s)|(id,Zeroizing::new(s.to_lowercase()))).collect();
+            old.sort_unstable_by(|a,b|a.1.as_str().cmp(b.1.as_str()).then_with(||a.0.cmp(&b.0)));
+            let before=t.elapsed();
+            let t=Instant::now();
+            let mut new:Vec<_>=names.iter().enumerate().map(|(id,s)|(id,VaultListKey::new(s))).collect();
+            new.sort_unstable_by(|a,b|a.1.as_str().cmp(b.1.as_str()).then_with(||a.0.cmp(&b.0)));
+            let after=t.elapsed();
+            assert!(old.iter().map(|v|v.0).eq(new.iter().map(|v|v.0)));
+            let owned=new.iter().filter(|v|matches!(&v.1,VaultListKey::Owned(_))).count();
+            println!("B661 n={} old_us={} new_us={} old_owned={} new_owned={owned}",names.len(),before.as_micros(),after.as_micros(),names.len());
+        }
+    }
+
     #[test]
     fn buffered_stream_read_reuses_allocations_and_wipes_on_failure() {
         let root=fixture("buffered-stream");

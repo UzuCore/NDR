@@ -28,7 +28,10 @@ enum Changes { Modified(HashSet<OsString>), Structural(Vec<(u32,OsString)>), Ful
 fn parse_changes(bytes:&[u8])->Changes {
     if bytes.is_empty(){return Changes::Full}
     let mut offset=0usize;
-    let mut names=HashSet::new();let mut events=Vec::new();let mut structural=false;
+    let mut events=Vec::new();let mut structural=false;
+    // Reuse one UTF-16 scratch allocation. Own each native name once;
+    // transfer it to the modified set or retain it in the ordered journal.
+    let mut wide=Vec::new();
     let word=|slice:&[u8]|u32::from_le_bytes(slice.try_into().unwrap());
     loop {
         let Some(h)=bytes.get(offset..offset.saturating_add(12)) else{return Changes::Full};
@@ -37,17 +40,23 @@ fn parse_changes(bytes:&[u8])->Changes {
         let len=word(&h[8..12]) as usize;
         if !matches!(action,FILE_ACTION_ADDED|FILE_ACTION_REMOVED|FILE_ACTION_MODIFIED|FILE_ACTION_RENAMED_OLD_NAME|FILE_ACTION_RENAMED_NEW_NAME) || len==0 || len%2!=0{return Changes::Full}
         let Some(raw)=bytes.get(offset+12..(offset+12).saturating_add(len)) else{return Changes::Full};
-        let name=OsString::from_wide(&raw.chunks_exact(2).map(|v|u16::from_le_bytes([v[0],v[1]])).collect::<Vec<_>>());
+        wide.clear();
+        wide.extend(raw.chunks_exact(2).map(|v|u16::from_le_bytes([v[0],v[1]])));
+        let name=OsString::from_wide(&wide);
         let mut components=Path::new(&name).components();
         if !matches!(components.next(),Some(Component::Normal(n)) if n==name.as_os_str())
             || components.next().is_some() || raw.chunks_exact(2).any(|v|matches!(v,[0,0]|[58,0]|[42,0]|[63,0])) {
             return Changes::Full
         }
         structural|=action!=FILE_ACTION_MODIFIED;
-        names.insert(name.clone());events.push((action,name));
-        if names.len()>MAX_CHANGED||events.len()>512{return Changes::Full}
+        events.push((action,name));
+        if events.len()>512{return Changes::Full}
         if next==0 {
-            if !structural{return Changes::Modified(names)}
+            if !structural{
+                let names:HashSet<_>=events.into_iter().map(|(_,name)|name).collect();
+                return if names.len()>MAX_CHANGED{Changes::Full}else{Changes::Modified(names)}
+            }
+            if events.iter().map(|(_,name)|name.as_os_str()).collect::<HashSet<_>>().len()>MAX_CHANGED{return Changes::Full}
             let mut rename_pending=false;
             for (action,_) in &events{
                 match (*action,rename_pending){
@@ -531,11 +540,14 @@ fn may_list(path:&Path)->bool{
 fn update_modified(path:&Path, entries:&mut [CachedEntry],names:&HashSet<OsString>,
     linked:&mut HashSet<OsString>,show_hidden:bool,cancel:&AtomicBool)->Result<HashSet<OsString>,()>{
     let mut found=HashSet::new();let mut changed=HashSet::new();let mut wide=Vec::new();
+    let mut probe=FolderPathProbe::new(path);
     for (i,entry) in entries.iter_mut().enumerate(){
         if i%256==0 && cancel.load(Ordering::Relaxed){return Err(())}
         if !names.contains(entry.name.as_ref()){continue}
         if !found.insert(entry.name.to_os_string())||entry.is_dir||entry.attributes&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Err(())}
-        let m=fresh_regular(&path.join(entry.name.as_ref()),&mut wide).map_err(|_|())?;
+        let m=match probe.as_mut().and_then(|p|p.fresh(entry.name.as_ref())){
+            Some(m)=>m,None=>fresh_regular(&path.join(entry.name.as_ref()),&mut wide).map_err(|_|())?,
+        };
         if !show_hidden&&m.attributes&6!=0{return Err(())}
         if m.links>1{linked.insert(entry.name.to_os_string());}
         else{linked.remove(entry.name.as_ref());}
@@ -546,7 +558,9 @@ fn update_modified(path:&Path, entries:&mut [CachedEntry],names:&HashSet<OsStrin
     }
     for name in names.difference(&found){
         if !linked.contains(name){return Err(())}
-        let m=fresh_regular(&path.join(name),&mut wide).map_err(|_|())?;
+        let m=match probe.as_mut().and_then(|p|p.fresh(name)){
+            Some(m)=>m,None=>fresh_regular(&path.join(name),&mut wide).map_err(|_|())?,
+        };
         if show_hidden||m.attributes&6==0{return Err(())}
     }
     Ok(changed)
@@ -599,12 +613,15 @@ fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
         }
     }
     let mut removed=Vec::new();let mut updates=HashMap::new();let mut wide=Vec::new();
+    let mut probe=FolderPathProbe::new(path);
     for (name,(was,exists)) in &states{
         if cancel.load(Ordering::Relaxed)||old.linked.contains(name)
             ||Path::new(name).extension().is_some_and(|x|x.eq_ignore_ascii_case("ndr")){return Err(())}
         if exact_present(path,name)?!=*exists{return Err(())}
         if *exists{
-            let fresh=fresh_regular(&path.join(name),&mut wide).map_err(|_|())?;
+            let fresh=match probe.as_mut().and_then(|p|p.fresh(name)){
+                Some(m)=>m,None=>fresh_regular(&path.join(name),&mut wide).map_err(|_|())?,
+            };
             if fresh.links!=1||(!show_hidden&&fresh.attributes&6!=0){return Err(())}
             updates.insert(name.clone(),CachedEntry{name:Box::from(name.as_os_str()),size:fresh.size,
                 modified:fresh.modified,attributes:fresh.attributes,is_dir:false});
@@ -613,8 +630,11 @@ fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
     let changed:HashSet<_>=updates.keys().cloned().collect();
     let final_len=old.entries.len().checked_sub(removed.len()).and_then(|n|n.checked_add(states.values().filter(|&&(was,exists)|!was&&exists).count())).ok_or(())?;
     if final_len>MAX_ROWS{return Err(())}
-    old.entries.retain(|row|!states.get(row.name.as_ref()).is_some_and(|state|!state.1));
-    for row in &mut old.entries{if let Some(new)=updates.remove(row.name.as_ref()){*row=new;}}
+    old.entries.retain_mut(|row|match states.get(row.name.as_ref()){
+        Some(state) if !state.1=>false,
+        Some(_)=>{if let Some(new)=updates.remove(row.name.as_ref()){*row=new;}true},
+        None=>true,
+    });
     old.entries.extend(updates.into_values());
     old.order_dirty=true;
     Ok((changed,removed))
@@ -885,6 +905,93 @@ mod tests{
     fn record(action:u32,name:&str)->Vec<u8>{
         let wide:Vec<u8>=name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         [0u32.to_le_bytes().as_slice(),action.to_le_bytes().as_slice(),(wide.len() as u32).to_le_bytes().as_slice(),&wide].concat()
+    }
+    // Build 43 parser retained as a test-only reference.
+    fn parse_changes_reference(bytes:&[u8])->Changes {
+        if bytes.is_empty(){return Changes::Full}
+        let mut offset=0usize;
+        let mut names=HashSet::new();let mut events=Vec::new();let mut structural=false;
+        let word=|slice:&[u8]|u32::from_le_bytes(slice.try_into().unwrap());
+        loop {
+            let Some(h)=bytes.get(offset..offset.saturating_add(12)) else{return Changes::Full};
+            let next=word(&h[..4]) as usize;
+            let action=word(&h[4..8]);
+            let len=word(&h[8..12]) as usize;
+            if !matches!(action,FILE_ACTION_ADDED|FILE_ACTION_REMOVED|FILE_ACTION_MODIFIED|FILE_ACTION_RENAMED_OLD_NAME|FILE_ACTION_RENAMED_NEW_NAME) || len==0 || len%2!=0{return Changes::Full}
+            let Some(raw)=bytes.get(offset+12..(offset+12).saturating_add(len)) else{return Changes::Full};
+            let name=OsString::from_wide(&raw.chunks_exact(2).map(|v|u16::from_le_bytes([v[0],v[1]])).collect::<Vec<_>>());
+            let mut components=Path::new(&name).components();
+            if !matches!(components.next(),Some(Component::Normal(n)) if n==name.as_os_str())
+                || components.next().is_some() || raw.chunks_exact(2).any(|v|matches!(v,[0,0]|[58,0]|[42,0]|[63,0])) {
+                return Changes::Full
+            }
+            structural|=action!=FILE_ACTION_MODIFIED;
+            names.insert(name.clone());events.push((action,name));
+            if names.len()>MAX_CHANGED||events.len()>512{return Changes::Full}
+            if next==0 {
+                if !structural{return Changes::Modified(names)}
+                let mut rename_pending=false;
+                for (action,_) in &events{
+                    match (*action,rename_pending){
+                        (FILE_ACTION_RENAMED_OLD_NAME,false)=>rename_pending=true,
+                        (FILE_ACTION_RENAMED_NEW_NAME,true)=>rename_pending=false,
+                        (FILE_ACTION_RENAMED_NEW_NAME,false)|(_,true)=>return Changes::Full,
+                        _=>{}
+                    }
+                }
+                return if rename_pending{Changes::Full}else{Changes::Structural(events)}
+            }
+            if next<12+len || next%4!=0 {return Changes::Full}
+            let Some(pos)=offset.checked_add(next) else{return Changes::Full};
+            if pos>=bytes.len(){return Changes::Full}
+            offset=pos;
+        }
+    }
+    fn burst(records: &[(u32,String)]) -> Vec<u8> {
+        let mut result = Vec::new();
+        for (i,(action,name)) in records.iter().enumerate() {
+            let mut bytes = record(*action,name);
+            if i+1<records.len() {
+                let padded=(bytes.len()+3)&!3;
+                bytes.resize(padded,0);
+                bytes[..4].copy_from_slice(&(padded as u32).to_le_bytes());
+            }
+            result.extend(bytes);
+        }
+        result
+    }
+    #[test]
+    fn batch611_notification_bursts_match_build43() {
+        for count in [0,1,16,128,129,512,513] {
+            for distinct in [1,8,128,129,513] {
+                let events:Vec<_>=(0..count).map(|i|(FILE_ACTION_MODIFIED,format!("\u{d55c}{}-item.txt",i%distinct))).collect();
+                let data=burst(&events);
+                assert_eq!(parse_changes(&data),parse_changes_reference(&data));
+            }
+        }
+        let events=vec![(FILE_ACTION_MODIFIED,"a".into()),(FILE_ACTION_RENAMED_OLD_NAME,"a".into()),
+            (FILE_ACTION_RENAMED_NEW_NAME,"A".into()),(FILE_ACTION_MODIFIED,"A".into()),
+            (FILE_ACTION_REMOVED,"A".into()),(FILE_ACTION_ADDED,"b".into())];
+        let data=burst(&events);
+        assert_eq!(parse_changes(&data),Changes::Structural(events.into_iter().map(|(a,n)|(a,OsString::from(n))).collect()));
+        for i in 0..data.len(){assert_eq!(parse_changes(&data[..i]),parse_changes_reference(&data[..i]));}
+        for i in 0..data.len(){let mut corrupted=data.clone();corrupted[i]^=0xff;
+            assert_eq!(parse_changes(&corrupted),parse_changes_reference(&corrupted));}
+    }
+    #[test]
+    #[ignore = "explicit notification parser benchmark"]
+    fn batch611_notification_parser_benchmark(){
+        use std::hint::black_box;
+        for distinct in [8,128] {
+            let events:Vec<_>=(0..384).map(|i|(FILE_ACTION_MODIFIED,format!("\u{d55c}\u{ae00}-file-{:04}.txt",i%distinct))).collect();
+            let data=burst(&events);
+            assert_eq!(parse_changes(&data),parse_changes_reference(&data));
+            for _ in 0..3 {
+                let t=Instant::now();for _ in 0..100{black_box(parse_changes_reference(black_box(&data)));}let before=t.elapsed();
+                let t=Instant::now();for _ in 0..100{black_box(parse_changes(black_box(&data)));}let after=t.elapsed();
+                println!("B611 distinct={distinct} records=384 loops=100 before_us={} after_us={}",before.as_micros(),after.as_micros());
+            }
+        }
     }
     #[test]
     fn verification_chunks_balance_actual_regular_file_work(){

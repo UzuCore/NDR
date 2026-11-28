@@ -2,7 +2,8 @@
 //! With two or more columns, RebuildAutoColumns (each column top to bottom, a group kept in one column, each column scrolls separately, group headers); detail cells
 //! inside a column follow ApplyAutoDetailColumns (name minimum min(190, max(96, 42%)), other cells between min and max by header/content width, hidden when out of room).
 //! A single-column Auto view uses the same cell width rule (with a header row) like C#. Multiple columns have no header row (same as C#).
-use super::list_view::{DetailColumn, DetailRow};
+use super::list_view::DetailColumn;
+use super::detail_rows::{DetailRows,DetailRowRef};
 use super::*;
 
 const MINIMUM: [f32; 6] = [42.0, 52.0, 60.0, 94.0, 48.0, 72.0];
@@ -17,7 +18,100 @@ pub(super) struct AutoRowsCache {
     pub category: String,
     pub show_names: bool,
     pub language: String,
-    pub rows: Arc<[Vec<DetailRow>]>,
+    pub rows: Arc<[AutoColumn]>,
+}
+pub(super) struct AutoColumn{
+    start:usize,
+    rows:DetailRows,
+}
+impl AutoColumn{
+    fn build(range:std::ops::Range<usize>,entries:&[Entry],mode:&str,category:&str,show_names:bool,
+        caption:impl Fn(&str)->String)->Self{
+        let start=range.start;
+        let grouped=mode!="None"&&show_names;
+        let mut list=DetailRows::default();
+        list.reset_headers(range.len(),grouped);
+        if grouped{
+            let mut keys=ndr::listing::GroupKeyStream::new(mode,category);
+            for row in range{
+                let (key,changed)=keys.advance(&entries[row]);
+                if changed{
+                    list.push_header_at(row-start,caption(key));
+                }
+            }
+        }
+        Self{start,rows:list}
+    }
+}
+
+#[cfg(test)]
+fn dense_auto_reference(range:std::ops::Range<usize>,entries:&[Entry],mode:&str,category:&str,show_names:bool)
+    ->Vec<super::detail_rows::DetailRow>{
+    use super::detail_rows::DetailRow;
+    let mut result=Vec::with_capacity(range.len());
+    let mut previous=None;
+    for row in range{
+        if mode!="None"&&show_names{
+            let key=ndr::listing::group_key(&entries[row],mode,category);
+            if previous.as_ref()!=Some(&key){result.push(DetailRow::Header(key.clone()));previous=Some(key);}
+        }
+        result.push(DetailRow::Item(row));
+    }
+    result
+}
+
+#[cfg(test)]
+fn compare_auto_column(column:&AutoColumn,reference:&[super::detail_rows::DetailRow]){
+    use super::detail_rows::DetailRow;
+    assert_eq!(column.rows.len(),reference.len());
+    for ((line,item),expected) in column.rows.visible(0..column.rows.len()).zip(reference){
+        match (item,expected){
+            (DetailRowRef::Header(a),DetailRow::Header(b))=>assert_eq!(a,b),
+            (DetailRowRef::Item(a),DetailRow::Item(b))=>assert_eq!(column.start+a,*b),
+            _=>panic!("auto row mismatch at {line}"),
+        }
+    }
+}
+
+#[test]
+fn batch841_sparse_auto_columns_match_dense_reference(){
+    let entries:Vec<_>=(0..2000).map(|i|Entry{
+        path:PathBuf::from(format!("file-{i}")),
+        name:format!("file-{i}.{}",["txt","TXT","jpg","ts","zip",""][i/19%6]),
+        is_dir:i%31==0,size:i as u64*1024,modified:None,hidden:false,attributes:0,drive:i%73==0
+    }).collect();
+    for mode in ["None","Extension","Category","Time","Size"]{
+        for names in [false,true]{
+            for range in [0..0,0..2000,1..19,200..1500,1999..2000]{
+                let reference=dense_auto_reference(range.clone(),&entries,mode,"Auto",names);
+                let column=AutoColumn::build(range,&entries,mode,"Auto",names,str::to_owned);
+                compare_auto_column(&column,&reference);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore="explicit large Auto column memory and construction comparison"]
+fn batch841_sparse_auto_column_benchmark(){
+    let entries:Vec<_>=(0..100_000).map(|i|Entry{
+        path:PathBuf::from(format!("file-{i}")),name:format!("file-{i}.{}",["txt","png","zip"][i/500%3]),
+        is_dir:false,size:100,modified:None,hidden:false,attributes:0,drive:false
+    }).collect();
+    for mode in ["None","Extension"]{
+        for _ in 0..3{
+            let t=Instant::now();
+            let dense=dense_auto_reference(0..entries.len(),&entries,mode,"Auto",true);
+            let before=t.elapsed();
+            let t=Instant::now();
+            let sparse=AutoColumn::build(0..entries.len(),&entries,mode,"Auto",true,str::to_owned);
+            let after=t.elapsed();
+            compare_auto_column(&sparse,&dense);
+            println!("B841 mode={mode} rows={} old_us={} new_us={} dense_index_bytes={} sparse_header_capacity={}",
+                entries.len(),before.as_micros(),after.as_micros(),
+                dense.capacity()*std::mem::size_of::<super::detail_rows::DetailRow>(),sparse.rows.capacity());
+        }
+    }
 }
 
 impl App {
@@ -193,33 +287,35 @@ impl App {
     }
 
     /// C# RebuildAutoColumns: row indices per column.
-    pub(super) fn auto_distribution(&self, index: usize, columns: usize) -> Vec<Vec<usize>> {
+    #[cfg(test)]
+    pub(super) fn auto_distribution(&self,index:usize,columns:usize)->Vec<Vec<usize>>{
+        self.auto_distribution_ranges(index,columns).into_iter().map(|range|range.collect()).collect()
+    }
+    fn auto_distribution_ranges(&self, index: usize, columns: usize) -> Vec<std::ops::Range<usize>> {
         let pane = &self.panes[index];
         let count = pane.entries.len();
         let per_column = count.div_ceil(columns).max(1);
-        let mut result = vec![Vec::new(); columns];
+        let mut result = vec![count..count; columns];
         let mode = self.settings.text(&Self::side_key(index, "GroupMode"), "None");
         if mode == "None" {
-            for (row, _) in pane.entries.iter().enumerate() {
-                result[(row / per_column).min(columns - 1)].push(row);
+            for (column,range) in result.iter_mut().enumerate(){
+                let start=column.saturating_mul(per_column).min(count);
+                *range=start..start.saturating_add(per_column).min(count);
             }
             return result;
         }
         let category = self.settings.text(&Self::side_key(index, "FolderCategoryMode"), "Auto");
         let mut column = 0;
         let mut row = 0;
-        while row < count {
-            let key = ndr::listing::group_key(&pane.entries[row], &mode, &category);
-            // The first entry is known to belong to this group. Starting the
-            // scan at row + 1 avoids reformatting its group key twice for
-            // every group, including one-entry groups in a large listing.
-            let end = (row + 1..count)
-                .find(|&next| ndr::listing::group_key(&pane.entries[next], &mode, &category) != key)
-                .unwrap_or(count);
+        let mut keys = ndr::listing::GroupKeyStream::new(&mode,&category);
+        for end in 0..=count {
+            if end < count && !keys.advance(&pane.entries[end]).1 { continue; }
+            if end == 0 { continue; }
             if column < columns - 1 && !result[column].is_empty() && result[column].len() + (end - row) > per_column {
                 column += 1;
             }
-            result[column].extend(row..end);
+            if result[column].is_empty(){result[column]=row..end;}
+            else{result[column].end=end;}
             row = end;
         }
         result
@@ -248,23 +344,9 @@ impl App {
         }) {
             Arc::clone(&cached.rows)
         } else {
-            let lists: Arc<[Vec<DetailRow>]> = self.auto_distribution(index, columns)
+            let lists: Arc<[AutoColumn]> = self.auto_distribution_ranges(index, columns)
                 .into_iter()
-                .map(|rows| {
-                    let mut list = Vec::with_capacity(rows.len());
-                    let mut previous: Option<String> = None;
-                    for row in rows {
-                        if mode != "None" && show_names {
-                            let key = ndr::listing::group_key(&self.panes[index].entries[row], &mode, &category);
-                            if previous.as_deref() != Some(key.as_str()) {
-                                list.push(DetailRow::Header(self.group_caption(&key)));
-                                previous = Some(key);
-                            }
-                        }
-                        list.push(DetailRow::Item(row));
-                    }
-                    list
-                })
+                .map(|rows|AutoColumn::build(rows,&self.panes[index].entries,&mode,&category,show_names,|key|self.group_caption(key)))
                 .collect::<Vec<_>>().into();
             self.panes[index].auto_rows_cache = Some(AutoRowsCache {
                 revision, columns, mode: mode.clone(), category: category.clone(),
@@ -307,23 +389,24 @@ impl App {
                         area = area.vertical_scroll_offset(offset);
                     }
                     area
-                        .show_rows(ui, row_height, list.len(), |ui, range| {
+                        .show_rows(ui, row_height, list.rows.len(), |ui, range| {
                             let row_width=ui.available_width().min(column_width).max(1.0);
                             let (name_width,widths)=self.auto_widths(ui,index,row_width,&headers);
-                            for line in range {
-                                let row = match &list[line] {
-                                    DetailRow::Header(label) => {
+                            for (line,item) in list.rows.visible(range) {
+                                let row = match item {
+                                    DetailRowRef::Header(label) => {
                                         ui.add_sized([column_width, row_height], egui::Label::new(RichText::new(label).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())).color(ui.visuals().weak_text_color())));
                                         continue;
                                     }
-                                    DetailRow::Item(row) => *row,
+                                    DetailRowRef::Item(row) => list.start+row,
                                 };
                                 if widths[2].is_some() {
                                     self.note_visible_folder_size(index,row,line.saturating_mul(columns).saturating_add(number));
                                 }
                                 let icon = self.file_icon(ui.ctx(), index, row);
                                 let icon = self.row_icon_for_skin(index, row, icon);
-                                let bar_slot = original.map(|_| ui.painter().add(egui::Shape::Noop));
+                                let bar_slot = original.filter(|_|self.panes[index].cursor==row||self.panes[index].selected.contains(&row))
+                                    .map(|_| ui.painter().add(egui::Shape::Noop));
                                 let mut bar_state = None;
                                 let response = ui
                                     .horizontal(|ui| {

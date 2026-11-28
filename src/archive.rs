@@ -825,6 +825,37 @@ fn validate_key(key: &str) -> Result<(), String> {
 /// be materialized on Windows, but they should not prevent browsing and
 /// extracting *other, safe* members. Only reserved-device names are skipped;
 /// malformed paths, links, duplicate names and corrupt metadata still fail.
+// Skip the intermediate separator-replacement allocation for the common
+// forward-slash/no-separator member. Unicode folding and collision checks
+// are byte-for-byte identical to the prior expression.
+fn normalized_member_key(key:&str)->String{
+    if key.contains('\\'){key.replace('\\',"/").to_lowercase()}else{key.to_lowercase()}
+}
+
+#[test]
+fn batch766_member_keys_match_prior_collision_normalization(){
+    for key in ["","ABC.TXT","a/b.TXT","a\\b.TXT","\u{d55c}\u{ae00}\\\u{0130}.bin","\u{039f}\u{03a3}/x","\u{212a}.txt"]{
+        assert_eq!(normalized_member_key(key),key.replace('\\',"/").to_lowercase());
+    }
+    assert_eq!(normalized_member_key("A\\B"),normalized_member_key("a/b"));
+}
+
+#[test]
+#[ignore = "explicit archive member normalization benchmark"]
+fn batch766_member_key_benchmark(){
+    let keys:Vec<_>=(0..100_000).map(|i|if i%10==0{format!("folder\\File-{i}.TXT")}else{format!("folder/File-{i}.TXT")}).collect();
+    for _ in 0..3{
+        let t=std::time::Instant::now();
+        let old:Vec<_>=keys.iter().map(|k|k.replace('\\',"/").to_lowercase()).collect();
+        let before=t.elapsed();
+        let t=std::time::Instant::now();
+        let new:Vec<_>=keys.iter().map(|k|normalized_member_key(k)).collect();
+        let after=t.elapsed();
+        assert_eq!(old,new);
+        println!("B766 names={} old_us={} new_us={}",keys.len(),before.as_micros(),after.as_micros());
+    }
+}
+
 fn parse_listing_with_devices_filtered(text: &str, skip_reserved: bool) -> Result<(Vec<ArchiveEntry>, Vec<String>), String> {
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
@@ -876,7 +907,7 @@ fn parse_listing_with_devices_filtered(text: &str, skip_reserved: bool) -> Resul
                 }
                 return Err(error);
             }
-            if !seen.insert(key.replace('\\', "/").to_lowercase()) {
+            if !seen.insert(normalized_member_key(&key)) {
                 return Err("Duplicate archive entry names are rejected".into());
             }
             entries.push(ArchiveEntry {
@@ -1846,10 +1877,10 @@ pub fn rename_entries(archive: &Path, renames: &[(String, String)], password: Op
     let mut targets = HashSet::new();
     let mut sources = HashSet::new();
     for (from, to, _, _) in &validated {
-        if !sources.insert(from.replace('\\', "/").to_lowercase()) {
+        if !sources.insert(normalized_member_key(from)) {
             return Err(format!("The same archive entry was selected for renaming more than once: {from}"));
         }
-        if !targets.insert(to.replace('\\', "/").to_lowercase()) {
+        if !targets.insert(normalized_member_key(to)) {
             return Err(format!("Multiple archive items cannot be renamed to the same destination: {to}"));
         }
         if index.find(from).is_none() {
@@ -1858,8 +1889,8 @@ pub fn rename_entries(archive: &Path, renames: &[(String, String)], password: Op
         if index.find(to).is_some() && !from.eq_ignore_ascii_case(to) {
             return Err(format!("Archive rename destination already exists: {to}"));
         }
-        let normalized_from = from.replace('\\', "/").to_lowercase();
-        let normalized_to = to.replace('\\', "/").to_lowercase();
+        let normalized_from = normalized_member_key(from);
+        let normalized_to = normalized_member_key(to);
         if normalized_to.starts_with(&format!("{normalized_from}/")) {
             return Err(format!("Cannot rename an archive folder into itself: {from} -> {to}"));
         }
@@ -2498,7 +2529,7 @@ pub fn extract_entries_with_program(
 fn extraction_manifest(entries: &[ArchiveEntry]) -> Result<HashMap<String, (bool, Option<u64>)>, String> {
     let mut expected: HashMap<String, (bool, Option<u64>)> = HashMap::with_capacity(entries.len());
     for entry in entries {
-        let name = entry.key.replace('\\', "/").to_lowercase();
+        let name = normalized_member_key(&entry.key);
         let mut parent = name.as_str();
         while let Some((ancestor, _)) = parent.rsplit_once('/') {
             match expected.get(ancestor) {

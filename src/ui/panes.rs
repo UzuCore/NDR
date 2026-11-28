@@ -1277,9 +1277,10 @@ impl LocalListingPlan {
     }
     pub(super) fn supports_partial(&self)->bool{
         self.filter.is_empty()&&(
-            matches!(self.options.file_mode.as_str(),"Name"|"Extension"|"Attributes"|"Color"|"None")
-                &&matches!(self.view.group_mode.as_str(),"None"|"Extension"|"Category")
-            ||matches!(self.options.file_mode.as_str(),"Size"|"Modified")&&self.view.group_mode=="None")
+            matches!(self.options.file_mode.as_str(),"Name"|"Extension"|"Size"|"Modified"|"Attributes")
+                &&matches!(self.view.group_mode.as_str(),"None"|"Extension"|"Category"|"Size"|"Time")
+            ||matches!(self.options.file_mode.as_str(),"Color"|"None")
+                &&matches!(self.view.group_mode.as_str(),"None"|"Extension"|"Category"))
     }
     pub(super) fn prepare_partial(self,path:&Path,entries:&[Entry],descriptions:&HashMap<String,String>,
         drive_infos:&HashMap<PathBuf,(String,u32,Option<(u64,u64)>)>,cancel:&AtomicBool,base:u64)->Option<PartialLocalListing>{
@@ -1420,19 +1421,18 @@ impl App {
         self.panes[index].change_due = None;
         if let Some(wanted) = self.watch_wanted(index) {
             let ctx = self.egui_ctx.clone();
-            self.arm_folder_watch(index, Some(wanted), &ctx);
+            self.arm_folder_watch(index, Some(wanted.to_path_buf()), &ctx);
         }
         // Pane folder tree: also re-read that folder's subfolder list (so newly created or deleted folders appear in the tree).
         // Original TNXCustomShellTreeView.Refresh(node) (0x7ee25c) rebuilds the node from a fresh TNXShellFolder (PopulateNode), keeps the
         // expanded state of children that still exist (FolderExists) and restores the selected and top nodes. NDR drops the cached
-        // child list of that folder; expansion is kept by key in `tree_open`, so the same rows reopen.
+        // child list only for closed branches. Keep visible rows until
+        // the replacement arrives rather than temporarily collapsing them.
         let current = self.panes[index].path.clone();
         let twin_eligible=self.panes[1-index].path==current&&self.panes[1-index].vault.is_none()
             &&self.panes[1-index].archive.is_none()&&self.panes[1-index].remote.is_none();
         let twin=self.listing_twin.clone();
-        self.tree_cache.retain(|(key, _), _| !ndr::shell_tree::same_key(key, &current));
-        self.tree_requests.retain(|(key, _)| !ndr::shell_tree::same_key(key, &current));
-        self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
+        self.refresh_tree_children(&current);
         // The original refresh resets the selection to the name (apply_listing), so keep the current selection until the new listing arrives.
         let pane = &mut self.panes[index];
         pane.generation += 1;
@@ -2321,13 +2321,13 @@ impl App {
                 let drawn = if by_page && pages > 1 { rows.len().max(pages * page_rows + 2) } else { rows.len() };
                 // Original skin theme: the cursor/selection bar (DrawFocus), the cell colors (DrawListItem), and the selection mark ▶ (InitSelMarkBitmap).
                 let original = Some(self.original_list_colors());
+                let visible_size_column = columns.iter().zip(&cell_widths).any(|((column, _, _), width)| *column == DetailColumn::Size && width.is_some());
                 let output = area
                     .show_rows(ui, row_height, drawn, |ui, range| {
                         // So it can scroll horizontally, the content width = the row width (sum of cell widths or the list width). egui's inner width includes the vertical bar area,
                         // so add that much to bring the last cell up to just before the vertical bar.
                         ui.set_min_width(width + bar_reserve);
-                        for visible_index in range {
-                            let Some(detail_row) = rows.get(visible_index) else { continue };
+                        for (_, detail_row) in rows.visible(range) {
                             let row = match detail_row {
                                 super::detail_rows::DetailRowRef::Header(label) => {
                                     ui.add_sized([width, row_height], egui::Label::new(RichText::new(label).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())).color(ui.visuals().weak_text_color())));
@@ -2336,7 +2336,7 @@ impl App {
                                 super::detail_rows::DetailRowRef::Item(row) => row,
                             };
                             // Only count visible rows with a visible size cell.
-                            if columns.iter().zip(&cell_widths).any(|((column, _, _), width)| *column == DetailColumn::Size && width.is_some()) {
+                            if visible_size_column {
                                 self.note_visible_folder_size(index,row,row);
                             }
                             let icon = self.file_icon(ui.ctx(), index, row);
@@ -2354,7 +2354,7 @@ impl App {
                             let color = texts.colors[row].map_or(default, |(r, g, b)| Color32::from_rgb(r, g, b));
                             let cells = texts.cells.row(row);
                             let cursor_row = pane.cursor == row;
-                            let bar_slot = original.map(|_| ui.painter().add(egui::Shape::Noop));
+                            let bar_slot = original.filter(|_| cursor_row || selected).map(|_| ui.painter().add(egui::Shape::Noop));
                             let framed = false;
                             // The cursor row text is NXBACK only on the focused bar (DrawFocus); without list focus the bar is a faint fill and the text keeps
                             // the item color. Previously an active pane without focus drew NXBACK text on the faint bar, which hid the name.
@@ -2602,23 +2602,29 @@ impl App {
             true
         }else{
             self.panes[index].local_snapshot=None;
-            self.refresh_after_startup(index);
+            // The cache already reconciled this revision. If the UI cannot
+            // apply its bounded patch (e.g. grouped structural edit), ask for
+            // a full *validated* snapshot rather than discarding the native
+            // cache and scanning the directory twice. No local_snapshot
+            // means this next request cannot return another partial patch.
+            self.refresh_after_folder_change(index);
             false
         }
     }
     /// Apply bounded ordinary-file insert/delete/rename edits without
     /// regenerating all row texts or performing another directory read.
     /// The native ordered-file comparator and verified old revision are required.
-    /// Ambiguous collation ties, groups, filters, and maximum-width
+    /// Ambiguous collation ties, unsupported groups, filters, and maximum-width
     /// contraction without a proven surviving maximum use a full refresh.
     fn apply_structural_listing(&mut self,index:usize,revision:u64,plan:LocalListingPlan,
         partial:PartialLocalListing,changed:Vec<Entry>,field_plan:FieldMaxPlan,mut fm:FieldMax)->bool{
         use std::cmp::Ordering as Cmp;
-        if !matches!(plan.options.file_mode.as_str(),"Name"|"Extension"|"Size"|"Modified"|"Attributes")||plan.view.group_mode!="None"||
+        if !matches!(plan.options.file_mode.as_str(),"Name"|"Extension"|"Size"|"Modified"|"Attributes")||
+            !matches!(plan.view.group_mode.as_str(),"None"|"Extension"|"Category"|"Size"|"Time")||
             changed.len().saturating_add(partial.removed.len())>16{return false}
         let pane=&self.panes[index];
         let old_len=pane.entries.len();
-        if !pane.view.rows.is_identity(old_len){return false}
+        if plan.view.group_mode=="None"&&!pane.view.rows.is_identity(old_len){return false}
         let ordinary=|entry:&Entry| !entry.is_dir&&!entry.drive&&entry.attributes&0x400==0&&
             !entry.path.extension().is_some_and(|x|x.eq_ignore_ascii_case("ndr"));
         if changed.iter().any(|e|!ordinary(e)||e.path.parent()!=Some(pane.path.as_path())){return false}
@@ -2642,11 +2648,19 @@ impl App {
         if deleted_count!=deleting.len()||!partial.structural&&replaces.iter().any(Option::is_none){return false}
         // Sort only the small patch; compare insertion points using the
         // exact comparator already used by the full ordered sort.
-        let cmp=|a:&Entry,b:&Entry|ndr::listing::compare_ordered_files(a,b,&plan.options);
+        let group_cmp=|a:&Entry,b:&Entry|{
+            if plan.view.group_mode=="None"{Cmp::Equal}else{
+                let a=ndr::listing::group_key_cow(a,&plan.view.group_mode,&plan.view.category_mode);
+                let b=ndr::listing::group_key_cow(b,&plan.view.group_mode,&plan.view.category_mode);
+                ndr::listing::compare_group_keys(&a,&b,plan.group_descending)
+            }
+        };
+        let cmp=|a:&Entry,b:&Entry|group_cmp(a,b).then_with(||ndr::listing::compare_ordered_files(a,b,&plan.options));
         let mut order:Vec<usize>=(0..changed.len()).collect();
         order.sort_by(|&a,&b|cmp(&changed[a],&changed[b]));
         if order.windows(2).any(|w|cmp(&changed[w[0]],&changed[w[1]])==Cmp::Equal){return false}
-        let compare=|a:&Entry,b:&Entry| if a.drive{Cmp::Greater}else if a.is_dir{Cmp::Less}else{cmp(a,b)};
+        let compare=|a:&Entry,b:&Entry|if a.drive{Cmp::Greater}else if a.is_parent(){Cmp::Less}
+            else if a.is_dir{group_cmp(a,b).then(Cmp::Less)}else{cmp(a,b)};
         let mut inserts=Vec::with_capacity(changed.len());
         for (offset,&source) in order.iter().enumerate(){
             let new=&changed[source];
@@ -2682,10 +2696,26 @@ impl App {
         for (&row,w) in removed.iter().zip(old_widths.chunks_exact(5)){
             for (j,&field) in FIELDS.iter().enumerate(){
                 if w[j]>0.0&&w[j]>=fm.max[field]&&new_max[j]<fm.max[field]{
-                    let remains=pane.entries.iter().enumerate().any(|(i,e)|
-                        removed.binary_search(&i).is_err()&&!e.drive&&
-                        (field!=1||!e.is_dir)&&(field!=3||(!e.is_dir&&e.size>0))&&
-                        pane.view.cells.cell(i,field)==pane.view.cells.cell(row,field));
+                    let eligible=|i:usize,e:&Entry|removed.binary_search(&i).is_err()&&!e.drive&&
+                        (field!=1||!e.is_dir)&&(field!=3||(!e.is_dir&&e.size>0));
+                    // Distinct numbered filenames often have the same
+                    // maximum GDI width. Prove a surviving width using
+                    // a bounded sample, not text identity alone.
+                    let max=fm.max[field];
+                    let mut candidates=Vec::new();
+                    if field==3{candidates.extend(field_plan.size_labels(&pane.entries));}
+                    let text=pane.view.cells.cell(row,field);
+                    let sample=row.saturating_sub(32)..row.saturating_add(33).min(old_len);
+                    for i in sample.chain(0..old_len.min(32)).chain(old_len.saturating_sub(32)..old_len){
+                        if !eligible(i,&pane.entries[i]){continue}
+                        let candidate=pane.view.cells.cell(i,field);
+                        if candidate.len()==text.len(){
+                            let candidate=if field==4{candidate.replace(ndr::listing::LIST_DATE_TIME_GAP,"  ")}else{candidate.to_string()};
+                            if !candidates.contains(&candidate){candidates.push(candidate);}
+                        }
+                    }
+                    let measured=self.gdi_list_widths(&candidates).is_some_and(|values|values.contains(&max));
+                    let remains=measured||pane.entries.iter().enumerate().any(|(i,e)|eligible(i,e)&&pane.view.cells.cell(i,field)==text);
                     if !remains{return false}
                 }
             }
@@ -2733,7 +2763,8 @@ impl App {
             let ((entry,cells),color)=additions[i].take().unwrap();
             pane.entries.insert(target,entry);pane.view.cells.insert(target,cells);pane.view.colors.insert(target,color);
         }
-        pane.view.rows.reset(final_len,false);
+        // Rebuild only sparse header positions/captions, not all cells.
+        pane.view.rows=plan.view.build_group_rows(&pane.entries,std::mem::take(&mut pane.view.rows),None).expect("uncancellable header rebuild");
         pane.selected=selected;pane.cursor=cursor;pane.anchor=anchor;pane.shift_anchor=shift_anchor;
         pane.adjust=Some((top,false));pane.reveal=false;
         pane.cut_marks.retain(|p|!deleting.contains(p));
@@ -2777,7 +2808,9 @@ impl App {
         if field_revision!=pane.thumb_content_revision||field_plan!=plan.field{return false}
         let Some(summary)=pane.summary.as_ref()else{return false};
         if summary.bytes==u64::MAX{return false}
-        if partial.structural||!changed.is_empty()&&matches!(plan.options.file_mode.as_str(),"Size"|"Modified"){
+        // Size/month groups can change order even under Name sorting.
+        if partial.structural||!changed.is_empty()&&(matches!(plan.options.file_mode.as_str(),"Size"|"Modified")||
+            matches!(plan.view.group_mode.as_str(),"Size"|"Time")){
             return self.apply_structural_listing(index,revision,plan,partial,changed,field_plan,fm);
         }
         if !partial.removed.is_empty(){return false}
