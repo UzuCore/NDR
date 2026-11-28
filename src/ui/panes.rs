@@ -2095,6 +2095,21 @@ impl App {
                     }
                 }
                 let mut list_ui = outer.new_child(egui::UiBuilder::new().id_salt("ndr-pane-list").max_rect(egui::Rect::from_min_max(egui::pos2(full.left() + tree_width + splitter, full.top()), full.max)).layout(egui::Layout::top_down(egui::Align::Min)));
+                // Classic dialogs use their own light palette. Paint the
+                // file list with its actual (possibly imported) background
+                // rather than letting a custom file map recolor every dialog.
+                if ndr::styles::canonical_theme_name(&self.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+                    let back=self.basic_list_color("NXBACK");
+                    let fore=self.basic_list_color("NXFORE");
+                    let muted=self.basic_list_color("NXATTR");
+                    let area=list_ui.max_rect();
+                    list_ui.painter().rect_filled(area,0.0,back);
+                    let visuals=&mut list_ui.style_mut().visuals;
+                    visuals.panel_fill=back;
+                    visuals.extreme_bg_color=back;
+                    visuals.override_text_color=Some(fore);
+                    visuals.weak_text_color=Some(muted);
+                }
                 let ui = &mut list_ui;
                 // C# ConfigureGrid columns: Name, Extension (when not attached to the name), Kind (ShowFileType), Size, Modified date, Attributes, Description.
                 let columns = self.detail_columns(self.language == "ko");
@@ -2167,7 +2182,8 @@ impl App {
                     }
                 }
                 if let Some(error) = &self.panes[index].error {
-                    ui.colored_label(Color32::LIGHT_RED, self.archive_error_text(error));
+                    let color=super::skin_pane::readable_color(ui.visuals().error_fg_color,ui.visuals().panel_fill,4.5);
+                    ui.colored_label(color,self.archive_error_text(error));
                 }
                 // A watcher refresh must not insert a new row above the
                 // list: that changes list_shape, triggers AdjustPage and

@@ -432,12 +432,14 @@ impl Tree {
 
     /// MakeVisible 0x7e45c8: expands all ancestors.
     pub fn make_visible(&mut self, i: usize) {
-        let mut at = self.items[i].parent;
-        while let Some(p) = at {
-            self.items[p].expanded = true;
-            at = self.items[p].parent;
+        let mut at=self.items[i].parent;
+        let mut changed=false;
+        while let Some(p)=at{
+            changed|=!self.items[p].expanded;
+            self.items[p].expanded=true;
+            at=self.items[p].parent;
         }
-        self.assign_rows();
+        if changed{self.assign_rows();}
     }
 
     /// Bounded estimate including tombstones, for the one-entry warm cache.
@@ -460,7 +462,18 @@ impl Tree {
     pub fn reconcile_children(&mut self,parent:usize,names:Vec<String>)->Option<bool>{
         use std::collections::{HashMap, HashSet};
         if !self.is_live(parent)||self.items[parent].level>=99{return None}
+        // Most observations are identical. Avoid the temporary index,
+        // cloned lowercase names and relinking work on a clean refresh.
+        // Strictly ordered names also exclude ambiguous case-folded ties.
+        if names.windows(2).all(|pair|name_order(&pair[0],&pair[1]).is_lt())
+            && self.children(parent).map(|i|self.items[i].name.as_str()).eq(names.iter().map(String::as_str)){
+            return Some(false)
+        }
         let existing:Vec<_>=self.children(parent).collect();
+        if names.windows(2).all(|pair|name_order(&pair[0],&pair[1]).is_lt())
+            && existing.windows(2).all(|pair|name_order(&self.items[pair[0]].name,&self.items[pair[1]].name).is_lt()){
+            return self.merge_children(parent,existing,names)
+        }
         let mut by_name:HashMap<String,usize>=existing.iter().map(|&i|(self.items[i].name.to_lowercase(),i)).collect();
         if by_name.len()!=existing.len(){return None;}
         let mut ordered=Vec::with_capacity(names.len());
@@ -484,6 +497,54 @@ impl Tree {
                 let mut stack=vec![i];
                 while let Some(c)=stack.pop(){self.removed[c]=true;stack.extend(self.children(c));self.items[c].name=String::new();}
                 self.items[i].child=None;self.items[i].next=None;
+            }
+            self.items[parent].child=ordered.first().copied();
+            for (n,&i) in ordered.iter().enumerate(){self.items[i].next=ordered.get(n+1).copied();}
+        }
+        Some(changed)
+    }
+
+    /// Sorted physical names and existing links form two monotonic streams.
+    /// A real update needs no per-sibling hash keys or retained-ID set.
+    fn merge_children(&mut self,parent:usize,existing:Vec<usize>,names:Vec<String>)->Option<bool>{
+        use std::cmp::Ordering::{Less,Equal,Greater};
+        let mut old=existing.iter().copied().peekable();
+        let mut ordered=Vec::with_capacity(names.len());
+        let mut retired=Vec::new();let mut changed=false;
+        for name in names{
+            loop{
+                let Some(i)=old.peek().copied()else{break};
+                if name_order(&self.items[i].name,&name)!=Less{break}
+                retired.push(old.next().unwrap());
+            }
+            let i=match old.peek().copied().map(|i|name_order(&self.items[i].name,&name)){
+                Some(Equal)=>{
+                    let i=old.next().unwrap();
+                    if self.items[i].name!=name{self.items[i].name=name;changed=true;}
+                    i
+                }
+                Some(Greater)|None=>{
+                    changed=true;
+                    let i=self.push(&name,self.items[parent].level+1,true);
+                    self.items[i].parent=Some(parent);i
+                }
+                Some(Less)=>unreachable!(),
+            };
+            ordered.push(i);
+        }
+        retired.extend(old);
+        if !retired.is_empty()||existing!=ordered{
+            changed=true;
+            let mut stack=Vec::new();
+            for i in retired{
+                stack.push(i);
+                while let Some(c)=stack.pop(){
+                    self.removed[c]=true;
+                    stack.extend(self.children(c));
+                    self.items[c].name=String::new();
+                    self.items[c].child=None;
+                    self.items[c].next=None;
+                }
             }
             self.items[parent].child=ordered.first().copied();
             for (n,&i) in ordered.iter().enumerate(){self.items[i].next=ordered.get(n+1).copied();}
@@ -682,10 +743,14 @@ pub fn watch_child_names(folder:&Path,options:&ScanOptions,stop:&AtomicBool,cach
     struct Watch(windows_sys::Win32::Foundation::HANDLE);
     impl Drop for Watch{fn drop(&mut self){unsafe{FindCloseChangeNotification(self.0);}}}
     let _watch=Watch(handle);
+    let mut previous:Option<Vec<String>>=None;
     loop{
         if stop.load(Ordering::Relaxed)||crate::native::folder_size_identity(folder)!=Some(identity){break}
         if let Some(names)=read_child_names(folder,options,stop,cache){
-            if !stop.load(Ordering::Relaxed)&&crate::native::folder_size_identity(folder)==Some(identity){publish(names);}
+            if !stop.load(Ordering::Relaxed)&&crate::native::folder_size_identity(folder)==Some(identity)
+                && previous.as_ref()!=Some(&names){
+                previous=Some(names.clone());publish(names);
+            }
         }
         loop{
             if stop.load(Ordering::Relaxed){return}
@@ -944,6 +1009,31 @@ mod tests {
             }
             println!("B1161 expanded={expanded} nodes={} repeated_ms={old_ms:.3} single_ms={new_ms:.3}",new.count());
         }
+    }
+
+    #[test]
+    fn batch1221_sorted_reconciliation_preserves_live_nodes_and_renames(){
+        let lines=vec![(true,0,"C:\\".into()),(true,1,"Alpha".into()),(false,2,"child".into()),(true,1,"Beta".into()),(false,2,"retired".into()),(true,1,"Delta".into()),(true,1,"Omega".into())];
+        let mut tree=Tree::from_lines(&lines).unwrap();
+        let parent=tree.root.unwrap();
+        let alpha=tree.find_path("C:\\Alpha").unwrap();
+        let child=tree.find_path("C:\\Alpha\\child").unwrap();
+        let beta=tree.find_path("C:\\Beta").unwrap();
+        let retired=tree.find_path("C:\\Beta\\retired").unwrap();
+        let delta=tree.find_path("C:\\Delta").unwrap();
+        let before=tree.to_lines();
+        assert_eq!(tree.reconcile_children(parent,["Alpha","Beta","Delta","Omega"].map(str::to_owned).to_vec()),Some(false));
+        assert_eq!(tree.to_lines(),before);
+        assert_eq!(tree.reconcile_children(parent,["alpha","Charlie","Delta","Omega","Zulu"].map(str::to_owned).to_vec()),Some(true));
+        tree.assign_rows();
+        assert_eq!(tree.find_path("C:\\alpha"),Some(alpha));
+        assert_eq!(tree.find_path("C:\\alpha\\child"),Some(child));
+        assert_eq!(tree.find_path("C:\\Delta"),Some(delta));
+        assert!(!tree.is_live(beta)&&!tree.is_live(retired));
+        assert_eq!(tree.children(parent).map(|i|tree.items[i].name.as_str()).collect::<Vec<_>>(),vec!["alpha","Charlie","Delta","Omega","Zulu"]);
+        assert!(tree.find_path("C:\\Beta").is_none());
+        let saved=tree.to_lines();
+        assert_eq!(Tree::from_lines(&saved).unwrap().to_lines(),saved);
     }
 
     #[test]

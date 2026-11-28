@@ -704,6 +704,43 @@ fn list_font_style_picks_the_styled_font_file_like_the_original() {
 }
 
 #[test]
+fn batch1292_classic_dialog_and_file_map_contrast_are_independent(){
+    let (root,ctx,mut app)=fixture("classic-contrast","en");
+    let ratio=|a:Color32,b:Color32|ndr::styles::contrast_ratio([a.r(),a.g(),a.b(),255],[b.r(),b.g(),b.b(),255]);
+    app.settings.set_text("Theme","Classic");
+    app.settings.values.insert("ExtensionColors".into(),serde_json::json!({".bat":"#ECF020",".jpg":"#D658E6",".txt":"#191A1B"}));
+    app.settings.values.insert("NexusFileColorMapValues".into(),serde_json::json!({"NXBACK":"101010","NXFORE":"101010","NXTBACK":"101010","NXTFORE":"101010"}));
+    app.settings.set_flag("UseNexusFileColorMap",false);
+    let original=app.settings.values.clone();
+    let back=app.basic_list_color("NXBACK");
+    assert_eq!(back,Color32::from_rgb(250,250,251));
+    let tree=super::folder_tree_dialog::TreeColors::read(&app.settings);
+    assert_eq!(tree.back,back);
+    assert!(ratio(tree.fore,tree.back)>=4.5);
+    let plan=super::list_view::ViewPlan::capture(&app,0);
+    for value in plan.extension_colors.unwrap().values(){
+        let [r,g,b,_]=ndr::styles::parse_color(value.as_str().unwrap()).unwrap();
+        assert!(ratio(Color32::from_rgb(r,g,b),back)>=5.5);
+    }
+    assert_eq!(app.settings.values,original);
+    let output=ctx.run(egui::RawInput::default(),|ctx|{
+        app.settings.set_flag("UseNexusFileColorMap",true);
+        app.apply_preferences(ctx);
+        let visuals=&ctx.style().visuals;
+        assert_eq!(ctx.theme(),egui::Theme::Light);
+        assert!(ratio(visuals.text_color(),visuals.window_fill())>=4.5);
+        assert!(ratio(visuals.text_color(),visuals.selection.bg_fill)>=4.5);
+        assert_eq!(app.basic_list_color("NXBACK"),Color32::from_gray(16));
+        assert!(ratio(app.basic_list_color("NXFORE"),app.basic_list_color("NXBACK"))>=5.5);
+        let tree=super::folder_tree_dialog::TreeColors::read(&app.settings);
+        assert!(ratio(tree.fore,tree.back)>=5.5);
+        let job=super::original_dialogs::markup_job("<b>Bold</b> regular <c0000FF>blue</c> <cFF0000>red</c> <c666666>muted</c> <c000000>plain</c>",13.,visuals.text_color(),visuals.window_fill(),300.);
+        assert!(job.sections.iter().all(|part|ratio(part.format.color,visuals.window_fill())>=4.5));
+    });
+    drop(output);drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn line_space_and_grid_lines_follow_the_original_file_list() {
     let (root, ctx, mut app) = fixture("grid-lines", "en");
     // Original SetLineSpace (+0x364): 0-32 px.

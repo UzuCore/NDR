@@ -455,6 +455,20 @@ impl ViewPlan {
                 .into_iter().map(|label| (label.to_owned(), app.group_caption(label))).collect()
         } else { HashMap::new() };
         let rgb = |key: &str| { let c = app.basic_list_color(key); (c.r(), c.g(), c.b()) };
+        let mut extension_colors=app.color_maps().0.cloned();
+        if ndr::styles::canonical_theme_name(&app.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+            // Transform once per distinct configured extension, not on every
+            // visible row or during sorting. Stored user colors are untouched.
+            let bg=app.basic_list_color("NXBACK");
+            if let Some(map)=&mut extension_colors{
+                for value in map.values_mut(){
+                    if let Some([r,g,b,_])=value.as_str().and_then(ndr::styles::parse_color){
+                        let color=super::skin_pane::readable_color(Color32::from_rgb(r,g,b),bg,5.5);
+                        *value=serde_json::Value::String(format!("#{:02X}{:02X}{:02X}",color.r(),color.g(),color.b()));
+                    }
+                }
+            }
+        }
         Self {
             attach: app.settings.flag("AttachExtensionToName", false),
             case: app.settings.values.get("CharacterCase").and_then(|v| v.as_i64()).unwrap_or(0).clamp(0, 3),
@@ -474,7 +488,7 @@ impl ViewPlan {
             group_mode, category_mode: app.side_text(index, "FolderCategoryMode", "Auto"),
             show_group_name, show_file_type: app.settings.flag("ShowFileType", true),
             folder: rgb("NXFOLDER"), drive: rgb("NXDRIVE"), fore: rgb("NXFORE"),
-            extension_colors: app.color_maps().0.cloned(), group_labels,
+            extension_colors, group_labels,
         }
     }
     // Full views and structural patches use the same sparse header

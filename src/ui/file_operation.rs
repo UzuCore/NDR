@@ -348,7 +348,7 @@ fn compact_conflict_ui(ui: &mut egui::Ui, form: &mut ConflictForm, language: &co
                 label(ui, caption, true);
                 label(ui, path.to_string_lossy().into_owned(), false);
                 if !directory {
-                    let mut job = markup_job(&conflict_file_info(size, modified, highlight, language), 13.0, text_color, wrap);
+                    let mut job = markup_job(&conflict_file_info(size, modified, highlight, language), 13.0, text_color, ui.visuals().window_fill(), wrap);
                     job.wrap.break_anywhere = true;
                     ui.label(job);
                 }
@@ -429,7 +429,7 @@ pub(super) fn conflict_ui(ui: &mut egui::Ui, form: &mut ConflictForm, language: 
         } else {
             conflict_file_info(size, modified, highlight, language)
         };
-        super::original_dialogs::put_left(ui, local(62.0, if slot == 0 { 50.0 } else { 49.0 }, 324.0, 18.0), egui::Label::new(super::original_dialogs::markup_job(&info, 13.0, text_color, 324.0)).truncate());
+        super::original_dialogs::put_left(ui, local(62.0, if slot == 0 { 50.0 } else { 49.0 }, 324.0, 18.0), egui::Label::new(super::original_dialogs::markup_job(&info, 13.0, text_color, ui.visuals().faint_bg_color, 324.0)).truncate());
     }
     // The original TfFileExists has only buttons and a checkbox, so typing a letter triggers the access key (VCL CM_DIALOGCHAR).
     let raw = |key: &str, fallback: &str| language.raw(&format!("formFileExists.{key}")).unwrap_or_else(|| fallback.to_owned());

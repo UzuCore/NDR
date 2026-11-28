@@ -215,7 +215,7 @@ pub(super) enum FolderTreeAction {
 }
 
 fn color_of(settings: &ndr::settings::Settings, key: &str) -> Color32 {
-    let text = settings.values.get("NexusFileColorMapValues").and_then(|m| m.get(key)).and_then(|v| v.as_str());
+    let text=settings.flag("UseNexusFileColorMap",false).then(||settings.values.get("NexusFileColorMapValues").and_then(|m|m.get(key)).and_then(|v|v.as_str())).flatten();
     let rgba = text.and_then(ndr::styles::parse_color)
         .or_else(|| ndr::styles::theme_element_color(&settings.text("Theme", ndr::styles::DEFAULT_THEME), key).and_then(ndr::styles::parse_color))
         .unwrap_or([0, 0, 0, 255]);
@@ -224,13 +224,16 @@ fn color_of(settings: &ndr::settings::Settings, key: &str) -> Color32 {
 
 impl TreeColors {
     pub(super) fn read(settings: &ndr::settings::Settings) -> Self {
+        let back=color_of(settings,"NXTBACK");
+        let classic=ndr::styles::canonical_theme_name(&settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic";
+        let text=|key|{let c=color_of(settings,key);if classic{super::skin_pane::readable_color(c,back,5.5)}else{c}};
         Self {
-            back: color_of(settings, "NXTBACK"),
+            back,
             line: color_of(settings, "NXTLINE"),
-            fore: color_of(settings, "NXTFORE"),
-            focused: color_of(settings, "NXTFOCUSED"),
-            opened: color_of(settings, "NXTOPENED"),
-            hint: color_of(settings, "NXTHINT"),
+            fore: text("NXTFORE"),
+            focused: text("NXTFOCUSED"),
+            opened: text("NXTOPENED"),
+            hint: text("NXTHINT"),
         }
     }
 }
@@ -406,8 +409,13 @@ impl FolderTreeForm {
                     let loaded=loaded.filter(|(t,_)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
                     if let Some((mut tree,mut dirty))=loaded{
                         if !save_state{
-                            for item in &mut tree.items{item.expanded=item.level<=3;}
-                            tree.assign_rows();
+                            let mut changed=false;
+                            for item in &mut tree.items{
+                                let expanded=item.level<=3;
+                                changed|=item.expanded!=expanded;
+                                item.expanded=expanded;
+                            }
+                            if changed{tree.assign_rows();}
                         }
                         if let Some(path)=refresh_path.as_deref(){
                             dirty|=tree.refresh_path_with_cache(&root,Path::new(path),&options,&flag,listing_cache.as_deref());
@@ -1046,8 +1054,9 @@ fn draw_item(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, form: &Fo
         // Selected row: background (NXTOPENED if an opened folder, otherwise NXTFOCUSED) + text (NXTBACK) + dark border.
         let fill = if opened { colors.opened } else { colors.focused };
         painter.rect_filled(text_rect, 0.0, fill);
-        let drawn = painter.text(text_rect.left_center(), egui::Align2::LEFT_CENTER, &text, font.clone(), colors.back);
-        super::tree_text_effects(painter,drawn,colors.back,form.font_style);
+        let selected_fore=super::skin_pane::readable_color(colors.back,fill,4.5);
+        let drawn = painter.text(text_rect.left_center(), egui::Align2::LEFT_CENTER, &text, font.clone(), selected_fore);
+        super::tree_text_effects(painter,drawn,selected_fore,form.font_style);
         let frame = Color32::from_rgb(fill.r().saturating_sub(0x46), fill.g().saturating_sub(0x46), fill.b().saturating_sub(0x46));
         painter.rect_stroke(text_rect.expand2(egui::vec2(1.0, 1.0)), 0.0, egui::Stroke::new(1.0_f32, frame), egui::StrokeKind::Inside);
         // Ancestor names not shown on this row are drawn in their columns (NXTHINT) — so the selected row reads like a path.

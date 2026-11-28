@@ -286,14 +286,14 @@ pub(super) fn program_filter(language: &compat::Language) -> Vec<(String, String
 }
 
 /// Converts NXLabel markup into an egui text layout.
-pub(super) fn markup_job(text: &str, size: f32, color: Color32, wrap: f32) -> LayoutJob {
+pub(super) fn markup_job(text: &str, size: f32, color: Color32, back: Color32, wrap: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     for span in ndr::markup::render(text) {
-        let mut format = egui::TextFormat { font_id: FontId::proportional(size), color: span.color.map_or(color, |(r, g, b)| Color32::from_rgb(r, g, b)), ..Default::default() };
+        let mut format = egui::TextFormat { font_id: FontId::proportional(size), color: super::skin_pane::readable_color(span.color.map_or(color, |(r, g, b)| Color32::from_rgb(r, g, b)), back, 4.5), ..Default::default() };
         if span.bold {
-            // Bold font (Segoe UI Bold / Malgun Gothic Bold, the "bold" family in set_app_fonts). If there is no color tag, use the accent color like the C# version.
-            format.color = if span.color.is_some() { format.color } else { Color32::WHITE };
+            // Bold is a font style, not a hardcoded white foreground.
+            // The caller's current theme text color must remain visible.
             format.font_id = FontId::new(size, egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()));
         }
         format.italics = span.italic;
@@ -308,7 +308,7 @@ pub(super) fn markup_job(text: &str, size: f32, color: Color32, wrap: f32) -> La
 /// Scroll the message independently of the editable controls and buttons.
 fn compact_input_message(ui: &mut egui::Ui, message: &str, color: Color32, width: f32, height: f32) {
     egui::ScrollArea::vertical().id_salt("compact-input-message").max_width(width).max_height((height - 145.0).clamp(36.0, 180.0)).auto_shrink([false, true]).show(ui, |ui| {
-        let mut job = markup_job(message, 13.0, color, ui.available_width());
+        let mut job = markup_job(message, 13.0, color, ui.visuals().window_fill(), ui.available_width());
         job.wrap.break_anywhere = true;
         ui.label(job);
     });
@@ -717,7 +717,7 @@ impl App {
                     // btnOK (265,95 79×25, default), btnCancel (351,95 79×25, cancel).
                     let (area, _) = ui.allocate_exact_size(egui::vec2(444.0, 127.0), egui::Sense::hover());
                     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
-                    bottom_label(ui, at(18.0, 8.0, 411.0, 53.0), markup_job(message, 13.0, text_color, 411.0));
+                    bottom_label(ui, at(18.0, 8.0, 411.0, 53.0), markup_job(message, 13.0, text_color, ui.visuals().window_fill(), 411.0));
                     // cbText is a drop-down combo whenever the caller passes a history list, even an empty one (the command line box shows its ▼ with no
                     // history; the filter box has none). Previously the ▼ appeared only with history entries.
                     let has_history = history.is_some();
@@ -776,7 +776,7 @@ impl App {
                     // cbExt (362,67 69×21), btnOK (270,100 75×25), btnCancel (357,99 75×25).
                     let (area, _) = ui.allocate_exact_size(egui::vec2(444.0, 132.0), egui::Sense::hover());
                     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
-                    bottom_label(ui, at(18.0, 8.0, 410.0, 53.0), markup_job(message, 13.0, text_color, 410.0));
+                    bottom_label(ui, at(18.0, 8.0, 410.0, 53.0), markup_job(message, 13.0, text_color, ui.visuals().window_fill(), 410.0));
                     let response = ui.put(at(16.0, 67.0, 334.0, 21.0), egui::TextEdit::singleline(name).char_limit(260));
                     super::original_dialogs::put_left(ui, at(355.0, 70.0, 6.0, 13.0), egui::Label::new("."));
                     ui.put(at(362.0, 67.0, 69.0, 21.0), egui::TextEdit::singleline(extension));
@@ -803,7 +803,7 @@ impl App {
                     // Original TntFormShow (0x41f018): window width = lMsg text width (CaptionWidth) + lMsg.Left (64) + 20, clamped to screen − 50 if wider than the screen,
                     // and to 350 if narrower than 350 (outer width including the border). lMsg anchors left/top/right; Yes/No anchor top/right. Height is unchanged (NDR
                     // grows when there are many lines and scrolls on overflow). Changed: previously the width was fixed at 443, so a long name wrapped.
-                    let natural = ui.painter().layout_job(markup_job(message, 13.0, text_color, f32::INFINITY)).size().x;
+                    let natural = ui.painter().layout_job(markup_job(message, 13.0, text_color, ui.visuals().window_fill(), f32::INFINITY)).size().x;
                     // Subtracting the bsDialog border (2 × SM_CXDLGFRAME 3) from the outer width gives the inner width. (+0x50 is the Left seen via SetBounds 0x662c80.)
                     let width = ((natural + 64.0 + 20.0).min(screen.width() - 50.0).max(350.0) - 6.0).min((screen.width() - 40.0).max(120.0));
                     let compact = width < 344.0 || screen.height() < 360.0;
@@ -814,7 +814,7 @@ impl App {
                     let bh = if compact { compact_button_height(ui, &labels[if *show_delete { 0 } else { 1 }..], bw) } else { 25.0 };
                     let left = if compact { 42.0 } else { 64.0 };
                     let message_width = width - left - 15.0;
-                    let mut job = markup_job(message, 13.0, text_color, (message_width - 10.0).max(1.0));
+                    let mut job = markup_job(message, 13.0, text_color, ui.visuals().window_fill(), (message_width - 10.0).max(1.0));
                     job.wrap.break_anywhere = true;
                     let galley = ui.painter().layout_job(job.clone());
                     let body_height = galley.size().y.max(if compact { 36.0 } else { 62.0 }).min(560.0_f32.min((screen.height() - 92.0 - bh).max(36.0)));

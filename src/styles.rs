@@ -86,14 +86,90 @@ const GITHUB_SURFACE_ELEMENTS: &[(&str, &str)] = &[
     ("NXTLINE", "46515E"), ("NXTHINT", "A0ABB7"),
 ];
 
+// Classic is a light file manager, not light chrome around a dark list.
+// Keep Nexus and GitHub's original file classification palette unchanged.
+const CLASSIC_ELEMENTS: &[(&str, &str)] = &[
+    ("NXBACK", "FAFAFB"), ("NXFORE", "191A1B"),
+    ("NXFOLDER", "AE2929"), ("NXDRIVE", "39438D"),
+    ("NXREADONLY", "695908"), ("NXHIDDEN", "A63538"),
+    ("NXDESC", "285E85"), ("NXMB", "9C362D"), ("NXGB", "9C362D"),
+    ("NXSIZE", "50555D"), ("NXTIME", "50555D"), ("NXATTR", "56595E"),
+    ("NXSELECT", "245FAD"), ("NXLINE", "BDC1C7"),
+    ("NXTBACK", "FAFAFB"), ("NXTFORE", "202124"),
+    ("NXTOPENED", "AB3434"), ("NXTFOCUSED", "245FAD"),
+    ("NXTLINE", "9A9FA7"), ("NXTHINT", "565C65"),
+];
+
+/// WCAG relative luminance, using the stored sRGB colors (opaque surfaces).
+pub fn luminance(c: Rgba) -> f64 {
+    let linear = |v:u8| { let v=f64::from(v)/255.0; if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)} };
+    0.2126*linear(c[0])+0.7152*linear(c[1])+0.0722*linear(c[2])
+}
+
+pub fn contrast_ratio(a:Rgba,b:Rgba)->f64{
+    let (a,b)=(luminance(a),luminance(b));
+    (a.max(b)+0.05)/(a.min(b)+0.05)
+}
+
+/// Readable display color without changing a saved palette or losing the
+/// original hue unnecessarily. Already readable colors are bit-identical.
+pub fn readable_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
+    if contrast_ratio(fore,back)>=minimum{return fore}
+    let black=[0,0,0,255];let white=[255,255,255,255];
+    let ink=if contrast_ratio(black,back)>=contrast_ratio(white,back){black}else{white};
+    let target=minimum.min(contrast_ratio(ink,back));
+    let mix=|n:u16|{
+        let mut c=fore;
+        for i in 0..3{c[i]=((u16::from(fore[i])*(255-n)+u16::from(ink[i])*n+127)/255) as u8;}
+        c
+    };
+    let (mut lo,mut hi)=(0u16,255u16);
+    while lo<hi{
+        let mid=(lo+hi)/2;
+        if contrast_ratio(mix(mid),back)>=target{hi=mid}else{lo=mid+1}
+    }
+    mix(hi)
+}
+
 /// Theme defaults are only used when a user override does not supply the role.
 pub fn theme_element_color(theme: &str, key: &str) -> Option<&'static str> {
-    if canonical_theme_name(theme) == "GitHub" {
-        if let Some((_, color)) = GITHUB_SURFACE_ELEMENTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
-            return Some(*color);
-        }
+    let elements=match canonical_theme_name(theme){
+        "GitHub"=>GITHUB_SURFACE_ELEMENTS,
+        "Classic"=>CLASSIC_ELEMENTS,
+        _=>&[],
+    };
+    if let Some((_, color)) = elements.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
+        return Some(*color);
     }
     default_element_color(key)
+}
+
+#[test]
+fn batch1291_classic_defaults_and_display_contrast(){
+    let back=parse_color(theme_element_color("Classic","NXBACK").unwrap()).unwrap();
+    assert!(luminance(back)>0.9);
+    for key in ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXSELECT"]{
+        let c=parse_color(theme_element_color("Classic",key).unwrap()).unwrap();
+        assert!(contrast_ratio(c,back)>=4.5,"{key} {:?}",c);
+    }
+    let tree=parse_color(theme_element_color("Classic","NXTBACK").unwrap()).unwrap();
+    for key in ["NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
+        let c=parse_color(theme_element_color("Classic",key).unwrap()).unwrap();
+        assert!(contrast_ratio(c,tree)>=4.5,"{key}");
+    }
+    for (color,_) in crate::listing::DEFAULT_EXTENSION_COLORS{
+        let color=parse_color(color).unwrap();
+        let adjusted=readable_on(color,back,5.5);
+        assert!(contrast_ratio(adjusted,back)>=5.5);
+        if contrast_ratio(color,back)>=5.5{assert_eq!(color,adjusted);}
+    }
+    for value in 0..=255u8{
+        let bg=[value,value,value,255];
+        let adjusted=readable_on([value,value,value,255],bg,4.5);
+        assert!(contrast_ratio(adjusted,bg)>=4.5);
+    }
+    assert_eq!(theme_element_color("Nexus","NXFORE"),Some("C6C7C9"));
+    assert_eq!(theme_element_color("GitHub","NXFOLDER"),Some("EF4242"));
 }
 
 #[test]

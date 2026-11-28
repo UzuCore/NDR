@@ -2879,7 +2879,8 @@ impl eframe::App for App {
                     }
                 }
                 if !show_bar {
-                    ui.painter().rect_filled(middle, 0.0, Color32::BLACK);
+                    let splitter=if self.dark{Color32::BLACK}else{ui.visuals().window_stroke().color};
+                    ui.painter().rect_filled(middle,0.0,splitter);
                 }
                 // Fixed: each pane is clipped to its own area (when dragged narrow, the address bar, info bar and list spilled over the next pane and the vertical bar).
                 ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {

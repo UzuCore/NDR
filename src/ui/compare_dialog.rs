@@ -364,7 +364,7 @@ pub(super) fn folder_compare_ui(ui: &mut egui::Ui, form: &mut FolderCompareForm,
             let rect = if compact { at(4.0, 0.0, width - 8.0, result_height) } else { at(12.0, 12.0, 620.0, 18.0) };
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(rect));
-                let mut job = super::original_dialogs::markup_job(result, 12.0, text_color, rect.width());
+                let mut job = super::original_dialogs::markup_job(result, 12.0, text_color, ui.visuals().window_fill(), rect.width());
                 job.wrap.break_anywhere = true;
                 ui.add(egui::Label::new(job)).on_hover_text(ndr::markup::plain_text(result));
             });
@@ -526,7 +526,7 @@ pub(super) fn comparison_ui(ui: &mut egui::Ui, form: &mut ComparisonForm, langua
     ui.add_space(10.0);
     // Original FUN_0041e0b4: counts per kind (same, different, left only, right only) as FOLDERCOMPARE_RESULT (NXLabel markup).
     let summary = form.original_result(language);
-    ui.label(super::original_dialogs::markup_job(&summary, 12.0, ui.visuals().text_color(), size.x));
+    ui.label(super::original_dialogs::markup_job(&summary, 12.0, ui.visuals().text_color(), ui.visuals().window_fill(), size.x));
     ui.label(form.localized_status(Some(language), ko));
     ui.add_space(6.0);
     let columns = form.columns(Some(language), size.x);

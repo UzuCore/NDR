@@ -279,6 +279,12 @@ pub(super) fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()))
 }
 
+pub(super) fn readable_color(fore:Color32,back:Color32,minimum:f64)->Color32{
+    let rgba=|c:Color32|[c.r(),c.g(),c.b(),255];
+    let [r,g,b,_]=ndr::styles::readable_on(rgba(fore),rgba(back),minimum);
+    Color32::from_rgb(r,g,b)
+}
+
 const HLSMAX: f64 = 240.0;
 const RGBMAX: f64 = 255.0;
 
@@ -579,11 +585,13 @@ pub(super) fn scroll_hold(ui: &egui::Ui, id: egui::Id, buttons: [(&egui::Respons
 }
 
 /// TNXLabel markup (skin theme): text with no color tag uses the label text color; &lt;b&gt; is a bold face of the same size (Segoe UI Bold·Malgun Gothic Bold).
-fn skin_markup_job(text: &str, base: Color32) -> egui::text::LayoutJob {
+fn skin_markup_job(text: &str, base: Color32, back: Color32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     for span in ndr::markup::render(text) {
         let family = if span.bold { egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()) } else { egui::FontFamily::Proportional };
-        let color = span.color.map_or(base, |(r, g, b)| Color32::from_rgb(r, g, b));
+        let color = if ndr::styles::luminance([back.r(),back.g(),back.b(),255])>0.5 {
+            readable_color(span.color.map_or(base, |(r,g,b)| Color32::from_rgb(r,g,b)), back, 4.5)
+        } else { span.color.map_or(base, |(r,g,b)| Color32::from_rgb(r,g,b)) };
         let underline = if span.underline { egui::Stroke::new(1.0_f32, color) } else { egui::Stroke::NONE };
         job.append(&span.text, 0.0, egui::TextFormat { font_id: egui::FontId::new(super::BASE_TEXT_SIZE, family), color, italics: span.italic, underline, ..Default::default() });
     }
@@ -1182,7 +1190,8 @@ impl App {
         let _ = self.info_texts(index);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), FOLDER_INFO_HEIGHT), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, skin_color(skin, "lfolderback", Color32::BLACK));
+        let back = skin_color(skin, "lfolderback", Color32::BLACK);
+        painter.rect_filled(rect, 0.0, back);
         painter.hline(rect.x_range(), rect.bottom() - 0.5, egui::Stroke::new(1.0_f32, skin_color(skin, "lfolderdivider", Color32::from_gray(0x3C))));
         let base = skin_color(skin, "lfoldertext", Color32::from_gray(0xC0));
         let hex = |key: &str| skin.color("List", key).map(|c| format!("<c{:02X}{:02X}{:02X}>", c[0], c[1], c[2])).unwrap_or_else(|| "<c000000>".into());
@@ -1196,9 +1205,9 @@ impl App {
         let inner = rect.shrink2(egui::vec2(6.0, 0.0));
         let (left, mut drive_galley, right) = ui.fonts_mut(|fonts| {
             (
-                fonts.layout_job(skin_markup_job(&counts, base)),
+                fonts.layout_job(skin_markup_job(&counts, base, back)),
                 fonts.layout_no_wrap(drive.clone(), egui::FontId::proportional(super::BASE_TEXT_SIZE), base),
-                fonts.layout_job(skin_markup_job(&right, right_color)),
+                fonts.layout_job(skin_markup_job(&right, right_color, back)),
             )
         });
         if inner.width() - left.size().x - right.size().x - 18.0 <= drive_galley.size().x {
@@ -1454,6 +1463,21 @@ impl App {
 
     /// Use the configured palette slot, falling back to NDR’s native palette.
     pub(super) fn basic_list_color(&self, key: &str) -> Color32 {
+        let color=self.raw_basic_list_color(key);
+        // Preserve user maps on disk and the chosen surface. Adapt only
+        // text roles in Classic; structural colors remain user-defined.
+        if ndr::styles::canonical_theme_name(&self.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+            let bg=match key{
+                "NXFORE"|"NXFOLDER"|"NXDRIVE"|"NXREADONLY"|"NXHIDDEN"|"NXDESC"|"NXMB"|"NXGB"|"NXSIZE"|"NXTIME"|"NXATTR"=>Some("NXBACK"),
+                "NXTFORE"|"NXTHINT"=>Some("NXTBACK"),
+                _=>None
+            };
+            if let Some(bg)=bg{return readable_color(color,self.raw_basic_list_color(bg),5.5);}
+        }
+        color
+    }
+
+    fn raw_basic_list_color(&self, key: &str) -> Color32 {
         let (_, nexus) = self.color_maps();
         nexus
             .and_then(|map| map.get(key))
@@ -1492,6 +1516,9 @@ impl App {
             let mode = column.sort_mode();
             let sorted = mode.is_some() && mode == Some(current.as_str());
             let color = mix_color(fore, back, if sorted { 0.6 } else { 0.4 });
+            let color=if ndr::styles::canonical_theme_name(&self.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+                readable_color(color,back,4.5)
+            }else{color};
             if sorted {
                 let mark = mix_color(fore, back, 0.3);
                 let x0 = (text.left() + ((text.width() as i32) >> 1) as f32 - 2.0).floor();
@@ -1584,10 +1611,11 @@ impl App {
         let texts = self.info_texts(index);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, skin_color(skin, "lfileback", Color32::from_gray(0x3C)));
+        let back = skin_color(skin, "lfileback", Color32::from_gray(0x3C));
+        painter.rect_filled(rect, 0.0, back);
         let base = skin_color(skin, "lfiletext", Color32::from_gray(0xA2));
         let width = (rect.width() - 12.0).max(0.0);
-        let mut job = skin_markup_job(&texts[1], base);
+        let mut job = skin_markup_job(&texts[1], base, back);
         job.wrap = egui::text::TextWrapping { max_width: width, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let at = egui::pos2(rect.left() + 6.0, rect.top() + 3.0 + ((14.0 - galley.size().y) / 2.0).floor());

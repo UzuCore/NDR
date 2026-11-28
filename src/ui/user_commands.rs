@@ -328,7 +328,9 @@ impl App {
                 visuals.window_fill = rgba(color);
             }
         }
-        if self.settings.flag("UseNexusFileColorMap", false) {
+        // Imported file-list colors are not dialog colors. Keep Classic
+        // chrome and dialogs light even when the pane uses a custom map.
+        if ndr::styles::canonical_theme_name(&theme)!="Classic"&&self.settings.flag("UseNexusFileColorMap", false) {
             if let Some(map) = self
                 .settings
                 .values

@@ -565,7 +565,7 @@ impl App {
                 if shown[column] && column == 0 && !super::panes::is_drives(&self.panes[index].path) {
                     self.folder_info_cell(ui, index, cell);
                 } else if shown[column] && column == 1 {
-                    let mut job = super::original_dialogs::markup_job(text, 10.0, ui.visuals().weak_text_color(), cell);
+                    let mut job = super::original_dialogs::markup_job(text, 10.0, ui.visuals().weak_text_color(), ui.visuals().panel_fill, cell);
                     job.wrap.max_rows = 1;
                     job.wrap.break_anywhere = true;
                     ui.add_sized([cell, 14.0], egui::Label::new(job)).on_hover_text(ndr::markup::plain_text(text));
@@ -620,12 +620,13 @@ impl App {
     fn folder_info_cell(&self, ui: &mut egui::Ui, index: usize, width: f32) {
         let (counts, drive, right, hint) = self.folder_info(index);
         let color = ui.visuals().weak_text_color();
+        let back = ui.visuals().panel_fill;
         let font = egui::FontId::proportional(10.0);
         let (left, mut drive, right) = ui.fonts_mut(|fonts| {
             (
-                fonts.layout_job(super::original_dialogs::markup_job(&counts, 10.0, color, f32::INFINITY)),
+                fonts.layout_job(super::original_dialogs::markup_job(&counts, 10.0, color, back, f32::INFINITY)),
                 fonts.layout_no_wrap(drive, font.clone(), color),
-                fonts.layout_job(super::original_dialogs::markup_job(&right, 10.0, color, f32::INFINITY)),
+                fonts.layout_job(super::original_dialogs::markup_job(&right, 10.0, color, back, f32::INFINITY)),
             )
         });
         if width - left.size().x - right.size().x - 18.0 <= drive.size().x {

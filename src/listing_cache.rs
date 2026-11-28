@@ -659,18 +659,28 @@ impl ListingCache {
     /// No notification is consumed, no revision is advanced and no I/O
     /// occurs under the shared lock except the nonblocking event query.
     pub fn current_folder_names(&self,path:&Path,show_hidden:bool,cancel:&AtomicBool)->Option<Vec<String>>{
-        if cancel.load(Ordering::Relaxed)||!supported_local_path(path){return None}
-        fsops::ensure_plain_path(path).ok()?;
-        let identity=native::folder_size_identity(path)?;
+        if cancel.load(Ordering::Relaxed){return None}
+        // A missing/ineligible entry is common (the ordinary visible-only
+        // listing is not equivalent). Reject it before opening a volume or
+        // checking every path component.
         let key=(path.to_owned(),true);
-        let (revision,names)={
+        let revision={
             let store=self.store.lock().ok()?;
             let snapshot=store.items.get(&key)?;
-            if snapshot.identity!=identity||snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
+            if snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
+            snapshot.revision
+        };
+        if !supported_local_path(path){return None}
+        fsops::ensure_plain_path(path).ok()?;
+        let identity=native::folder_size_identity(path)?;
+        let names={
+            let store=self.store.lock().ok()?;
+            let snapshot=store.items.get(&key)?;
+            if snapshot.revision!=revision||snapshot.identity!=identity||snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
             let names:Vec<_>=snapshot.entries.iter()
                 .filter(|e|e.is_dir&&e.attributes&FILE_ATTRIBUTE_REPARSE_POINT==0&&(show_hidden||e.attributes&FILE_ATTRIBUTE_HIDDEN==0))
                 .map(|e|e.name.to_string_lossy().into_owned()).collect();
-            (snapshot.revision,names)
+            names
         };
         if cancel.load(Ordering::Relaxed)||fsops::ensure_plain_path(path).is_err()||native::folder_size_identity(path)!=Some(identity){return None}
         let store=self.store.lock().ok()?;

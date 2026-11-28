@@ -60,6 +60,12 @@ pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
     visuals.faint_bg_color = c(palette.raised);
     visuals.override_text_color = Some(c(palette.text));
     visuals.selection.bg_fill = c(palette.accent);
+    if !palette.dark(){
+        // egui text edits and selectable labels use the global foreground.
+        // A light selection keeps that foreground readable.
+        visuals.selection.bg_fill=Color32::from_rgb(0xCC,0xDF,0xF6);
+        visuals.selection.stroke.color=c(palette.accent);
+    }
     visuals.hyperlink_color = c(palette.accent);
     visuals.widgets.noninteractive.bg_stroke.color = c(palette.border);
     visuals.widgets.noninteractive.fg_stroke.color = c(palette.muted);
