@@ -226,8 +226,11 @@ fn main() {
         }
         let profile = options.profile_directory();
         let loaded = ndr::settings::Settings::load(&profile.join("settings.json"));
-        let defaults = ndr::settings::Settings::default();
-        let settings = loaded.as_ref().unwrap_or(&defaults);
+        let defaults;
+        let settings = match loaded.as_ref(){
+            Ok(settings)=>settings,
+            Err(_)=>{defaults=ndr::settings::Settings::default();&defaults}
+        };
         let (mut instance_guard, mut navigation) = (None::<ndr::lifecycle::InstanceGuard>, None);
         if settings.flag("UseSingleInstance", false) && options.smoke_seconds.is_none() {
             match ndr::lifecycle::InstanceGuard::acquire(

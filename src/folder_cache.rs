@@ -55,9 +55,11 @@ fn trim(records: &mut Records, now: u64) {
     records.retain(|_, r| live(r, now));
     if records.len() > DISK_RECORD_LIMIT {
         let mut order: Vec<_> = records.iter().map(|(k, r)| (*k, r.seen)).collect();
-        order.sort_unstable_by_key(|&(k, seen)| (seen, k));
-        // Evict in batches, not one O(N log N) sort per new folder.
-        for (k, _) in order.into_iter().take(records.len() - (DISK_RECORD_LIMIT - 256)) { records.remove(&k); }
+        // Partition only: the eviction set is exactly the same as sorting
+        // by (age, key), without paying to order the surviving records.
+        let evict=records.len()-(DISK_RECORD_LIMIT-256);
+        order.select_nth_unstable_by_key(evict,|&(k,seen)|(seen,k));
+        for (k, _) in order.into_iter().take(evict) { records.remove(&k); }
     }
 }
 fn encode(records: &Records) -> Vec<u8> {
@@ -94,8 +96,9 @@ fn decode(data: &[u8], now: u64) -> Option<Records> {
 fn read_records(path: &Path) -> Records {
     if crate::fsops::ensure_plain_path(path).is_err() { return Records::new(); }
     let Ok(file) = fs::File::open(path) else { return Records::new(); };
-    if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= DISK_MAX_BYTES as u64) { return Records::new(); }
-    let mut data = Vec::new();
+    let Ok(meta)=file.metadata() else{return Records::new()};
+    if !meta.is_file()||meta.len()>DISK_MAX_BYTES as u64{return Records::new()}
+    let mut data=Vec::with_capacity(meta.len() as usize);
     if file.take(DISK_MAX_BYTES as u64 + 1).read_to_end(&mut data).is_err() { return Records::new(); }
     decode(&data, now_seconds()).unwrap_or_default()
 }
@@ -126,7 +129,7 @@ impl DiskStore {
         Self { root, records, dirty: Records::new(), enabled }
     }
     pub fn candidate_hint(&self,path:&Path)->Option<DiskHint>{
-        if !self.enabled{return None}
+        if !self.enabled||self.records.is_empty(){return None}
         self.records.get(&key(path)).filter(|r|live(r,now_seconds())).copied().map(DiskHint)
     }
     pub fn hint(&self,path:&Path)->Option<u64>{
@@ -529,6 +532,18 @@ mod tests {
         assert_eq!(summary.total_bytes,u64::MAX);assert!(!summary.errors.is_empty());
     }
 
+    #[test]
+    fn batch1341_partition_eviction_preserves_exact_age_key_order(){
+        let now=now_seconds();let mut records=Records::new();
+        for i in 0..DISK_RECORD_LIMIT+333{
+            records.insert(Sha256::digest(i.to_le_bytes()).into(),Record{identity:(1,i as u64,2),bytes:i as u64,seen:now-(i%7) as u64});
+        }
+        let mut expected=records.clone();let mut order:Vec<_>=expected.iter().map(|(k,r)|(*k,r.seen)).collect();
+        order.sort_unstable_by_key(|&(k,seen)|(seen,k));
+        for (k,_) in order.into_iter().take(expected.len()-(DISK_RECORD_LIMIT-256)){expected.remove(&k);}
+        trim(&mut records,now);assert_eq!(records,expected);
+        assert_eq!(encode(&records),encode(&expected));
+    }
     #[test]
     fn fixed_records_are_bounded_checksummed_and_expire() {
         let now = now_seconds();

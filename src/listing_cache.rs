@@ -176,6 +176,9 @@ impl CachedEntry {
 }
 struct Snapshot {
     entries:Vec<CachedEntry>,
+    // Compact indices avoid scanning tens of thousands of files during F10.
+    folder_rows:Vec<u32>,
+    folder_coverage:FolderCoverage,
     watch:ChangeWatch,
     identity:(u32,u64,u64),
     verified:Instant,
@@ -364,7 +367,32 @@ fn apply_fresh(entry:&mut Entry,fresh:&FreshFile){
     entry.size=fresh.size;entry.modified=fresh.modified;
     entry.attributes=fresh.attributes;entry.hidden=fresh.attributes&FILE_ATTRIBUTE_HIDDEN!=0;
 }
-struct Scan{entries:Vec<Entry>,linked:HashSet<OsString>,unverified:usize}
+#[derive(Clone, Copy, Default)]
+struct FolderCoverage { visible:bool, all:bool }
+impl FolderCoverage {
+    fn permits(self,show_hidden:bool)->bool{if show_hidden{self.all}else{self.visible}}
+}
+fn physical_directory(is_dir:bool,attributes:u32)->bool{
+    is_dir&&attributes&FILE_ATTRIBUTE_REPARSE_POINT==0
+}
+fn folder_coverage(entries:&[Entry],show_hidden:bool)->FolderCoverage{
+    let mut coverage=FolderCoverage{visible:true,all:true};
+    if !show_hidden{
+        for e in entries.iter().filter(|e|physical_directory(e.is_dir,e.attributes)){
+            if e.attributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM)!=0{
+                coverage.all=false;
+                if e.attributes&FILE_ATTRIBUTE_HIDDEN==0{coverage.visible=false;break;}
+            }
+        }
+    }
+    coverage
+}
+fn folder_rows(entries:&[CachedEntry])->Vec<u32>{
+    entries.iter().enumerate().filter(|(_,e)|physical_directory(e.is_dir,e.attributes))
+        .map(|(i,_)|i as u32).collect()
+}
+fn folder_rows_weight(rows:&Vec<u32>)->usize{rows.capacity()*std::mem::size_of::<u32>()}
+struct Scan{entries:Vec<Entry>,linked:HashSet<OsString>,unverified:usize,folder_coverage:FolderCoverage}
 // The directory index cannot identify links in a different directory.
 // Verify regular rows without retaining a file handle per row. Keep
 // inaccessible/racing rows visible as before but do not cache them.
@@ -522,13 +550,16 @@ fn scan_ids(path:&Path,show_hidden:bool,cancel:&AtomicBool)->Result<Option<Scan>
         }
     }
     let (linked,unverified)=verify_regulars(path,&mut entries,&ids,regulars,cancel,&mut verification_scan)?;
+    // F10 filters HIDDEN, not SYSTEM. Record the exact directory coverage
+    // before filtering; ordinary hidden files do not affect this proof.
+    let folder_coverage=folder_coverage(&entries,show_hidden);
     if !show_hidden{entries.retain(|e|e.attributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM)==0);}
-    Ok(Some(Scan{entries,linked,unverified}))
+    Ok(Some(Scan{entries,linked,unverified,folder_coverage}))
 }
 fn list_with_alias_check(path:&Path,show_hidden:bool,cancel:&AtomicBool)->Result<Scan,String>{
     match scan_ids(path,show_hidden,cancel)?{
         Some(scan)=>Ok(scan),
-        None=>fsops::list_dir_with_cancel(path,show_hidden,Some(cancel)).map(|entries|Scan{entries,linked:HashSet::new(),unverified:0})
+        None=>fsops::list_dir_with_cancel(path,show_hidden,Some(cancel)).map(|entries|Scan{entries,linked:HashSet::new(),unverified:0,folder_coverage:FolderCoverage::default()})
     }
 }
 fn scan_read(scan:Scan)->ListingRead{
@@ -652,40 +683,42 @@ fn link_weight(linked:&HashSet<OsString>)->usize{
         .saturating_add(linked.iter().map(|n|n.capacity()).sum::<usize>())
 }
 impl ListingCache {
-    /// Borrow only complete, all-attributes physical directory snapshots.
-    /// Shell display names and namespace nodes are intentionally not derived
-    /// from this cache. The visible-only pane snapshot excludes SYSTEM too,
-    /// while F10 excludes only HIDDEN, so it is never a valid substitute.
+    /// Borrow only snapshots with proven coverage of the requested physical
+    /// directories. Shell display names and namespace nodes remain separate.
+    /// A native visible-only listing may cover F10 if enumeration proved
+    /// that no required directories were filtered out.
     /// No notification is consumed, no revision is advanced and no I/O
     /// occurs under the shared lock except the nonblocking event query.
     pub fn current_folder_names(&self,path:&Path,show_hidden:bool,cancel:&AtomicBool)->Option<Vec<String>>{
         if cancel.load(Ordering::Relaxed){return None}
-        // A missing/ineligible entry is common (the ordinary visible-only
-        // listing is not equivalent). Reject it before opening a volume or
-        // checking every path component.
-        let key=(path.to_owned(),true);
-        let revision={
+        // Reject a missing/incomplete observation before opening a volume.
+        let (key,revision)={
             let store=self.store.lock().ok()?;
-            let snapshot=store.items.get(&key)?;
-            if snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
-            snapshot.revision
+            [true,false].into_iter().find_map(|all|{
+                let key=(path.to_owned(),all);
+                let snapshot=store.items.get(&key)?;
+                (snapshot.folder_coverage.permits(show_hidden)&&snapshot.created.elapsed()<MAX_AGE
+                    &&snapshot.watch.still_pending()).then_some((key,snapshot.revision))
+            })?
         };
         if !supported_local_path(path){return None}
         fsops::ensure_plain_path(path).ok()?;
+        // A cached observation does not confer current directory-list access.
+        if !may_list(path){return None}
         let identity=native::folder_size_identity(path)?;
         let names={
             let store=self.store.lock().ok()?;
             let snapshot=store.items.get(&key)?;
             if snapshot.revision!=revision||snapshot.identity!=identity||snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
-            let names:Vec<_>=snapshot.entries.iter()
-                .filter(|e|e.is_dir&&e.attributes&FILE_ATTRIBUTE_REPARSE_POINT==0&&(show_hidden||e.attributes&FILE_ATTRIBUTE_HIDDEN==0))
+            let names:Vec<_>=snapshot.folder_rows.iter().map(|&i|&snapshot.entries[i as usize])
+                .filter(|e|show_hidden||e.attributes&FILE_ATTRIBUTE_HIDDEN==0)
                 .map(|e|e.name.to_string_lossy().into_owned()).collect();
             names
         };
         if cancel.load(Ordering::Relaxed)||fsops::ensure_plain_path(path).is_err()||native::folder_size_identity(path)!=Some(identity){return None}
         let store=self.store.lock().ok()?;
         let snapshot=store.items.get(&key)?;
-        if snapshot.revision!=revision||snapshot.identity!=identity||!snapshot.watch.still_pending(){return None}
+        if snapshot.revision!=revision||snapshot.identity!=identity||snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
         Some(names)
     }
 
@@ -879,7 +912,12 @@ impl ListingCache {
                         old.verified=Instant::now();
                         let revision=old.revision;
                         let hardlinks=!old.linked.is_empty();
-                        let base_weight=if structural{weight(&old.entries)}
+                        let base_weight=if structural{
+                            // Only ordinary file edits are patched; directory
+                            // membership/visibility still forces a full scan.
+                            old.folder_rows=folder_rows(&old.entries);
+                            weight(&old.entries).saturating_add(folder_rows_weight(&old.folder_rows))
+                        }
                             else{old.bytes.saturating_sub(linked_before).saturating_sub(delta_before)};
                         old.bytes=base_weight.saturating_add(link_weight(&old.linked))
                             .saturating_add(old.last_delta.as_ref().map_or(0,LastDelta::bytes));
@@ -900,7 +938,7 @@ impl ListingCache {
         let identity=native::folder_size_identity(path);
         let watch=identity.and_then(|_|ChangeWatch::open(path));
         let enumerating=Instant::now();
-        let Scan{entries,linked,unverified}=list_with_alias_check(path,show_hidden,cancel)?;
+        let Scan{entries,linked,unverified,folder_coverage}=list_with_alias_check(path,show_hidden,cancel)?;
         let hardlinks=!linked.is_empty();
         self.alias_rows.fetch_add(linked.len() as u64,Ordering::Relaxed);
         self.unverified.fetch_add(unverified as u64,Ordering::Relaxed);
@@ -920,11 +958,12 @@ impl ListingCache {
                         entries.iter().map(CachedEntry::from_entry).collect()
                     }else{None};
                     if let Some(compact)=compact{
-                        let bytes=weight(&compact).saturating_add(link_weight(&linked));
+                        let folder_rows=folder_rows(&compact);
+                        let bytes=weight(&compact).saturating_add(link_weight(&linked)).saturating_add(folder_rows_weight(&folder_rows));
                         if bytes<=CACHE_BYTES && !cancel.load(Ordering::Relaxed) && watch.clean(){
                             let id=self.serial.fetch_add(1,Ordering::Relaxed)+1;
                             revision=Some(id);
-                            self.put(&lease,Snapshot{entries:compact,watch,identity,verified:Instant::now(),created,bytes,revision:id,linked,alias_audited:Instant::now(),order_dirty:false,last_delta:None});
+                            self.put(&lease,Snapshot{entries:compact,folder_rows,folder_coverage,watch,identity,verified:Instant::now(),created,bytes,revision:id,linked,alias_audited:Instant::now(),order_dirty:false,last_delta:None});
                         }
                     }
                 }
@@ -1192,7 +1231,8 @@ mod tests{
         fs::write(root.join("ordinary.txt"),b"x").unwrap();
         let cache=ListingCache::default();let cancel=AtomicBool::new(false);
         cache.read_revision(&root,false,false,true,&cancel,None).unwrap();
-        assert!(cache.current_folder_names(&root,false,&cancel).is_none());
+        assert_eq!(cache.current_folder_names(&root,false,&cancel).unwrap(),vec!["a"]);
+        assert!(cache.current_folder_names(&root,true,&cancel).is_none());
         let first=cache.read_revision(&root,true,false,true,&cancel,None).unwrap();
         assert!(first.revision.is_some(),"local fixture must support the directory journal");
         assert_eq!(cache.current_folder_names(&root,false,&cancel).unwrap(),vec!["a"]);
@@ -1215,6 +1255,20 @@ mod tests{
         cancel.store(true,Ordering::Relaxed);
         assert!(cache.current_folder_names(&root,true,&cancel).is_none());
         drop(cache);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch1361_folder_coverage_matches_f10_visibility(){
+        let root=PathBuf::from(r"C:\fixture");
+        let entry=|name:&str,is_dir:bool,attributes:u32|Entry{path:root.join(name),name:name.into(),is_dir,size:0,modified:None,hidden:attributes&2!=0,attributes,drive:false};
+        let mut entries=vec![entry("system-file",false,4),entry("plain",true,16),entry("hidden",true,18),entry("reparse",true,16|4|1024)];
+        let c=folder_coverage(&entries,false);assert!(c.visible&&!c.all);
+        assert!(folder_coverage(&entries,true).all);
+        entries.push(entry("system-dir",true,16|4));
+        let c=folder_coverage(&entries,false);assert!(!c.visible&&!c.all);
+        let compact:Vec<_>=entries.iter().map(|e|CachedEntry::from_entry(e).unwrap()).collect();
+        assert_eq!(folder_rows(&compact),vec![1,2,4]);
+        assert!(!FolderCoverage::default().permits(false));
     }
 
     #[test]

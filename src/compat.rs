@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(crate) fn decode(bytes: &[u8], utf16_default: bool) -> String {
@@ -32,7 +33,7 @@ pub(crate) fn decode(bytes: &[u8], utf16_default: bool) -> String {
             .into_owned(),
     }
 }
-fn parse_resource(text: &str) -> HashMap<String, String> {
+fn parse_resource(text: &str, only:Option<&HashSet<String>>) -> HashMap<String, String> {
     let mut section = "Root";
     let mut values = HashMap::new();
     for line in text.lines() {
@@ -47,10 +48,10 @@ fn parse_resource(text: &str) -> HashMap<String, String> {
         if let Some((key, value)) = line.split_once('=')
             && !key.trim().is_empty()
         {
-            values.insert(
-                format!("{section}.{}", key.trim()).to_lowercase(),
-                value.replace("\\n", "\n").replace("\\r", ""),
-            );
+            let key=format!("{section}.{}",key.trim()).to_lowercase();
+            if only.is_none_or(|keys|keys.contains(&key)){
+                values.insert(key,value.replace("\\n", "\n").replace("\\r", ""));
+            }
         }
     }
     values
@@ -59,10 +60,12 @@ fn parse_resource(text: &str) -> HashMap<String, String> {
 #[derive(Clone, Debug, Default)]
 pub struct Language {
     pub code: String,
-    values: HashMap<String, String>,
-    fallback: HashMap<String, String>,
-    keys_by_text: HashMap<String, String>,
-    literal_pairs: HashMap<u64, String>,
+    // Catalogs are immutable after construction. Dialogs/jobs can retain
+    // the old locale safely across a language switch without deep copies.
+    values: Arc<HashMap<String, String>>,
+    fallback: Arc<HashMap<String, String>>,
+    keys_by_text: Arc<HashMap<String, String>>,
+    literal_pairs: Arc<HashMap<u64, String>>,
 }
 // Opt-in diagnostics for isolated debug/test runs. Release lookups and
 // ordinary debug sessions never allocate trace records.
@@ -92,23 +95,30 @@ impl Language {
     }
     /// Load a catalog and its English fallback. An unknown locale uses Korean.
     pub fn load(directory: &Path, code: &str) -> Self {
-        Self::load_impl(directory, code, true)
+        Self::load_impl(directory, code, true,None)
     }
 
     /// An early-start catalog does not need the legacy phrase reverse index.
     pub fn load_labels(directory: &Path, code: &str) -> Self {
-        Self::load_impl(directory, code, false)
+        Self::load_impl(directory, code, false,None)
     }
 
-    fn load_impl(directory: &Path, code: &str, phrase_index: bool) -> Self {
+    /// Early paint only uses two explicit startup captions. Avoid keeping
+    /// thousands of unrelated strings on the UI thread before handoff.
+    pub fn load_startup_labels(directory:&Path,code:&str)->Self{
+        let keys=["NDR.UI_STARTUP_LOADING","NDR.UI_STARTUP_FAILED"].into_iter()
+            .flat_map(Self::keys).collect::<HashSet<_>>();
+        Self::load_impl(directory,code,false,Some(&keys))
+    }
+    fn load_impl(directory: &Path, code: &str, phrase_index: bool,only:Option<&HashSet<String>>) -> Self {
         let read = |code: &str| {
-            fs::read(directory.join(format!("{code}.lang")))
+            Arc::new(fs::read(directory.join(format!("{code}.lang")))
                 .ok()
-                .map(|b| parse_resource(&decode(&b, false)))
-                .unwrap_or_default()
+                .map(|b| parse_resource(&decode(&b, false),only))
+                .unwrap_or_default())
         };
         let (code, stem) = resolve_catalog(directory, code).unwrap_or_else(|| ("ko".into(), "ko".into()));
-        let korean = if code == "ko" || phrase_index { read("ko") } else { HashMap::new() };
+        let korean = if code == "ko" || phrase_index { read("ko") } else { Arc::default() };
         let english = read("en");
         let mut keys_by_text = HashMap::new();
         for strings in [&korean, &english].into_iter().filter(|_| phrase_index) {
@@ -136,7 +146,7 @@ impl Language {
         } else {
             HashMap::new()
         };
-        Self { code, values, fallback: english, keys_by_text, literal_pairs }
+        Self { code, values, fallback: english, keys_by_text:Arc::new(keys_by_text), literal_pairs:Arc::new(literal_pairs) }
 
     }
     /// Fetch an explicit catalog key with language-appropriate built-in text
@@ -2555,6 +2565,26 @@ mod tests {
             ),
             "\"C:\\한 글\\a b.txt\" \"C:\\한 글\\문서.txt\" | C:\\한 글\\ | C:\\ | 문서.txt | 문서 | txt | %TEMP%"
         );
+    }
+    #[test]
+    fn batch1321_catalog_clones_share_storage_and_startup_labels_match_all_locales(){
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages");
+        for code in available_codes(&root){
+            let full=Language::load(&root,&code);
+            let clone=full.clone();
+            assert!(Arc::ptr_eq(&full.values,&clone.values));
+            assert!(Arc::ptr_eq(&full.fallback,&clone.fallback));
+            assert!(Arc::ptr_eq(&full.keys_by_text,&clone.keys_by_text));
+            assert!(Arc::ptr_eq(&full.literal_pairs,&clone.literal_pairs));
+            if full.code=="en"{assert!(Arc::ptr_eq(&full.values,&full.fallback));}
+            let labels=Language::load_startup_labels(&root,&code);
+            assert_eq!(full.code,labels.code);
+            for key in ["NDR.UI_STARTUP_LOADING","NDR.UI_STARTUP_FAILED"]{
+                assert_eq!(full.primary_raw(key),labels.primary_raw(key),"{code} {key}");
+                assert_eq!(full.raw(key),labels.raw(key),"{code} {key}");
+            }
+            assert!(labels.values.len()<=2&&labels.fallback.len()<=2);
+        }
     }
     #[test]
     fn language_reads_original_korean_and_english_resources() {

@@ -110,7 +110,7 @@ impl<T> WakeSender<T> {
 
 /// Coalesce short bursts without making every ordinary edit wait 1.5s.
 /// Six additional delays at most: a continuous burst cannot starve refresh.
-const FOLDER_CHANGE_DELAY: Duration = Duration::from_millis(200);
+const FOLDER_CHANGE_DELAY: Duration = Duration::from_millis(150);
 const FOLDER_CHANGE_RESTART_LIMIT: u32 = 6;
 const FOLDER_CHANGE_BUSY_RETRY: Duration = Duration::from_millis(100);
 fn folder_change_due(now:Instant, previous:Option<(Instant,u32)>)->Option<(Instant,u32)>{
@@ -129,7 +129,7 @@ fn batch716_folder_change_debounce_bounds_burst_and_does_not_starve(){
     for i in 1..=30{
         due=folder_change_due(start+Duration::from_millis(i*100),due);
     }
-    assert_eq!(due,Some((start+Duration::from_millis(800),6)));
+    assert_eq!(due,Some((start+Duration::from_millis(600)+FOLDER_CHANGE_DELAY,6)));
 }
 
 pub(super) fn resource_dir() -> PathBuf {

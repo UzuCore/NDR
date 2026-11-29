@@ -177,7 +177,7 @@ impl StartupApp {
             _ => None,
         });
         let settings = loaded.as_ref().ok();
-        let labels = compat::Language::load_labels(&resource_dir().join("Languages"), &startup_language(&options, settings));
+        let labels = compat::Language::load_startup_labels(&resource_dir().join("Languages"), &startup_language(&options, settings));
         let loading_text = labels.localized("NDR.UI_STARTUP_LOADING", "폴더와 설정을 준비하는 중…", "Preparing folders and settings…");
         let failure_text = labels.localized("NDR.UI_STARTUP_FAILED", "시작 준비에 실패했습니다. 다시 실행해 주세요.", "Startup failed. Please reopen NDR.");
         let theme = settings.map_or(ndr::styles::DEFAULT_THEME.into(), |settings| settings.text("Theme", ndr::styles::DEFAULT_THEME));
