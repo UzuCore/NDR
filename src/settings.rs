@@ -827,8 +827,9 @@ mod tests {
         // New profiles use the GitHub theme and the standard NDR file categories.
         let fresh = Settings::default();
         assert_eq!(fresh.text("Theme", ""), "GitHub");
-        assert_eq!(fresh.values["ExtensionColors"][".zip"], "#D29922");
-        assert_eq!(fresh.values["ExtensionColors"][".jpg"], "#D2A8FF");
+        assert_eq!(fresh.values["ExtensionColors"][".zip"], "#808005");
+        assert_eq!(fresh.values["ExtensionColors"][".jpg"], "#D658E6");
+        assert_eq!(fresh.values["ExtensionColors"], Value::Object(default_extension_palette("Nexus")));
         assert_eq!(fresh.values["ExtensionColors"].as_object().unwrap().len(), 85);
         // Default pane (file list) font 16 px. Original points (MulDiv(size, 96, 72)): 12pt = 16px, 9pt = 12px.
         assert_eq!(fresh.values["ListFontSize"].as_f64(), Some(16.0));
