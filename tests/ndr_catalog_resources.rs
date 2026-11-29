@@ -138,10 +138,10 @@ fn every_locale_has_primary_dynamic_error_and_menu_captions() {
         "miAddRemoveProg", "miAdvDeselect", "miAdvSelect", "miArcAdd",
         "miArcExtractAuto", "miArcExtractToCurr", "miClearDescriptions", "miCommandLine",
         "miCompareFolder", "miControlPanel", "miCopyFilename", "miCopyFullPath",
-        "miCopyPath", "miEmptyRecycleBin", "miEmptyTemp", "miFind", "miFTPQuickConnect",
+        "miCopyPath", "miEmptyRecycleBin", "miFind", "miFTPQuickConnect",
         "miHelp", "miHomePage", "miNetwork", "miPasteAsShortcut", "miRestoreLastSel",
         "miSelectSameExt", "miSelectSameName", "miShowDriveButtons", "miShowFolders",
-        "miTextEditor", "miTextViewer", "miToLastDest", "miToTemp", "miViewButtonBar",
+        "miTextEditor", "miTextViewer", "miToLastDest", "miViewButtonBar",
         "miViewFileInfoBar", "miViewFindResult", "miViewFolderInfoBar", "miViewVertBar",
     ];
     let english = Language::load(catalogs(), "en");

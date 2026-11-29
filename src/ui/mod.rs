@@ -814,8 +814,6 @@ enum AsyncResult {
     DiskCapacity { pane: usize, generation: u64, disk: Option<(String, u64, u64)> },
     /// Original TfChecksum computation finished (dialog number, result text; None on failure).
     ChecksumDone { serial: u64, value: Option<String> },
-    /// File count and size counted separately before emptying the temp folder (original miEmptyTempClick's count, run separately so it does not block the screen).
-    TempCounted { folder: PathBuf, files: u64, bytes: u64 },
     /// Read a shell overlay icon (C# ProcessShellOverlayIcons). None means use the extension icon.
     OverlayIcon { path: PathBuf, image: Option<(usize, usize, Vec<u8>)> },
     /// Original FUN_004408f8: panel FTP connection succeeded / failed.
@@ -2200,7 +2198,6 @@ impl App {
                     }
                 }
                 AsyncResult::ChecksumDone { serial, value } => self.checksum_done(serial, value),
-                AsyncResult::TempCounted { folder, files, bytes } => self.empty_temp_counted(folder, files, bytes),
                 AsyncResult::FtpConnectFinished { pane, serial, request, result } => self.ftp_connect_finished(pane, serial, *request, result),
                 AsyncResult::FtpEdited { pane, focus, error } => self.ftp_edited(pane, focus, error),
                 AsyncResult::FtpReply { result } => self.ftp_reply(result),

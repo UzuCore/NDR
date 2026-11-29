@@ -873,7 +873,7 @@ impl SettingsForm {
                 Row::Combo { key, choices, selected, .. } => {
                     let value = selected.and_then(|i| choices.get(i)).map(|(v, _)| v.clone()).unwrap_or_default();
                     match key.as_str() {
-                        "Theme" | "LeftViewStyle" | "RightViewStyle" | "LeftSortMode" | "RightSortMode" | "LeftFolderSortMode" | "RightFolderSortMode" | "LeftGroupMode" | "RightGroupMode"
+                        "LeftViewStyle" | "RightViewStyle" | "LeftSortMode" | "RightSortMode" | "LeftFolderSortMode" | "RightFolderSortMode" | "LeftGroupMode" | "RightGroupMode"
                         | "LeftFolderCategoryMode" | "RightFolderCategoryMode" | "SizeUnit" | "Language" | "VaultSessionPolicy" => {
                             values.insert(key.clone(), Value::String(value));
                         }
@@ -915,6 +915,7 @@ impl SettingsForm {
             }
         }
         draft.set_strings("WorkingFolders", work);
+        if let Some(theme)=self.tabs.iter().find_map(|rows|combo_key(rows,"Theme")){draft.select_theme(&theme);}
         Ok(draft)
     }
 }

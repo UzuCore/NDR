@@ -27,8 +27,6 @@ pub(super) struct SystemHooks {
     pub create_shortcut: fn(&Path, &Path) -> Result<(), String>,
     /// C# _readClipboardFileDropList (CF_HDROP list). Tests do not touch the real clipboard.
     pub clipboard_files: fn() -> Vec<PathBuf>,
-    /// GetTempPathW + GetLongPathNameW of original miEmptyTempClick. Always a fake in tests so the real temp folder is not touched.
-    pub temp_folder: fn() -> Option<PathBuf>,
     /// C# ListLocal("::drives::"): ready drive roots.
     pub ready_drives: fn() -> Vec<PathBuf>,
     /// Reading (GetVolumeInformationW) and changing the drive volume name (SetVolumeLabelW of original FUN_004351cc, failure = GetLastError).
@@ -125,11 +123,6 @@ fn refuse_volume_label(_: &Path, _: &str) -> Result<(), u32> {
     Err(5)
 }
 
-#[cfg(test)]
-fn no_temp_folder() -> Option<PathBuf> {
-    None
-}
-
 fn system_clipboard_files() -> Vec<PathBuf> {
     native::read_clipboard_files().map(|(paths, _)| paths).unwrap_or_default()
 }
@@ -162,10 +155,6 @@ impl Default for SystemHooks {
             shortcut_folder: native::shortcut_target_folder,
             create_shortcut: native::create_original_shortcut,
             clipboard_files: system_clipboard_files,
-            #[cfg(not(test))]
-            temp_folder: native::temp_folder,
-            #[cfg(test)]
-            temp_folder: no_temp_folder,
             #[cfg(not(test))]
             ready_drives: native::ready_drives,
             #[cfg(test)]

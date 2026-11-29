@@ -1172,14 +1172,9 @@ fn original_selection_commands_follow_the_handlers() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn system_temp() -> Option<PathBuf> {
-    Some(std::env::temp_dir())
-}
-
-/// Original miSortByClick (0x431c88): choosing the same sort kind again toggles descending. miToTempClick (0x4330b0): GetTempPath + GetLongPathName,
-/// unchanged on failure.
+/// Original miSortByClick (0x431c88): choosing the same sort kind again toggles descending.
 #[test]
-fn original_sort_and_temp_commands_follow_the_handlers() {
+fn original_sort_and_removed_temp_commands_are_safe() {
     let (root, ctx, mut app) = fixture("origsort", "ko");
     app.refresh(0);
     wait_listing(&mut app, &ctx);
@@ -1193,14 +1188,10 @@ fn original_sort_and_temp_commands_follow_the_handlers() {
     app.dispatch("sortNone", &ctx);
     app.dispatch("sortNone", &ctx);
     assert!(app.settings.flag("LeftSortDescending", false), "None never toggles");
-    // To Temp: does not move on failure (the default test fake returns None).
-    let before = app.panes[0].path.clone();
-    app.dispatch("temp", &ctx);
-    assert_eq!(app.panes[0].path, before);
-    app.system.temp_folder = system_temp;
-    app.dispatch("temp", &ctx);
-    wait_listing(&mut app, &ctx);
-    assert_eq!(app.panes[0].path, std::env::temp_dir());
+    // Removed command strings from stale user configuration cannot navigate or delete.
+    let before=app.panes[0].path.clone();
+    app.dispatch("temp",&ctx);app.dispatch("emptyTemp",&ctx);
+    assert_eq!(app.panes[0].path,before);assert!(app.msgboxes.is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 

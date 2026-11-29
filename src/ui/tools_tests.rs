@@ -15,7 +15,6 @@ thread_local! {
     static SAVE_TARGET: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static OPEN_TARGET: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static PICKED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    static TEMP_FOLDER: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static DRIVES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
     static LABELS: RefCell<Vec<(PathBuf, String)>> = const { RefCell::new(Vec::new()) };
 }
@@ -35,9 +34,6 @@ fn fake_set_volume_label(root: &Path, label: &str) -> Result<(), u32> {
     }
     LABELS.with(|l| l.borrow_mut().push((root.to_path_buf(), label.to_owned())));
     Ok(())
-}
-fn fake_temp_folder() -> Option<PathBuf> {
-    TEMP_FOLDER.with(|t| t.borrow().clone())
 }
 fn launch(path: &Path, parameters: &str, directory: &Path) -> Result<(), String> {
     LAUNCHED.with(|l| l.borrow_mut().push((path.to_string_lossy().into_owned(), parameters.to_owned(), directory.to_path_buf())));
@@ -108,7 +104,7 @@ pub(super) fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, A
     app.save_dialog = save_target;
     app.open_dialog = open_target;
     app.folder_picker = picked;
-    app.system = super::tools_dialog::SystemHooks { network_drives: one_network_drive, add_connection: connect, cancel_connection: disconnect, explorer_enabled: explorer_off, set_explorer, run_verb, properties: record_properties, network_path_error: |_| 0, connect_share: |_| 1223, shortcut_folder: || None, create_shortcut: |_, _| Ok(()), clipboard_files: Vec::new, temp_folder: fake_temp_folder, ready_drives: fake_drives, volume_label: fake_volume_label, set_volume_label: fake_set_volume_label, disk_info: |_| None, drive_item: fake_drive_item, file_icon: |_, _| Some((1, 1, vec![255, 255, 255, 255])), overlay_icon: |_| None, path_icon: |_| None, per_file_icon: |_| false, font_file: |_| None, large_icon: |_| None, compact_path: |p, _| p.to_owned(), wheel_lines: || 3, play_wave: super::tools_dialog::record_wave, tree_root: |_| String::new(), shell_delete: |_, _| 2, shortcut_target: |_| None };
+    app.system = super::tools_dialog::SystemHooks { network_drives: one_network_drive, add_connection: connect, cancel_connection: disconnect, explorer_enabled: explorer_off, set_explorer, run_verb, properties: record_properties, network_path_error: |_| 0, connect_share: |_| 1223, shortcut_folder: || None, create_shortcut: |_, _| Ok(()), clipboard_files: Vec::new, ready_drives: fake_drives, volume_label: fake_volume_label, set_volume_label: fake_set_volume_label, disk_info: |_| None, drive_item: fake_drive_item, file_icon: |_, _| Some((1, 1, vec![255, 255, 255, 255])), overlay_icon: |_| None, path_icon: |_| None, per_file_icon: |_| false, font_file: |_| None, large_icon: |_| None, compact_path: |p, _| p.to_owned(), wheel_lines: || 3, play_wave: super::tools_dialog::record_wave, tree_root: |_| String::new(), shell_delete: |_, _| 2, shortcut_target: |_| None };
     wait_until(&mut app, &ctx, |app| app.panes.iter().all(|p| !p.loading));
     (root, ctx, app)
 }
@@ -2261,45 +2257,15 @@ fn toolbar_user_command_and_container_follow_the_original() {
 }
 
 #[test]
-fn empty_temp_asks_with_counts_and_empties_only_the_contents_like_the_original() {
-    let (root, ctx, mut app) = fixture("empty-temp", "en");
-    // Fake temp folder for tests (the real GetTempPathW folder is not touched).
-    let temp = root.join("fake-temp");
-    fs::create_dir_all(temp.join("sub")).unwrap();
-    fs::write(temp.join("a.txt"), "12345").unwrap();
-    fs::write(temp.join("sub").join("b.txt"), "123").unwrap();
-    let locked = temp.join("readonly.txt");
-    fs::write(&locked, "1").unwrap();
-    let mut permissions = fs::metadata(&locked).unwrap().permissions();
-    permissions.set_readonly(true);
-    fs::set_permissions(&locked, permissions).unwrap();
-    // When GetTempPathW fails (None), nothing happens.
-    TEMP_FOLDER.with(|t| *t.borrow_mut() = None);
-    app.dispatch("emptyTemp", &ctx);
-    assert!(app.msgboxes.is_empty() && app.original_dialogs.is_empty());
-    TEMP_FOLDER.with(|t| *t.borrow_mut() = Some(temp.clone()));
-    app.dispatch("emptyTemp", &ctx);
-    // Counting runs separately: the screen does not freeze meanwhile, and it asks when done.
-    wait_until(&mut app, &ctx, |app| !app.msgboxes.is_empty());
-    let (title, text) = app.msgboxes.first().map(|m| (m.title.clone(), m.text.clone())).expect("the MSG_EMPTYTEMP question");
-    assert_eq!(title, app.language_pack.text("RES.TITLE_EMPTYTEMP", "?"));
-    // The selected English UI must not inherit the Korean OS byte suffix.
-    let expected = app.language_pack.text("RES.MSG_EMPTYTEMP", "?").replacen("%d", "3", 1).replacen("%s", "9 bytes", 1);
-    assert_eq!(text, expected);
-    assert!(app.original_dialogs.is_empty(), "no cleanup scan window (C# flow) any more");
-    // No: unchanged.
-    app.answer_message_box(ndr::msgbox::IDNO, &ctx);
-    assert!(temp.join("a.txt").exists());
-    // Yes: deletes only the contents (read-only ones too, without asking) and keeps the folder.
-    app.dispatch("emptyTemp", &ctx);
-    wait_until(&mut app, &ctx, |app| !app.msgboxes.is_empty());
-    app.answer_message_box(ndr::msgbox::IDYES, &ctx);
-    wait_job(&mut app, &ctx);
-    assert!(temp.is_dir(), "the temporary folder itself stays (flag 0x10)");
-    assert_eq!(fs::read_dir(&temp).unwrap().count(), 0, "every item inside is gone");
-    assert!(app.original_dialogs.is_empty() && app.msgboxes.is_empty(), "no confirmation or error report (flags 0x20/0x40/0x80)");
-    TEMP_FOLDER.with(|t| *t.borrow_mut() = None);
-    fs::remove_dir_all(root).unwrap();
+fn batch1512_removed_temp_commands_are_not_importable_or_executable(){
+    let (root,ctx,mut app)=fixture("removed-temp","en");
+    let map=ndr::compat::ShortcutMap::parse(Some("NEXUSFILESHORTCUT1.0\r\nmiToTemp=Ctrl+P\r\nmiEmptyTemp=Ctrl+Shift+P\r\nmiOptions=F8\r\n"));
+    assert!(!map.to_text().contains("miToTemp")&&!map.to_text().contains("miEmptyTemp"));
+    assert_eq!(map.resolve(ndr::compat::text_to_shortcut("Ctrl+P")),None);assert_eq!(map.resolve(ndr::compat::text_to_shortcut("Ctrl+Shift+P")),None);
+    let mut map=map;assert!(map.set_binding("miEmptyTemp","F8").is_err());assert!(map.set_binding("miToTemp","F8").is_err());
+    let before=app.panes[0].path.clone();let marker=root.join("keep.txt");fs::write(&marker,b"keep").unwrap();app.dispatch("temp",&ctx);app.dispatch("emptyTemp",&ctx);
+    assert_eq!(app.panes[0].path,before);assert!(app.msgboxes.is_empty()&&app.original_dialogs.is_empty());assert_eq!(fs::read(&marker).unwrap(),b"keep");
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -1031,9 +1031,49 @@ pub fn color_sort_key_with_palette(entry: &Entry, extension_colors: Option<&serd
     if tcolor(element("NXFORE")) == Some(file) { u32::MAX } else { file }
 }
 
+/// Precomputed palette sort keys. First case-insensitive map match wins,
+/// including invalid values, exactly like the legacy single-row lookup.
+pub struct ColorSortPlan{folder:u32,extensions:HashMap<String,u32>}
+impl ColorSortPlan{
+    pub fn new(extension_colors:Option<&serde_json::Map<String,Value>>,nexus_colors:Option<&serde_json::Map<String,Value>>,theme:&str)->Self{
+        let element=|key:&str|lookup(nexus_colors,key).filter(|v|hex_color(v).is_some()).or_else(||crate::styles::theme_element_color(theme,key));
+        let classic=crate::styles::canonical_theme_name(theme)=="Classic";
+        let back=if classic{element("NXBACK").and_then(crate::styles::parse_color).unwrap_or([250,250,251,255])}else{[0,0,0,255]};
+        let tcolor=|value:Option<&str>|value.and_then(hex_color).map(|(r,g,b)|{
+            let [r,g,b,_]=if classic{crate::styles::classic_text_on([r,g,b,255],back,5.5)}else{[r,g,b,255]};
+            (u32::from(b)<<16)|(u32::from(g)<<8)|u32::from(r)
+        });
+        let fore=tcolor(element("NXFORE"));
+        let mut extensions=HashMap::with_capacity(extension_colors.map_or(0,|m|m.len()));
+        if let Some(map)=extension_colors{for (ext,value) in map{
+            extensions.entry(ext.to_ascii_lowercase()).or_insert_with(||tcolor(value.as_str()).filter(|k|Some(*k)!=fore).unwrap_or(u32::MAX));
+        }}
+        Self{folder:tcolor(element("NXFOLDER")).unwrap_or(u32::MAX),extensions}
+    }
+    pub fn key(&self,entry:&Entry)->u32{
+        if entry.is_dir{return self.folder}
+        let ext=list_extension(&entry.name);
+        if ext.bytes().any(|b|b.is_ascii_uppercase()){
+            self.extensions.get(&ext.to_ascii_lowercase()).copied().unwrap_or(u32::MAX)
+        }else{self.extensions.get(ext).copied().unwrap_or(u32::MAX)}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch1521_color_sort_index_matches_reference(){
+        let mut colors=crate::settings::default_extension_palette("Nexus");
+        colors.insert(".TXT".into(),Value::Null);colors.insert(".z".into(),Value::String("#C6C7C9".into()));colors.insert(".unknown".into(),Value::String("invalid".into()));
+        let override_map=serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"NXFORE":"ABCDEF","NXBACK":"101010","NXFOLDER":"334455"})).unwrap();
+        for theme in crate::styles::THEMES{for map in [None,Some(&override_map)]{
+            let plan=ColorSortPlan::new(Some(&colors),map,theme);
+            for name in ["foo.txt","foo.TXT","foo.TXt","foo.ZIP","foo.mp3","foo.unknown","foo.z","foo",".bashrc","a.\u{d55c}","foo.aBcD"]{
+                for directory in [true,false]{let e=entry(name,directory,0,0);assert_eq!(plan.key(&e),color_sort_key_with_palette(&e,Some(&colors),map,theme),"{theme} {name}");}
+            }
+        }}
+    }
     use std::{path::PathBuf, time::Duration};
 
     fn entry(name: &str, is_dir: bool, size: u64, attributes: u32) -> Entry {

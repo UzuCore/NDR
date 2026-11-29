@@ -76,15 +76,9 @@ pub fn default_element_color(key: &str) -> Option<&'static str> {
 // Each skin has a complete role palette. The historical default table above
 // also remains the key ordering and fallback for legacy imported .col files.
 const GITHUB_ELEMENTS: &[(&str, &str)] = &[
-    ("NXBACK", "0D1117"), ("NXFORE", "E6EDF3"),
-    ("NXFOLDER", "79C0FF"), ("NXDRIVE", "D2A8FF"),
-    ("NXREADONLY", "E3B341"), ("NXHIDDEN", "FF7B72"),
-    ("NXDESC", "8BABC7"), ("NXMB", "F0883E"), ("NXGB", "FF7B72"),
-    ("NXSIZE", "A0ABB7"), ("NXTIME", "8B949E"), ("NXATTR", "A0ABB7"),
-    ("NXSELECT", "58A6FF"), ("NXLINE", "30363D"),
-    ("NXTBACK", "0D1117"), ("NXTFORE", "E6EDF3"),
-    ("NXTOPENED", "80BBFA"), ("NXTFOCUSED", "79C0FF"),
-    ("NXTLINE", "46515E"), ("NXTHINT", "A0ABB7"),
+    // GitHub has its own surfaces and selection, but shares Nexus ink.
+    ("NXBACK", "0D1117"), ("NXSELECT", "58A6FF"), ("NXLINE", "30363D"),
+    ("NXTBACK", "0D1117"), ("NXTLINE", "46515E"),
 ];
 
 // Preserve the Nexus file classification palette; its tree is dark too.
@@ -178,6 +172,9 @@ pub fn theme_element_color(theme: &str, key: &str) -> Option<&'static str> {
     if let Some((_, color)) = elements.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
         return Some(*color);
     }
+    if canonical_theme_name(theme)=="GitHub"{
+        if let Some((_,color))=NEXUS_TREE_ELEMENTS.iter().find(|(name,_)|name.eq_ignore_ascii_case(key)){return Some(*color);}
+    }
     default_element_color(key)
 }
 
@@ -206,21 +203,22 @@ fn batch1291_classic_defaults_and_display_contrast(){
         assert!(contrast_ratio(adjusted,bg)>=4.5);
     }
     assert_eq!(theme_element_color("Nexus","NXFORE"),Some("C6C7C9"));
-    assert_eq!(theme_element_color("GitHub","NXFOLDER"),Some("79C0FF"));
+    assert_eq!(theme_element_color("GitHub","NXFOLDER"),Some("EF4242"));
 }
 
 #[test]
-fn skin_palettes_are_independent_and_migrate_cyan() {
+fn dark_skin_ink_is_shared_classic_is_independent_and_cyan_migrates() {
     for (key, _) in DEFAULT_ELEMENTS {
         for theme in THEMES {
             assert!(theme_element_color(theme,key).and_then(parse_color).is_some(),"{theme} {key}");
         }
     }
-    for key in ["NXBACK","NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXSIZE","NXTIME","NXATTR","NXSELECT","NXLINE","NXTBACK"]{
+    for key in ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
         let colors=THEMES.map(|theme|theme_element_color(theme,key));
-        assert_ne!(colors[0],colors[1],"{key}");
-        assert_ne!(colors[0],colors[2],"{key}");
-        assert_ne!(colors[1],colors[2],"{key}");
+        assert_eq!(colors[0],colors[1],"{key}");assert_ne!(colors[0],colors[2],"{key}");
+    }
+    for key in ["NXBACK","NXSELECT","NXLINE","NXTBACK","NXTLINE"]{
+        let colors=THEMES.map(|theme|theme_element_color(theme,key));assert_ne!(colors[0],colors[1],"{key}");assert_ne!(colors[0],colors[2],"{key}");
     }
     for theme in THEMES{
         let bg=parse_color(theme_element_color(theme,"NXTBACK").unwrap()).unwrap();

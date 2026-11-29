@@ -3017,23 +3017,6 @@ pub fn clipboard_has_files() -> bool {
     unsafe { IsClipboardFormatAvailable(15) != 0 }
 }
 
-/// Original miEmptyTempClick: GetTempPathW(0x400) → GetLongPathNameW(0x400). None if either one fails.
-pub fn temp_folder() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    let mut short = [0u16; 0x400];
-    let mut long = [0u16; 0x400];
-    // SAFETY: both buffers hold 0x400 UTF-16 units; the APIs write at most that many and NUL-terminate.
-    let length = unsafe { GetTempPathW(0x400, short.as_mut_ptr()) } as usize;
-    if length == 0 || length >= short.len() {
-        return None;
-    }
-    let length = unsafe { GetLongPathNameW(short.as_ptr(), long.as_mut_ptr(), 0x400) } as usize;
-    if length == 0 || length >= long.len() {
-        return None;
-    }
-    Some(PathBuf::from(std::ffi::OsString::from_wide(&long[..length])))
-}
-
 /// StrFormatByteSizeW(size, 0x80 slots) — the shell format the original uses for size text ("1.50 MB", "512 bytes").
 pub fn format_byte_size(bytes: u64) -> String {
     let mut buffer = [0u16; 0x80];

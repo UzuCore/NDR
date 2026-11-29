@@ -685,14 +685,15 @@ pub struct ScanOptions {
 /// Same filter as scan (reparse points and excluded paths are left out).
 pub fn child_folder_names(folder: &Path, options: &ScanOptions) -> Vec<String> {
     let Ok(read) = fs::read_dir(folder) else { return vec![] };
+    let excluded=excluded_keys(options);
     read.flatten()
         .filter_map(|entry| {
             let meta = entry.metadata().ok()?;
             if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 || (!options.show_hidden && hidden(&meta)) {
                 return None;
             }
-            let text = entry.path().to_string_lossy().to_lowercase();
-            if options.excluded.iter().any(|e| e.to_lowercase().trim_end_matches('\\') == text) {
+            // No path allocation or case folding when no exclusion is configured.
+            if !excluded.is_empty()&&excluded.contains(&entry.path().to_string_lossy().to_lowercase()){
                 return None;
             }
             Some(entry.file_name().to_string_lossy().into_owned())

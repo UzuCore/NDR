@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 /// Default file list (pane) font size (ListFontSize, pixels). User decision: 16 px (the original default\nexusfile.ini has "Segoe UI",9 = 12 px).
 pub const DEFAULT_LIST_FONT_PIXELS: f64 = 16.;
@@ -406,6 +406,25 @@ impl Settings {
                 if stock{stored.remove("Classic");}
             }
         }
+        // The two dark skins use the same Nexus stock font colors.
+        // Only exact old GitHub defaults are migrated, never custom data.
+        if original_schema<9{
+            // A legacy settings-dialog switch could carry an unedited
+            // stock palette across themes. Repair only exact stock maps.
+            let known=[Value::Object(extension_palette(Some(&BUILD49_GITHUB_EXTENSION_SWATCHES))),Value::Object(default_extension_palette("Nexus")),Value::Object(default_extension_palette("Classic")),Value::Object(extension_palette(Some(&BUILD48_CLASSIC_EXTENSION_SWATCHES)))];
+            if no_import&&self.values.get("ExtensionColors").is_some_and(|m|known.contains(m)){
+                let defaults=default_extension_palette(self.text_ref("Theme",crate::styles::DEFAULT_THEME));
+                self.values.insert("ExtensionColors".into(),Value::Object(defaults));
+            }
+            if let Some(stored)=self.values.get_mut("SkinColorOverrides").and_then(Value::as_object_mut){
+                for theme in crate::styles::THEMES{
+                    let stock=stored.get(theme).is_some_and(|s|s.get("ExtensionColors").is_some_and(|m|known.contains(m))
+                        &&s.get("UseNexusFileColorMap").and_then(Value::as_bool)!=Some(true)
+                        &&s.get("NexusFileColorMapValues").and_then(Value::as_object).is_none_or(Map::is_empty));
+                    if stock{stored.remove(theme);}
+                }
+            }
+        }
         for (key, default) in [
             ("LastDestination", ""),
             ("LeftStartPath", ""),
@@ -613,7 +632,7 @@ const R126_EXTENSION_SWATCHES:[&str;14]=[
     "#E10000","#D857EA","#408080","#808080","#804000","#FF00FF","#8080FF",
     "#FF8040","#EFF41C","#00FF40","#D65A36","#0B8AB5","#5FA7DC","#808000",
 ];
-const GITHUB_EXTENSION_SWATCHES:[&str;14]=[
+const BUILD49_GITHUB_EXTENSION_SWATCHES:[&str;14]=[
     "#FF7B72","#D2A8FF","#7EE787","#8B949E","#E3B341","#BC8CFF","#79C0FF",
     "#FFA657","#F2CC60","#3FB950","#F0883E","#56D4DD","#A5D6FF","#D29922",
 ];
@@ -633,7 +652,6 @@ fn extension_palette(swatches:Option<&[&str;14]>)->Map<String,Value>{
 
 pub fn default_extension_palette(theme:&str)->Map<String,Value>{
     match crate::styles::canonical_theme_name(theme){
-        "GitHub"=>extension_palette(Some(&GITHUB_EXTENSION_SWATCHES)),
         "Classic"=>extension_palette(Some(&["#202020";14])),
         _=>extension_palette(None),
     }
@@ -658,7 +676,7 @@ mod tests {
                 assert_eq!(s.values["ExtensionColors"],Value::Object(defaults.clone()));
                 let once=s.values.clone();s.normalize();assert_eq!(s.values,once);
             }
-            if theme!="Nexus"{
+            if theme=="Classic"{
                 let bg=crate::styles::theme_element_color(theme,"NXBACK").and_then(crate::styles::parse_color).unwrap();
                 for color in defaults.values(){
                     let c=crate::styles::parse_color(color.as_str().unwrap()).unwrap();
@@ -688,6 +706,16 @@ mod tests {
         stock.values["SkinColorOverrides"]["Classic"]=json!({"ExtensionColors":old,"NexusFileColorMapValues":{},"UseNexusFileColorMap":false});
         stock.normalize();stock.set_text("Theme","Classic");assert_eq!(stock.values["ExtensionColors"],json!(default_extension_palette("Classic")));
         let once=stock.values.clone();stock.normalize();assert_eq!(stock.values,once);
+    }
+    #[test]
+    fn batch1511_shared_dark_stock_migrates_and_preserves_custom_maps(){
+        assert_eq!(default_extension_palette("GitHub"),default_extension_palette("Nexus"));
+        let old=extension_palette(Some(&BUILD49_GITHUB_EXTENSION_SWATCHES));
+        let mut stock=Settings::default();stock.values.insert("SchemaVersion".into(),json!(8));stock.values.insert("ExtensionColors".into(),json!(old));stock.normalize();
+        assert_eq!(stock.values["ExtensionColors"],json!(default_extension_palette("Nexus")));
+        stock.set_text("Theme","Classic");stock.values.insert("SchemaVersion".into(),json!(8));stock.values.insert("ExtensionColors".into(),json!(default_extension_palette("Nexus")));stock.normalize();assert_eq!(stock.values["ExtensionColors"],json!(default_extension_palette("Classic")));stock.set_text("Theme","GitHub");
+        let mut custom=old.clone();custom.insert(".jpg".into(),json!("#123456"));stock.values.insert("SchemaVersion".into(),json!(8));stock.values.insert("ExtensionColors".into(),json!(custom));stock.normalize();assert_eq!(stock.values["ExtensionColors"],json!(custom));
+        stock.set_text("Theme","Nexus");stock.values.insert("SchemaVersion".into(),json!(8));stock.values["SkinColorOverrides"]["GitHub"]=json!({"ExtensionColors":old,"NexusFileColorMapValues":{},"UseNexusFileColorMap":false});stock.normalize();stock.set_text("Theme","GitHub");assert_eq!(stock.values["ExtensionColors"],json!(default_extension_palette("Nexus")));
     }
     #[test]
     fn skin_palette_overrides_survive_switch_restart_and_empty_maps(){

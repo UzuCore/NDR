@@ -1309,8 +1309,8 @@ impl LocalListingPlan {
             entries.retain(|e| !e.is_parent());
             entries.insert(0, parent);
         }
-        let color = |entry: &Entry| ndr::listing::color_sort_key_with_palette(entry,
-            self.view.extension_colors.as_deref(), self.nexus_colors.as_deref(), &self.theme);
+        let palette=(self.options.file_mode=="Color"||self.options.folder_mode=="Color").then(||ndr::listing::ColorSortPlan::new(self.view.extension_colors.as_deref(),self.nexus_colors.as_deref(),&self.theme));
+        let color=|entry:&Entry|palette.as_ref().map_or(u32::MAX,|p|p.key(entry));
         ndr::listing::sort_pane_entries(entries, &self.options, &color, &self.view.group_mode,
             &self.view.category_mode, self.group_descending);
         let sort_us=sorting.elapsed().as_micros() as u64;
@@ -1888,7 +1888,8 @@ impl App {
             .then(|| self.settings.values.get("NexusFileColorMapValues").and_then(|value| value.as_object()))
             .flatten();
         let theme = self.settings.text("Theme", ndr::styles::DEFAULT_THEME);
-        let color = |entry: &Entry| ndr::listing::color_sort_key_with_palette(entry, extension_colors, nexus_colors, &theme);
+        let palette=(options.file_mode=="Color"||options.folder_mode=="Color").then(||ndr::listing::ColorSortPlan::new(extension_colors,nexus_colors,&theme));
+        let color=|entry:&Entry|palette.as_ref().map_or(u32::MAX,|p|p.key(entry));
         let pane = &mut self.panes[index];
         // At a drive's top-level folder, the appended drive and '..' both
         // target the drive root. Preserve the row's role as well as its path.

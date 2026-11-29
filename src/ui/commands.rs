@@ -678,7 +678,7 @@ impl App {
                 "goRoot" | "goLastDestination" | "find" | "findNext" |
                 "newTab" | "closeTab" | "openInNewTab" |
                 "desktop" | "documents" | "pictures" | "music" |
-                "videos" | "downloads" | "temp" | "about" | "help" |
+                "videos" | "downloads" | "about" | "help" |
                 "homepage" | "showInfo" | "filter" => (),
                 // File-based commands require the authenticated virtual
                 // drive, not a pseudo path beneath the physical .ndr file.
@@ -955,8 +955,7 @@ impl App {
             "pasteShortcut"=>self.paste_shortcut_command(),
             "diskCopy"=>self.open_disk_copy(),
             // User request: Disk Cleanup (original miCleanupDisk, TfCleanup) was removed.
-            "emptyTemp"=>self.empty_temp_command(),
-            "desktop"|"documents"|"pictures"|"music"|"videos"|"downloads"|"temp"=>self.special_folder_command(id),
+            "desktop"|"documents"|"pictures"|"music"|"videos"|"downloads"=>self.special_folder_command(id),
             "openRecycle"=>result=(self.system.run_verb)(Path::new("shell:RecycleBinFolder"),"open"),
             "emptyRecycle"=>self.empty_recycle_command(),
             "browseNetwork"=>self.browse_network_command(),

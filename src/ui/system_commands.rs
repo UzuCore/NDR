@@ -388,8 +388,6 @@ impl App {
             .flatten();
         let path = match (configured, id) {
             (Some(value), _) => PathBuf::from(ndr::command_line::expand_setting(&value)),
-            // Original miToTempClick (0x4330b0): GetTempPathW -> GetLongPathNameW; stops if either fails.
-            (None, "temp") => (self.system.temp_folder)()?,
             (None, "downloads") => PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Downloads"),
             (None, other) => native::special_folder(other).unwrap_or_default(),
         };

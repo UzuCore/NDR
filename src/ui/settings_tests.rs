@@ -735,6 +735,27 @@ fn skin_color_page_and_export_follow_active_palette(){
 }
 
 #[test]
+fn batch1513_skin_menu_and_settings_use_the_shared_dark_palette(){
+    let (root,ctx,mut app)=fixture("dark-palette-switch","en");
+    let dark=ndr::settings::default_extension_palette("Nexus");
+    let roles=["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"];
+    app.apply_theme("Nexus");let ink=roles.map(|r|app.basic_list_color(r));
+    for theme in ["GitHub","Nexus","Classic","GitHub"]{
+        app.apply_theme(theme);app.dispatch("options",&ctx);
+        let result=app.settings_form().unwrap().commit().unwrap();
+        let expected=if theme=="Classic"{ndr::settings::default_extension_palette("Classic")}else{dark.clone()};
+        assert_eq!(result.text("Theme",""),theme);assert_eq!(result.values["ExtensionColors"],serde_json::json!(expected));
+        if theme!="Classic"{assert_eq!(roles.map(|r|app.basic_list_color(r)),ink);}
+        assert!(app.settings_form().unwrap().row_mut("Theme").is_none());
+        app.settings_action(SettingsAction::Cancel,&ctx);
+    }
+    app.apply_theme("Classic");app.dispatch("options",&ctx);set_text(&mut app,"ExtensionColors",".txt=#123456");app.settings_action(SettingsAction::Ok,&ctx);
+    app.apply_theme("Nexus");assert_eq!(app.settings.values["ExtensionColors"],serde_json::json!(dark));
+    app.apply_theme("Classic");assert_eq!(app.settings.values["ExtensionColors"],serde_json::json!({".txt":"#123456"}));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn batch1292_classic_dialog_and_file_map_contrast_are_independent(){
     let (root,ctx,mut app)=fixture("classic-contrast","en");
     let ratio=|a:Color32,b:Color32|ndr::styles::contrast_ratio([a.r(),a.g(),a.b(),255],[b.r(),b.g(),b.b(),255]);

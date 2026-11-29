@@ -2954,7 +2954,7 @@ fn main_menu_items_follow_the_tfmain_dfm() {
         "miFolderTree miFavorites - miNewFolder - miHistoryBack miHistoryForward - miToParent miToRoot miToLastDest - miNetwork - miSetWorkFolder+miGoToWorkFolder - miRefresh",
         "miEditCopy miEditCut miEditPaste miPasteAsShortcut - miCopyFullPath miCopyFileName miCopyPath - miSelect miSelectAll miInvertSelection miAdvSelect miAdvDeselect - miRestoreLastSel miSelectSameExt miSelectSameName - miFind miFindNext",
         "miLanguage miSkin - miDualView miShowFolders - miViewToolbar miViewFindResult miViewVertBar miViewButtonBar - miShowDriveButtons miViewFolderInfoBar miViewFileInfoBar - miNewTab - miListStyle miColumn - miSortBy miFilter - miShowHidden",
-        "miToDesktop miToDocuments miToPictures miToMusic miToVideos miToDownloads - miControlPanel miAddRemoveProg - miRecycleBin miEmptyRecycleBin - miToTemp miEmptyTemp - miCommandLine",
+        "miToDesktop miToDocuments miToPictures miToMusic miToVideos miToDownloads - miControlPanel miAddRemoveProg - miRecycleBin miEmptyRecycleBin - miCommandLine",
         "miArcAdd - miArcExtract miArcExtractToCurr miArcExtractAuto",
         "miFTPQuickConnect - miFTPConnect miFTPDisconnect - miFTPGet miFTPPut - miMapNetworkDrive miUnmapNetworkDrive",
         // User request: Disk Cleanup (miCleanupDisk) was removed.
@@ -4189,8 +4189,9 @@ fn skin_default_list_colors_switch_and_old_cyan_profile_is_normalized() {
     let colors = ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXSELECT"];
     let palette: Vec<_> = colors.iter().map(|c| app.basic_list_color(c)).collect();
     app.apply_theme("Nexus");
-    assert_ne!(a, app.panes[0].view.colors);
-    assert_ne!(palette,colors.iter().map(|c|app.basic_list_color(c)).collect::<Vec<_>>());
+    assert_eq!(a, app.panes[0].view.colors);
+    // Selection background is intentionally skin-specific, ink is shared.
+    assert_eq!(palette[..11],colors[..11].iter().map(|c|app.basic_list_color(c)).collect::<Vec<_>>());
     let nexus=app.panes[0].view.colors.clone();
     app.apply_theme("Classic");
     assert_ne!(nexus,app.panes[0].view.colors);

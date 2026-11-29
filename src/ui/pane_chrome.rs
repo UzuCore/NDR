@@ -1330,7 +1330,6 @@ impl FolderMutationScope {
             }
             Operation::Delete { sources, .. } | Operation::DeleteSkipping { sources, .. }
             | Operation::Shred { sources } => add_sources(&mut add, sources),
-            Operation::EmptyFolder { folder } => add(folder),
             Operation::Mkdir { path } => add(path),
             Operation::Rename { source, destination } => { add(source); add(destination); }
         }

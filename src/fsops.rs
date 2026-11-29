@@ -79,11 +79,6 @@ pub enum Operation {
     Shred {
         sources: Vec<PathBuf>,
     },
-    /// The delete job of original miEmptyTempClick (0x434344) (mode 2, flags 0xF0): permanently deletes only the items inside the folder and keeps the folder (0x10),
-    /// without asking about attributes (0x20), continuing without asking on errors (0x40) and without notices (0x80).
-    EmptyFolder {
-        folder: PathBuf,
-    },
     Mkdir {
         path: PathBuf,
     },
@@ -222,7 +217,6 @@ pub fn run_with_locale(
         deleted_descriptions: None,
         options,
         language,
-        quiet: false,
         last_copy_progress: None,
         last_progress: None,
         copy_buffer: Vec::new(),
@@ -380,19 +374,6 @@ pub fn run_with_locale(
                             }
                             j.report(p, message, boundary)?;
                         }
-                    }
-                }
-            }
-            Operation::EmptyFolder { folder } => {
-                j.quiet = true;
-                let children: Vec<PathBuf> = match fs::read_dir(&folder) {
-                    Ok(items) => items.filter_map(|item| item.ok().map(|i| i.path())).collect(),
-                    Err(_) => Vec::new(),
-                };
-                for child in children {
-                    j.check()?;
-                    if j.delete_filtered(&child, &[], 0, true).is_err() && j.cancel.load(Ordering::Relaxed) {
-                        return Err("Cancelled".into());
                     }
                 }
             }
@@ -1945,8 +1926,6 @@ struct Job {
     deleted_descriptions: Option<DeletedDescriptionBatch>,
     options: OperationOptions,
     language: Option<crate::compat::Language>,
-    /// Original flags 0x40|0x80 (EmptyFolder): errors are neither asked about nor reported.
-    quiet: bool,
 }
 /// The loader yields a BTreeMap with the original spelling. When
 /// case-folded names collide, the old linear lookup chose the first key in
@@ -2156,9 +2135,6 @@ impl Job {
     }
     /// C# FileOperationControl.ReportError: reports the error. In ask mode waits for the answer; not continuing cancels (Err).
     fn report(&self, path: PathBuf, message: String, can_continue: bool) -> Result<(), String> {
-        if self.quiet {
-            return Ok(());
-        }
         if !self.options.interactive_errors {
             let _ = self.events.send(Event::Error { path, message });
             return Ok(());

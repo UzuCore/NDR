@@ -2473,7 +2473,7 @@ impl ShortcutMap {
             .map(|&(action, chord)| {
                 let text = shortcut_to_text(chord);
                 // Keep the existing exported profile spelling for these menu actions.
-                if matches!(action, "miShred" | "miPasteAsShortcut" | "miFindNext" | "miEmptyRecycleBin" | "miEmptyTemp") {
+                if matches!(action, "miShred" | "miPasteAsShortcut" | "miFindNext" | "miEmptyRecycleBin") {
                     let key = text.strip_prefix("Ctrl+Shift+").unwrap_or(&text);
                     format!("{action}=Shift+Ctrl+{key}")
                 } else {
@@ -2499,6 +2499,9 @@ impl ShortcutMap {
                 }
             }
         }
+        // A complete imported legacy shortcut file can still mention
+        // removed commands; discard them before editor/export/resolve.
+        lines.retain(|line|!["miToTemp","miEmptyTemp"].iter().any(|name|shortcut_name(line).eq_ignore_ascii_case(name)));
         let mut menu_shortcuts: BTreeMap<_, _> = MENU_SHORTCUTS
             .iter()
             .map(|(n, k)| ((*n).to_owned(), *k))
@@ -3186,8 +3189,6 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miAddRemoveProg", ALT | 0x7a),
         ("miRecycleBin", CTRL | b'B' as u16),
         ("miEmptyRecycleBin", SHIFT | CTRL | b'B' as u16),
-        ("miToTemp", CTRL | b'P' as u16),
-        ("miEmptyTemp", SHIFT | CTRL | b'P' as u16),
         ("miCommandLine", 0xbf),
         ("miArcAdd", CTRL | b'A' as u16),
         ("miArcMove", CTRL | SHIFT | b'A' as u16),
@@ -3393,8 +3394,6 @@ const MENU_SHORTCUTS: &[(&str, u16)] = &[
     ("miRecycleBin", 0x4042),
     ("miEmptyRecycleBin", 0x6042),
     ("N134", 0x0000),
-    ("miToTemp", 0x4050),
-    ("miEmptyTemp", 0x6050),
     ("N137", 0x0000),
     ("miCommandLine", 0x0000),
     ("miArcAdd", 0x4041),
