@@ -166,8 +166,9 @@ pub(super) fn valid_new_name(form: &RenameForm, index: usize) -> bool {
 fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat::Language) -> Option<usize> {
     use super::original_dialogs::{access_job_colored, compact_button_height, take_dialog_char, vcl_wrapped_button};
     let screen = ui.ctx().content_rect();
-    let width = (screen.width() - 40.0).clamp(180.0, 650.0);
-    let height = (screen.height() - 54.0).clamp(180.0, 555.0);
+    // Reclaim the outer margin only on the smallest supported viewport.
+    let width = (screen.width() - if screen.width() < 400.0 { 24.0 } else { 40.0 }).clamp(180.0, 650.0);
+    let height = (screen.height() - if screen.height() < 300.0 { 44.0 } else { 54.0 }).clamp(180.0, 555.0);
     let mut selected_page = form.compact_page.min(2);
     let t = |key: &str, fallback: &str| text(language, key, fallback).replace('&', "");
     let raw = |key: &str, fallback: &str| language.raw(&format!("formAdvRename.{key}")).unwrap_or_else(|| fallback.to_owned());
@@ -334,10 +335,19 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                     let captions = [raw("Caption.btnDeleteAction", "< &Delete"), raw("Caption.btnUp", "Up"), raw("Caption.btnDown", "Down")];
                     let bw = (ui.available_width() - 8.0) / 3.0;
                     let bh = compact_button_height(ui, &captions, bw);
-                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), bh), egui::Sense::hover());
+                    // When long captions need a taller button than the entire
+                    // visible body, put each action on a full-width scroll row.
+                    let vertical = bh + 4.0 > body.height();
+                    let row = if vertical { None } else { Some(ui.allocate_exact_size(egui::vec2(ui.available_width(), bh), egui::Sense::hover()).0) };
                     for (i, caption) in captions.iter().enumerate() {
                         let enabled = selected.is_some_and(|n| match i { 0 => true, 1 => n > 0, _ => n + 1 < form.rules.len() });
-                        let rect = egui::Rect::from_min_size(row.min + egui::vec2(i as f32 * (bw + 4.0), 0.0), egui::vec2(bw, bh));
+                        let rect = if let Some(row) = row {
+                            egui::Rect::from_min_size(row.min + egui::vec2(i as f32 * (bw + 4.0), 0.0), egui::vec2(bw, bh))
+                        } else {
+                            let w = ui.available_width();
+                            let h = compact_button_height(ui, std::slice::from_ref(caption), w);
+                            ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover()).0
+                        };
                         if vcl_wrapped_button(ui, rect, enabled, caption).1 {
                             if let Some(index) = selected {
                                 if i == 0 { form.rules.remove(index); form.selected_rule = selection_after_remove(index, form.rules.len()); }

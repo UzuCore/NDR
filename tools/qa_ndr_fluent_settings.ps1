@@ -307,12 +307,13 @@ function Assert-CapsuleSeams($window,[string]$name,$minus,$plus) {
 function Open-Preferences {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $issued = [Diagnostics.Stopwatch]::new()
-    if ($Language -eq 'en' -or $Language -eq 'ko') {
+    if (Test-Path -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang'))) {
         $toolsPattern='^Tools$'; $optionsPattern='^(O\.\s*)?(Options|Settings|Preferences)(\.{3})?(\s.*)?$'
-        if($Language -eq 'ko'){
-            $catalog=Get-Content -LiteralPath (Join-Path $root 'Resources\Languages\ko.lang') -Encoding UTF8
-            $toolsText=(($catalog|Where-Object {$_ -like 'ToolButton.tbTools=*'}|Select-Object -First 1) -split '=',2)[1] -replace '\(&.\)',''
+        if($Language -ne 'en'){
+            $catalog=Get-Content -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang')) -Encoding UTF8
+            $toolsText=((($catalog|Where-Object {$_ -like 'ToolButton.tbTools=*'}|Select-Object -First 1) -split '=',2)[1] -replace '\(&.\)','' -replace '&','').Trim()
             $optionText=((($catalog|Where-Object {$_ -like 'Menu.miOptions=*'}|Select-Object -First 1) -split '=',2)[1] -replace '^&?O\.\s*','')
+            if(-not $toolsText -or -not $optionText){throw 'Localized Tools/Settings caption missing'}
             $toolsPattern='^'+[regex]::Escape($toolsText); $optionsPattern='^(O\.\s*)?'+[regex]::Escape($optionText)+'(\s.*)?$'
         }
         $tools = Wait-For {
