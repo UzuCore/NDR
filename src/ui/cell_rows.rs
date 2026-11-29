@@ -1,12 +1,71 @@
 ﻿//! Adaptive storage for immutable list display cells. Large ordinary lists
 //! keep the name column dense and encode consecutive identical values in
-//! other columns as runs. High-cardinality columns fall back to dense
-//! storage; sensitive/Vault rows always use independent dense strings.
-use std::{ops::Range,sync::Arc};
+//! other columns as runs or bounded dictionaries. Alternating repeated
+//! metadata stays compact; unique columns use dense storage. Sensitive
+//! Vault rows always use independent dense strings.
+use std::{collections::HashMap,ops::Range,sync::Arc};
 pub(super) type CellRow=[Arc<str>;7];
 pub(super) type CellRowRef<'a>=[&'a Arc<str>;7];
 const COMPRESS_ROWS:usize=4096;
 const DENSE_CHECK_ROWS:usize=64;
+// One byte per row, at most 256 distinct strings. Only select a
+// dictionary when the initial runs show strong evidence of reuse.
+const INDEXED_SAMPLE_VALUES:usize=16;
+const INDEXED_MAX_VALUE_BYTES:usize=256;
+
+#[derive(Clone,Debug,Default)]
+struct Indexed {
+    rows:Vec<u8>,
+    values:Vec<Arc<str>>,
+    lookup:HashMap<Arc<str>,u8>,
+    // The producer already shares common Arc strings. A tiny verified
+    // pointer cache avoids hashing them on every alternating row.
+    // IDs only: no raw pointer is retained or dereferenced.
+    recent:[u8;32],
+}
+impl Indexed {
+    fn get(&self,row:usize)->&Arc<str>{&self.values[usize::from(self.rows[row])]}
+    fn index(&mut self,text:&Arc<str>)->Option<u8>{
+        if let Some(&last)=self.rows.last(){
+            if &self.values[usize::from(last)]==text{return Some(last);}
+        }
+        let address=Arc::as_ptr(text) as *const u8 as usize;
+        let slot=((address>>4)^(address>>10)^(address>>18)) & (self.recent.len()-1);
+        let cached=self.recent[slot];
+        if self.values.get(usize::from(cached)).is_some_and(|v|Arc::ptr_eq(v,text)){
+            return Some(cached);
+        }
+        let i=if let Some(&i)=self.lookup.get(text.as_ref()){i}else{
+            // Bound retained metadata even after an indexed row is
+            // removed; long descriptions stay in the ordinary storage.
+            if text.len()>INDEXED_MAX_VALUE_BYTES{return None;}
+            let i=u8::try_from(self.values.len()).ok()?;
+            self.lookup.insert(text.clone(),i);
+            self.values.push(text.clone());
+            i
+        };
+        self.recent[slot]=i;
+        Some(i)
+    }
+    fn from_runs(runs:&[Run],len:usize,reserve:usize)->Option<Self>{
+        let mut index=Self::default();
+        // Test the cardinality before reserving a potentially large
+        // row array. High-cardinality inputs never pay that allocation.
+        for run in runs{
+            index.index(&run.text)?;
+            if index.values.len()>INDEXED_SAMPLE_VALUES{return None;}
+        }
+        index.rows.reserve_exact(len.max(reserve));
+        let mut start=0;
+        for run in runs{
+            let i=index.lookup[run.text.as_ref()];
+            index.rows.extend(std::iter::repeat_n(i,run.end-start));
+            start=run.end;
+        }
+        debug_assert_eq!(index.rows.len(),len);
+        Some(index)
+    }
+}
 
 #[derive(Clone,Debug)]
 struct Run {
@@ -18,6 +77,7 @@ struct Run {
 enum Column {
     Dense(Vec<Arc<str>>),
     Runs(Vec<Run>),
+    Indexed(Indexed),
 }
 
 impl Column {
@@ -25,30 +85,49 @@ impl Column {
         match self {
             Self::Dense(rows)=>&rows[row],
             Self::Runs(runs)=>&runs[runs.partition_point(|r|r.end<=row)].text,
+            Self::Indexed(index)=>index.get(row),
         }
     }
     fn make_dense(&mut self,len:usize,reserve:usize){
-        if let Self::Runs(runs)=self {
-            let mut rows=Vec::with_capacity(len.max(reserve));
-            let mut start=0;
-            for r in runs.iter(){
-                rows.extend(std::iter::repeat_with(||r.text.clone()).take(r.end-start));
-                start=r.end;
+        if matches!(self,Self::Dense(_)){return;}
+        let mut rows=Vec::with_capacity(len.max(reserve));
+        match self{
+            Self::Runs(runs)=>{
+                let mut start=0;
+                for r in runs.iter(){
+                    rows.extend(std::iter::repeat_with(||r.text.clone()).take(r.end-start));
+                    start=r.end;
+                }
             }
-            debug_assert_eq!(rows.len(),len);
-            *self=Self::Dense(rows);
+            Self::Indexed(index)=>{
+                rows.extend(index.rows.iter().map(|&i|index.values[usize::from(i)].clone()));
+            }
+            Self::Dense(_)=>unreachable!(),
         }
+        debug_assert_eq!(rows.len(),len);
+        *self=Self::Dense(rows);
     }
     fn limit_density(&mut self,len:usize,reserve:usize){
         // A run is larger than a dense Arc reference. Even with vector
         // growth, the compressed representation should stay economical.
-        if matches!(self,Self::Runs(runs) if len>=DENSE_CHECK_ROWS && runs.len()>len/4){
-            self.make_dense(len,reserve);
+        if let Self::Runs(runs)=self{
+            if len>=DENSE_CHECK_ROWS && runs.len()>len/4{
+                if let Some(index)=Indexed::from_runs(runs,len,reserve){
+                    *self=Self::Indexed(index);
+                }else{self.make_dense(len,reserve);}
+            }
         }
     }
     fn push(&mut self,text:Arc<str>,old_len:usize,reserve:usize){
         match self {
             Self::Dense(rows)=>rows.push(text),
+            Self::Indexed(index)=>{
+                if let Some(i)=index.index(&text){index.rows.push(i);}
+                else{
+                    self.make_dense(old_len,reserve.max(old_len.saturating_add(1)));
+                    if let Self::Dense(rows)=self{rows.push(text);}
+                }
+            }
             Self::Runs(runs)=>{
                 if let Some(last)=runs.last_mut().filter(|r|r.text==text){
                     last.end=old_len+1;
@@ -81,6 +160,13 @@ impl Column {
         if at==len{self.push(text,len,reserve);return;}
         match self {
             Self::Dense(rows)=>rows.insert(at,text),
+            Self::Indexed(index)=>{
+                if let Some(i)=index.index(&text){index.rows.insert(at,i);}
+                else{
+                    self.make_dense(len,reserve.max(len.saturating_add(1)));
+                    if let Self::Dense(rows)=self{rows.insert(at,text);}
+                }
+            }
             Self::Runs(runs)=>{
                 let i=Self::split(runs,at);
                 for r in &mut runs[i..]{r.end+=1;}
@@ -94,6 +180,7 @@ impl Column {
     fn remove(&mut self,at:usize,len:usize){
         match self {
             Self::Dense(rows)=>{rows.remove(at);},
+            Self::Indexed(index)=>{index.rows.remove(at);},
             Self::Runs(runs)=>{
                 let i=Self::split(runs,at);
                 let end=Self::split(runs,at+1);
@@ -109,6 +196,13 @@ impl Column {
         if self.get(at)==&text{return;}
         match self {
             Self::Dense(rows)=>rows[at]=text,
+            Self::Indexed(index)=>{
+                if let Some(i)=index.index(&text){index.rows[at]=i;}
+                else{
+                    self.make_dense(len,len);
+                    if let Self::Dense(rows)=self{rows[at]=text;}
+                }
+            }
             Self::Runs(_)=>{
                 self.remove(at,len);
                 self.insert(at,text,len-1,len);
@@ -120,6 +214,8 @@ impl Column {
         match self{
             Self::Dense(v)=>v.capacity()*std::mem::size_of::<Arc<str>>(),
             Self::Runs(v)=>v.capacity()*std::mem::size_of::<Run>(),
+            Self::Indexed(v)=>v.rows.capacity()+v.values.capacity()*std::mem::size_of::<Arc<str>>()
+                +v.lookup.capacity()*(std::mem::size_of::<(Arc<str>,u8)>()+1),
         }
     }
 }
@@ -196,7 +292,7 @@ impl CellRows {
                 CellRange(CellRangeInner::DenseColumns{
                     columns:std::array::from_fn(|i|match &columns[i]{
                         Column::Dense(v)=>v.as_slice(),
-                        Column::Runs(_)=>unreachable!("all columns were dense"),
+                        _=>unreachable!("all columns were dense"),
                     }),rows}),
             Storage::Columns{columns,..}=>CellRange(CellRangeInner::Columns(ColumnRange::new(columns,rows))),
         }
@@ -220,7 +316,11 @@ impl CellRows {
             Storage::Columns {len,reserve,columns} => {
                 *reserve = (*reserve).max(len.saturating_add(additional));
                 for column in columns {
-                    if let Column::Dense(rows) = column { rows.reserve_exact(additional); }
+                    match column {
+                        Column::Dense(rows)=>rows.reserve_exact(additional),
+                        Column::Indexed(index)=>index.rows.reserve_exact(additional),
+                        Column::Runs(_)=>{},
+                    }
                 }
             }
         }
@@ -312,7 +412,7 @@ struct ColumnRange<'a>{
 impl<'a> ColumnRange<'a>{
     fn new(columns:&'a [Column;7],rows:Range<usize>)->Self{
         let cursor=|row|std::array::from_fn(|i|match &columns[i]{
-            Column::Dense(_)=>0,
+            Column::Dense(_)|Column::Indexed(_)=>0,
             Column::Runs(runs)=>runs.partition_point(|r|r.end<=row),
         });
         let front=cursor(rows.start);
@@ -324,6 +424,7 @@ impl<'a> ColumnRange<'a>{
         let columns=self.columns;
         Some(std::array::from_fn(|i|match &columns[i]{
             Column::Dense(dense)=>&dense[row],
+            Column::Indexed(index)=>index.get(row),
             Column::Runs(runs)=>{
                 let cursor=&mut self.front[i];
                 // The range advances one row at a time, so at most one
@@ -338,6 +439,7 @@ impl<'a> ColumnRange<'a>{
         let columns=self.columns;
         Some(std::array::from_fn(|i|match &columns[i]{
             Column::Dense(dense)=>&dense[row],
+            Column::Indexed(index)=>index.get(row),
             Column::Runs(runs)=>{
                 let cursor=&mut self.back[i];
                 if *cursor>0 && runs[*cursor-1].end>row{*cursor-=1;}
@@ -460,6 +562,93 @@ mod tests{
             assert_eq!(packed.owned_row(at.min(reference.len()-1)),reference[at.min(reference.len()-1)]);
         }
         for (i,r) in reference.iter().enumerate(){assert_eq!(&packed.owned_row(i),r);}
+    }
+    #[test]
+    fn batch2290_alternating_metadata_uses_bounded_indices_and_preserves_edits(){
+        let n=100_000;
+        let mut packed=CellRows::default();packed.reset_for_build(n,true);
+        let mut plain=CellRows::default();plain.reset_for_build(n,false);
+        let values:[Arc<str>;7]=std::array::from_fn(|i|Arc::from(format!("metadata-{i}")));
+        for i in 0..n{
+            let r=std::array::from_fn(|c|if c==0{Arc::from(format!("name-{i}"))}
+                else{values[(i+c)%values.len()].clone()});
+            packed.push(r.clone());plain.push(r);
+        }
+        assert_eq!(packed,plain);
+        assert!(matches!(packed.0.as_ref(),Storage::Columns{columns,..}
+            if columns[1..].iter().all(|c|matches!(c,Column::Indexed(_)))));
+        // Six alternating metadata columns: dense 112 bytes per row
+        // becomes about 22, plus bounded dictionaries.
+        assert!(packed.allocation_bytes()<plain.allocation_bytes()/4);
+        let old=packed.clone();
+        let old_name=old.cell(n-1,0).clone();
+        for at in [0,1,n/2,n-1]{
+            let r=row(at);
+            packed.insert(at,r.clone());plain.insert(at,r);
+            packed.set(at,3,Arc::from("changed"));plain.set(at,3,Arc::from("changed"));
+            packed.remove(at+1);plain.remove(at+1);
+        }
+        assert_eq!(packed,plain);
+        assert_eq!(old.len(),n);
+        assert!(Arc::ptr_eq(&old_name,old.cell(n-1,0)));
+        assert_eq!(packed.range(10..210).rev().collect::<Vec<_>>(),
+            plain.range(10..210).rev().collect::<Vec<_>>());
+        // Late high cardinality converts once to dense, including a
+        // mutation when the dictionary is already full.
+        for i in 0..300{
+            let value:Arc<str>=Arc::from(format!("late-unique-{i}"));
+            packed.set(i,2,value.clone());plain.set(i,2,value);
+        }
+        assert!(matches!(packed.0.as_ref(),Storage::Columns{columns,..}
+            if matches!(columns[2],Column::Dense(_))));
+        assert_eq!(packed,plain);
+        packed.reserve_suffix(3);
+        for i in 0..3{let r=row(n+i);packed.push(r.clone());plain.push(r);}
+        assert_eq!(packed,plain);
+        packed.reset_for_build(2,true);
+        assert!(packed.is_empty()&&packed.capacity()<=1024);
+        assert_eq!(old.len(),n);
+    }
+    #[test]
+    fn batch2291_late_cardinality_push_and_insert_fallback_match_dense(){
+        for insert in [false,true]{
+            let n=4096;
+            let mut p=CellRows::default();p.reset_for_build(n,true);
+            let mut dense=CellRows::default();dense.reset_for_build(n,false);
+            for i in 0..n{let r=row(i);p.push(r.clone());dense.push(r);}
+            assert!(matches!(p.0.as_ref(),Storage::Columns{columns,..}
+                if matches!(columns[3],Column::Indexed(_))));
+            for i in 0..300{
+                let mut r=row(n+i);
+                r[3]=Arc::from(format!("unique-{i}"));
+                if insert{p.insert(i,r.clone());dense.insert(i,r);}
+                else{p.push(r.clone());dense.push(r);}
+            }
+            assert!(matches!(p.0.as_ref(),Storage::Columns{columns,..}
+                if matches!(columns[3],Column::Dense(_))));
+            assert_eq!(p,dense);
+        }
+    }
+    #[test]
+    fn batch2292_long_metadata_falls_back_and_equal_distinct_arcs_match(){
+        let n=4096;
+        let mut p=CellRows::default();p.reset_for_build(n,true);
+        let mut dense=CellRows::default();dense.reset_for_build(n,false);
+        for i in 0..n{
+            let r=row(i);
+            p.push(r.clone());dense.push(r);
+        }
+        assert!(matches!(p.0.as_ref(),Storage::Columns{columns,..}
+            if matches!(columns[3],Column::Indexed(_))));
+        for i in 0..n{
+            let equal:Arc<str>=Arc::from(format!("{}",i%3));
+            assert_eq!(p.cell(i,3),&equal);
+        }
+        let long:Arc<str>=Arc::from("x".repeat(INDEXED_MAX_VALUE_BYTES+1));
+        p.set(15,3,long.clone());dense.set(15,3,long);
+        assert!(matches!(p.0.as_ref(),Storage::Columns{columns,..}
+            if matches!(columns[3],Column::Dense(_))));
+        assert_eq!(p,dense);
     }
     #[test]
     fn unique_columns_are_dense_and_sensitive_never_compressed(){
