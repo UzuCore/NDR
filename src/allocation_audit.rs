@@ -64,19 +64,34 @@ fn native_memory() -> serde_json::Value {
         }
     }
     let (mut private, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64);
+    let (mut read_write,mut guard,mut executable,mut no_access,mut other,mut large2,mut large4)=(0u64,0u64,0u64,0u64,0u64,0u64,0u64);
     let mut address = 0usize;
     loop {
         let mut info = MEMORY_BASIC_INFORMATION::default();
         if unsafe { VirtualQuery(address as _, &mut info, std::mem::size_of_val(&info)) } == 0 { break; }
         if info.State == MEM_COMMIT {
             let size = info.RegionSize as u64;
-            match info.Type { MEM_PRIVATE => { private += size; regions += 1; }, MEM_MAPPED => mapped += size, MEM_IMAGE => image += size, _ => {} }
+            match info.Type {
+                MEM_PRIVATE => {
+                    private+=size; regions+=1;
+                    if info.Protect & 0x100 != 0 { guard+=size; }
+                    else if info.Protect & 0xf0 != 0 { executable+=size; }
+                    else if info.Protect & 0xff == 0x04 { read_write+=size; }
+                    else if info.Protect & 0xff == 0x01 { no_access+=size; }
+                    else { other+=size; }
+                    if size==2*1024*1024 {large2+=1;}
+                    if size==4*1024*1024 {large4+=1;}
+                }
+                MEM_MAPPED => mapped+=size, MEM_IMAGE => image+=size, _=>{}
+            }
         }
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= address { break; }
         address = next;
     }
-    serde_json::json!({"heaps":count,"validHeaps":valid,"heapAllocated":allocated,"heapCommitted":committed,"heapReserved":reserved,"primaryAllocated":main_allocated,"primaryCommitted":main_committed,"virtualPrivate":private,"privateRegions":regions,"mapped":mapped,"image":image})
+    serde_json::json!({"heaps":count,"validHeaps":valid,"heapAllocated":allocated,"heapCommitted":committed,"heapReserved":reserved,"primaryAllocated":main_allocated,"primaryCommitted":main_committed,"virtualPrivate":private,"privateRegions":regions,"mapped":mapped,"image":image,
+        "privateReadWrite":read_write,"privateGuard":guard,"privateExecutable":executable,"privateNoAccess":no_access,"privateOther":other,
+        "private2MiBRegions":large2,"private4MiBRegions":large4})
 }
 
 pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
@@ -97,22 +112,23 @@ pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
 /// The external harness closes only its own renderer with WM_CLOSE.
 pub(crate) fn direct_open(profile: Option<&Path>, idle: bool, ctx: &eframe::egui::Context) -> bool {
     use std::{sync::{Mutex, OnceLock}, time::{Duration, Instant}};
-    struct Cycle { remaining: usize, next: Instant, redraw_only: bool }
+    struct Cycle { remaining: usize, next: Instant, redraw_only: bool, period: Duration }
     static CYCLE: OnceLock<Mutex<Cycle>> = OnceLock::new();
     if profile.is_none() { return false; }
     let state = CYCLE.get_or_init(|| {
         let enabled = std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let remaining = if enabled { std::env::var("NDR_ALLOCATION_AUDIT_CYCLES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1000) } else { 0 };
         let redraw_only = std::env::var_os("NDR_ALLOCATION_AUDIT_REDRAW_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
-        Mutex::new(Cycle { remaining, next: Instant::now()+Duration::from_secs(3), redraw_only })
+        let period=Duration::from_millis(std::env::var("NDR_ALLOCATION_AUDIT_PERIOD_MS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(750).clamp(250,10_000));
+        Mutex::new(Cycle { remaining, next: Instant::now()+Duration::from_secs(3), redraw_only, period })
     });
     let Ok(mut state) = state.lock() else { return false };
     if state.remaining == 0 { return false; }
     ctx.request_repaint_after(Duration::from_millis(250));
-    if !idle { state.next = Instant::now()+Duration::from_millis(750); return false; }
+    if !idle { return false; }
     if Instant::now() < state.next { return false; }
     state.remaining -= 1;
-    state.next = Instant::now()+Duration::from_millis(750);
+    state.next = Instant::now()+state.period;
     if state.redraw_only {
         // Control: exercise the real main-window render path and sampling
         // cadence without creating or disabling a preferences child.

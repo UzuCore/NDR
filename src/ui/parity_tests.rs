@@ -908,6 +908,88 @@ fn widget_focus_never_takes_the_list_keyboard() {
 }
 /// Original GetList (0x45a34c): the list is read in place (skin theme, no "reading"), with ".." first unless at a root (not selectable; opening it goes up).
 #[test]
+fn batch2120_drive_snapshot_preserves_file_rows_marks_and_group_headers() {
+    let (root,ctx,mut app)=fixture("drive-suffix","en");
+    let index=0;
+    app.settings.set_text(&App::side_key(index,"GroupMode"),"Extension");
+    app.sort_pane(index);
+    let p=&app.panes[index];
+    let prefix=p.entries.len()-p.drive_count();
+    let ordinary:Vec<_>=p.entries[..prefix].iter().map(|e|e.path.clone()).collect();
+    let group_lines:Vec<_>=p.view.rows.visible(0..p.view.rows.len()).filter_map(|(i,r)|match r {
+        super::detail_rows::DetailRowRef::Header(h)=>Some((i,h.to_owned())),_=>None
+    }).collect();
+    assert!(!group_lines.is_empty());
+    let row=p.entries[..prefix].iter().position(|e|!e.is_dir).unwrap();
+    let cell=p.view.cells.cell(row,0).clone();
+    let generation=p.generation;
+    let watch=p.watch.as_ref().map(|(_,flag)|flag.clone());
+    let summary=p.summary.as_ref().map(|s|(s.files,s.folders,s.bytes));
+    app.panes[index].selected.insert(row);
+    app.panes[index].cursor=row;
+    app.panes[index].first_column=2;
+    let items=vec![
+        (PathBuf::from(r"R:\"),Some(("Remote".to_owned(),4,Some((40,100))))),
+        (PathBuf::from(r"Q:\"),Some(("Local".to_owned(),3,Some((10,100)))))
+    ];
+    assert!(app.apply_drive_snapshot(index,&items));
+    let p=&app.panes[index];
+    assert_eq!(p.generation,generation);
+    assert!(!p.loading);
+    assert_eq!(p.cursor,row);
+    assert!(p.selected.contains(&row));
+    assert_eq!(p.first_column,2);
+    assert_eq!(p.entries[..prefix].iter().map(|e|&e.path).collect::<Vec<_>>(),ordinary.iter().collect::<Vec<_>>());
+    assert!(Arc::ptr_eq(&cell,p.view.cells.cell(row,0)));
+    assert_eq!(p.summary.as_ref().map(|s|(s.files,s.folders,s.bytes)),summary);
+    assert_eq!(p.drive_count(),2);
+    assert_eq!(p.entries[prefix].path,PathBuf::from(r"Q:\"));
+    assert_eq!(p.view.cells.cell(prefix,0).as_ref(),"Q: Local");
+    assert_eq!(p.view.cells.cell(prefix+1,0).as_ref(),"R: Remote");
+    assert_eq!(p.view.rows.visible(0..p.view.rows.len()).filter_map(|(i,r)|match r {
+        super::detail_rows::DetailRowRef::Header(h)=>Some((i,h.to_owned())),_=>None
+    }).collect::<Vec<_>>(),group_lines);
+    if let Some(watch)=watch { assert!(Arc::ptr_eq(&watch,&p.watch.as_ref().unwrap().1)); }
+    let revision=p.thumb_content_revision;
+    assert!(app.apply_drive_snapshot(index,&items));
+    assert_eq!(app.panes[index].thumb_content_revision,revision,"unchanged snapshots are no-ops");
+    let mut capacity_changed=items.clone();
+    capacity_changed[0].1.as_mut().unwrap().2=Some((31,100));
+    assert!(app.apply_drive_snapshot(index,&capacity_changed));
+    assert_eq!(app.panes[index].thumb_content_revision,revision,"capacity-only updates do not rebuild cells");
+    assert_eq!(app.panes[index].drive_infos[&PathBuf::from(r"R:\")].2,Some((31,100)));
+    app.panes[index].cursor=prefix+1;
+    let changed=[(PathBuf::from(r"R:\"),Some(("Renamed".to_owned(),4,Some((30,100)))))];
+    assert!(app.apply_drive_snapshot(index,&changed));
+    let p=&app.panes[index];
+    assert_eq!(p.cursor,prefix);
+    assert_eq!(p.view.cells.cell(prefix,0).as_ref(),"R: Renamed");
+    assert_eq!(p.drive_infos[&PathBuf::from(r"R:\")].2,Some((30,100)));
+    assert!(p.selected.contains(&row));
+    assert!(app.apply_drive_snapshot(index,&[]));
+    let p=&app.panes[index];
+    assert_eq!(p.entries.len(),prefix);
+    assert_eq!(p.view.cells.len(),prefix);
+    assert_eq!(p.drive_count(),0);
+    assert!(p.cursor<prefix);
+    assert_eq!(p.generation,generation);
+    assert!(app.apply_drive_snapshot(index,&items));
+    // A full view rebuild must give precisely the same cell and row data.
+    let p=&app.panes[index];
+    let cells=p.view.cells.clone();
+    let rows:Vec<_>=p.view.rows.visible(0..p.view.rows.len()).map(|(i,r)|(i,format!("{r:?}"))).collect();
+    app.compute_view(index);
+    assert_eq!(app.panes[index].view.cells,cells);
+    assert_eq!(app.panes[index].view.rows.visible(0..app.panes[index].view.rows.len()).map(|(i,r)|(i,format!("{r:?}"))).collect::<Vec<_>>(),rows);
+    app.panes[index].loading=true;
+    assert!(!app.apply_drive_snapshot(index,&[]),"in-flight generation must not be overwritten");
+    app.panes[index].loading=false;
+    app.poll(&ctx);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn original_listing_is_read_in_place_with_a_parent_item() {
     let (root, ctx, mut app) = fixture("inplace", "ko");
     assert!(app.current_skin().is_some());

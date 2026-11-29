@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) { $Exe = Join-Path $root 'target\release\ndr.exe' }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
+$candidateHash=(Get-FileHash -LiteralPath $Exe).Hash
 if ($Exe -ieq 'D:\NDR\ndr.exe' -or $Exe -ieq 'D:\NDRworks\release\ndr.exe') { throw 'Use a separate verified build for QA.' }
 $qa = Join-Path $root ('target\fluent-qa\' + [guid]::NewGuid().ToString('N'))
 $profile = Join-Path $qa 'profile'
@@ -606,6 +607,7 @@ try {
         foreach($b in $browse){$r=$b.Current.BoundingRectangle;if($r.Width -lt 80 -or $r.Height -lt 25 -or $r.Right -gt $win.Right - 5 -or $b.Current.IsOffscreen){throw 'Korean browse button is clipped'}}
         Invoke-Control $lab; Start-Sleep -Milliseconds 250; Capture-Preferences $w 'Laboratory'
     }
+    if((Get-FileHash -LiteralPath $Exe).Hash -ne $candidateHash){throw 'Candidate changed during native preferences QA'}
     $report = [ordered]@{status='PASS'; language=$Language; theme=$Theme; profile=$profile; candidateSha256=(Get-FileHash -LiteralPath $Exe).Hash; openMs=$first.OpenMs; commandOpenMs=$first.CommandMs; rendererWorkingSetMiB=$memory/1MB; idleCpuSingleCorePct=$idleCpu; checkedApplyCancel=($Language -eq 'en' -and $RepeatOpen -eq 0 -and -not $CheckLocalizedTabs); immediateSave=$immediateSave; savedAfterClose=$savedAfterClose; checkedOriginalLayout=($CheckLayout.IsPresent -and $Language -eq 'en' -and $RepeatOpen -eq 0 -and -not $CheckLocalizedTabs); checkedForegroundRestore=$focusChecked; browseButtons=$pathButtons; stepperButtons=$stepperButtons; capsuleFields=$capsuleFields; formatFields=$formatFields; centered=$true;captionMatchesOwner=$true;iconMatchesOwner=$true;repeat=$repeatStats;localizedTabs=$localizedTabs}
     $report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $report | ConvertTo-Json

@@ -81,6 +81,19 @@ pub(super) struct PaneView {
 }
 
 impl PaneView {
+    pub(super) fn replace_drive_suffix(&mut self, old: usize, prefix: usize, tail: PaneView) -> bool {
+        let count=tail.cells.len();
+        if self.sensitive || tail.sensitive || self.cells.len()!=old || self.colors.len()!=old
+            || tail.colors.len()!=count || !tail.rows.is_identity(count)
+            || !self.rows.replace_headerless_suffix(old,prefix,prefix.saturating_add(count)) { return false; }
+        while self.cells.len()>prefix { self.cells.remove(self.cells.len()-1); }
+        self.colors.truncate(prefix);
+        self.cells.reserve_suffix(count);
+        self.colors.reserve_exact(count);
+        for cells in tail.cells.iter() { self.cells.push(cells.map(Arc::clone)); }
+        self.colors.extend(tail.colors.iter().copied());
+        true
+    }
     pub(super) fn clone_local_shared(&self)->Self{
         assert!(!self.sensitive,"Vault cells cannot be shared");
         Self{cells:self.cells.clone(),colors:self.colors.clone(),rows:self.rows.clone(),sensitive:false}
@@ -175,6 +188,40 @@ fn repeated_cells_share_and_sensitive_cells_are_unique(){
     assert!(view.cells.iter().flatten().all(|text|Arc::strong_count(text)==1));
     view.wipe_sensitive_cells();
     assert!(view.cells.iter().flatten().all(|text|text.as_bytes().iter().all(|&b|b==0)));
+}
+
+#[cfg(test)]
+#[test]
+fn batch2120_compressed_drive_suffix_keeps_file_cells_and_sparse_headers() {
+    let count=100_000;
+    let empty:Arc<str>=Arc::from("");
+    let name:Arc<str>=Arc::from("file.txt");
+    let cell=|name:&Arc<str>|std::array::from_fn(|i|if i==0{name.clone()}else{empty.clone()});
+    let mut view=PaneView::default();
+    view.cells.reset_for_build(count,true);
+    view.rows.reset_headers(count,true);
+    view.rows.push_header_at(0,"Files".into());
+    for _ in 0..count {
+        view.cells.push(cell(&name));
+        view.colors.push(Some((1,2,3)));
+    }
+    let shared=view.clone_local_shared();
+    let mut tail=PaneView::default();
+    tail.rows.reset_headers(2,false);
+    for drive in ["Q:","R:"] {tail.cells.push(cell(&Arc::from(drive)));tail.colors.push(Some((4,5,6)));}
+    assert!(view.replace_drive_suffix(count,count,tail));
+    assert_eq!(view.cells.len(),count+2);
+    assert!(view.cells.capacity()<=count+32);
+    assert_eq!(view.rows.len(),count+3);
+    assert_eq!(view.rows.line_for_item(count),Some(count+1));
+    assert_eq!(view.rows.headers().collect::<Vec<_>>(),["Files"]);
+    assert_eq!(shared.cells.len(),count);
+    assert!(Arc::ptr_eq(view.cells.cell(count-1,0),shared.cells.cell(count-1,0)));
+    assert_eq!(view.cells.cell(count+1,0).as_ref(),"R:");
+    assert!(view.replace_drive_suffix(count+2,count,PaneView::default()));
+    assert_eq!(view.cells,shared.cells);
+    assert_eq!(view.colors,shared.colors);
+    assert_eq!(view.rows.len(),shared.rows.len());
 }
 
 #[cfg(test)]

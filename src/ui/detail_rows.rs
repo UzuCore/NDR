@@ -92,6 +92,19 @@ impl DetailRows {
     pub(crate) fn len(&self) -> usize {
         match self { Self::Identity(n) => *n, Self::Explicit(rows) => rows.len() }
     }
+    /// Drives have no group headers and always form a suffix.
+    /// Resize that suffix without rebuilding ordinary file rows.
+    pub(crate) fn replace_headerless_suffix(&mut self, old: usize, prefix: usize, new: usize) -> bool {
+        if prefix > old || prefix > new { return false; }
+        match self {
+            Self::Identity(n) if *n == old => { *n = new; true }
+            Self::Explicit(rows) if rows.items == old && rows.headers.last().is_none_or(|h| h.before < prefix) => {
+                Arc::make_mut(rows).items = new;
+                true
+            }
+            _ => false,
+        }
+    }
     pub(crate) fn get(&self, line: usize) -> Option<DetailRowRef<'_>> {
         match self {
             Self::Identity(n) => (line < *n).then_some(DetailRowRef::Item(line)),

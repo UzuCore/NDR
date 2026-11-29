@@ -1631,7 +1631,7 @@ impl App {
         }
         self.after_listings(auth_panes, ctx);
         // A slow provider may complete after the ordinary directory rows.
-        // Re-list once with the new drive snapshot when existing work is idle.
+        // Reconcile only the drive suffix after pending results settle.
         if !cfg!(test) && self.panes.iter().all(|p| !p.loading) {
             if let Some((revision, items)) = panes::DriveListCache::update_since(&self.drive_list, self.drive_list_seen) {
                 self.drive_list_seen = revision;
@@ -1640,9 +1640,14 @@ impl App {
                 if self.settings.flag("ShowDriveList", true) {
                     for index in 0..self.panes.len() {
                         if self.panes[index].remote.is_none() && self.panes[index].archive.is_none() && self.panes[index].vault.is_none() {
-                            let typed = std::mem::take(&mut self.typed_search[index]);
-                            self.refresh_after_folder_change(index);
-                            self.typed_search[index] = typed;
+                            if self.apply_drive_snapshot(index, &items) {
+                                if self.settings.flag("ShowFolderDiskInfoBar", true) { self.update_disk_capacity(index); }
+                            } else {
+                                // Recover only an inconsistent or failed view.
+                                let typed = std::mem::take(&mut self.typed_search[index]);
+                                self.refresh_after_folder_change(index);
+                                self.typed_search[index] = typed;
+                            }
                         }
                     }
                 }

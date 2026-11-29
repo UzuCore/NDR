@@ -213,6 +213,18 @@ impl CellRows {
             }
         }
     }
+    /// Do not double a large dense allocation just to append a few drives.
+    pub(super) fn reserve_suffix(&mut self, additional: usize) {
+        match Arc::make_mut(&mut self.0) {
+            Storage::Dense(rows) => rows.reserve_exact(additional),
+            Storage::Columns {len,reserve,columns} => {
+                *reserve = (*reserve).max(len.saturating_add(additional));
+                for column in columns {
+                    if let Column::Dense(rows) = column { rows.reserve_exact(additional); }
+                }
+            }
+        }
+    }
     pub(super) fn insert(&mut self,at:usize,row:CellRow){
         match Arc::make_mut(&mut self.0){
             Storage::Dense(rows)=>rows.insert(at,row),

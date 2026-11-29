@@ -1,5 +1,5 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
@@ -9,10 +9,16 @@ $profile=Join-Path $qa 'profile'
 $left=Join-Path $qa 'left'
 $right=Join-Path $qa 'right'
 New-Item -ItemType Directory -Path $profile,$left,$right -Force|Out-Null
-@{Language='en';Theme='GitHub';ShowIcons=$true;UseSingleInstance=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding UTF8
+$sourceHash=(Get-FileHash -LiteralPath $Exe).Hash
+$copy=Join-Path $qa 'ndr.exe'
+Copy-Item -LiteralPath $Exe -Destination $copy
+if((Get-FileHash -LiteralPath $Exe).Hash -ne $sourceHash -or (Get-FileHash -LiteralPath $copy).Hash -ne $sourceHash){throw 'Candidate changed while copying'}
+$Exe=$copy
+@{Language='en';Theme='GitHub';ShowIcons=$true;UseSingleInstance=$false;CheckForUpdatesOnStartup=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding UTF8
 $env:NDR_RESOURCE_DIR=Join-Path $root 'Resources'
 $env:NDR_ALLOCATION_AUDIT='1'
 $env:NDR_ALLOCATION_AUDIT_CYCLES=[string]$Cycles
+$env:NDR_ALLOCATION_AUDIT_PERIOD_MS=[string]$PeriodMs
 if($RedrawOnly){$env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY -ErrorAction SilentlyContinue}
 Add-Type @'
 using System;
@@ -80,7 +86,7 @@ try{
             if(Test-Path -LiteralPath $audit){
                 @(Get-Content -LiteralPath $audit|Where-Object {$_ -match '"phase":"after-close"'}).Count -ge $round
             }
-        } "Missing close sample $round" 5
+        } "Missing close sample $round" ([math]::Max(5,[math]::Ceiling($PeriodMs/1000)+3))
         if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}else{'Direct native open/close'};Write-Host "$mode PASS: $round/$Cycles"}
     }
     $rows=@(Get-Content -LiteralPath $audit|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.phase -eq 'after-close'})
@@ -101,7 +107,8 @@ try{
         if(@($rows|Where-Object {$null -eq $_.native}).Count){throw 'Missing native memory samples'}
         if($measured){
             $nativeDelta=[ordered]@{}
-            foreach($key in @('heapAllocated','heapCommitted','heapReserved','primaryAllocated','primaryCommitted','virtualPrivate','privateRegions','mapped','image','heaps','validHeaps')){
+            foreach($key in @('heapAllocated','heapCommitted','heapReserved','primaryAllocated','primaryCommitted','virtualPrivate','privateRegions','mapped','image','heaps','validHeaps','privateReadWrite','privateGuard','privateExecutable','privateNoAccess','privateOther','private2MiBRegions','private4MiBRegions')){
+                if($null -eq $a.native.PSObject.Properties[$key] -or $null -eq $b.native.PSObject.Properties[$key]){continue}
                 $nativeDelta[$key]=[long]$b.native.$key-[long]$a.native.$key
             }
         }
@@ -109,7 +116,8 @@ try{
     # Passing the functional cycle test is independent of the memory budget.
     # Short runs and redraw controls are not settings-memory acceptance tests.
     $targetMet=if($measured -and -not $RedrawOnly -and $Cycles -ge 100){$delta -le 3}else{$null}
-    $report=[ordered]@{status='PASS';cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured){$b.live-$a.live}else{$null};blocksDelta=if($measured){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
+    if((Get-FileHash -LiteralPath $Exe).Hash -ne $sourceHash){throw 'Isolated candidate changed during audit'}
+    $report=[ordered]@{status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured){$b.live-$a.live}else{$null};blocksDelta=if($measured){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
     $report|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $report|ConvertTo-Json -Depth 5
 } finally{

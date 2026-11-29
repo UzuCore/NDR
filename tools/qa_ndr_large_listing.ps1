@@ -7,6 +7,7 @@ param([Parameter(Mandatory=$true)][string]$Exe,
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
+$candidateHash=(Get-FileHash -LiteralPath $Exe).Hash
 $Fixture=(Resolve-Path -LiteralPath $Fixture).Path
 $target=(Resolve-Path -LiteralPath (Join-Path $root 'target')).Path+'\'
 if(-not $Exe.StartsWith($target,[StringComparison]::OrdinalIgnoreCase) -or -not $Fixture.StartsWith($target,[StringComparison]::OrdinalIgnoreCase)){throw 'Use isolated target executable and fixture'}
@@ -38,11 +39,12 @@ try{
         Start-Sleep -Milliseconds 200
     }
     if($app.ExitCode -ne 0){throw "NDR exit $($app.ExitCode)"}
+    if((Get-FileHash -LiteralPath $Exe).Hash -ne $candidateHash){throw 'Candidate changed during large-list QA'}
     $r=Get-Content -LiteralPath $report -Raw|ConvertFrom-Json
     $last=@($r.listingTrace|Where-Object {$_.pane -eq 0})|Select-Object -Last 1
     $painted=$null -ne $last -and [long]$last.drawCompleteUnixUs -gt 0 -and [long]$last.drawCompleteUnixUs -ge [long]$last.applyUnixUs
     $passed=(!$r.leftError -and !$r.rightError -and !$r.leftLoading -and !$r.rightLoading -and !$r.foreground -and $r.paneSummary[0].files -eq $Expected -and $r.leftCount -eq ($Expected+1) -and $last.count -eq ($Expected+1) -and $painted -and $r.frames -gt 0 -and $samples -gt 0)
-    $result=[ordered]@{status=if($passed){'PASS'}else{'FAIL'};expected=$Expected;leftCount=$r.leftCount;files=$r.paneSummary[0].files;firstListingMs=$r.firstListingMs[0];loadedMs=$r.loadedMs;lastListingPainted=$painted;lastApplyToPaintMs=if($painted){([long]$last.drawCompleteUnixUs-[long]$last.applyUnixUs)/1000}else{$null};leftError=$r.leftError;leftLoading=$r.leftLoading;foreground=$r.foreground;frames=$r.frames;slowestFrameMs=$r.slowestFrameMs;initialMaxFrameMs=$r.initialMaxFrameMs;timingColumns=$r.listingTimingColumns;leftTimingUs=$r.listingTimingUs[0];cache=$r.listingCache;peakPrivateMiB=$peakPrivate/1MB;peakWorkingSetMiB=$peakWorking/1MB;samples=$samples;candidateSha256=(Get-FileHash -LiteralPath $Exe).Hash;report=$report}
+    $result=[ordered]@{status=if($passed){'PASS'}else{'FAIL'};expected=$Expected;leftCount=$r.leftCount;files=$r.paneSummary[0].files;firstListingMs=$r.firstListingMs[0];loadedMs=$r.loadedMs;lastListingPainted=$painted;lastApplyToPaintMs=if($painted){([long]$last.drawCompleteUnixUs-[long]$last.applyUnixUs)/1000}else{$null};leftError=$r.leftError;leftLoading=$r.leftLoading;foreground=$r.foreground;frames=$r.frames;slowestFrameMs=$r.slowestFrameMs;initialMaxFrameMs=$r.initialMaxFrameMs;timingColumns=$r.listingTimingColumns;leftTimingUs=$r.listingTimingUs[0];leftListingApplications=@($r.listingTrace|Where-Object {$_.pane -eq 0}).Count;driveRows=$r.leftDrives;cache=$r.listingCache;peakPrivateMiB=$peakPrivate/1MB;peakWorkingSetMiB=$peakWorking/1MB;samples=$samples;candidateSha256=(Get-FileHash -LiteralPath $Exe).Hash;report=$report}
     $result|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $result|ConvertTo-Json -Depth 6
     if(-not $passed){exit 1}

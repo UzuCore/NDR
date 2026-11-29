@@ -1346,6 +1346,58 @@ impl LocalListingPlan {
 }
 
 impl App {
+    /// A drive metadata publication does not change the ordinary directory.
+    /// Preserve its rows, marks, scroll, summary, and watcher.
+    pub(super) fn apply_drive_snapshot(&mut self, index:usize, items:&[(PathBuf,Option<DriveInfo>)])->bool {
+        let pane=&self.panes[index];
+        if pane.loading || pane.error.is_some() || pane.remote.is_some() || pane.archive.is_some() || pane.vault.is_some()
+            || pane.listed.as_deref()!=Some(location_key(pane).as_str()) { return false; }
+        let old=pane.entries.len();
+        let prefix=old-pane.drive_count();
+        let drives_view=is_drives(&pane.path);
+        if drives_view && prefix!=0 { return false; }
+        let infos:HashMap<_,_>=items.iter().filter_map(|(root,info)|info.clone().map(|info|(root.clone(),info))).collect();
+        let mut entries:Vec<_>=items.iter().map(|(root,_)|Entry{
+            name:if drives_view{root.to_string_lossy().into_owned()}else{root.to_string_lossy().trim_end_matches('\\').to_owned()},
+            path:root.clone(),is_dir:true,size:0,modified:None,hidden:false,attributes:0x10,drive:true,
+        }).collect();
+        entries.sort_by(|a,b|a.path.cmp(&b.path));
+        let same_roots=pane.entries[prefix..].iter().map(|e|(&e.path,&e.name)).eq(entries.iter().map(|e|(&e.path,&e.name)));
+        if same_roots {
+            if pane.drive_infos==infos { return true; }
+            let label=|map:&HashMap<PathBuf,DriveInfo>,root:&Path|map.get(root).map(|i|i.0.clone()).unwrap_or_default();
+            if entries.iter().all(|e|label(&pane.drive_infos,&e.path)==label(&infos,&e.path)) {
+                self.panes[index].drive_infos=infos;
+                return true;
+            }
+        }
+        let plan=super::list_view::ViewPlan::capture(self,index);
+        let tail=super::list_view::build_view(&plan,&entries,&HashMap::new(),&infos,None,None,true,true,PaneView::default(),None).expect("uncancellable drive view");
+        let pane=&mut self.panes[index];
+        let cursor_drive=pane.entries.get(pane.cursor).filter(|e|e.drive).map(|e|e.path.clone());
+        if !pane.view.replace_drive_suffix(old,prefix,tail) { return false; }
+        pane.entries.truncate(prefix);
+        pane.entries.reserve_exact(entries.len());
+        pane.entries.extend(entries);
+        pane.drive_infos=infos;
+        let last=pane.entries.len().saturating_sub(1);
+        if let Some(path)=cursor_drive {
+            let new=pane.entries[prefix..].iter().position(|e|e.path==path).map(|i|i+prefix).unwrap_or(pane.cursor.min(last));
+            if new!=pane.cursor { pane.cursor=new; pane.adjust=Some((new,true)); pane.reveal=true; }
+        } else { pane.cursor=pane.cursor.min(last); }
+        pane.anchor=pane.anchor.min(last);
+        if pane.shift_anchor.is_some_and(|i|i>=prefix) { pane.shift_anchor=None; }
+        // Drive marks are never legal. Split only the small suffix.
+        drop(pane.selected.split_off(&prefix));
+        if let Some((row,keep))=pane.adjust { pane.adjust=Some((row.min(last),keep)); }
+        let prior=pane.thumb_content_revision;
+        pane.thumb_content_revision=prior.wrapping_add(1);
+        // Field widths and summary explicitly exclude drive items.
+        if let Some((revision,_,_))=&mut pane.prepared_field_max { if *revision==prior { *revision=pane.thumb_content_revision; } }
+        if let Some(snapshot)=&mut pane.local_snapshot { if snapshot.content_revision==prior { snapshot.content_revision=pane.thumb_content_revision; } }
+        true
+    }
+
     pub(super) fn refresh(&mut self, index: usize) {
         self.refresh_inner(index, true, false, false);
     }
