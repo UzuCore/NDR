@@ -1,5 +1,5 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
@@ -13,6 +13,7 @@ New-Item -ItemType Directory -Path $profile,$left,$right -Force|Out-Null
 $env:NDR_RESOURCE_DIR=Join-Path $root 'Resources'
 $env:NDR_ALLOCATION_AUDIT='1'
 $env:NDR_ALLOCATION_AUDIT_CYCLES=[string]$Cycles
+if($RedrawOnly){$env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY -ErrorAction SilentlyContinue}
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -53,6 +54,7 @@ try{
     $owner=Wait-For {$app.Refresh();if($app.MainWindowHandle -ne [IntPtr]::Zero){$app.MainWindowHandle}} 'No isolated owner'
     $audit=Join-Path $profile 'allocation-audit.jsonl'
     for($round=1;$round -le $Cycles;$round++){
+        if(-not $RedrawOnly){
         $window=Wait-For {
             foreach($child in (Owned-Children)){
                 $h=[NdrAllocationQa]::VisibleWindow([uint32]$child.ProcessId)
@@ -69,22 +71,47 @@ try{
         [uint32]$found=0
         $null=[NdrAllocationQa]::GetWindowThreadProcessId($window.Handle,[ref]$found)
         if($found -ne $window.Id){throw 'Window ownership changed'}
-        $null=[NdrAllocationQa]::PostMessage($window.Handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
+        if(-not [NdrAllocationQa]::PostMessage($window.Handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw "Cannot close owned renderer at round $round"}
         $null=Wait-For {[NdrAllocationQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 0} "Renderer not retired at round $round" 10
+        }else{
+            if(@(Owned-Children).Count){throw 'Redraw control unexpectedly spawned preferences'}
+        }
         $null=Wait-For {
             if(Test-Path -LiteralPath $audit){
                 @(Get-Content -LiteralPath $audit|Where-Object {$_ -match '"phase":"after-close"'}).Count -ge $round
             }
         } "Missing close sample $round" 5
-        if($round%10 -eq 0 -or $round -eq $Cycles){Write-Host "Direct native open/close PASS: $round/$Cycles"}
+        if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}else{'Direct native open/close'};Write-Host "$mode PASS: $round/$Cycles"}
     }
     $rows=@(Get-Content -LiteralPath $audit|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.phase -eq 'after-close'})
     if($rows.Count -ne $Cycles -or @($rows|Where-Object {-not $_.memory_valid}).Count){throw 'Incomplete allocation samples'}
     $warmup=[math]::Min(20,$Cycles)
     $a=$rows[$warmup-1];$b=$rows[-1]
-    $report=[ordered]@{status='PASS';cycles=$Cycles;noUia=$true;warmup=$warmup;liveBytesDelta=$b.live-$a.live;blocksDelta=$b.blocks-$a.blocks;privateMiBDelta=($b.private-$a.private)/1MB;remainingRenderers=@(Owned-Children).Count;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
-    $report|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
-    $report|ConvertTo-Json
+    $remaining=@(Owned-Children).Count
+    if($remaining -ne 0){throw 'Owned renderer remained after final sample'}
+    $retirementAvailable=$null -ne $b.PSObject.Properties['graceful']
+    if($retirementAvailable){
+        $expectedRetirements=if($RedrawOnly){0}else{$Cycles}
+        if($b.retireFailed -ne 0 -or ($b.graceful+$b.forced) -ne $expectedRetirements){throw 'Unexpected renderer retirement counts'}
+    }
+    $measured=$Cycles -gt $warmup
+    $delta=if($measured){($b.private-$a.private)/1MB}else{$null}
+    $nativeDelta=$null
+    if($env:NDR_ALLOCATION_AUDIT_NATIVE -eq '1'){
+        if(@($rows|Where-Object {$null -eq $_.native}).Count){throw 'Missing native memory samples'}
+        if($measured){
+            $nativeDelta=[ordered]@{}
+            foreach($key in @('heapAllocated','heapCommitted','heapReserved','primaryAllocated','primaryCommitted','virtualPrivate','privateRegions','mapped','image','heaps','validHeaps')){
+                $nativeDelta[$key]=[long]$b.native.$key-[long]$a.native.$key
+            }
+        }
+    }
+    # Passing the functional cycle test is independent of the memory budget.
+    # Short runs and redraw controls are not settings-memory acceptance tests.
+    $targetMet=if($measured -and -not $RedrawOnly -and $Cycles -ge 100){$delta -le 3}else{$null}
+    $report=[ordered]@{status='PASS';cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured){$b.live-$a.live}else{$null};blocksDelta=if($measured){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
+    $report|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
+    $report|ConvertTo-Json -Depth 5
 } finally{
     if($app){
         foreach($child in (Owned-Children)){

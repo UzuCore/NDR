@@ -527,6 +527,49 @@ pub fn effective_folder_sort(options: &SortOptions) -> (&str, bool) {
 
 /// One group of sort_entries (folders or files). Cache comparison data once,
 /// pooling NUL-terminated UTF-16 keys to avoid two heap allocations per row.
+/// Check a large, already ordered Name listing with the exact Windows
+/// comparator, but only two reusable UTF-16 keys. NTFS often returns name
+/// order; do not allocate a whole-directory key pool merely to discover it.
+fn streamed_name_order(list: &[Entry], descending: bool, logical: bool, priority: bool) -> bool {
+    #[derive(Default)]
+    struct Key { words: Vec<u16>, extension: usize, rank: u8 }
+    impl Key {
+        fn load(&mut self, entry: &Entry, priority: bool) {
+            self.words.clear();
+            self.words.extend(sort_base(entry).encode_utf16().chain(Some(0)));
+            self.extension = self.words.len();
+            self.words.extend(sort_extension(entry).encode_utf16().chain(Some(0)));
+            self.rank = if priority { priority_rank(entry) } else { 0 };
+        }
+        fn compare(&self, other: &Self, logical: bool, descending: bool) -> Ordering {
+            self.rank.cmp(&other.rank).then_with(|| {
+                let order = compare_wide(&self.words[..self.extension], &other.words[..other.extension], logical)
+                    .then_with(|| compare_wide(&self.words[self.extension..], &other.words[other.extension..], false));
+                if descending { order.reverse() } else { order }
+            })
+        }
+    }
+    let Some(first) = list.first() else { return true };
+    let (mut a, mut b) = (Key::default(), Key::default());
+    // Reject an inversion near the end or in an interleaved directory
+    // before spending a full linear pass; the final scan remains exact.
+    if list.len() >= 4096 {
+        for i in (list.len()/32..list.len()).step_by((list.len()/32).max(1)) {
+            a.load(&list[i-1],priority); b.load(&list[i],priority);
+            if a.compare(&b,logical,descending) == Ordering::Greater { return false; }
+        }
+        a.load(&list[list.len()-2],priority); b.load(&list[list.len()-1],priority);
+        if a.compare(&b,logical,descending) == Ordering::Greater { return false; }
+    }
+    a.load(first,priority);
+    for entry in &list[1..] {
+        b.load(entry,priority);
+        if a.compare(&b,logical,descending) == Ordering::Greater { return false; }
+        std::mem::swap(&mut a,&mut b);
+    }
+    true
+}
+
 fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, color: &dyn Fn(&Entry) -> u32, priority: bool) {
     if list.len() < 2 {
         return;
@@ -540,6 +583,7 @@ fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, c
         }
         return;
     }
+    if mode == "Name" && list.len() >= 65_536 && streamed_name_order(list,descending,logical,priority) { return; }
     // UTF-8 byte length bounds the UTF-16 pool, including both
     // terminators. Most directories fit 32-bit word offsets even when
     // they contain millions of rows. Keep a full-width fallback instead
@@ -1278,6 +1322,36 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn streamed_name_order_matches_pooled_native_comparator() {
+        let names=["a1.txt","a01.TXT","A1.txt","a10.txt",".hidden","noext","\u{ac00}\u{1f9ea}.txt","\u{00c5}.zip","a1.txt"];
+        let fixture:Vec<_>=(0..5137).map(|i|{
+            let mut e=entry(names[(i*13)%names.len()],i%17==0,0,[0,FILE_ATTRIBUTE_PINNED,FILE_ATTRIBUTE_RECALL_ON_OPEN][i%3]);
+            e.path=PathBuf::from(format!("unique-{i}"));e
+        }).collect();
+        for descending in [false,true]{for logical in [false,true]{for priority in [false,true]{
+            let mut ordered=fixture.clone();
+            let capacity=ordered.iter().map(|e|e.name.len()+2).sum();
+            sort_group_words::<u32>(&mut ordered,"Name",descending,logical,&|_|0,priority,capacity);
+            assert!(streamed_name_order(&ordered,descending,logical,priority));
+            // Swap two non-equivalent rows near the end, not stable ties.
+            let different=(0..ordered.len()-1).rev().find(|&i|{
+                !streamed_name_order(&[ordered[i+1].clone(),ordered[i].clone()],descending,logical,priority)
+            }).unwrap();
+            ordered.swap(different,different+1);
+            assert!(!streamed_name_order(&ordered,descending,logical,priority));
+        }}}
+        let mut large:Vec<_>=(0..70_000).map(|i|entry(&format!("file-{i:07}.txt"),false,0,0)).collect();
+        assert!(streamed_name_order(&large,false,true,true));
+        large.swap(69_997,69_998);
+        assert!(!streamed_name_order(&large,false,true,true));
+        let mut reference=large.clone();
+        let cap=reference.iter().map(|e|e.name.len()+2).sum();
+        sort_group_words::<u32>(&mut reference,"Name",false,true,&|_|0,true,cap);
+        sort_group(&mut large,"Name",false,true,&|_|0,true);
+        assert_same_rows(&large,&reference);
+    }
+
     #[test]
     fn pooled_sort_preserves_stable_ties_and_windows_order() {
         let mut original: Vec<_> = (0..137).map(|i| {

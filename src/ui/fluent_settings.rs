@@ -805,12 +805,24 @@ impl Drop for Session {
         // Release the sender before waiting for the blocked writer. Child
         // exit closes both pipes; idle workers retain no session context.
         drop(self.tx.take());
-        let exited = match self.child.try_wait() {
-            Ok(Some(_)) => true,
-            Ok(None) => if self.child.kill().is_ok() { self.child.wait().is_ok() } else { matches!(self.child.try_wait(), Ok(Some(_))) },
-            Err(_) => false,
-        };
         self.enable_owner();
+        // EOF on the request pipe already tells the child to quit its Slint
+        // event loop. On a normal completed dialog let it destroy its native
+        // window and accessibility resources before the process disappears.
+        // Never wait indefinitely for a stuck or failed renderer.
+        let graceful = match self.child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) if self.phase == Phase::Suspended => {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+                let signaled = unsafe { WaitForSingleObject(self.child.as_raw_handle(), 200) } == WAIT_OBJECT_0;
+                signaled && self.child.wait().is_ok()
+            }
+            _ => false,
+        };
+        let exited = graceful || if self.child.kill().is_ok() { self.child.wait().is_ok() } else { matches!(self.child.try_wait(), Ok(Some(_))) };
+        #[cfg(feature = "allocation-audit")]
+        crate::allocation_audit::record_retirement(graceful, exited);
         if exited {
             for done in &mut self.completions {
                 if let Some(done) = done.take() {

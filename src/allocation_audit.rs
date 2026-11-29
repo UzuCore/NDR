@@ -7,6 +7,14 @@ struct Accounting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+static GRACEFUL: AtomicUsize = AtomicUsize::new(0);
+static FORCED: AtomicUsize = AtomicUsize::new(0);
+static RETIRE_FAILED: AtomicUsize = AtomicUsize::new(0);
+pub(crate) fn record_retirement(graceful: bool, exited: bool) {
+    if graceful { GRACEFUL.fetch_add(1, Relaxed); }
+    else if exited { FORCED.fetch_add(1, Relaxed); }
+    else { RETIRE_FAILED.fetch_add(1, Relaxed); }
+}
 #[global_allocator]
 static ALLOCATOR: Accounting = Accounting;
 
@@ -34,6 +42,43 @@ unsafe impl GlobalAlloc for Accounting {
     }
 }
 
+/// Snapshot native heap commitment separately from the Rust live counters.
+/// Fixed stack storage avoids adding heap allocations during measurement.
+fn native_memory() -> serde_json::Value {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, GetProcessHeaps, HeapSummary, HEAP_SUMMARY, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_PRIVATE, MEM_MAPPED, MEM_IMAGE};
+    let mut heaps = [std::ptr::null_mut(); 128];
+    let count = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+    let primary = unsafe { GetProcessHeap() };
+    let mut valid = 0usize;
+    let (mut allocated, mut committed, mut reserved) = (0u64, 0u64, 0u64);
+    let (mut main_allocated, mut main_committed) = (0u64, 0u64);
+    if count <= heaps.len() {
+        for &heap in &heaps[..count] {
+            // Heap handles belong to this process. No content is inspected.
+            let mut summary = HEAP_SUMMARY { cb: std::mem::size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+            if !heap.is_null() && unsafe { HeapSummary(heap, 0, &mut summary) } != 0 {
+                valid += 1;
+                allocated += summary.cbAllocated as u64; committed += summary.cbCommitted as u64; reserved += summary.cbReserved as u64;
+                if heap == primary { main_allocated = summary.cbAllocated as u64; main_committed = summary.cbCommitted as u64; }
+            }
+        }
+    }
+    let (mut private, mut mapped, mut image, mut regions) = (0u64, 0u64, 0u64, 0u64);
+    let mut address = 0usize;
+    loop {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        if unsafe { VirtualQuery(address as _, &mut info, std::mem::size_of_val(&info)) } == 0 { break; }
+        if info.State == MEM_COMMIT {
+            let size = info.RegionSize as u64;
+            match info.Type { MEM_PRIVATE => { private += size; regions += 1; }, MEM_MAPPED => mapped += size, MEM_IMAGE => image += size, _ => {} }
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= address { break; }
+        address = next;
+    }
+    serde_json::json!({"heaps":count,"validHeaps":valid,"heapAllocated":allocated,"heapCommitted":committed,"heapReserved":reserved,"primaryAllocated":main_allocated,"primaryCommitted":main_committed,"virtualPrivate":private,"privateRegions":regions,"mapped":mapped,"image":image})
+}
+
 pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
     let Some(profile) = profile else { return };
     if std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref() != Some(std::ffi::OsStr::new("1")) { return; }
@@ -42,8 +87,9 @@ pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
     memory.cb = std::mem::size_of_val(&memory) as u32;
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast(), memory.cb) != 0 };
     let (live, blocks, calls) = (LIVE.load(Relaxed), BLOCKS.load(Relaxed), CALLS.load(Relaxed));
+    let native = if phase == "after-close" && std::env::var_os("NDR_ALLOCATION_AUDIT_NATIVE").as_deref() == Some(std::ffi::OsStr::new("1")) { native_memory() } else { serde_json::Value::Null };
     if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(profile.join("allocation-audit.jsonl")) {
-        let _ = writeln!(out, "{{\"phase\":\"{phase}\",\"live\":{live},\"blocks\":{blocks},\"calls\":{calls},\"private\":{},\"working_set\":{},\"memory_valid\":{ok}}}", memory.PrivateUsage, memory.WorkingSetSize);
+        let _ = writeln!(out, "{{\"phase\":\"{phase}\",\"live\":{live},\"blocks\":{blocks},\"calls\":{calls},\"private\":{},\"working_set\":{},\"memory_valid\":{ok},\"native\":{native},\"graceful\":{},\"forced\":{},\"retireFailed\":{}}}", memory.PrivateUsage, memory.WorkingSetSize, GRACEFUL.load(Relaxed), FORCED.load(Relaxed), RETIRE_FAILED.load(Relaxed));
     }
 }
 
@@ -51,13 +97,14 @@ pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
 /// The external harness closes only its own renderer with WM_CLOSE.
 pub(crate) fn direct_open(profile: Option<&Path>, idle: bool, ctx: &eframe::egui::Context) -> bool {
     use std::{sync::{Mutex, OnceLock}, time::{Duration, Instant}};
-    struct Cycle { remaining: usize, next: Instant }
+    struct Cycle { remaining: usize, next: Instant, redraw_only: bool }
     static CYCLE: OnceLock<Mutex<Cycle>> = OnceLock::new();
     if profile.is_none() { return false; }
     let state = CYCLE.get_or_init(|| {
         let enabled = std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"));
         let remaining = if enabled { std::env::var("NDR_ALLOCATION_AUDIT_CYCLES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1000) } else { 0 };
-        Mutex::new(Cycle { remaining, next: Instant::now()+Duration::from_secs(3) })
+        let redraw_only = std::env::var_os("NDR_ALLOCATION_AUDIT_REDRAW_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
+        Mutex::new(Cycle { remaining, next: Instant::now()+Duration::from_secs(3), redraw_only })
     });
     let Ok(mut state) = state.lock() else { return false };
     if state.remaining == 0 { return false; }
@@ -66,5 +113,11 @@ pub(crate) fn direct_open(profile: Option<&Path>, idle: bool, ctx: &eframe::egui
     if Instant::now() < state.next { return false; }
     state.remaining -= 1;
     state.next = Instant::now()+Duration::from_millis(750);
+    if state.redraw_only {
+        // Control: exercise the real main-window render path and sampling
+        // cadence without creating or disabling a preferences child.
+        sample(profile, "after-close");
+        return false;
+    }
     true
 }

@@ -12,7 +12,7 @@ $left = Join-Path $qa 'left'
 $right = Join-Path $qa 'right'
 New-Item -ItemType Directory -Path $profile,$left,$right -Force | Out-Null
 $settings = Join-Path $profile 'settings.json'
-@{Language=$Language; Theme=$Theme; ShowIcons=$true} | ConvertTo-Json | Set-Content -LiteralPath $settings -Encoding UTF8
+@{Language=$Language; Theme=$Theme; ShowIcons=$true; UseSingleInstance=$false; CheckForUpdatesOnStartup=$false} | ConvertTo-Json | Set-Content -LiteralPath $settings -Encoding UTF8
 $env:NDR_RESOURCE_DIR = Join-Path $root 'Resources'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'

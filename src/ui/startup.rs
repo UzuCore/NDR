@@ -240,7 +240,7 @@ impl StartupApp {
                 ui.heading("NDR");
                 ui.add_space(8.0);
                 if !failed {
-                    ui.spinner();
+                    super::loading_indicator::show(ui);
                 }
                 ui.label(message);
             });

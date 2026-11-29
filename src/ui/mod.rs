@@ -1161,6 +1161,7 @@ pub struct App {
     drive_list_seen: u64,
 }
 mod startup;
+mod loading_indicator;
 pub use startup::StartupApp;
 
 impl App {

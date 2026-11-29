@@ -2518,7 +2518,7 @@ impl App {
                     let fill = skin.as_ref().map_or(ui.visuals().panel_fill, |skin|
                         super::skin_pane::skin_color(skin, "lback", ui.visuals().panel_fill));
                     ui.painter_at(list_rect).circle_filled(indicator.center(), 10.0, fill);
-                    egui::Spinner::new().size(16.0).paint_at(ui, indicator);
+                    super::loading_indicator::paint(ui, indicator);
                 }
                 // The list right-button menu (every paint, regardless of whether rows were drawn). The original OnContextPopup(FUN_00484e8c) chooses what to show.
                 // The key (Apps, MousePos -1, -1) is for the current pane only: if there is no selection and the cursor item is "..", do not show it, and the position is the bottom-left of the cursor item's cell.
