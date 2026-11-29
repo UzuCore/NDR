@@ -563,7 +563,7 @@ impl ViewPlan {
 
 pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &HashMap<String, String>,
     drive_infos: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
-    sftp_modes: Option<(String, Arc<HashMap<String, u32>>)>, ftp_permissions: Option<(String, Arc<HashMap<String, String>>)>,
+    sftp_modes: Option<(String, Arc<super::ftp_pane::RemoteMetadata<u32>>)>, ftp_permissions: Option<(String, Arc<super::ftp_pane::RemoteMetadata<String>>)>,
     local: bool, detect_vault: bool, mut view: PaneView, cancel: Option<&AtomicBool>) -> Option<PaneView> {
     let ViewPlan { attach, case, date_format, time_format, use_age, age_labels, unit, thousands,
         folder_size_text, vault_type, folder_type,
@@ -612,6 +612,10 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
     // Four relevant attribute bits: use the exact bounded mask rather
     // than hash the same few values on every row.
     let mut attr_cells:[Option<Arc<str>>;40]=std::array::from_fn(|_|None);
+    // Check directory identity once for all remote metadata rows. An
+    // unavailable or superseded snapshot yields empty permission cells.
+    let modes=sftp_modes.as_ref().and_then(|(dir,m)|m.for_directory(dir));
+    let permissions=ftp_permissions.as_ref().and_then(|(dir,m)|m.for_directory(dir));
     let mut cells=view.cells.writer();
     let colors=&mut *view.colors;
     for (row, entry) in entries.iter().enumerate() {
@@ -669,8 +673,8 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
         let date=if sensitive{cell(date_formatter.format(entry.modified))}
             else{shared_cell(&mut date_texts,&mut last_date,entry.modified,||cell(date_formatter.format(entry.modified)))};
         let attr=match (&sftp_modes,&ftp_permissions){
-            (Some((directory,modes)),_)=>cell(modes.get(&super::ftp_pane::join_remote(directory,&entry.name)).map(|mode|permission_text(entry.is_dir,*mode)).unwrap_or_default()),
-            (None,Some((directory,texts)))=>texts.get(&super::ftp_pane::join_remote(directory,&entry.name)).map(|s|Arc::from(s.as_str())).unwrap_or_else(||owned(&empty)),
+            (Some(_),_)=>modes.and_then(|m|m.get(entry.name.as_str())).map(|mode|cell(permission_text(entry.is_dir,*mode))).unwrap_or_else(||owned(&empty)),
+            (None,Some(_))=>permissions.and_then(|m|m.get(entry.name.as_str())).map(|s|Arc::from(s.as_str())).unwrap_or_else(||owned(&empty)),
             (None,None) if sensitive=>cell(ndr::listing::attr_string(entry.attributes)),
             (None,None)=>attr_cells[(entry.attributes&0x27) as usize].get_or_insert_with(||cell(ndr::listing::attr_string(entry.attributes))).clone(),
         };

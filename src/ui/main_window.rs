@@ -5,6 +5,66 @@
 use super::file_operation::n0;
 use super::*;
 
+/// Disk free-space providers can block on disconnected/network volumes.
+/// Keep at most one in-flight read and the newest queued path per pane.
+/// Exact generation and request identity prevent stale publication.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct DiskRequest{
+    generation:u64,
+    path:PathBuf,
+    serial:u64,
+}
+#[derive(Default)]
+pub(super) struct DiskQueue{
+    next:u64,
+    desired:Option<DiskRequest>,
+    active:Option<DiskRequest>,
+}
+impl DiskQueue{
+    fn request(&mut self,generation:u64,path:Option<PathBuf>)->Option<DiskRequest>{
+        if self.desired.as_ref().is_some_and(|r|r.generation==generation&&path.as_ref()==Some(&r.path))
+            &&self.active.is_some(){return None;}
+        self.next=self.next.wrapping_add(1);
+        self.desired=path.map(|path|DiskRequest{generation,path,serial:self.next});
+        self.start()
+    }
+    fn start(&mut self)->Option<DiskRequest>{
+        if self.active.is_some(){return None;}
+        let request=self.desired.clone()?;
+        self.active=Some(request.clone());
+        Some(request)
+    }
+    fn complete(&mut self,serial:u64,generation:u64,eligible:bool)->(bool,Option<DiskRequest>){
+        if self.active.as_ref().is_none_or(|r|r.serial!=serial){return (false,None);}
+        self.active=None;
+        // Never start an old queued request after the user navigated away.
+        if !eligible||self.desired.as_ref().is_some_and(|r|r.generation!=generation){self.desired=None;}
+        let publish=self.desired.as_ref().is_some_and(|r|r.serial==serial);
+        if publish{self.desired=None;}
+        (publish,self.start())
+    }
+}
+#[cfg(test)]
+#[test]
+fn batch2450_disk_queue_coalesces_and_rejects_stale_results(){
+    let mut q=DiskQueue::default();
+    let first=q.request(1,Some(PathBuf::from("first"))).unwrap();
+    for i in 2..100{assert!(q.request(i,Some(PathBuf::from(format!("path-{i}")))).is_none());}
+    assert_eq!(q.active.as_ref(),Some(&first));
+    let (publish,next)=q.complete(first.serial,99,true);
+    assert!(!publish);
+    let last=next.unwrap();assert_eq!(last.path,PathBuf::from("path-99"));
+    assert!(q.request(99,Some(last.path.clone())).is_none());
+    assert_eq!(q.complete(first.serial,99,true),(false,None));
+    assert_eq!(q.complete(last.serial,99,true),(true,None));
+    let second=q.request(99,Some(last.path)).unwrap();
+    assert!(q.request(99,None).is_none());
+    assert_eq!(q.complete(second.serial,99,false),(false,None));
+    let third=q.request(100,Some(PathBuf::from("third"))).unwrap();
+    assert!(q.request(101,Some(PathBuf::from("queued"))).is_none());
+    assert_eq!(q.complete(third.serial,102,true),(false,None));
+}
+
 /// A single uninterrupted update flow after the user approves the release.
 pub(super) struct UpdateProgress {
     pub(super) tag: String,
@@ -370,20 +430,38 @@ impl App {
     /// In place of C# UpdateDiskCapacityAsync: original data of a local drive (not network, ready) (drive text, free, total). Dropped when another listing arrives.
     /// Inside an archive the original keeps the disk text of the drive that holds the archive file (only FTP hides it); previously it was hidden there.
     pub(super) fn update_disk_capacity(&mut self, index: usize) {
-        let pane = &mut self.panes[index];
-        pane.disk = None;
-        // Original FUN_004408f8: FTP mode hides the disk info text (+0x33c, +0x340).
-        if pane.remote.is_some() || super::panes::is_drives(&pane.path) {
-            return;
+        let pane=&mut self.panes[index];
+        pane.disk=None;
+        // FTP and This PC do not display the folder's volume capacity.
+        let path=if pane.remote.is_some()||super::panes::is_drives(&pane.path){None}
+            else{Some(match &pane.archive{
+                Some(archive)=>archive.file.parent().map(Path::to_path_buf).unwrap_or_else(||archive.file.clone()),
+                None=>pane.path.clone(),
+            })};
+        if let Some(request)=self.disk_queues[index].request(pane.generation,path){
+            self.start_disk_capacity(index,request);
         }
-        let path = match &pane.archive {
-            Some(archive) => archive.file.parent().map(Path::to_path_buf).unwrap_or_else(|| archive.file.clone()),
-            None => pane.path.clone(),
-        };
-        let (generation, tx, read) = (pane.generation, self.async_tx.clone(), self.system.disk_info);
-        thread::spawn(move || {
-            let _ = tx.send(AsyncResult::DiskCapacity { pane: index, generation, disk: read(&path) });
+    }
+    fn start_disk_capacity(&mut self,index:usize,request:DiskRequest){
+        let tx=self.async_tx.clone();
+        let read=self.system.disk_info;
+        let serial=request.serial;
+        let started=thread::Builder::new().name("ndr-disk-capacity".into()).spawn(move||{
+            let disk=std::panic::catch_unwind(||read(&request.path)).unwrap_or(None);
+            let _=tx.send(AsyncResult::DiskCapacity{pane:index,serial,disk});
         });
+        if started.is_err(){
+            // A failed thread creation must not strand the queue.
+            self.finish_disk_capacity(index,serial,None);
+        }
+    }
+    pub(super) fn finish_disk_capacity(&mut self,index:usize,serial:u64,disk:Option<(String,u64,u64)>){
+        let pane=&mut self.panes[index];
+        let eligible=pane.remote.is_none()&&!super::panes::is_drives(&pane.path)
+            &&self.settings.flag("ShowFolderDiskInfoBar",true);
+        let (publish,next)=self.disk_queues[index].complete(serial,pane.generation,eligible);
+        if publish{pane.disk=disk;}
+        if let Some(request)=next{self.start_disk_capacity(index,request);}
     }
 
     /// Text of the original folder info bar (FUN_0048aa30 + FUN_0048b500 + FUN_00484b24): (FOLDERINFO, drive text, right text, tooltip).

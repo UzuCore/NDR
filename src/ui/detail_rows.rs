@@ -130,6 +130,20 @@ impl DetailRows {
             (line, row)
         })
     }
+    /// The contiguous item interval represented by a visible line range.
+    /// Group headers occupy display lines, not cell rows.
+    pub(crate) fn visible_items(&self,range:std::ops::Range<usize>)->std::ops::Range<usize>{
+        let end=range.end.min(self.len());
+        let start=range.start.min(end);
+        match self{
+            Self::Identity(_)=>start..end,
+            Self::Explicit(rows)=>{
+                let before=rows.headers.partition_point(|h|h.line<start);
+                let through=rows.headers.partition_point(|h|h.line<end);
+                (start-before)..(end-through)
+            }
+        }
+    }
     pub(crate) fn line_for_item(&self, item: usize) -> Option<usize> {
         match self {
             Self::Identity(n) => (item < *n).then_some(item),
@@ -335,6 +349,10 @@ mod tests {
                 let end = start + 83;
                 assert!(rows.visible(start..end).eq(
                     (start..end).filter_map(|line| rows.get(line).map(|row| (line,row)))));
+                let items:Vec<_>=rows.visible(start..end).filter_map(|(_,row)|match row{
+                    DetailRowRef::Item(i)=>Some(i),_=>None,
+                }).collect();
+                assert!(rows.visible_items(start..end).eq(items));
             }
         }
         let rows = DetailRows::Identity(3);

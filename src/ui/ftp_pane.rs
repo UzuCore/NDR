@@ -416,6 +416,49 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     assert!(Arc::ptr_eq(&cache.hit("/first",now).unwrap(),&rows));
     assert_eq!(cache.browse_epoch(),1);
 }
+/// One directory's display-only permissions. Store its exact slash
+/// prefix once, not in every key. A stale snapshot can never match a
+/// different directory. Remote filenames are case-sensitive and may
+/// contain literal backslashes, Unicode, or even slash-like characters.
+#[derive(Debug)]
+pub(super) struct RemoteMetadata<T>{
+    prefix:String,
+    values:HashMap<String,T>,
+}
+impl<T> Default for RemoteMetadata<T>{
+    fn default()->Self{Self{prefix:String::new(),values:HashMap::new()}}
+}
+impl<T> RemoteMetadata<T>{
+    fn new(directory:&str)->Self{Self{prefix:join_remote(directory,""),values:HashMap::new()}}
+    fn insert(&mut self,name:&str,value:T){self.values.insert(name.to_owned(),value);}
+    pub(super) fn for_directory(&self,directory:&str)->Option<&HashMap<String,T>>{
+        let matches=if directory.ends_with('/'){self.prefix==directory}
+            else{self.prefix.strip_suffix('/')==Some(directory)};
+        matches.then_some(&self.values)
+    }
+    fn get_path(&self,path:&str)->Option<&T>{
+        if self.prefix.is_empty(){return None;}
+        self.values.get(path.strip_prefix(&self.prefix)?)
+    }
+}
+#[cfg(test)]
+#[test]
+fn batch2430_remote_metadata_prefix_once_preserves_exact_lookup(){
+    let names=["file.txt","File.txt","a\\b","\u{ac00}\u{1f9ea}","nested/name","/absolute"];
+    for directory in ["","/","/pub","/pub/","/pub//","/a\\b","/\u{ac00}"]{
+        let mut metadata=RemoteMetadata::new(directory);
+        for (i,name) in names.iter().enumerate(){metadata.insert(name,i);}
+        let old:HashMap<_,_>=names.iter().enumerate().map(|(i,name)|(join_remote(directory,name),i)).collect();
+        for name in names{
+            let path=join_remote(directory,name);
+            assert_eq!(metadata.get_path(&path),old.get(&path));
+            assert_eq!(metadata.for_directory(directory).unwrap().get(name),old.get(&path));
+        }
+        assert!(metadata.for_directory("/different/").is_none());
+        assert!(metadata.get_path("/different/file.txt").is_none());
+    }
+    assert!(RemoteMetadata::<u32>::default().for_directory("/").is_none());
+}
 /// An FTP-mode pane's connection and its current remote folder.
 #[derive(Clone)]
 pub(super) struct PaneRemote {
@@ -427,9 +470,9 @@ pub(super) struct PaneRemote {
     /// Original [+0xd6c]+0x14 (FTP engine transferring).
     pub busy: Arc<AtomicBool>,
     /// Permission bits from the last listing (remote path → mode). Original item +0x74 (the value passed to TfFTPAttributes).
-    pub modes: Arc<Mutex<Arc<std::collections::HashMap<String, u32>>>>,
+    pub modes: Arc<Mutex<Arc<RemoteMetadata<u32>>>>,
     /// Permission texts from the last FTP listing (remote path → MLSD "perm" fact or LIST mode column), shown in the attribute cell.
-    pub permissions: Arc<Mutex<Arc<std::collections::HashMap<String, String>>>>,
+    pub permissions: Arc<Mutex<Arc<RemoteMetadata<String>>>>,
     /// The lines of the original pane +0x358 FTP log pane (FUN_0048d7ac). Absent on the first connection to an SFTP site.
     /// The adapter's client setup FUN_0045adac attaches an IO handler whose sent (FUN_0045afd0, direction 1) and received
     /// (FUN_0045b0b4, direction 0) callbacks forward each control line to the adapter's OnLog event (+0x48), which fills this pane.
@@ -452,14 +495,20 @@ impl PaneRemote {
 
     /// Path of a list item ("ftp://host/folder/name"). It cannot be opened as a local path (the first segment contains ":").
     pub(super) fn item_path(&self, name: &str) -> PathBuf {
-        PathBuf::from(format!("ftp://{}{}", self.host, join_remote(&self.path, name)))
+        // Build the pseudo-path in one allocation, preserving the exact
+        // original UTF-8 spelling (never use Windows path normalization).
+        let mut path=String::with_capacity(6+self.host.len()+self.path.len()+1+name.len());
+        path.push_str("ftp://");path.push_str(&self.host);
+        append_remote(&mut path,&self.path,name);
+        PathBuf::from(path)
     }
     /// The remote part of item_path.
     pub(super) fn remote_of(&self, path: &Path) -> Option<String> {
         // A Unix server can have a literal backslash in a filename.
         // Replacing it with "/" would target a different remote item.
         let text = path.as_os_str().to_str()?;
-        let rest = text.strip_prefix(&format!("ftp://{}", self.host)).or_else(|| text.strip_prefix(&format!("ftp:/{}", self.host)))?;
+        let rest = text.strip_prefix("ftp://").and_then(|s|s.strip_prefix(&self.host))
+            .or_else(||text.strip_prefix("ftp:/").and_then(|s|s.strip_prefix(&self.host)))?;
         if !rest.is_empty() && !rest.starts_with('/') { return None; }
         Some(if rest.is_empty() { "/".to_owned() } else { rest.to_owned() })
     }
@@ -482,8 +531,15 @@ impl PaneRemote {
 }
 
 /// Join a remote path ("/"-separated).
+fn append_remote(path:&mut String,directory:&str,name:&str){
+    path.push_str(directory);
+    if !directory.ends_with('/'){path.push('/');}
+    path.push_str(name);
+}
 pub(super) fn join_remote(directory: &str, name: &str) -> String {
-    if directory.ends_with('/') { format!("{directory}{name}") } else { format!("{directory}/{name}") }
+    let mut path=String::with_capacity(directory.len()+usize::from(!directory.ends_with('/'))+name.len());
+    append_remote(&mut path,directory,name);
+    path
 }
 
 /// Original FUN_00440734: site menu line text (up to 10 as "&1. name", up to 35 as "&A. name", then "36. name").
@@ -860,14 +916,14 @@ pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, c
     let items = fs.list_browse_cancel(&remote.path, reuse, cancel)?;
     if cancelled() { return Err("Transfer cancelled".into()); }
     let mut entries = Vec::with_capacity(items.len());
-    let mut modes = std::collections::HashMap::new();
-    let mut permissions = std::collections::HashMap::new();
+    let mut modes=RemoteMetadata::new(&remote.path);
+    let mut permissions=RemoteMetadata::new(&remote.path);
     for item in items.iter() {
         if cancelled() { return Err("Transfer cancelled".into()); }
         if item.name == "." || item.name == ".." || (!show_hidden && item.name.starts_with('.')) { continue; }
-        if let Some(mode) = item.mode { modes.insert(join_remote(&remote.path, &item.name), mode); }
+        if let Some(mode) = item.mode { modes.insert(&item.name,mode); }
         entries.push(to_entry(remote, item));
-        if let Some(permission) = &item.permission { permissions.insert(join_remote(&remote.path, &item.name), permission.clone()); }
+        if let Some(permission) = &item.permission { permissions.insert(&item.name,permission.clone()); }
     }
     if cancelled() { return Err("Transfer cancelled".into()); }
     if let Ok(mut current) = remote.modes.lock() { *current = Arc::new(modes); }
@@ -1189,9 +1245,9 @@ impl App {
         if let Some(time) = entry.modified {
             lines.push(format!("{}: {}", label("RES.FIELD_DATEMODIFIED", "Modified"), chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M:%S")));
         }
-        if let Some(mode) = remote.modes.try_lock().ok().and_then(|m| m.get(&path).copied()) {
+        if let Some(mode) = remote.modes.try_lock().ok().and_then(|m| m.get_path(&path).copied()) {
             lines.push(format!("{}: {:04o}", label("NDR.NET_REMOTE_PERMISSIONS", "Remote permissions"), mode));
-        } else if let Some(value) = remote.permissions.try_lock().ok().and_then(|m| m.get(&path).cloned()) {
+        } else if let Some(value) = remote.permissions.try_lock().ok().and_then(|m| m.get_path(&path).cloned()) {
             lines.push(format!("{}: {value}", label("NDR.NET_REMOTE_PERMISSIONS", "Remote permissions")));
         }
         self.system_box(&title, &lines.join("\r\n"), MB_OK, |_, _, _| {});
@@ -1816,7 +1872,7 @@ impl App {
             .into_iter()
             .filter_map(|e| {
                 let path = remote.remote_of(&e.path)?;
-                let mode = remote.modes.lock().ok().and_then(|m| m.get(&path).copied()).unwrap_or(0o644);
+                let mode = remote.modes.lock().ok().and_then(|m| m.get_path(&path).copied()).unwrap_or(0o644);
                 Some((path, e.name, mode))
             })
             .collect();

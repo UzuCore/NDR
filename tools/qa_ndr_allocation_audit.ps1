@@ -1,5 +1,5 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
@@ -17,6 +17,9 @@ $Exe=$copy
 @{Language='en';Theme='GitHub';ShowIcons=$true;UseSingleInstance=$false;CheckForUpdatesOnStartup=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding UTF8
 $env:NDR_RESOURCE_DIR=Join-Path $root 'Resources'
 $env:NDR_ALLOCATION_AUDIT='1'
+if($GlFinish -and -not $RendererProbe){throw 'GlFinish requires RendererProbe'}
+if($RendererProbe){$env:NDR_ALLOCATION_AUDIT_RENDERER='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_RENDERER -ErrorAction SilentlyContinue}
+if($GlFinish){$env:NDR_ALLOCATION_AUDIT_GL_FINISH='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_GL_FINISH -ErrorAction SilentlyContinue}
 if($IdleOnly -and $RedrawOnly){throw 'Select one control mode'}
 $env:NDR_ALLOCATION_AUDIT_CYCLES=if($IdleOnly){'0'}else{[string]$Cycles}
 $env:NDR_ALLOCATION_AUDIT_PERIOD_MS=[string]$PeriodMs
@@ -194,11 +197,21 @@ try{
     }
     # Passing the functional cycle test is independent of the memory budget.
     # Short runs and redraw controls are not settings-memory acceptance tests.
-    $targetMet=if($measured -and -not $RedrawOnly -and -not $IdleOnly -and $Cycles -ge 100){$delta -le 3}else{$null}
+    $targetMet=if($measured -and -not $RedrawOnly -and -not $IdleOnly -and -not $GlFinish -and $Cycles -ge 100){$delta -le 3}else{$null}
     if((Get-FileHash -LiteralPath $Exe).Hash -ne $sourceHash){throw 'Isolated candidate changed during audit'}
     $regionDelta=if($CaptureRegions -and $measured){Compare-Regions $regionStart $regionEnd}else{$null}
     if($IdleOnly){$idleRows|ConvertTo-Json -Depth 3|Set-Content -LiteralPath (Join-Path $qa 'idle-samples.json') -Encoding UTF8}
-    $report=[ordered]@{status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
+    $renderer=$null;$paintedDelta=$null;$finishDelta=$null
+    if($RendererProbe){
+        $renderer=Get-Content -LiteralPath (Join-Path $profile 'allocation-renderer.json') -Raw|ConvertFrom-Json
+        if($renderer.finish -ne $GlFinish.IsPresent){throw 'Wrong renderer control mode'}
+        if($measured -and -not $IdleOnly){
+            $paintedDelta=[long]$b.paintedFrames-[long]$a.paintedFrames
+            $finishDelta=[long]$b.glFinished-[long]$a.glFinished
+            if($paintedDelta -le 0 -or ($GlFinish -and $finishDelta -ne $paintedDelta) -or (-not $GlFinish -and $finishDelta -ne 0)){throw 'Renderer intervention not observed'}
+        }
+    }
+    $report=[ordered]@{renderer=$renderer;paintedFramesDelta=$paintedDelta;glFinishedDelta=$finishDelta;status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
     $report|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $report|ConvertTo-Json -Depth 8
 } finally{

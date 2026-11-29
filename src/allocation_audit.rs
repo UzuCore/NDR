@@ -10,6 +10,42 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 static GRACEFUL: AtomicUsize = AtomicUsize::new(0);
 static FORCED: AtomicUsize = AtomicUsize::new(0);
 static RETIRE_FAILED: AtomicUsize = AtomicUsize::new(0);
+static PAINTED: AtomicUsize = AtomicUsize::new(0);
+static GL_FINISHED: AtomicUsize = AtomicUsize::new(0);
+
+/// Optional renderer control. Run inside the real Glow paint callback,
+/// when the correct GL context is current. No production frame changes,
+/// no graphics configuration changes, and no global OS tracing.
+pub(crate) fn renderer_probe(profile:Option<&Path>,ctx:&eframe::egui::Context){
+    use std::sync::{Arc,OnceLock};
+    use eframe::{egui,egui_glow::CallbackFn,glow::{self,HasContext}};
+    static CALLBACK:OnceLock<Option<Arc<CallbackFn>>>=OnceLock::new();
+    let Some(profile)=profile else{return};
+    let callback=CALLBACK.get_or_init(||{
+        if std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref()!=Some(std::ffi::OsStr::new("1"))
+            ||std::env::var_os("NDR_ALLOCATION_AUDIT_RENDERER").as_deref()!=Some(std::ffi::OsStr::new("1")){return None;}
+        let finish=std::env::var_os("NDR_ALLOCATION_AUDIT_GL_FINISH").as_deref()==Some(std::ffi::OsStr::new("1"));
+        let report=profile.join("allocation-renderer.json");
+        Some(Arc::new(CallbackFn::new(move|_,painter|{
+            let gl=painter.gl();
+            let first=PAINTED.fetch_add(1,Relaxed)==0;
+            // SAFETY: egui_glow invokes this callback with its current
+            // renderer context. Only query GL strings and optionally wait
+            // for preceding commands; no persistent GL state is changed.
+            unsafe{
+                if first{
+                    let data=serde_json::json!({"vendor":gl.get_parameter_string(glow::VENDOR),"renderer":gl.get_parameter_string(glow::RENDERER),"version":gl.get_parameter_string(glow::VERSION),"finish":finish});
+                    let _=std::fs::write(&report,data.to_string());
+                }
+                if finish{gl.finish();GL_FINISHED.fetch_add(1,Relaxed);}
+            }
+        })))
+    });
+    if let Some(callback)=callback{
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Debug,egui::Id::new("ndr-allocation-renderer-probe")))
+            .add(egui::PaintCallback{rect:ctx.content_rect(),callback:callback.clone()});
+    }
+}
 pub(crate) fn record_retirement(graceful: bool, exited: bool) {
     if graceful { GRACEFUL.fetch_add(1, Relaxed); }
     else if exited { FORCED.fetch_add(1, Relaxed); }
@@ -104,7 +140,7 @@ pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
     let (live, blocks, calls) = (LIVE.load(Relaxed), BLOCKS.load(Relaxed), CALLS.load(Relaxed));
     let native = if phase == "after-close" && std::env::var_os("NDR_ALLOCATION_AUDIT_NATIVE").as_deref() == Some(std::ffi::OsStr::new("1")) { native_memory() } else { serde_json::Value::Null };
     if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(profile.join("allocation-audit.jsonl")) {
-        let _ = writeln!(out, "{{\"phase\":\"{phase}\",\"live\":{live},\"blocks\":{blocks},\"calls\":{calls},\"private\":{},\"working_set\":{},\"memory_valid\":{ok},\"native\":{native},\"graceful\":{},\"forced\":{},\"retireFailed\":{}}}", memory.PrivateUsage, memory.WorkingSetSize, GRACEFUL.load(Relaxed), FORCED.load(Relaxed), RETIRE_FAILED.load(Relaxed));
+        let _ = writeln!(out, "{{\"phase\":\"{phase}\",\"live\":{live},\"blocks\":{blocks},\"calls\":{calls},\"private\":{},\"working_set\":{},\"memory_valid\":{ok},\"native\":{native},\"graceful\":{},\"forced\":{},\"retireFailed\":{},\"paintedFrames\":{},\"glFinished\":{}}}", memory.PrivateUsage, memory.WorkingSetSize, GRACEFUL.load(Relaxed), FORCED.load(Relaxed), RETIRE_FAILED.load(Relaxed), PAINTED.load(Relaxed), GL_FINISHED.load(Relaxed));
     }
 }
 

@@ -511,6 +511,33 @@ mod tests{
          Arc::from(format!("{}",i%3)),Arc::from("Today"),Arc::from("A"),Arc::from("")]
     }
     #[test]
+    fn batch2410_random_access_preserves_exact_cells_after_edits(){
+        let n=16384;
+        let mut packed=CellRows::default();packed.reset_for_build(n,true);
+        let mut dense=CellRows::default();dense.reset_for_build(n,false);
+        let values:[Arc<str>;5]=std::array::from_fn(|i|Arc::from(format!("meta-{i}")));
+        for i in 0..n{
+            let r=[Arc::from(format!("file-{i}")),values[0].clone(),values[i%5].clone(),
+                values[(i/2048)%5].clone(),values[1].clone(),values[2].clone(),values[3].clone()];
+            packed.push(r.clone());dense.push(r);
+        }
+        assert!(matches!(packed.0.as_ref(),Storage::Columns{columns,..}
+            if matches!(columns[1],Column::Runs(_))&&matches!(columns[2],Column::Indexed(_))));
+        let before=packed.clone();
+        for i in 0..512{
+            let at=(i*8191)%packed.len();
+            let r=row(i);packed.insert(at,r.clone());dense.insert(at,r);
+            packed.remove(at+1);dense.remove(at+1);
+            packed.set(at,3,values[i%5].clone());dense.set(at,3,values[i%5].clone());
+            assert_eq!(packed.row(at),dense.row(at));
+        }
+        for i in 0..n{
+            let at=(i*8191)%n;assert_eq!(packed.row(at),dense.row(at));
+            assert_eq!(before.cell(at,1),&values[0]);
+        }
+        assert_eq!(packed,dense);
+    }
+    #[test]
     fn batch2300_exclusive_writer_matches_push_and_detaches_only_once(){
         let mut p=CellRows::default();p.reset_for_build(8192,true);
         let mut dense=CellRows::default();dense.reset_for_build(8192,false);

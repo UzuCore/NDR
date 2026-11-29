@@ -2389,6 +2389,10 @@ impl App {
                         // So it can scroll horizontally, the content width = the row width (sum of cell widths or the list width). egui's inner width includes the vertical bar area,
                         // so add that much to bring the last cell up to just before the vertical bar.
                         ui.set_min_width(width + bar_reserve);
+                        // Group headers do not consume a cell row. Walk
+                        // the exact visible item interval with run cursors
+                        // instead of searching every compressed column.
+                        let mut visible_cells=texts.cells.range(rows.visible_items(range.clone()));
                         for (_, detail_row) in rows.visible(range) {
                             let row = match detail_row {
                                 super::detail_rows::DetailRowRef::Header(label) => {
@@ -2414,7 +2418,7 @@ impl App {
                                 ui.visuals().text_color()
                             };
                             let color = texts.colors[row].map_or(default, |(r, g, b)| Color32::from_rgb(r, g, b));
-                            let cells = texts.cells.row(row);
+                            let cells=visible_cells.next().expect("visible item has a cell row");
                             let cursor_row = pane.cursor == row;
                             let bar_slot = original.filter(|_| cursor_row || selected).map(|_| ui.painter().add(egui::Shape::Noop));
                             let framed = false;

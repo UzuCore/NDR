@@ -816,7 +816,7 @@ enum AsyncResult {
     UpdateProgress { downloaded: usize, total: usize },
     UpdatePhase(ndr::update::UpdatePhase),
     /// Info bar disk data (panel, listing generation, (drive letter, free, total)).
-    DiskCapacity { pane: usize, generation: u64, disk: Option<(String, u64, u64)> },
+    DiskCapacity { pane: usize, serial: u64, disk: Option<(String, u64, u64)> },
     /// Original TfChecksum computation finished (dialog number, result text; None on failure).
     ChecksumDone { serial: u64, value: Option<String> },
     /// Read a shell overlay icon (C# ProcessShellOverlayIcons). None means use the extension icon.
@@ -888,6 +888,7 @@ pub struct App {
     listing_rx: Receiver<Listing>,
     async_tx: WakeSender<AsyncResult>,
     async_rx: Receiver<AsyncResult>,
+    disk_queues:[main_window::DiskQueue;2],
     job: Option<Job>,
     /// Independent local file jobs; the primary job keeps legacy operations compatible.
     background_jobs: Vec<Job>,
@@ -1296,6 +1297,7 @@ impl App {
             listing_rx,
             async_tx,
             async_rx,
+            disk_queues:Default::default(),
             job: None,
             background_jobs: Vec::new(),
             next_job_serial: 0,
@@ -2208,11 +2210,7 @@ impl App {
                 AsyncResult::UpdatePhase(phase) => {
                     if let Some(progress) = self.update_progress.as_mut() { progress.phase = phase; }
                 }
-                AsyncResult::DiskCapacity { pane, generation, disk } => {
-                    if self.panes[pane].generation == generation {
-                        self.panes[pane].disk = disk;
-                    }
-                }
+                AsyncResult::DiskCapacity{pane,serial,disk}=>self.finish_disk_capacity(pane,serial,disk),
                 AsyncResult::ChecksumDone { serial, value } => self.checksum_done(serial, value),
                 AsyncResult::FtpConnectFinished { pane, serial, request, result } => self.ftp_connect_finished(pane, serial, *request, result),
                 AsyncResult::FtpEdited { pane, focus, error } => self.ftp_edited(pane, focus, error),
@@ -3040,6 +3038,8 @@ impl eframe::App for App {
         if let Some(focused_id) = ctx.memory(|memory| memory.focused()) {
             ctx.accesskit_node_builder(focused_id, |_| {});
         }
+        #[cfg(feature="allocation-audit")]
+        crate::allocation_audit::renderer_probe(self.options.profile.as_deref(),ctx);
         // The close event is delivered once, even if egui repeats the layout pass.
         if !ctx.will_discard() && std::mem::take(&mut self.pending_close_request) {
             let working = self.job.as_ref().is_some_and(|j| !j.finished)
