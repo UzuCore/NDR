@@ -1160,6 +1160,7 @@ JobDone=Encrypted transfer completed
 InvalidImportPath=Cannot transfer a path without a valid Unicode filename.
 
 [NDR]
+UI_SETTINGS_LABORATORY=Laboratory
 UPD_DETAIL_RELEASE_INVALID=The release information is invalid or incomplete.
 UPD_DETAIL_UNTRUSTED=The update package could not be verified as trustworthy.
 UPD_DETAIL_SIZE=The downloaded ZIP size does not match the release.

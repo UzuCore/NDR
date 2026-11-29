@@ -14,12 +14,14 @@ EXE=ROOT/'target/release/ndr.exe'
 LOCALES=sorted(p.stem for p in (RESOURCES/'Languages').glob('*.lang'))
 SAMPLES=['ko','en','ja','zh-CN','zh-TW','de','ru','el','vi','fi','fil','pt-PT']
 
-def run_case(case,out,size=None):
+def run_case(case,out,size=None,theme=None):
     locale,kind=case
     work=out/f'{locale}-{kind}'
     work.mkdir(parents=True,exist_ok=True)
     left,right,profile=(work/x for x in ('left','right','profile'))
     for directory in (left,right,profile): directory.mkdir(exist_ok=True)
+    if theme:
+        (profile/'settings.json').write_text(json.dumps({'Theme':theme,'Language':locale}),encoding='utf-8')
     (left/'document.txt').write_text('test document\n',encoding='utf-8')
     (left/'sample-folder').mkdir(exist_ok=True)
     (right/'different.txt').write_text('test\n',encoding='utf-8')
@@ -45,6 +47,10 @@ def run_case(case,out,size=None):
             result['size']=list(im.size)
             result['image_nonuniform']=len(im.convert('RGB').getcolors(1000000) or [])>20
         result['runtime']={k:r.get(k) for k in ['language','frames','leftCount','rightCount','leftError','rightError','leftLoading','rightLoading','foreground','renderer','viewportPoints','nativePixelsPerPoint','pixelsPerPoint']}
+        audit=shot.with_suffix('.layout.json')
+        if audit.is_file():
+            rows=json.loads(audit.read_text(encoding='utf-8-sig'))
+            result['layout_audit']={'rows':len(rows),'clipped':sum(bool(t.get('clipped')) for t in rows),'elided':sum(bool(t.get('elided')) for t in rows),'missing':sum(bool(t.get('missing')) for t in rows)}
         result['ok']=(p.returncode==0 and r.get('language')==locale and r.get('frames',0)>=20 and r.get('foreground') is False
             and not r.get('leftError') and not r.get('rightError') and not r.get('leftLoading') and not r.get('rightLoading')
             and result['image_nonuniform'])
@@ -79,6 +85,7 @@ def main():
     p.add_argument('--output',required=True,type=Path)
     p.add_argument('--workers',type=int,default=4)
     p.add_argument('--size',nargs=2,type=int,metavar=('WIDTH','HEIGHT'),help='isolated client size in logical points')
+    p.add_argument('--theme',choices=['GitHub','Nexus','Classic'],help='isolated profile skin')
     p.add_argument('--pilot',action='store_true')
     p.add_argument('--case', action='append', metavar='LOCALE:KIND', help='repeat to render specific regression cases')
     a=p.parse_args(); out=a.output.resolve(); out.mkdir(parents=True,exist_ok=True)
@@ -88,7 +95,7 @@ def main():
         assert all(len(c)==2 and c[0] in LOCALES and (c[1] in ('mainmenu','compareopts','compareresult','remote','delwarning','delconfirm','vaultcreate','vaultunlock','search','foldertree','foldertree-search','foldertree-search-many','foldertree-favorites','syncpreview','archive','split','join','shortcuts','editshortcut','dropmenu','progress-copy','progress-move','progress-delete','progress-recycle','progress-active','progress-archive','update-download','update-verify','update-prepare','update-install','update-failed','error-transfer','error-archive','error-update','error-retry','error-continue','error-long','ftpquick','ftpattr','sites','names','auto','narrowdetails','advrename-delete','advrename-replace','advrename-case','advrename-number','advrename-extension','advrename-rules','advrename-preview','credentials','funckey','attributes','conflict','conflict-resume','conflict-folder','advrename','prompt','rename','destination','savelist') or (c[1].startswith('settings') and c[1][8:].isdigit())) for c in cases), cases
     results=[]
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futures={pool.submit(run_case,c,out,a.size):c for c in cases}
+        futures={pool.submit(run_case,c,out,a.size,a.theme):c for c in cases}
         for f in as_completed(futures):
             r=f.result(); results.append(r); print(f"{len(results)}/{len(cases)} {r['locale']} {r['kind']} {'PASS' if r['ok'] else 'FAIL'}",flush=True)
             (out/'progress.json').write_text(json.dumps(results,indent=2,ensure_ascii=False),encoding='utf-8')
@@ -96,10 +103,10 @@ def main():
     for i,r in enumerate(results):
         if not r['ok']:
             print(f"Retry {r['locale']} {r['kind']}",flush=True)
-            retry=run_case((r['locale'],r['kind']),out,a.size)
+            retry=run_case((r['locale'],r['kind']),out,a.size,a.theme)
             retry['first_attempt']=r; results[i]=retry
     results.sort(key=lambda r:(r['kind'],r['locale']))
-    summary={'exe_sha256':hashlib.sha256(EXE.read_bytes()).hexdigest(),'total':len(results),'passed':sum(r['ok'] for r in results),'failed':sum(not r['ok'] for r in results),'cases':results}
+    summary={'exe_sha256':hashlib.sha256(EXE.read_bytes()).hexdigest(),'theme':a.theme,'total':len(results),'passed':sum(r['ok'] for r in results),'failed':sum(not r['ok'] for r in results),'cases':results}
     (out/'manifest.json').write_text(json.dumps(summary,indent=2,ensure_ascii=False),encoding='utf-8')
     contact_sheets(results,out)
     print(json.dumps({k:v for k,v in summary.items() if k!='cases'}),flush=True)

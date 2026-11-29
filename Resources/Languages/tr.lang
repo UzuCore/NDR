@@ -1131,6 +1131,7 @@ InvalidVersion=Güncelleme kaynağında geçerli bir sürüm numarası yok.
 InvalidDownloadUrl=Güncelleme kaynağında geçerli bir HTTPS indirme adresi yok.
 
 [NDR]
+UI_SETTINGS_LABORATORY=Laboratuvar
 UI_SETTINGS_SHORTCUT_FALLBACK=Win+harf kullanılamıyorsa NDR, Win+Shift+harf birleşimini dener.
 UI_PAIR_7DCDE919960FFABC=NDR ayarları
 UI_PAIR_C9E5FF21A7C4799A=Arama iptal ediliyor…

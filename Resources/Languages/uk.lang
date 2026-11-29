@@ -1131,6 +1131,7 @@ InvalidVersion=Джерело оновлень не містить дійсно�
 InvalidDownloadUrl=Джерело оновлень не містить дійсної адреси HTTPS для завантаження.
 
 [NDR]
+UI_SETTINGS_LABORATORY=Лабораторія
 UI_SETTINGS_SHORTCUT_FALLBACK=Якщо Win+літера недоступна, NDR пробує Win+Shift+літера.
 UI_PAIR_7DCDE919960FFABC=Налаштування NDR
 UI_PAIR_C9E5FF21A7C4799A=Скасування пошуку…

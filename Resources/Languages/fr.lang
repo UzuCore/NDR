@@ -1131,6 +1131,7 @@ InvalidVersion=La source de mise à jour ne contient pas de version valide.
 InvalidDownloadUrl=La source de mise à jour ne contient pas d’URL de téléchargement HTTPS valide.
 
 [NDR]
+UI_SETTINGS_LABORATORY=Laboratoire
 UI_PAIR_7DCDE919960FFABC=Paramètres du NDR
 UI_PAIR_C9E5FF21A7C4799A=Annulation de la recherche…
 UPD_DETAIL_RELEASE_INVALID=Les informations de publication sont incorrectes ou incomplètes.

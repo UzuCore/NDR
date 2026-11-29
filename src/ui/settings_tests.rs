@@ -158,7 +158,7 @@ fn settings_window_commits_like_csharp() {
     {
         let form = app.settings_form().unwrap();
         // Original TfPreferences pages (file list ... other) + the "NDR" page for rows only in the C# version.
-        assert_eq!(form.tab_titles, ["파일 목록", "폴더 트리", "색상", "동작", "외부 프로그램", "경로", "기능키", "기타", "NDR"]);
+        assert_eq!(form.tab_titles, ["파일 목록", "폴더 트리", "색상", "동작", "외부 프로그램", "경로", "기능키", "기타", "실험실"]);
         assert_eq!(form.tabs.len(), 9);
         assert!(matches!(&form.tabs[0][1], Row::Text { key, label, .. } if key == "ListFont" && label == "목록 글꼴"));
         assert!(matches!(&form.tabs[3][0], Row::Check { key, label, .. } if key == "SelectFolders" && label == "모두 선택할 때 폴더 포함"));

@@ -1144,6 +1144,7 @@ RenameTitle=Omdøb
 ProgressCancel=Annuller
 
 [NDR]
+UI_SETTINGS_LABORATORY=Laboratorium
 UI_SETTINGS_SHORTCUT_FALLBACK=Hvis Win+bogstav ikke er tilgængelig, prøver NDR Win+Shift+bogstav.
 UI_PAIR_7DCDE919960FFABC=NDR-indstillinger
 UI_PAIR_C9E5FF21A7C4799A=Annullerer søgning…

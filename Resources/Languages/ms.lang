@@ -1144,6 +1144,7 @@ RenameTitle=Namakan semula
 ProgressCancel=Batal
 
 [NDR]
+UI_SETTINGS_LABORATORY=Makmal
 UI_SETTINGS_SHORTCUT_FALLBACK=Jika Win+huruf tidak tersedia, NDR mencuba Win+Shift+huruf.
 UI_PAIR_7DCDE919960FFABC=Tetapan NDR
 UI_PAIR_C9E5FF21A7C4799A=Membatalkan carian…

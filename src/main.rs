@@ -212,6 +212,12 @@ fn user_directory(value: &str) -> Result<PathBuf, String> {
 }
 
 fn main() {
+    // The private preferences renderer never loads a profile or performs file operations.
+    // It communicates only with its owning NDR instance over inherited anonymous pipes.
+    if std::env::args().nth(1).as_deref() == Some("--ndr-fluent-settings-child") {
+        ui::run_fluent_settings_child();
+        return;
+    }
     let result = (|| -> Result<(), String> {
         let mut options = Options::parse()?;
         // Register before eframe or the shell creates any window.

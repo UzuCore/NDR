@@ -70,30 +70,49 @@ pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
     // Explicit borders for editable fields, check/radio controls, buttons,
     // combo boxes and grouped forms. The stock inactive stroke can be invisible
     // against our custom skin backgrounds. Keep labels and menu rows frameless.
-    let outline=if palette.dark(){Color32::from_rgb(0x83,0x8B,0x94)}else{Color32::from_rgb(0x70,0x75,0x7B)};
+    let outline=super::skin_pane::readable_color(c(palette.border),c(palette.panel),3.0);
     let input=if palette.dark(){c(palette.panel)}else{Color32::WHITE};
     let text=c(palette.text);
     let accent=super::skin_pane::readable_color(c(palette.accent),input,3.0);
+    // The common widget palette also covers inline inputs and every existing
+    // egui dialog. Keep the skin authoritative, rather than the OS theme.
+    visuals.text_edit_bg_color=Some(input);
+    visuals.handle_shape=egui::style::HandleShape::Circle;
     visuals.widgets.noninteractive.bg_stroke=egui::Stroke::new(1.0_f32,outline);
     visuals.widgets.noninteractive.fg_stroke.color = c(palette.muted);
-    let hover=super::skin_pane::mix_color(accent,input,0.10);
-    let active=super::skin_pane::mix_color(accent,input,0.17);
+    let button=c(palette.raised);
+    let hover=super::skin_pane::mix_color(accent,button,0.09);
+    let active=super::skin_pane::mix_color(accent,button,0.16);
     for (state,fill,border,width) in [
-        (&mut visuals.widgets.inactive,input,outline,1.0),
-        (&mut visuals.widgets.hovered,hover,accent,1.0),
-        (&mut visuals.widgets.active,active,accent,1.5),
-        (&mut visuals.widgets.open,active,accent,1.0),
+        (&mut visuals.widgets.inactive,button,outline,1.0_f32),
+        (&mut visuals.widgets.hovered,hover,accent,1.0_f32),
+        (&mut visuals.widgets.active,active,accent,1.5_f32),
+        (&mut visuals.widgets.open,active,accent,1.0_f32),
     ]{
         state.bg_fill=fill;state.weak_bg_fill=fill;
         state.bg_stroke=egui::Stroke::new(width,border);
         state.fg_stroke=egui::Stroke::new(1.5_f32,text);
-        state.corner_radius=egui::CornerRadius::same(3);
+        state.corner_radius=egui::CornerRadius::same(4);
         state.expansion=0.0;
     }
     visuals.selection.stroke=egui::Stroke::new(1.5_f32,accent);
     if palette.dark(){visuals.selection.bg_fill=super::skin_pane::mix_color(accent,input,0.30);}
     visuals.window_stroke.color = c(palette.border);
+    visuals.window_corner_radius=egui::CornerRadius::same(5);
     visuals
+}
+
+/// Compact Fluent-inspired form metrics. Apply only inside forms and popup
+/// bodies: do not resize file lists, toolbars or existing panel chrome.
+pub(super) fn form_style(ui: &mut egui::Ui) {
+    let style=ui.style_mut();
+    style.spacing.interact_size.y=21.0;
+    style.spacing.button_padding=egui::vec2(6.0,2.0);
+    style.spacing.icon_width=15.0;
+    style.spacing.icon_width_inner=10.0;
+    style.spacing.icon_spacing=5.0;
+    style.spacing.slider_rail_height=4.0;
+    style.visuals.handle_shape=egui::style::HandleShape::Circle;
 }
 
 /// Item states when a menu opens: C# UpdateArchiveMenuItems (archive menu) + original pmEditPopup (0x43727c) and pmFolderPopup (0x437210).

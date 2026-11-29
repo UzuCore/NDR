@@ -576,6 +576,9 @@ impl App {
     }
 
     pub(super) fn original_dialog_ui(&mut self, ctx: &egui::Context) {
+        if self.fluent_settings_ui(ctx) {
+            return;
+        }
         // If a message box is on top (e.g. a name error), this window is only drawn behind it and does not receive keys, buttons, or focus (like a Windows modal box).
         let covered = !self.msgboxes.is_empty();
         if self.original_dialogs.is_empty() {
@@ -1496,7 +1499,7 @@ pub(super) fn path_ellipsis(ui: &egui::Ui, text: &str, width: f32, font: &egui::
 pub(super) fn group_box(ui: &egui::Ui, rect: egui::Rect, caption: &str) {
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     let frame = egui::Rect::from_min_max(rect.min + egui::vec2(0.0, 7.0), rect.max);
-    ui.painter().rect_stroke(frame, 2.0, stroke, egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(frame, 4.0, stroke, egui::StrokeKind::Inside);
     let galley = ui.painter().layout_no_wrap(caption.to_owned(), egui::FontId::proportional(13.0), ui.visuals().text_color());
     let text_rect = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 0.0), galley.size() + egui::vec2(4.0, 0.0));
     ui.painter().rect_filled(text_rect, 0.0, ui.visuals().window_fill);

@@ -1131,6 +1131,7 @@ InvalidVersion=更新信息中没有有效的版本号。
 InvalidDownloadUrl=更新信息中没有有效的 HTTPS 下载地址。
 
 [NDR]
+UI_SETTINGS_LABORATORY=实验室
 UI_PAIR_7DCDE919960FFABC=NDR 设置
 UI_PAIR_C9E5FF21A7C4799A=正在取消搜索…
 UPD_DETAIL_RELEASE_INVALID=发布信息无效或不完整。

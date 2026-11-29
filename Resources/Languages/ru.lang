@@ -1131,6 +1131,7 @@ InvalidVersion=В источнике обновлений нет действи�
 InvalidDownloadUrl=В источнике обновлений нет действительной ссылки HTTPS для скачивания.
 
 [NDR]
+UI_SETTINGS_LABORATORY=Лаборатория
 UI_SETTINGS_SHORTCUT_FALLBACK=Если Win+буква недоступно, NDR пробует Win+Shift+буква.
 UI_PAIR_7DCDE919960FFABC=Настройки NDR
 UI_PAIR_C9E5FF21A7C4799A=Отмена поиска…

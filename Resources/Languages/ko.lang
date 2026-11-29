@@ -1160,6 +1160,7 @@ JobDone=암호화 전송을 완료했습니다
 InvalidImportPath=올바른 유니코드 파일 이름이 없는 경로는 전송할 수 없습니다.
 
 [NDR]
+UI_SETTINGS_LABORATORY=실험실
 UPD_DETAIL_RELEASE_INVALID=릴리스 정보가 올바르지 않거나 불완전합니다.
 UPD_DETAIL_UNTRUSTED=업데이트 패키지의 신뢰성을 확인하지 못했습니다.
 UPD_DETAIL_SIZE=다운로드한 ZIP의 크기가 릴리스 정보와 일치하지 않습니다.

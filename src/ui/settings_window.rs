@@ -8,6 +8,9 @@ use super::*;
 use ndr::msgbox::{IDYES, MB_ICONEXCLAMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
 use serde_json::{Map, Value, json};
 
+#[path = "fluent_settings.rs"]
+pub(super) mod fluent;
+
 fn display_setting_text(language: &compat::Language, key: &str, korean: &str, english: &str) -> String {
     language.localized(&format!("NDR.SETTINGS_DISPLAY_{}", key.to_ascii_uppercase()), korean, english)
 }
@@ -105,7 +108,7 @@ pub(super) fn hex_of(colorref: u32) -> String {
     format!("#{:02X}{:02X}{:02X}", colorref & 0xFF, (colorref >> 8) & 0xFF, (colorref >> 16) & 0xFF)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum SettingsAction {
     BrowseFolder(usize),
     BrowseProgram(usize),
@@ -378,7 +381,7 @@ fn original_pages(built: Vec<Vec<Row>>, language: &compat::Language, _ko: bool) 
     ]
     .iter()
     .map(|(key, fallback)| lang(key, fallback))
-    .chain(std::iter::once("NDR".to_owned()))
+    .chain(std::iter::once(language.text("NDR.UI_SETTINGS_LABORATORY", "Laboratory")))
     .collect();
     let pages = [file_list, tree, color, option, programs, path, function_keys, etc].into_iter().map(|page| page.into_iter().flatten().collect()).chain(std::iter::once(rest)).collect();
     (titles, pages)
@@ -1034,23 +1037,75 @@ fn put_dropdown_edit(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui:
     });
 }
 
-/// In place of the original TEdit + TUpDown (Associate): 16-wide up/down buttons right of the text field (Min-Max, step 1).
+/// Display units separately from the persisted numeric text in both renderers.
+fn numeric_unit(key: &str) -> &'static str {
+    match key {
+        "ListLineSpace" | "ThumbnailSize" | "FolderTreeItemWidth" | "LeftFolderTreeWidth" | "RightFolderTreeWidth" => "px",
+        "ListFontSize" | "FolderTreeFontSize" => "pt",
+        "VaultSessionMinutes" => "min",
+        _ => "",
+    }
+}
+fn numeric_range(key: &str) -> (i32, i32) {
+    match key {
+        "ListLineSpace" => (0, 10),
+        "ThumbnailSize" => (64, 300),
+        "FolderTreeItemWidth" => (60, 400),
+        "MaxRecentFileCount" => (0, 10),
+        "LeftFolderTreeWidth" | "RightFolderTreeWidth" => (50, 600),
+        "VaultSessionMinutes" => (1, 1440),
+        _ => (0, 0),
+    }
+}
+fn numeric_caption(key: &str, caption: &str) -> String {
+    if numeric_unit(key).is_empty() { return caption.to_owned(); }
+    let text = caption.trim_end();
+    if key == "VaultSessionMinutes" {
+        if let Some((name, range)) = text.rsplit_once(['(', '（']) {
+            if range.contains("1440") { return format!("{} (1–1440)", name.trim_end()); }
+        }
+    }
+    for suffix in ["(px)", "（px）", "(pt)", "（pt）"] {
+        if let Some(base) = text.strip_suffix(suffix) { return base.trim_end().to_owned(); }
+    }
+    text.to_owned()
+}
+
+/// Horizontal minus/value/plus stepper within the original total footprint.
 fn put_updown(ui: &mut egui::Ui, rows: &mut [Row], key: &str, edit: egui::Rect, min: i64, max: i64) {
     let Some(Row::Text { value, .. }) = index_of(rows, key).map(|i| &mut rows[i]) else { return };
-    settings_edit(ui,edit,egui::TextEdit::singleline(value));
-    let half = edit.height() / 2.0;
-    let current = value.trim().parse::<i64>().ok();
-    for (dy, glyph, step) in [(0.0, "▲", 1i64), (half, "▼", -1)] {
-        let rect = egui::Rect::from_min_size(edit.right_top() + egui::vec2(0.0, dy), egui::vec2(16.0, half));
-        let clicked = ui
-            .scope(|ui| {
-                ui.spacing_mut().button_padding=egui::Vec2::ZERO;
-                ui.spacing_mut().interact_size.y=half;
-                ui.put(rect,egui::Button::new(RichText::new(glyph).size(8.0))).clicked()
-            })
-            .inner;
+    let whole = egui::Rect::from_min_max(edit.min, edit.max + egui::vec2(16.0,0.0));
+    put_numeric_capsule(ui, key, value, whole, min, max);
+}
+
+fn put_numeric_capsule(ui: &mut egui::Ui, key: &str, value: &mut String, whole: egui::Rect, min: i64, max: i64) {
+    let parts = super::numeric_stepper::CapsuleParts::new(whole);
+    let id = ui.make_persistent_id(("settings-capsule",key));
+    parts.paint(ui,ui.memory(|m| m.has_focus(id)));
+    let unit = numeric_unit(key);
+    let mut field = parts.field;
+    let align = if unit.is_empty() { egui::Align::Center } else {
+        let font = egui::FontId::proportional(12.0);
+        let color = ui.visuals().text_color();
+        let painter = ui.painter_at(parts.field);
+        let suffix = painter.layout_no_wrap(unit.to_owned(), font.clone(), color);
+        let digits = painter.layout_no_wrap(value.clone(), font, color).size().x;
+        let digit_width = (digits+4.0).max(28.0).min((parts.field.width()-suffix.size().x-6.0).max(1.0));
+        let group_width = digit_width + suffix.size().x + 3.0;
+        field.min.x = parts.field.center().x - group_width/2.0;
+        field.max.x = field.min.x + digit_width;
+        painter.galley(egui::pos2(field.right()+3.0, field.center().y-suffix.size().y/2.0),suffix,color);
+        egui::Align::Max
+    };
+    ui.put(field, egui::TextEdit::singleline(value).id(id).frame(false)
+        .margin(egui::Margin::symmetric(1,2)).min_size(field.size())
+        .desired_width((field.width()-2.0).max(1.0)).horizontal_align(align));
+    let current = value.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.round() as i64);
+    for step in [-1i64, 1] {
+        let enabled = current.is_none_or(|n| if step > 0 { n < max } else { n > min });
+        let clicked = parts.button(ui,step>0,enabled).clicked();
         if clicked {
-            *value = current.map_or(min, |v| v + step).clamp(min, max).to_string();
+            *value = current.map_or(min, |v| v.saturating_add(step)).clamp(min, max).to_string();
         }
     }
 }
@@ -1112,10 +1167,10 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             for (top, key) in [(23.0, "ShowIcons"), (42.0, "ShowDriveList"), (61.0, "ShowColumnLines"), (81.0, "ShowRowLines"), (102.0, "UseLogicalSort")] {
                 put_check(ui, rows, key, at(vx + 12.0, vy + top, 300.0, 17.0));
             }
-            put_label(ui, at(vx + 12.0, vy + 131.0, 88.0, 15.0), &label_of(rows, "ListLineSpace"));
-            put_updown(ui, rows, "ListLineSpace", at(vx + 102.0, vy + 128.0, 40.0, 21.0), 0, 10);
-            put_label(ui, at(vx + 166.0, vy + 131.0, 82.0, 15.0), &label_of(rows, "ThumbnailSize"));
-            put_updown(ui, rows, "ThumbnailSize", at(vx + 249.0, vy + 128.0, 40.0, 21.0), 64, 300);
+            put_label(ui, at(vx + 12.0, vy + 131.0, 64.0, 15.0), &numeric_caption("ListLineSpace", &label_of(rows, "ListLineSpace")));
+            put_updown(ui, rows, "ListLineSpace", at(vx + 78.0, vy + 128.0, 67.0, 21.0), 0, 10);
+            put_label(ui, at(vx + 166.0, vy + 131.0, 65.0, 15.0), &numeric_caption("ThumbnailSize", &label_of(rows, "ThumbnailSize")));
+            put_updown(ui, rows, "ThumbnailSize", at(vx + 233.0, vy + 128.0, 71.0, 21.0), 64, 300);
             ui.painter().hline(origin.x + (vx + 10.0) * scale_x..=origin.x + (vx + 304.0) * scale_x, origin.y+(vy+160.0)*SETTINGS_Y, stroke);
             ui.painter().vline(origin.x + (vx + 160.0) * scale_x, origin.y+(vy+166.0)*SETTINGS_Y..=origin.y+(vy+405.0)*SETTINGS_Y, stroke);
             for (side, n, x) in [("Left", "1", 10.0), ("Right", "2", 167.0)] {
@@ -1143,11 +1198,10 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             for (top, key) in [(24.0, "TreeWindowMatchesMainSize"), (47.0, "SaveFolderTreeState"), (70.0, "ShowHiddenFoldersInTree"), (93.0, "ShowFolderTreeIcons")] {
                 put_check(ui, rows, key, at(32.0, top, 470.0, 17.0));
             }
-            let tree_width_label = label_of(rows, "FolderTreeItemWidth");
+            let tree_width_label = numeric_caption("FolderTreeItemWidth", &label_of(rows, "FolderTreeItemWidth"));
             let tree_label_width = ((super::original_dialogs::caption_width(ui, &tree_width_label) + 8.0) / scale_x).max(135.0).min(365.0);
             put_label(ui, at(32.0, 138.0, tree_label_width, 15.0), &tree_width_label);
-            put_updown(ui, rows, "FolderTreeItemWidth", at(34.0 + tree_label_width, 135.0, 65.0, 21.0), 60, 400);
-            put_label(ui, at(122.0 + tree_label_width, 138.0, 60.0, 15.0), &cap("Caption.TntLabel3", "pixel"));
+            put_updown(ui, rows, "FolderTreeItemWidth", at(34.0 + tree_label_width, 135.0, 98.0, 21.0), 60, 400);
             group_box(ui, at(32.0, 173.0, 225.0, 96.0), &cap("GroupBox.gbTreeFont", "Font"));
             let tree_style = form.draft.values.get("FolderTreeFontStyle").and_then(Value::as_i64).unwrap_or(0) & 0x0F;
             let size = format!("{} pt - {}", label_value(rows, "FolderTreeFontSize"), label_of(rows, "FolderTreeFont"));
@@ -1444,10 +1498,14 @@ fn list_page(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsActio
                 Row::Check { label, value, .. } => {
                     ui.checkbox(value, label.replace('&', ""));
                 }
-                Row::Text { label, value, read_only, max, upper, .. } => {
+                Row::Text { key, label, value, read_only, max, upper, .. } => {
                     ui.horizontal(|ui| {
-                        label_cell(ui, label);
-                        if *read_only {
+                        label_cell(ui, &numeric_caption(key, label));
+                        let (minimum, maximum) = numeric_range(key);
+                        if !*read_only && maximum > minimum {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(225.0), SETTINGS_FIELD_HEIGHT), egui::Sense::hover());
+                            put_numeric_capsule(ui, key, value, rect, minimum as i64, maximum as i64);
+                        } else if *read_only {
                             ui.add(egui::TextEdit::singleline(&mut value.as_str()).min_size(egui::vec2(0.0,SETTINGS_FIELD_HEIGHT)).margin(egui::Margin::symmetric(5,2)).desired_width(f32::INFINITY));
                         } else if ui.add(egui::TextEdit::singleline(value).min_size(egui::vec2(0.0,SETTINGS_FIELD_HEIGHT)).margin(egui::Margin::symmetric(5,2)).char_limit(*max).desired_width(f32::INFINITY)).changed() && *upper {
                             *value = value.to_uppercase();

@@ -591,6 +591,7 @@ JobCancelled=Kinansela ang naka-encrypt na paglilipat. Napanatili ang mga tapos 
 JobDone=Tapos na ang paglilipat ng mga naka-encrypt na item
 
 [NDR]
+UI_SETTINGS_LABORATORY=Laboratoryo
 UI_SETTINGS_SHORTCUT_FALLBACK=Kung hindi magagamit ang Win+letra, susubukan ng NDR ang Win+Shift+letra.
 UI_PAIR_7DCDE919960FFABC=Mga setting ng NDR
 UI_PAIR_C9E5FF21A7C4799A=Kinakansela ang paghahanap…

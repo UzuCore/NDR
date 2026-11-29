@@ -394,7 +394,7 @@ pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &com
     let (area, _) = ui.allocate_exact_size(egui::vec2(650.0, 555.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-    let blue = Color32::from_rgb(0x3a, 0x8a, 0xde);
+    let blue = ui.visuals().hyperlink_color;
     let t = |key: &str, fallback: &str| text(language, key, fallback).replace('&', "");
     // VCL Caption as is (with the '&' access key).
     let r = |key: &str, fallback: &str| language.raw(&format!("formAdvRename.{key}")).unwrap_or_else(|| fallback.to_owned());
@@ -503,19 +503,21 @@ pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &com
             }
         }
         "Number" => {
-            put_left(ui, page(12.0, 56.0, 76.0, 15.0), egui::Label::new(t("Caption.lNumFormat", "A. Format")));
-            put_left(ui, page(90.0, 56.0, 74.0, 15.0), egui::Label::new(t("Caption.lNumStart", "Start:")).truncate());
-            ui.put(page(166.0, 53.0, 51.0, 21.0), egui::TextEdit::singleline(&mut numbers[2]));
-            put_left(ui, page(223.0, 56.0, 52.0, 15.0), egui::Label::new(t("Caption.lNumStep", "Step:")).truncate());
-            ui.put(page(276.0, 53.0, 52.0, 21.0), egui::TextEdit::singleline(&mut numbers[3]));
-            put_left(ui, page(90.0, 88.0, 74.0, 15.0), egui::Label::new(t("Caption.lNumDigit", "Digits:")).truncate());
-            ui.put(page(166.0, 85.0, 51.0, 21.0), egui::TextEdit::singleline(&mut numbers[4]));
-            put_left(ui, page(12.0, 124.0, 90.0, 15.0), egui::Label::new(t("Caption.lNumLoc", "B. Location")));
-            radio(ui, page(104.0, 123.0, 149.0, 17.0), &mut editor.position, "Position", r("Caption.rbNumLocPos", "Position"));
+            // Preserve the action pane, but give every localized numeric caption
+            // a full-width row rather than truncating two captions into 52px.
+            put_left(ui, page(12.0, 40.0, 320.0, 17.0), egui::Label::new(t("Caption.lNumFormat", "A. Format")));
+            for (top, field, key, fallback) in [(57.0, 2, "Caption.lNumStart", "Start:"), (79.0, 3, "Caption.lNumStep", "Step:"), (101.0, 4, "Caption.lNumDigit", "Digits:")] {
+                let label = ndr::msgbox::display_caption(&r(key, fallback)).0;
+                put_left(ui, page(23.0, top, 235.0, 21.0), egui::Label::new(&label).truncate()).on_hover_text(&label);
+                ui.put(page(261.0, top, 68.0, 21.0), egui::TextEdit::singleline(&mut numbers[field]).horizontal_align(egui::Align::Center));
+            }
+            let location = t("Caption.lNumLoc", "B. Location");
+            put_left(ui, page(12.0, 125.0, 115.0, 38.0), egui::Label::new(&location).wrap()).on_hover_text(&location);
+            radio(ui, page(131.0, 125.0, 127.0, 21.0), &mut editor.position, "Position", r("Caption.rbNumLocPos", "Position"));
             // Original 0x4189a8: seNumLocPos is enabled only when rbNumLocPos is chosen.
-            put_enabled(ui, page(259.0, 121.0, 64.0, 21.0), editor.position == "Position", egui::TextEdit::singleline(&mut numbers[0]));
-            radio(ui, page(104.0, 144.0, 149.0, 17.0), &mut editor.position, "Prefix", r("Caption.rbNumLocFirst", "Prefix"));
-            radio(ui, page(104.0, 164.0, 149.0, 17.0), &mut editor.position, "Suffix", r("Caption.rbNumLocLast", "Suffix"));
+            put_enabled(ui, page(261.0, 125.0, 68.0, 21.0), editor.position == "Position", egui::TextEdit::singleline(&mut numbers[0]));
+            radio(ui, page(131.0, 147.0, 198.0, 21.0), &mut editor.position, "Prefix", r("Caption.rbNumLocFirst", "Prefix"));
+            radio(ui, page(131.0, 169.0, 198.0, 21.0), &mut editor.position, "Suffix", r("Caption.rbNumLocLast", "Suffix"));
         }
         _ => {
             put_left(ui, page(16.0, 77.0, 300.0, 15.0), egui::Label::new(t("Caption.lExtText", "New Extension:")));

@@ -1,0 +1,615 @@
+// Production NDR preferences: original top tabs, grouped pages and footer.
+// Only the controls/paint are Fluent. All text and values come from SettingsForm.
+import { Button, CheckBox, LineEdit, ComboBox, Slider, ScrollView, Palette, RadioGroup } from "std-widgets.slint";
+
+// Compact options use one explicit centre line for the indicator and label.
+// Stock Fluent radio buttons require 32px plus group gaps, which overflows
+// the original NDR group. These are native accessible Slint controls.
+component AlignedOption inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    in property <bool> radio: false;
+    in property <bool> dark;
+    in property <color> foreground;
+    in property <color> accent;
+    in property <color> border-color-normal;
+    callback activated;
+    callback navigate(int);
+    forward-focus: focus;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.activated(); } }
+    background: pointer.has-hover && root.enabled ? root.accent.with-alpha(0.07) : transparent;
+    border-radius: 3px;
+    border-width: focus.has-focus && root.enabled ? 1px : 0px;
+    border-color: root.accent;
+    indicator := Rectangle {
+        x: 1px;
+        y: (parent.height - self.height) / 2;
+        width: 16px; height: 16px;
+        border-radius: root.radio ? 8px : 3px;
+        border-width: 1px;
+        border-color: root.checked ? root.accent : root.border-color-normal;
+        background: root.checked && !root.radio ? root.accent : transparent;
+        opacity: root.enabled ? 1 : 0.45;
+        if root.radio && root.checked: Rectangle {
+            width: 8px; height: 8px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            border-radius: 4px; background: root.accent;
+        }
+        if !root.radio && root.checked: Text {
+            width: parent.width; height: parent.height;
+            font-family: "Segoe UI Symbol"; font-size: 12px;
+            text: "✓"; font-weight: 600;
+            horizontal-alignment: center; vertical-alignment: center;
+            color: root.dark ? #101820 : #ffffff;
+        }
+    }
+    Text {
+        x: 24px; y: 0px;
+        width: max(0px, parent.width - self.x); height: parent.height;
+        text: root.text; color: root.enabled ? root.foreground : root.foreground.with-alpha(0.48);
+        font-size: 12px; vertical-alignment: center;
+        overflow: elide;
+    }
+    focus := FocusScope {
+        width: 0px; height: 0px; enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Space || e.text == Key.Return { root.activated(); return accept; }
+            if root.radio && (e.text == Key.UpArrow || e.text == Key.LeftArrow) { root.navigate(-1); return accept; }
+            if root.radio && (e.text == Key.DownArrow || e.text == Key.RightArrow) { root.navigate(1); return accept; }
+            return reject;
+        }
+    }
+    pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { focus.focus(); root.activated(); }
+    }
+}
+
+component AlignedCheck inherits AlignedOption {
+    accessible-role: checkbox;
+}
+
+component AlignedRadio inherits AlignedOption {
+    radio: true;
+    accessible-role: radio-button;
+}
+
+// A single capsule silhouette with integrated, frameless step buttons.
+// Keep the numeric field editable and expose each segment to accessibility.
+component CapsuleStepButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> increment: false;
+    in property <color> ink;
+    in property <color> accent;
+    callback clicked;
+    // Only the outside of an end segment is rounded; its inner seam is square.
+    border-top-left-radius: root.increment ? 0px : self.height / 2;
+    border-bottom-left-radius: root.increment ? 0px : self.height / 2;
+    border-top-right-radius: root.increment ? self.height / 2 : 0px;
+    border-bottom-right-radius: root.increment ? self.height / 2 : 0px;
+    background: !root.enabled ? transparent : pointer.pressed ? root.accent.with-alpha(0.23) : pointer.has-hover || focus.has-focus ? root.accent.with-alpha(0.13) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: focus;
+    Text {
+        text: root.text; font-size: 15px;
+        color: root.enabled ? root.ink : root.ink.with-alpha(0.35);
+        horizontal-alignment: center; vertical-alignment: center;
+        accessible-role: none;
+    }
+    focus := FocusScope {
+        width: 0px; height: 0px; enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Space || e.text == Key.Return { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    pointer := TouchArea {
+        enabled: root.enabled;
+        clicked => { focus.focus(); root.clicked(); }
+    }
+}
+
+component CapsuleStepper inherits Rectangle {
+    in property <string> label;
+    in property <string> unit;
+    in-out property <string> value <=> field.text;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <color> ink;
+    in property <color> accent;
+    in property <color> panel;
+    in property <color> surface;
+    in property <color> outline;
+    callback edited(string);
+    callback stepped(int) -> string;
+    callback accepted;
+    private property <length> end-width: min(self.height * 0.92, self.width * 0.23);
+    private property <bool> editable: root.enabled && !root.read-only;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: field.has-focus ? root.accent : root.outline;
+    // Slint mix weights the receiver first. Keep the skin surface dominant.
+    background: root.panel.mix(root.ink, 92%);
+    clip: true;
+    forward-focus: field;
+    function step(delta: int) {
+        if root.editable {
+            field.text = root.stepped(delta);
+        }
+    }
+    Rectangle {
+        x: root.end-width; y: 1px;
+        width: max(0px, parent.width - 2 * self.x); height: parent.height - 2px;
+        background: root.surface;
+        clip: true;
+        // Exactly two continuous dividers, anchored to the field edges.
+        // Their full inner height meets the same shared outline at both ends.
+        // No independent inset strokes or rounded internal corners.
+        Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: root.outline; }
+        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: root.outline; }
+        number-measure := Text { text: field.text; visible: false; }
+        unit-measure := Text { text: root.unit; visible: false; }
+        field := TextInput {
+            x: root.unit == "" ? 2px : max(2px, (parent.width - self.width - unit-measure.preferred-width - 3px) / 2);
+            y: 0px; height: parent.height;
+            width: root.unit == "" ? max(1px, parent.width - 4px) : max(1px, min(parent.width - unit-measure.preferred-width - 9px, max(28px, number-measure.preferred-width + 4px)));
+            enabled: root.enabled; read-only: root.read-only;
+            color: root.enabled ? root.ink : root.ink.with-alpha(0.45);
+            selection-background-color: root.accent; selection-foreground-color: root.surface;
+            horizontal-alignment: root.unit == "" ? TextHorizontalAlignment.center : TextHorizontalAlignment.right; vertical-alignment: center;
+            single-line: true;
+            accessible-role: text-input; accessible-label: root.label;
+            accessible-value: self.text; accessible-enabled: root.enabled;
+            accessible-read-only: root.read-only;
+            accessible-action-set-value(v) => { if root.editable { self.text = v; root.edited(v); } }
+            accessible-action-set-selection-offsets(a, b) => { self.set-selection-offsets(a, b); }
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
+            key-pressed(e) => {
+                if root.editable && e.text == Key.UpArrow { root.step(1); return accept; }
+                if root.editable && e.text == Key.DownArrow { root.step(-1); return accept; }
+                return reject;
+            }
+        }
+        Text {
+            visible: root.unit != "";
+            x: field.x + field.width + 3px; y: 0px;
+            width: unit-measure.preferred-width; height: parent.height;
+            text: root.unit; vertical-alignment: center;
+            color: root.ink.with-alpha(root.enabled ? 0.78 : 0.38);
+        }
+    }
+    CapsuleStepButton {
+        x: 1px; y: 1px; width: root.end-width - 1px; height: parent.height - 2px;
+        text: "−"; ink: root.ink; accent: root.accent;
+        enabled: root.editable && (!field.text.is-float() || field.text.to-float() > root.minimum);
+        clicked => { root.step(-1); }
+    }
+    CapsuleStepButton {
+        x: parent.width - root.end-width; y: 1px; width: root.end-width - 1px; height: parent.height - 2px;
+        increment: true;
+        text: "+"; ink: root.ink; accent: root.accent;
+        enabled: root.editable && (!field.text.is-float() || field.text.to-float() < root.maximum);
+        clicked => { root.step(1); }
+    }
+}
+
+// An editable format picker with a full-width, readable popup.
+// Selection updates the live text buffer as well as the settings draft.
+component FormatPicker inherits Rectangle {
+    in property <string> label;
+    in-out property <string> value <=> field.text;
+    in property <[string]> choices;
+    in property <bool> enabled: true;
+    in property <color> ink;
+    in property <color> accent;
+    in property <color> panel;
+    in property <color> surface;
+    in property <color> outline;
+    private property <int> highlight: 0;
+    private property <length> arrow-width: min(30px, self.width * 0.30);
+    callback edited(string);
+    callback accepted;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: field.has-focus || trigger-focus.has-focus ? root.accent : root.outline;
+    background: root.surface;
+    forward-focus: field;
+    function open-list() {
+        if root.enabled && root.choices.length > 0 {
+            root.highlight = 0;
+            popup.show();
+        }
+    }
+    function choose(index: int) {
+        if index >= 0 && index < root.choices.length {
+            field.text = root.choices[index];
+            root.edited(field.text);
+        }
+        popup.close();
+        field.focus();
+    }
+    field := TextInput {
+        x: 8px; y: 1px; width: max(1px, parent.width - root.arrow-width - 12px); height: parent.height - 2px;
+        enabled: root.enabled; color: root.ink;
+        selection-background-color: root.accent; selection-foreground-color: root.surface;
+        single-line: true; vertical-alignment: center;
+        accessible-role: text-input; accessible-label: root.label;
+        accessible-enabled: root.enabled; accessible-value: self.text;
+        accessible-action-set-value(v) => { if root.enabled { self.text = v; root.edited(v); } }
+        accessible-action-set-selection-offsets(a,b) => { self.set-selection-offsets(a,b); }
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+        key-pressed(e) => {
+            if e.text == Key.DownArrow || e.text == Key.F4 { root.open-list(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        x: parent.width - root.arrow-width; y: 1px; width: root.arrow-width - 1px; height: parent.height - 2px;
+        border-top-right-radius: 3px; border-bottom-right-radius: 3px;
+        background: pointer.pressed ? root.accent.with-alpha(0.20) : pointer.has-hover || trigger-focus.has-focus ? root.accent.with-alpha(0.10) : root.panel;
+        accessible-role: button; accessible-label: root.label + " ▾"; accessible-enabled: root.enabled;
+        accessible-action-default => { root.open-list(); }
+        forward-focus: trigger-focus;
+        Rectangle { x: 0px; y: 5px; width: 1px; height: parent.height - 10px; background: root.outline; }
+        Path {
+            width: 12px; height: 7px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            viewbox-width: 12; viewbox-height: 7;
+            stroke: root.ink.with-alpha(root.enabled ? 0.9 : 0.35); stroke-width: 1.5px; fill: transparent;
+            MoveTo { x: 1; y: 1; } LineTo { x: 6; y: 6; } LineTo { x: 11; y: 1; }
+        }
+        trigger-focus := FocusScope {
+            width: 0px; height: 0px; enabled: root.enabled;
+            key-pressed(e) => {
+                if e.text == Key.Space || e.text == Key.Return || e.text == Key.DownArrow || e.text == Key.F4 { root.open-list(); return accept; }
+                return reject;
+            }
+        }
+        pointer := TouchArea { enabled: root.enabled; clicked => { trigger-focus.focus(); root.open-list(); } }
+    }
+    popup := PopupWindow {
+        x: 0px; y: root.height + 3px;
+        width: max(root.width, 190px); height: root.choices.length * 27px + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: popup-keys;
+        popup-keys := FocusScope {
+            width: parent.width; height: parent.height;
+            key-pressed(e) => {
+                if e.text == Key.UpArrow { root.highlight = max(0, root.highlight - 1); return accept; }
+                if e.text == Key.DownArrow { root.highlight = min(root.choices.length - 1, root.highlight + 1); return accept; }
+                if e.text == Key.Return || e.text == Key.Space { root.choose(root.highlight); return accept; }
+                if e.text == Key.Escape { popup.close(); field.focus(); return accept; }
+                return reject;
+            }
+            Rectangle {
+                border-radius: 5px; border-width: 1px; border-color: root.outline; background: root.panel;
+                for option[j] in root.choices: Rectangle {
+                    x: 4px; y: 4px + j * 27px; width: parent.width - 8px; height: 27px;
+                    border-radius: 3px;
+                    background: entry.has-hover || root.highlight == j ? root.accent.with-alpha(0.16) : transparent;
+                    accessible-role: button; accessible-label: option;
+                    accessible-action-default => { root.choose(j); }
+                    Text { x: 9px; width: parent.width - 18px; text: option; color: root.ink; vertical-alignment: center; overflow: elide; accessible-role: none; }
+                    entry := TouchArea { clicked => { root.choose(j); } }
+                }
+            }
+        }
+    }
+}
+
+export struct SettingItem {
+    kind: int,
+    label: string,
+    unit: string,
+    value: string,
+    checked: bool,
+    choices: [string],
+    selected: int,
+    amount: float,
+    read-only: bool,
+    auxiliary: string,
+    enabled: bool,
+    step-min: int,
+    step-max: int,
+    left: float,
+    top: float,
+    span: float,
+    height-units: float,
+    label-units: float,
+    presentation: int,
+    swatches: [color],
+    secondary: [string],
+    tertiary: [string],
+    headers: [string],
+}
+
+export component FluentSettings inherits Window {
+    in property <string> heading;
+    in property <[string]> pages;
+    in property <[SettingItem]> items;
+    in-out property <int> page: 0;
+    in property <float> page-height: 437;
+    in property <string> ok-text;
+    in property <string> cancel-text;
+    in property <string> apply-text;
+    in property <bool> dark;
+    in property <color> surface: dark ? #202020 : #f3f3f3;
+    in property <color> panel: dark ? #292929 : #ffffff;
+    in property <color> foreground: dark ? #f5f5f5 : #202020;
+    in property <color> border: dark ? #424242 : #d9d9d9;
+    in property <color> accent: #58a6ff;
+    private property <float> xs: max(1.50, content.visible-width / 553px);
+    private property <float> ys: 1.30;
+    callback select-page(int);
+    callback edit-text(int, string);
+    callback edit-check(int, bool);
+    callback edit-choice(int, int);
+    callback edit-amount(int, float);
+    callback suggest-text(int, string);
+    callback step-text(int, int) -> string;
+    callback row-action(int);
+    callback activate-list(int, int);
+    callback finish(int);
+    callback reload();
+    callback accelerator(string) -> bool;
+    callback reset-function();
+    callback edit-function();
+    title: root.heading;
+    preferred-width: 860px;
+    preferred-height: 675px;
+    min-width: 580px;
+    min-height: 410px;
+    default-font-family: "Malgun Gothic";
+    default-font-size: 12px;
+    background: root.surface;
+    init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed page => { content.content-y = 0px; content.content-x = 0px; }
+
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.finish(0); return accept; }
+            if (event.modifiers.control && event.text == Key.Tab && root.pages.length > 0) {
+                root.select-page(mod(root.page + (event.modifiers.shift ? root.pages.length - 1 : 1), root.pages.length));
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (root.page == 6) { root.edit-function(); } else { root.finish(1); }
+                return accept;
+            }
+            if (event.text == Key.Delete && root.page == 6) { root.reset-function(); return accept; }
+            if (event.modifiers.alt && root.accelerator(event.text)) { return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            padding: 10px;
+            spacing: 5px;
+            tab-scroll := ScrollView {
+                height: 34px;
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: as-needed;
+                content-width: max(self.visible-width, tabs.min-width);
+                content-height: 30px;
+                tabs := HorizontalLayout {
+                    width: tab-scroll.content-width;
+                    height: 30px;
+                    spacing: 2px;
+                    alignment: start;
+                    for label[i] in root.pages: Button {
+                        text: label;
+                        primary: i == root.page;
+                        height: 30px;
+                        clicked => { root.select-page(i); }
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                background: root.panel;
+                border-width: 1px;
+                border-color: root.border;
+                border-radius: 3px;
+                content := ScrollView {
+                    x: 2px; y: 2px;
+                    width: parent.width - 4px;
+                    height: parent.height - 4px;
+                    content-width: max(self.visible-width, 553px * root.xs);
+                    content-height: max(self.visible-height, root.page-height * root.ys * 1px);
+                    for item[i] in root.items: Rectangle {
+                        x: item.left * root.xs * 1px;
+                        y: item.top * root.ys * 1px;
+                        width: item.span * root.xs * 1px;
+                        height: item.height-units * root.ys * 1px;
+                        // Original group outline and legend. No large card headings.
+                        if item.kind == 7: Rectangle {
+                            width: parent.width;
+                            y: 7px; height: parent.height - 7px;
+                            border-width: 1px; border-color: root.border; border-radius: 3px;
+                        }
+                        if item.kind == 7: Rectangle {
+                            x: 9px; y: 0px; width: min(parent.width - 18px, group-label.preferred-width + 10px); height: 16px;
+                            background: root.panel;
+                            group-label := Text { x: 5px; width: parent.width - 10px; height: parent.height; text: item.label; color: root.foreground; overflow: elide; }
+                        }
+                        if item.kind == 9: Rectangle { background: root.border; }
+                        if item.kind == 0 || item.kind == 1 || item.kind == 10: Text {
+                            text: item.label;
+                            color: root.foreground;
+                            font-weight: item.kind == 1 ? 400 : 600;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        if item.kind == 2: AlignedCheck {
+                            text: item.label; checked: item.checked; enabled: item.enabled;
+                            width: parent.width; height: parent.height;
+                            dark: root.dark; foreground: root.foreground; accent: root.accent; border-color-normal: root.border;
+                            activated => { root.edit-check(i, !self.checked); }
+                        }
+                        if item.kind == 3 && item.presentation == 4: Text {
+                            text: item.label + " " + item.value + (item.unit == "" ? "" : " " + item.unit);
+                            color: root.foreground; vertical-alignment: center; overflow: elide;
+                        }
+                        if (item.kind >= 3 && item.kind <= 5) && item.presentation == 0 && item.label-units == 0: Text {
+                            text: item.label; color: root.foreground;
+                            x: 0px; y: 0px; height: 18px; width: parent.width;
+                            vertical-alignment: center; overflow: elide;
+                        }
+                        if (item.kind >= 3 && item.kind <= 5) && item.presentation == 0 && item.label-units > 0: Text {
+                            text: item.label; color: root.foreground;
+                            x: 0px; y: 0px; width: item.label-units * root.xs * 1px - 4px; height: parent.height;
+                            vertical-alignment: center; wrap: word-wrap;
+                        }
+                        if item.kind == 3 && item.presentation != 4: Rectangle {
+                            x: item.presentation == 5 ? 0px : item.label-units * root.xs * 1px;
+                            y: item.presentation == 5 || item.label-units > 0 ? 0px : 18px;
+                            width: parent.width - self.x; height: parent.height - self.y;
+                            clip: true;
+                            // Reserve the auxiliary button's actual translated
+                            // label width instead of forcing it into 32px.
+                            private property <length> browse-width: item.auxiliary == "" ? 0px : min(parent.width * 0.38, max(86px, browse-measure.preferred-width + 26px));
+                            private property <length> trailing: item.auxiliary != "" ? self.browse-width + 5px : 0px;
+                            browse-measure := Text { text: item.auxiliary; visible: false; }
+                            if item.step-max <= item.step-min && item.choices.length == 0: LineEdit {
+                                x: 0px;
+                                y: 0px; height: parent.height;
+                                width: max(0px, parent.width - self.x - parent.trailing);
+                                text: item.value; read-only: item.read-only; enabled: item.enabled;
+                                min-width: 0px; min-height: 0px;
+                                accessible-label: item.label;
+                                edited(value) => { root.edit-text(i, value); }
+                                accepted => { root.finish(1); }
+                            }
+                            if item.auxiliary != "": Button {
+                                x: parent.width - parent.browse-width;
+                                y: 0px; height: parent.height; width: parent.browse-width;
+                                min-width: 0px; min-height: 0px;
+                                text: item.auxiliary; enabled: item.enabled;
+                                clicked => { root.row-action(i); }
+                            }
+                            if item.choices.length > 0: FormatPicker {
+                                width: parent.width; height: parent.height;
+                                label: item.label; value: item.value; choices: item.choices; enabled: item.enabled;
+                                ink: root.foreground; accent: root.accent; panel: root.panel; surface: root.surface; outline: root.border;
+                                edited(value) => { root.edit-text(i, value); }
+                                accepted => { root.finish(1); }
+                            }
+                            if item.step-max > item.step-min: CapsuleStepper {
+                                width: parent.width; height: min(30px, parent.height); y: (parent.height - self.height) / 2;
+                                label: item.label; unit: item.unit; value: item.value; minimum: item.step-min; maximum: item.step-max;
+                                enabled: item.enabled; read-only: item.read-only;
+                                ink: root.foreground; accent: root.accent; panel: root.panel; surface: root.surface; outline: root.border;
+                                edited(value) => { root.edit-text(i, value); }
+                                stepped(delta) => { return root.step-text(i, delta); }
+                                accepted => { root.finish(1); }
+                            }
+                        }
+                        if item.kind == 4 && item.presentation == 0: ComboBox {
+                            x: item.label-units * root.xs * 1px; y: item.label-units > 0 ? 0px : 18px;
+                            width: parent.width - self.x; height: parent.height - self.y;
+                            min-width: 0px; min-height: 0px;
+                            model: item.choices; current-index: item.selected; enabled: item.enabled;
+                            accessible-label: item.label;
+                            selected => { root.edit-choice(i, self.current-index); }
+                        }
+                        if item.kind == 4 && item.presentation == 1: Rectangle {
+                            width: parent.width; height: parent.height;
+                            accessible-role: radio-group;
+                            for option[j] in item.choices: AlignedRadio {
+                                x: 0px; y: j * parent.height / max(1, item.choices.length);
+                                width: parent.width; height: parent.height / max(1, item.choices.length);
+                                enabled: item.enabled; text: option; checked: item.selected == j;
+                                dark: root.dark; foreground: root.foreground; accent: root.accent; border-color-normal: root.border;
+                                activated => { root.edit-choice(i, j); }
+                                navigate(delta) => { root.edit-choice(i, mod(max(0, item.selected) + delta + item.choices.length, item.choices.length)); }
+                            }
+                        }
+                        if item.kind == 5: Slider {
+                            x: item.label-units * root.xs * 1px; y: item.label-units > 0 ? 0px : 18px;
+                            width: parent.width - self.x; height: parent.height - self.y;
+                            minimum: root.page == 7 ? 20 : 0; maximum: 255; step: 1; value: item.amount; enabled: item.enabled;
+                            changed(value) => { root.edit-amount(i, value); }
+                        }
+                        if item.kind == 6: Button {
+                            text: item.label; enabled: item.enabled; width: parent.width; height: parent.height;
+                            min-width: 0px; min-height: 0px; clicked => { root.row-action(i); }
+                        }
+                        if item.kind == 8 || item.presentation == 2 || item.presentation == 3: VerticalLayout {
+                            spacing: 3px;
+                            if item.presentation != 3: Text { text: item.label; height: 20px; color: root.foreground; vertical-alignment: center; overflow: elide; }
+                            if item.presentation == 3: HorizontalLayout {
+                                spacing: 1px; height: 24px;
+                                for title[j] in item.headers: Rectangle {
+                                    width: parent.width * (j == 0 ? 0.16 : j == 1 ? 0.28 : 0.56) - 1px;
+                                    background: root.surface;
+                                    border-width: 1px; border-color: root.border;
+                                    Text { x: 5px; width: parent.width - 10px; text: title; color: root.foreground; vertical-alignment: center; overflow: elide; }
+                                }
+                            }
+                            Rectangle {
+                                background: root.panel; border-width: 1px; border-color: root.border;
+                                ScrollView {
+                                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                                    horizontal-scrollbar-policy: always-off;
+                                    content-height: item.choices.length * 23px;
+                                    list-keys := FocusScope {
+                                        width: parent.width;
+                                        height: item.choices.length * 23px;
+                                        key-pressed(e) => {
+                                            if (item.presentation == 2 || item.presentation == 3) {
+                                                if (e.text == Key.UpArrow && item.choices.length > 0) { root.edit-choice(i, max(0, item.selected - 1)); return accept; }
+                                                if (e.text == Key.DownArrow && item.choices.length > 0) { root.edit-choice(i, min(item.choices.length - 1, item.selected + 1)); return accept; }
+                                                if (e.text == Key.Return && item.selected >= 0) { root.activate-list(i, item.selected); return accept; }
+                                            }
+                                            return reject;
+                                        }
+                                        for label[j] in item.choices: Rectangle {
+                                            y: j * 23px; height: 23px; width: parent.width;
+                                            background: item.selected == j && item.kind != 8 ? root.accent.with-alpha(root.dark ? 0.30 : 0.18) : click.has-hover ? root.surface : transparent;
+                                            accessible-role: list-item;
+                                            accessible-label: item.presentation == 3 ? label + " " + item.secondary[j] + " " + item.tertiary[j] : label;
+                                            accessible-action-default => { if (item.kind == 8) { root.activate-list(i,j); } else { root.edit-choice(i,j); } }
+                                            HorizontalLayout {
+                                                padding-left: 4px; padding-right: 4px; spacing: 5px;
+                                                if item.swatches.length > j && item.swatches[j].alpha > 0: Rectangle {
+                                                    width: 13px; height: 13px; background: item.swatches[j]; border-width: 1px; border-color: root.border; cross-axis-self-alignment: center;
+                                                }
+                                                Text { text: label; color: root.foreground; width: item.presentation == 3 ? parent.width * 0.16 : parent.width - 23px; vertical-alignment: center; overflow: elide; }
+                                                if item.presentation == 3: Text { text: item.secondary[j]; color: root.foreground; width: parent.width * 0.28; vertical-alignment: center; overflow: elide; }
+                                                if item.presentation == 3: Text { text: item.tertiary[j]; color: root.foreground; vertical-alignment: center; overflow: elide; }
+                                            }
+                                            click := TouchArea {
+                                                clicked => { list-keys.focus(); if (item.kind != 8) { root.edit-choice(i, j); } }
+                                                double-clicked => { root.activate-list(i, j); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                height: 33px; spacing: 6px;
+                Rectangle { horizontal-stretch: 1; }
+                Button { text: root.apply-text; min-width: 96px; clicked => { root.finish(2); } }
+                Button { text: root.ok-text; primary: true; min-width: 96px; clicked => { root.finish(1); } }
+                Button { text: root.cancel-text; min-width: 96px; clicked => { root.finish(0); } }
+            }
+        }
+    }
+}

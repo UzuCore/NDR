@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      layout_audit:
+        description: 'Audit all shipped locale layouts and simulated DPI before packaging'
+        required: false
+        default: false
+        type: boolean
 
 # GitHub Releases use the built-in GITHUB_TOKEN; no personal token or secret is needed.
 permissions:
@@ -88,7 +93,21 @@ jobs:
           Write-Host "Validated $($required.Count) required bundled resource files"
 
       - name: Test NDR library, UI and native components
-        run: cargo test --release --locked
+        shell: pwsh
+        run: |
+          if ('${{ inputs.layout_audit }}' -eq 'true') {
+            cargo test --release --locked --features layout-audit
+          } else {
+            cargo test --release --locked
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Audit all 40 locale layouts and compact viewports
+        if: inputs.layout_audit
+        shell: pwsh
+        env:
+          NDR_LAYOUT_QA_DIR: ${{ github.workspace }}\target\locale-layout-ci
+        run: cargo test --release --locked --features layout-audit --bin ndr all_locale_dialog_layout_sweep -- --ignored --nocapture --test-threads=1
 
       - name: Compare archive decoder paths on the Windows runner
         if: inputs.archive_benchmark

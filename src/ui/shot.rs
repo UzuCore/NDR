@@ -578,13 +578,13 @@ fn audit_shot_text(ctx: &egui::Context, path: &Path) {
 }
 
 /// Full locale sweep of real dialog widgets without opening desktop windows.
-#[cfg(all(test, debug_assertions))]
+#[cfg(all(test, any(debug_assertions, feature = "layout-audit")))]
 #[test]
 #[ignore = "explicit localization layout QA"]
 fn all_locale_dialog_layout_sweep() {
     let output = PathBuf::from(std::env::var_os("NDR_LAYOUT_QA_DIR").expect("NDR_LAYOUT_QA_DIR"));
     std::fs::create_dir_all(&output).unwrap();
-    let kinds = ["about", "prompt", "rename", "delwarning", "delconfirm", "conflict", "ftpquick", "destination", "ftpattr", "checksum", "attributes", "editshortcut", "savelist", "foldertree", "favorites", "funckey", "archive", "advrename", "advrename-delete", "sites", "credentials", "remote", "search", "vaultcreate", "vaultunlock", "advselect", "compareopts", "compareresult", "syncpreview", "split", "join", "shortcuts", "progress-copy", "progress-move", "progress-delete", "progress-recycle", "progress-active", "progress-archive", "update-download", "update-verify", "update-prepare", "update-install", "update-failed", "error-transfer", "error-archive", "error-update", "error-retry", "error-continue", "error-long"];
+    let kinds = ["about", "prompt", "rename", "delwarning", "delconfirm", "conflict", "ftpquick", "destination", "ftpattr", "checksum", "attributes", "editshortcut", "savelist", "foldertree", "favorites", "funckey", "archive", "advrename", "advrename-delete", "advrename-replace", "advrename-case", "advrename-number", "advrename-extension", "sites", "credentials", "remote", "search", "vaultcreate", "vaultunlock", "advselect", "compareopts", "compareresult", "syncpreview", "split", "join", "shortcuts", "progress-copy", "progress-move", "progress-delete", "progress-recycle", "progress-active", "progress-archive", "update-download", "update-verify", "update-prepare", "update-install", "update-failed", "error-transfer", "error-archive", "error-update", "error-retry", "error-continue", "error-long"];
     let raw = |width, height| egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))), ..Default::default() };
     for &(locale, _) in ndr::compat::BUILTIN_LANGUAGES {
         let dir = output.join(locale);
@@ -629,6 +629,16 @@ fn all_locale_dialog_layout_sweep() {
                     app.update_progress_ui(ctx);
                     if i == 3 { audit_shot_text(ctx, &dir.join(format!("{kind}.png"))); }
                 });
+            }
+            if kind == "advrename-number" {
+                let audit: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(dir.join("advrename-number.layout.json")).unwrap()).unwrap();
+                for (key, fallback) in [("Caption.lNumStart", "Start:"), ("Caption.lNumStep", "Step:"), ("Caption.lNumDigit", "Digits:")] {
+                    let raw = app.language_pack.raw(&format!("formAdvRename.{key}")).unwrap_or_else(|| fallback.to_owned());
+                    let label = ndr::msgbox::display_caption(&raw).0;
+                    let rows: Vec<_> = audit.iter().filter(|row| row["text"].as_str() == Some(label.as_str())).collect();
+                    assert!(!rows.is_empty(), "{locale}: missing numbering caption {label}");
+                    assert!(rows.iter().any(|row| row["elided"] == false && row["clipped"] == false), "{locale}: truncated numbering caption {label}");
+                }
             }
             std::fs::write(dir.join(format!("{kind}.lookups.json")), serde_json::to_vec(&ndr::compat::end_locale_lookup_audit()).unwrap()).unwrap();
         }

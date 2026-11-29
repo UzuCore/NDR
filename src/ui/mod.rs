@@ -8,6 +8,7 @@ mod commands;
 mod compare_dialog;
 mod completion_toast;
 mod date_time_picker;
+mod numeric_stepper;
 mod destination_dialog;
 mod dialogs;
 mod disk_copy_dialog;
@@ -41,6 +42,7 @@ mod rename_dialog;
 mod search_dialog;
 mod select_dialog;
 mod settings_window;
+pub(crate) use settings_window::fluent::run_child as run_fluent_settings_child;
 mod shot;
 mod shortcut_window;
 mod split_dialogs;
@@ -987,6 +989,8 @@ pub struct App {
     msgbox_serial: u64,
     msgbox_icons: HashMap<u16, egui::TextureHandle>,
     original_dialogs: Vec<original_dialogs::OriginalDialog>,
+    fluent_settings: Option<settings_window::fluent::Session>,
+    fluent_settings_failed: Option<u64>,
     vault_dialog: Option<vault_window::VaultDialog>,
     /// Authenticated SQLCipher connections retained in memory between visits.
     vault_sessions: HashMap<PathBuf, ndr::vault::Vault>,
@@ -1361,6 +1365,8 @@ impl App {
             msgbox_serial: 0,
             msgbox_icons: HashMap::new(),
             original_dialogs: Vec::new(),
+            fluent_settings: None,
+            fluent_settings_failed: None,
             vault_dialog: None,
             vault_sessions: HashMap::new(),
             vault_backing_check_at: None,
@@ -2326,6 +2332,7 @@ pub(super) fn drag_title(ui: &egui::Ui, id: egui::Id, rect: egui::Rect) {
 /// Use the same plain title/header as the About popup, without a separator.
 /// The deferred width keeps compact original dialogs from growing to the default 600 px.
 pub(super) fn modal_title_start(ui: &mut egui::Ui, title: &str) -> egui::Rect {
+    system_commands::form_style(ui);
     let row = ui.horizontal(|ui| {
         ui.label(RichText::new(title).strong().family(egui::FontFamily::Name(BOLD_FONT_FAMILY.into())));
         ui.add_space(ui.spacing().interact_size.y + 4.0);
@@ -2345,6 +2352,7 @@ pub(super) fn modal_title_finish(ui: &mut egui::Ui, id: egui::Id, row: egui::Rec
 
 /// One title bar row (bold title + close button on the right). Dragging the row moves the window. True when the close button is pressed.
 pub(super) fn popup_title_row(ui: &mut egui::Ui, title: &str, width: Option<f32>, closable: bool) -> (bool, egui::Rect) {
+    system_commands::form_style(ui);
     let mut close = false;
     let mut button_left = None;
     let row = ui.horizontal(|ui| {
@@ -3068,6 +3076,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.fluent_settings = None;
         for pane in &mut self.panes {
             pane.listing_cancel.store(true, Ordering::Relaxed);
             pane.cancel_manual_folder_jobs();

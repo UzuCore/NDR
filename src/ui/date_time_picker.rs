@@ -22,17 +22,19 @@ fn days_in_month(year: i32, month: u32) -> u32 {
 }
 
 /// Draws three parts (value, minimum, maximum, digits) and handles keys and clicks. True when changed.
-fn segments_ui(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, id: egui::Id, values: &mut [i64; 3], ranges: [(i64, i64); 3], digits: [usize; 3], separator: &str) -> (egui::Response, bool) {
+fn segments_ui(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, id: egui::Id, values: &mut [i64; 3], ranges: [(i64, i64); 3], digits: [usize; 3], separator: &str, framed: bool) -> (egui::Response, bool) {
     let response = ui.interact(rect, id, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let mut state = ui.ctx().data(|d| d.get_temp::<PickerState>(id)).unwrap_or_default();
     let visuals = ui.visuals().clone();
     let painter = ui.painter_at(rect);
     let focused = enabled && response.has_focus();
-    painter.rect(rect, 0.0, visuals.extreme_bg_color, if focused { visuals.selection.stroke } else { visuals.widgets.inactive.bg_stroke }, egui::StrokeKind::Inside);
+    if framed { painter.rect(rect, 0.0, visuals.extreme_bg_color, if focused { visuals.selection.stroke } else { visuals.widgets.inactive.bg_stroke }, egui::StrokeKind::Inside); }
     let font = egui::FontId::proportional(13.0);
     let text_color = if enabled { visuals.text_color() } else { visuals.weak_text_color() };
     // Part positions.
-    let mut x = rect.left() + 4.0;
+    let total_width = values.iter().zip(digits).map(|(value,width)| painter.layout_no_wrap(format!("{value:0width$}"),font.clone(),text_color).size().x).sum::<f32>()
+        + 2.0 * painter.layout_no_wrap(separator.to_owned(),font.clone(),text_color).size().x;
+    let mut x = rect.left() + if framed { 4.0 } else { ((rect.width()-total_width)/2.0).max(1.0) };
     let mut cells = [egui::Rect::NOTHING; 3];
     for (index, value) in values.iter().enumerate() {
         let text = format!("{value:0width$}", width = digits[index]);
@@ -109,7 +111,7 @@ pub(super) fn date_picker(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, id
     let field = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - BUTTON_WIDTH, rect.bottom()));
     let mut values = [value.year() as i64, value.month() as i64, value.day() as i64];
     let days = days_in_month(value.year(), value.month()) as i64;
-    let (response, changed) = segments_ui(ui, field, enabled, id, &mut values, [(1601, 9999), (1, 12), (1, days)], [4, 2, 2], "-");
+    let (response, changed) = segments_ui(ui, field, enabled, id, &mut values, [(1601, 9999), (1, 12), (1, days)], [4, 2, 2], "-", true);
     if changed {
         let (year, month) = (values[0] as i32, values[1] as u32);
         let day = (values[2] as u32).min(days_in_month(year, month));
@@ -192,25 +194,22 @@ fn calendar_ui(ui: &mut egui::Ui, shown: &mut (i32, u32), selected: NaiveDate) -
     picked
 }
 
-/// dtkTime field (time + up/down buttons).
+/// dtkTime field (minus / segmented time / plus).
 pub(super) fn time_picker(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, id_salt: &str, value: &mut NaiveTime) -> egui::Response {
     let id = egui::Id::new(("ndr-time-picker", id_salt));
-    let field = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - BUTTON_WIDTH, rect.bottom()));
+    let parts = super::numeric_stepper::CapsuleParts::new(rect);
+    parts.paint(ui, enabled && ui.memory(|m| m.has_focus(id)));
     let mut values = [value.hour() as i64, value.minute() as i64, value.second() as i64];
-    let (response, mut changed) = segments_ui(ui, field, enabled, id, &mut values, [(0, 23), (0, 59), (0, 59)], [2, 2, 2], ":");
-    // UpDown: raises or lowers the chosen part by one.
-    let half = rect.height() / 2.0;
-    let up = egui::Rect::from_min_size(egui::pos2(field.right(), rect.top()), egui::vec2(BUTTON_WIDTH, half));
-    let down = egui::Rect::from_min_size(egui::pos2(field.right(), rect.top() + half), egui::vec2(BUTTON_WIDTH, half));
+    let (response, mut changed) = segments_ui(ui, parts.field, enabled, id, &mut values, [(0, 23), (0, 59), (0, 59)], [2, 2, 2], ":", false);
+    // Increment/decrement the selected segment while preserving wraparound.
     let segment = ui.ctx().data(|d| d.get_temp::<PickerState>(id)).unwrap_or_default().segment;
     let ranges = [23, 59, 59];
-    let spin = |ui: &mut egui::Ui, rect: egui::Rect, text: &str| ui.add_enabled_ui(enabled, |ui| ui.put(rect, egui::Button::new(egui::RichText::new(text).size(7.0)).corner_radius(0.0))).inner.clicked();
-    if spin(ui, up, "▲") {
+    if parts.button(ui,true,enabled).clicked() {
         values[segment] = if values[segment] >= ranges[segment] { 0 } else { values[segment] + 1 };
         changed = true;
         response.request_focus();
     }
-    if spin(ui, down, "▼") {
+    if parts.button(ui,false,enabled).clicked() {
         values[segment] = if values[segment] <= 0 { ranges[segment] } else { values[segment] - 1 };
         changed = true;
         response.request_focus();
@@ -272,11 +271,16 @@ mod tests {
             time_picker(ui, rect, true, "t", time);
         });
         frame(vec![], &mut time);
-        frame(click(egui::pos2(rect.left() + 8.0, rect.center().y)), &mut time);
+        let parts = super::super::numeric_stepper::CapsuleParts::new(rect);
+        frame(click(egui::pos2(parts.field.left() + 4.0, rect.center().y)), &mut time);
         frame(vec![key(egui::Key::ArrowUp)], &mut time);
         assert_eq!(time, NaiveTime::from_hms_opt(0, 59, 0).unwrap(), "23 → 0");
-        // The up button (UpDown) raises the chosen part.
+        // The integrated plus button raises the chosen part.
         frame(click(egui::pos2(rect.right() - 5.0, rect.top() + 4.0)), &mut time);
+        assert_eq!(time, NaiveTime::from_hms_opt(1, 59, 0).unwrap());
+        frame(click(parts.minus.center()), &mut time);
+        assert_eq!(time, NaiveTime::from_hms_opt(0, 59, 0).unwrap());
+        frame(click(parts.plus.center()), &mut time);
         assert_eq!(time, NaiveTime::from_hms_opt(1, 59, 0).unwrap());
         frame(vec![key(egui::Key::ArrowRight), egui::Event::Text("7".into())], &mut time);
         assert_eq!(time, NaiveTime::from_hms_opt(1, 7, 0).unwrap(), "7 can't take a second digit below 60, so it is done");
