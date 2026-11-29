@@ -6,7 +6,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
-    cell::RefCell, io::{BufRead, BufReader, Write}, process::{Child, Command, Stdio},
+    cell::RefCell, io::{BufRead, BufReader, BufWriter, Write}, process::{Child, Command, Stdio},
     rc::Rc, sync::mpsc::{self, Receiver, Sender, TryRecvError}, thread,
     time::{Duration, Instant},
 };
@@ -87,14 +87,15 @@ impl Item {
             step_min: self.step_min, step_max: self.step_max,
             left: self.geometry[0], top: self.geometry[1], span: self.geometry[2], height_units: self.geometry[3],
             label_units: self.geometry[4], presentation: self.presentation,
-            swatches: ModelRc::new(VecModel::from(self.swatches.iter().map(|s| {
+            swatches: if self.swatches.is_empty() { ModelRc::default() } else { ModelRc::new(VecModel::from(self.swatches.iter().map(|s| {
                 u32::from_str_radix(s.trim_start_matches('#'), 16).ok().map_or(slint::Color::from_argb_u8(0,0,0,0), |n|
                     slint::Color::from_rgb_u8((n >> 16) as u8, (n >> 8) as u8, n as u8))
-            }).collect::<Vec<_>>())), secondary: string_model(&self.secondary), tertiary: string_model(&self.tertiary), headers: string_model(&self.headers) }
+            }).collect::<Vec<_>>())) }, secondary: string_model(&self.secondary), tertiary: string_model(&self.tertiary), headers: string_model(&self.headers) }
     }
 }
 fn caption(s: &str) -> String { ndr::msgbox::display_caption(s).0 }
 fn string_model(items: &[String]) -> ModelRc<SharedString> {
+    if items.is_empty() { return ModelRc::default(); }
     ModelRc::new(VecModel::from(items.iter().map(|s| SharedString::from(s.as_str())).collect::<Vec<_>>()))
 }
 fn selected_index(n: Option<usize>) -> i32 {
@@ -276,10 +277,12 @@ fn apply_answer(form: &mut SettingsForm, answer: &Answer) -> Result<(), String> 
     Ok(())
 }
 
-fn send_event(event: &Event) -> Result<(), String> {
-    let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out, event).map_err(|e| e.to_string())?;
+fn write_message(out: &mut impl Write, message: &impl Serialize) -> Result<(), String> {
+    serde_json::to_writer(&mut *out, message).map_err(|e| e.to_string())?;
     out.write_all(b"\n").and_then(|_| out.flush()).map_err(|e| e.to_string())
+}
+fn send_event(event: &Event) -> Result<(), String> {
+    write_message(&mut BufWriter::new(std::io::stdout().lock()), event)
 }
 
 struct Editor {
@@ -298,6 +301,9 @@ impl Editor {
     fn load(&mut self, ui: &FluentSettings, view: View) {
         self.view = view;
         self.edits.clear();
+        self.apply_view(ui);
+    }
+    fn apply_view(&mut self, ui: &FluentSettings) {
         ui.set_heading(self.view.title.as_str().into());
         ui.set_pages(string_model(&self.view.titles));
         ui.set_ok_text(self.view.buttons[0].as_str().into());
@@ -475,6 +481,9 @@ fn position_preferences(ui: &FluentSettings, native: &winit::window::Window, own
     let frame_h = outer.height.saturating_sub(inner.height);
     let available_w = ((work.right-work.left).max(1) as u32).saturating_sub(frame_w).max(1);
     let available_h = ((work.bottom-work.top).max(1) as u32).saturating_sub(frame_h).max(1);
+    // Let the scrollable form fit a small physical work area at high DPI.
+    ui.set_min_dialog_width(logical_dialog_minimum(580.0, available_w, scale));
+    ui.set_min_dialog_height(logical_dialog_minimum(410.0, available_h, scale));
     let wanted_w = if initial { (860.0*scale).round() as u32 } else { inner.width };
     let wanted_h = if initial { (675.0*scale).round() as u32 } else { inner.height };
     let size = slint::PhysicalSize::new(wanted_w.min(available_w), wanted_h.min(available_h));
@@ -484,6 +493,10 @@ fn position_preferences(ui: &FluentSettings, native: &winit::window::Window, own
         centered_axis(parent.left,parent.right,outer.width,work.left,work.right),
         centered_axis(parent.top,parent.bottom,outer.height,work.top,work.bottom),
     ));
+}
+
+fn logical_dialog_minimum(preferred: f32, available: u32, scale: f64) -> f32 {
+    preferred.min((f64::from(available) / scale.max(0.01)).floor().max(1.0) as f32)
 }
 
 // Await creation of the hidden native window (where Winit reads the OS
@@ -543,7 +556,7 @@ fn child_main() -> Result<(), String> {
         })
         .select().map_err(|e| e.to_string())?;
     let ui = FluentSettings::new().map_err(|e| e.to_string())?;
-    let state = Rc::new(RefCell::new(Editor { view: view.clone(), edits: Vec::new(), active: false }));
+    let state = Rc::new(RefCell::new(Editor { view, edits: Vec::new(), active: false }));
     let weak = ui.as_weak();
     let chrome_state = state.clone();
     ui.window().on_winit_window_event(move |window, event| {
@@ -555,7 +568,7 @@ fn child_main() -> Result<(), String> {
             EventResult::PreventDefault
         } else { EventResult::Propagate }
     });
-    state.borrow_mut().load(&ui, view);
+    state.borrow_mut().apply_view(&ui);
     let weak = ui.as_weak();
     let s = state.clone();
     ui.on_select_page(move |p| { if let Some(ui) = weak.upgrade() { s.borrow_mut().set_page(&ui, p.max(0) as usize); } });
@@ -681,7 +694,7 @@ enum Phase { Starting, Visible, Hiding, Suspended }
 pub(in crate::ui) struct Session {
     serial: u64,
     child: Child,
-    tx: Sender<Request>,
+    tx: Option<Sender<Request>>,
     rx: Receiver<Event>,
     owner: isize,
     owner_disabled: bool,
@@ -689,6 +702,8 @@ pub(in crate::ui) struct Session {
     phase: Phase,
     started: Instant,
     pending_action: Option<SettingsAction>,
+    closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    workers: [Option<thread::JoinHandle<()>>; 2],
 }
 impl Session {
     fn spawn(serial: u64, view: View, ctx: &egui::Context) -> Result<Self, String> {
@@ -696,13 +711,16 @@ impl Session {
             .arg("--ndr-fluent-settings-child")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(|e| e.to_string())?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdin = BufWriter::with_capacity(32 * 1024, child.stdin.take().expect("piped stdin"));
         let stdout = child.stdout.take().expect("piped stdout");
         let (tx, input) = mpsc::channel::<Request>();
         let (output, rx) = mpsc::channel::<Event>();
         let wake = ctx.clone();
-        thread::spawn(move || {
+        let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_closing = closing.clone();
+        let reader = thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
+                if reader_closing.load(std::sync::atomic::Ordering::Acquire) { return; }
                 let event = match line {
                     Ok(line) => serde_json::from_str::<Event>(&line).unwrap_or_else(|e| Event::Error(e.to_string())),
                     Err(e) => Event::Error(e.to_string()),
@@ -710,15 +728,17 @@ impl Session {
                 if output.send(event).is_err() { return; }
                 wake.request_repaint();
             }
-            let _ = output.send(Event::Error("Preferences renderer exited".into()));
-            wake.request_repaint();
-        });
-        thread::spawn(move || {
-            for request in input {
-                if serde_json::to_writer(&mut stdin, &request).is_err() || stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_err() { break; }
+            if !reader_closing.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = output.send(Event::Error("Preferences renderer exited".into()));
+                wake.request_repaint();
             }
         });
-        let mut session = Self { serial, child, tx, rx, owner: view.owner, owner_pid: view.owner_pid, owner_disabled: false, phase: Phase::Suspended, started: Instant::now(), pending_action: None };
+        let writer = thread::spawn(move || {
+            for request in input {
+                if write_message(&mut stdin, &request).is_err() { break; }
+            }
+        });
+        let mut session = Self { serial, child, tx: Some(tx), rx, owner: view.owner, owner_pid: view.owner_pid, owner_disabled: false, phase: Phase::Suspended, started: Instant::now(), pending_action: None, closing, workers: [Some(reader), Some(writer)] };
         session.send(view)?;
         Ok(session)
     }
@@ -743,17 +763,32 @@ impl Session {
             return Err("Preferences owner changed".into());
         }
         self.disable_owner();
-        if let Err(e) = self.tx.send(Request::Show(view)) { self.enable_owner(); return Err(e.to_string()); }
+        if let Err(e) = self.send_request(Request::Show(view)) { self.enable_owner(); return Err(e); }
         self.phase = Phase::Starting;
         self.started = Instant::now();
         Ok(())
+    }
+    fn send_request(&self, request: Request) -> Result<(), String> {
+        self.tx.as_ref().ok_or_else(|| "Preferences pipe closed".to_owned())?.send(request).map_err(|e| e.to_string())
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
         // Only this explicitly spawned child can be terminated, never other NDR instances.
-        if matches!(self.child.try_wait(), Ok(None)) && self.child.kill().is_ok() { let _ = self.child.wait(); }
+        self.closing.store(true, std::sync::atomic::Ordering::Release);
+        // Release the sender before joining its blocked writer. Once the
+        // child exits both pipes close, so no detached threads can accumulate
+        // across repeated dialogs or retain an old egui Context.
+        drop(self.tx.take());
+        let exited = match self.child.try_wait() {
+            Ok(Some(_)) => true,
+            Ok(None) => if self.child.kill().is_ok() { self.child.wait().is_ok() } else { matches!(self.child.try_wait(), Ok(Some(_))) },
+            Err(_) => false,
+        };
         self.enable_owner();
+        if exited {
+            for worker in &mut self.workers { if let Some(worker) = worker.take() { let _ = worker.join(); } }
+        }
     }
 }
 
@@ -799,7 +834,7 @@ impl App {
         if !can_show {
             if let Some(s) = session.as_mut() {
                 if matches!(s.phase, Phase::Starting | Phase::Visible) {
-                    if s.tx.send(Request::Suspend).is_err() {
+                    if s.send_request(Request::Suspend).is_err() {
                         self.fluent_settings_failed = Some(serial);
                         drop(session);
                         return false;
@@ -848,6 +883,42 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_dpi_minimum_never_exceeds_available_physical_space() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for available in [320, 480, 640, 800, 1080, 1920] {
+                for preferred in [410.0, 580.0] {
+                    let minimum = logical_dialog_minimum(preferred, available, scale);
+                    assert!(minimum <= preferred);
+                    assert!(f64::from(minimum) * scale <= f64::from(available));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_preferences_messages_preserve_unicode_and_frame_boundaries() {
+        #[derive(Default)]
+        struct Counter { writes: usize, bytes: Vec<u8> }
+        impl Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let text = "\u{d55c}\u{ae00}\n\u{65e5}\u{672c}\u{8a9e}".repeat(200);
+        let events = [Event::Ready, Event::Error(text.clone())];
+        let mut writer = BufWriter::with_capacity(32 * 1024, Counter::default());
+        for event in &events { write_message(&mut writer, event).unwrap(); }
+        assert_eq!(writer.get_ref().writes, events.len());
+        let mut lines = writer.get_ref().bytes.as_slice().lines();
+        assert!(matches!(serde_json::from_str::<Event>(&lines.next().unwrap().unwrap()).unwrap(), Event::Ready));
+        assert!(matches!(serde_json::from_str::<Event>(&lines.next().unwrap().unwrap()).unwrap(), Event::Error(s) if s == text));
+        assert!(lines.next().is_none());
+    }
 
     fn form(code: &str) -> SettingsForm {
         let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Resources");

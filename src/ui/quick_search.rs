@@ -229,11 +229,26 @@ pub(super) fn original_quick_search_by<T>(names: &[T], name: impl Fn(&T) -> &str
     }
     let count = names.len();
     let needle: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
-    let prefix = |i: usize| name(&names[i]).chars().flat_map(char::to_lowercase).take(needle.len()).eq(needle.iter().copied());
+    // Fast ASCII path for ordinary filenames. A non-ASCII prefix must still
+    // go through the Unicode folding path (e.g. Kelvin sign -> k, dotted I).
+    let ascii = text.is_ascii().then_some(text.as_bytes());
+    let prefix = |i: usize| {
+        let s = name(&names[i]);
+        if let Some(needle) = ascii {
+            if let Some(head) = s.as_bytes().get(..needle.len()) {
+                if head.is_ascii() { return head.eq_ignore_ascii_case(needle); }
+            } else if s.is_ascii() { return false; }
+        }
+        s.chars().flat_map(char::to_lowercase).take(needle.len()).eq(needle.iter().copied())
+    };
     let mut lower = Vec::new();
     let mut contains = |i: usize| {
+        let s = name(&names[i]);
+        if let Some(needle) = ascii.filter(|_| s.is_ascii()) {
+            return s.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+        }
         lower.clear();
-        lower.extend(name(&names[i]).chars().flat_map(char::to_lowercase));
+        lower.extend(s.chars().flat_map(char::to_lowercase));
         lower.windows(needle.len()).any(|w| w == needle.as_slice())
     };
     let cursor = cursor.min(count - 1);
@@ -267,10 +282,10 @@ fn old_quick_search(names: &[String], cursor: usize, text: &str, inclusive: bool
 
 #[test]
 fn borrowed_quick_search_matches_previous_unicode_order() {
-    let names: Vec<String>=["..","alpha","aLPHABET","b","xALPHA","\u{ac00}\u{1f680}","\u{0130}stanbul","i\u{0307}stanbul","\u{03a3}","\u{03c2}",""].iter().map(|s|s.to_string()).collect();
+    let names: Vec<String>=["..","alpha","aLPHABET","b","xALPHA","\u{ac00}\u{1f680}","\u{0130}stanbul","i\u{0307}stanbul","\u{03a3}","\u{03c2}","", "\u{212a}ey", "x\u{212a}ey", "alpha\u{ac00}", "a\u{0130}"].iter().map(|s|s.to_string()).collect();
     for n in 0..=names.len() {
         for i in 0..=names.len()+1 {
-            for text in ["","a","ALPHA","bet","\u{ac00}","\u{1f680}","\u{0130}","i\u{0307}","\u{03c3}","\u{03c2}","absent"] {
+            for text in ["","a","ALPHA","bet","\u{ac00}","\u{1f680}","\u{0130}","i\u{0307}","\u{03c3}","\u{03c2}","absent", "key", "K", "ai", "i", "\u{212a}"] {
                 for inclusive in [false,true] {
                     let slice=&names[..n];
                     assert_eq!(original_quick_search_by(slice,String::as_str,i,text,inclusive),old_quick_search(slice,i,text,inclusive));

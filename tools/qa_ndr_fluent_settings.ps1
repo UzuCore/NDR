@@ -405,6 +405,8 @@ try {
         # Close only the verified owned renderer; never reuse/kill another app.
         $latencies=@()
         $app.Refresh(); $beforePrivate=$app.PrivateMemorySize64
+        $samples=@()
+        $warmupRound=[math]::Min(20,$RepeatOpen)
         $opened=$first
         for($round=1;$round -le $RepeatOpen;$round++){
             if($round -gt 1){$opened=Open-Preferences}
@@ -415,10 +417,16 @@ try {
             if(-not @(Owned-Children|Where-Object {$_.ProcessId -eq $childId}).Count){throw 'Renderer ownership mismatch'}
             $null=[NdrFluentQa]::PostMessage([IntPtr]$window.Current.NativeWindowHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
             $null=Wait-For {[NdrFluentQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 0} ('Renderer did not retire at round '+$round) 10
-            if($round % 10 -eq 0 -or $round -eq $RepeatOpen){Write-Host "Open/close PASS: $round/$RepeatOpen"}
+            if($round % 10 -eq 0 -or $round -eq $RepeatOpen -or $round -eq $warmupRound){
+                $app.Refresh()
+                $samples+=[pscustomobject]@{round=$round;privateBytes=$app.PrivateMemorySize64;workingSetBytes=$app.WorkingSet64;threads=$app.Threads.Count;handles=$app.HandleCount}
+                Write-Host "Open/close PASS: $round/$RepeatOpen"
+            }
         }
         $app.Refresh(); $sorted=@($latencies|Sort-Object)
-        $repeatStats=[ordered]@{cycles=$RepeatOpen; medianCommandMs=$sorted[[int][math]::Floor(($sorted.Count-1)/2)]; p95CommandMs=$sorted[[int][math]::Floor(($sorted.Count-1)*0.95)]; maxCommandMs=$sorted[-1]; ownerPrivateDeltaMiB=($app.PrivateMemorySize64-$beforePrivate)/1MB; remainingRenderers=@(Owned-Children).Count}
+        $warm=$samples|Where-Object {$_.round -eq $warmupRound}|Select-Object -First 1
+        $last=$samples[-1]
+        $repeatStats=[ordered]@{cycles=$RepeatOpen; medianCommandMs=$sorted[[int][math]::Floor(($sorted.Count-1)/2)]; p95CommandMs=$sorted[[int][math]::Floor(($sorted.Count-1)*0.95)]; maxCommandMs=$sorted[-1]; ownerPrivateDeltaMiB=($app.PrivateMemorySize64-$beforePrivate)/1MB; warmupCycles=$warmupRound; ownerWarmPrivateDeltaMiB=($last.privateBytes-$warm.privateBytes)/1MB; ownerWarmThreadDelta=$last.threads-$warm.threads; ownerWarmHandleDelta=$last.handles-$warm.handles; samples=$samples; remainingRenderers=@(Owned-Children).Count}
     } elseif ($CheckLocalizedTabs) {
         $catalog=Get-Content -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang')) -Encoding UTF8
         $entries=@{}; $section=''

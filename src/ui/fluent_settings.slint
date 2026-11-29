@@ -369,8 +369,10 @@ export component FluentSettings inherits Window {
     title: root.heading;
     preferred-width: 860px;
     preferred-height: 675px;
-    min-width: 580px;
-    min-height: 410px;
+    in property <length> min-dialog-width: 580px;
+    in property <length> min-dialog-height: 410px;
+    min-width: root.min-dialog-width;
+    min-height: root.min-dialog-height;
     default-font-family: "Malgun Gothic";
     default-font-size: 12px;
     background: root.surface;

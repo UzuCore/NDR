@@ -1167,9 +1167,11 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             for (top, key) in [(23.0, "ShowIcons"), (42.0, "ShowDriveList"), (61.0, "ShowColumnLines"), (81.0, "ShowRowLines"), (102.0, "UseLogicalSort")] {
                 put_check(ui, rows, key, at(vx + 12.0, vy + top, 300.0, 17.0));
             }
-            put_label(ui, at(vx + 12.0, vy + 131.0, 64.0, 15.0), &numeric_caption("ListLineSpace", &label_of(rows, "ListLineSpace")));
+            let spacing_caption = numeric_caption("ListLineSpace", &label_of(rows, "ListLineSpace"));
+            super::original_dialogs::put_left_centered(ui, at(vx + 12.0, vy + 121.0, 64.0, 36.0), egui::Label::new(&spacing_caption).wrap()).on_hover_text(&spacing_caption);
             put_updown(ui, rows, "ListLineSpace", at(vx + 78.0, vy + 128.0, 67.0, 21.0), 0, 10);
-            put_label(ui, at(vx + 166.0, vy + 131.0, 65.0, 15.0), &numeric_caption("ThumbnailSize", &label_of(rows, "ThumbnailSize")));
+            let thumbnail_caption = numeric_caption("ThumbnailSize", &label_of(rows, "ThumbnailSize"));
+            super::original_dialogs::put_left_centered(ui, at(vx + 166.0, vy + 121.0, 65.0, 36.0), egui::Label::new(&thumbnail_caption).wrap()).on_hover_text(&thumbnail_caption);
             put_updown(ui, rows, "ThumbnailSize", at(vx + 233.0, vy + 128.0, 71.0, 21.0), 64, 300);
             ui.painter().hline(origin.x + (vx + 10.0) * scale_x..=origin.x + (vx + 304.0) * scale_x, origin.y+(vy+160.0)*SETTINGS_Y, stroke);
             ui.painter().vline(origin.x + (vx + 160.0) * scale_x, origin.y+(vy+166.0)*SETTINGS_Y..=origin.y+(vy+405.0)*SETTINGS_Y, stroke);

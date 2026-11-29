@@ -273,12 +273,17 @@ impl CachedPaneFs {
     fn remember(&mut self, path: &str, rows: Arc<[RemoteEntry]>, fetched: Instant) {
         self.expire(fetched);
         if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
-        let bytes = rows.iter().fold(path.len().saturating_add(std::mem::size_of::<BrowseListing>()), |bytes, row| {
-            bytes.saturating_add(std::mem::size_of::<RemoteEntry>())
+        let base = path.len().saturating_add(std::mem::size_of::<BrowseListing>());
+        // Reject oversized listings before walking their strings. The result
+        // remains available to the pane; it simply never occupies the LRU.
+        if base.saturating_add(rows.len().saturating_mul(std::mem::size_of::<RemoteEntry>())) > BROWSE_BYTES { return; }
+        let bytes = rows.iter().try_fold(base, |bytes, row| {
+            let next = bytes.saturating_add(std::mem::size_of::<RemoteEntry>())
                 .saturating_add(row.name.capacity())
-                .saturating_add(row.permission.as_ref().map_or(0, String::capacity))
+                .saturating_add(row.permission.as_ref().map_or(0, String::capacity));
+            (next <= BROWSE_BYTES).then_some(next)
         });
-        if bytes > BROWSE_BYTES { return; }
+        let Some(bytes) = bytes else { return; };
         while self.listings.len() >= BROWSE_COUNT || self.bytes.saturating_add(bytes) > BROWSE_BYTES {
             self.remove(0);
         }

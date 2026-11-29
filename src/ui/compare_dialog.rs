@@ -284,6 +284,17 @@ impl ComparisonForm {
             .collect()
     }
 
+    fn measured_columns(&self, ui: &egui::Ui, language: &compat::Language, width: f32) -> Vec<Column> {
+        let mut columns = self.columns(Some(language), width);
+        if self.select_for_sync {
+            let copy_width = (super::original_dialogs::caption_width(ui, &columns[0].title) + 24.0).max(columns[0].width);
+            let extra = copy_width - columns[0].width;
+            columns[0].width = copy_width;
+            columns[3].width = (columns[3].width - extra).max(160.0);
+        }
+        columns
+    }
+
     /// Text of a visible column index (empty for the checkbox column).
     fn cell(&self, row: usize, column: usize) -> String {
         cell_text(&self.rows, self.select_for_sync, row, column)
@@ -461,12 +472,12 @@ fn compact_comparison_ui(ui: &mut egui::Ui, form: &mut ComparisonForm, language:
     let table_top = line_height + status_height + 6.0;
     let footer_y = height - footer_height;
     let table = at(3.0, table_top, width - 6.0, (footer_y - table_top - 4.0).max(44.0));
-    let mut columns = form.columns(Some(language), width);
+    let mut columns = form.measured_columns(ui, language, width);
     // Budget the leading columns so file selection and the filename
     // remain visible together, before scrolling to the metadata columns.
     let lead_width = (table.width() - 16.0).max(150.0);
     let status_index = usize::from(sync);
-    if sync { columns[0].width = 36.0; }
+    if sync { columns[0].width = columns[0].width.min((lead_width * 0.30).max(36.0)); }
     columns[status_index].width = (lead_width * 0.25).clamp(48.0, 120.0);
     columns[status_index + 1].width = (lead_width * 0.19).clamp(40.0, 64.0);
     columns[status_index + 2].width = (lead_width - columns[..status_index + 2].iter().map(|c| c.width).sum::<f32>()).max(78.0);
@@ -529,7 +540,7 @@ pub(super) fn comparison_ui(ui: &mut egui::Ui, form: &mut ComparisonForm, langua
     ui.label(super::original_dialogs::markup_job(&summary, 12.0, ui.visuals().text_color(), ui.visuals().window_fill(), size.x));
     ui.label(form.localized_status(Some(language), ko));
     ui.add_space(6.0);
-    let columns = form.columns(Some(language), size.x);
+    let columns = form.measured_columns(ui, language, size.x);
     let view = GridView { id: "compare-grid", columns: &columns, height: size.y, enabled: true, sortable: true, multi_select: true, keyboard: true, context_menu: None, row_color: None, background: None, cell_tooltips: true };
     let events = {
         let ComparisonForm { rows, grid: state, select_for_sync, .. } = form;

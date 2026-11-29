@@ -727,9 +727,31 @@ pub fn read_child_names(folder:&Path,options:&ScanOptions,cancel:&AtomicBool,cac
         names
     };
     if !excluded.is_empty(){names.retain(|n|!excluded.contains(&folder.join(n).to_string_lossy().to_lowercase()));}
-    names.sort_by_cached_key(|s|s.to_lowercase());
-    if names.windows(2).any(|w|same_name(&w[0],&w[1])){return None;}
+    if !sort_unique_child_names(&mut names) { return None; }
     (!cancel.load(Ordering::Relaxed)).then_some(names)
+}
+
+// NTFS and a warm sorted listing often already return names in order. Avoid
+// allocating a lowercase sort key for every entry in that common ASCII case.
+// Unsorted and Unicode input still uses exactly the old stable key ordering.
+fn sort_unique_child_names(names: &mut [String]) -> bool {
+    if names.windows(2).all(|w| w[0].is_ascii() && w[1].is_ascii() && name_order(&w[0], &w[1]) == std::cmp::Ordering::Less) {
+        return true;
+    }
+    names.sort_by_cached_key(|s| s.to_lowercase());
+    !names.windows(2).any(|w| same_name(&w[0], &w[1]))
+}
+
+#[test]
+fn sorted_child_names_fast_path_preserves_unicode_order_and_duplicate_rejection() {
+    for input in [vec![], vec!["a"], vec!["A", "b", "C"], vec!["Z", "b", "a"], vec!["a", "A"], vec!["\u{212a}", "k"], vec!["\u{ac00}", "Z", "\u{0130}", "i"]] {
+        let mut names: Vec<_> = input.into_iter().map(str::to_owned).collect();
+        let mut expected = names.clone();
+        expected.sort_by_cached_key(|s| s.to_lowercase());
+        let unique = !expected.windows(2).any(|w| same_name(&w[0], &w[1]));
+        assert_eq!(sort_unique_child_names(&mut names), unique);
+        assert_eq!(names, expected);
+    }
 }
 
 /// Watch one selected local physical directory, not the whole drive.
