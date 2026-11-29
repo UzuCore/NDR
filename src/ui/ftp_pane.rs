@@ -238,14 +238,20 @@ pub(super) struct CachedPaneFs {
     inner: Box<dyn PaneFs>,
     listings: std::collections::VecDeque<BrowseListing>,
     bytes: usize,
+    epoch:u64,
 }
 impl CachedPaneFs {
     pub(super) fn new(inner: Box<dyn PaneFs>) -> Self {
-        Self { inner, listings: Default::default(), bytes: 0 }
+        let epoch=inner.browse_epoch();
+        Self { inner, listings: Default::default(), bytes: 0,epoch }
     }
     fn clear(&mut self) {
         self.listings.clear();
         self.bytes = 0;
+        self.epoch=self.inner.browse_epoch();
+    }
+    fn sync_epoch(&mut self){
+        if self.epoch!=self.inner.browse_epoch(){self.clear();}
     }
     fn remove(&mut self, at: usize) -> BrowseListing {
         let entry = self.listings.remove(at).unwrap();
@@ -261,6 +267,7 @@ impl CachedPaneFs {
         }
     }
     fn hit(&mut self, path: &str, now: Instant) -> Option<Arc<[RemoteEntry]>> {
+        self.sync_epoch();
         self.expire(now);
         let at = self.listings.iter().position(|entry| entry.path == path)?;
         let entry = self.remove(at);
@@ -271,6 +278,7 @@ impl CachedPaneFs {
         Some(rows)
     }
     fn remember(&mut self, path: &str, rows: Arc<[RemoteEntry]>, fetched: Instant) {
+        self.sync_epoch();
         self.expire(fetched);
         if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
         let base = path.len().saturating_add(std::mem::size_of::<BrowseListing>());
@@ -294,7 +302,7 @@ impl CachedPaneFs {
 impl PaneFs for CachedPaneFs {
     fn pwd(&mut self) -> Result<String, String> {
         let result = self.inner.pwd();
-        if result.is_err() { self.clear(); }
+        if result.is_err() { self.clear(); } else {self.sync_epoch();}
         result
     }
     fn change_directory(&mut self, current: &str, path: &str) -> Result<(String, Option<String>), String> {
@@ -304,7 +312,10 @@ impl PaneFs for CachedPaneFs {
     fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, String> {
         let result = self.inner.list(path);
         if result.is_err() { self.clear(); }
-        else if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
+        else{
+            self.sync_epoch();
+            if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
+        }
         result
     }
     fn list_browse(&mut self, path: &str, reuse: bool) -> Result<Arc<[RemoteEntry]>, String> {
@@ -315,7 +326,8 @@ impl PaneFs for CachedPaneFs {
         if reuse {
             if let Some(rows) = self.hit(path, Instant::now()) {
                 self.inner.set_browse_context(path);
-                return Ok(rows);
+                if self.epoch==self.inner.browse_epoch(){return Ok(rows);}
+                self.clear();
             }
         } else {
             self.clear();
@@ -332,7 +344,7 @@ impl PaneFs for CachedPaneFs {
     }
     fn download(&mut self, remote: &str, local: &Path, cancel: &AtomicBool, resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice, progress: &mut dyn FnMut(TransferProgress)) -> Result<(), String> {
         let result = self.inner.download(remote, local, cancel, resolve, progress);
-        if result.is_err() { self.clear(); }
+        if result.is_err() { self.clear(); } else {self.sync_epoch();}
         result
     }
     fn upload(&mut self, local: &Path, remote: &str, cancel: &AtomicBool, resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice, progress: &mut dyn FnMut(TransferProgress)) -> Result<(), String> {
@@ -355,6 +367,8 @@ impl PaneFs for CachedPaneFs {
         // An arbitrary FTP control command may mutate any subtree.
         self.clear(); self.inner.command(command)
     }
+    fn browse_epoch(&self)->u64{self.inner.browse_epoch()}
+    fn set_browse_context(&mut self,path:&str){self.inner.set_browse_context(path);self.sync_epoch();}
     fn close(&mut self) { self.clear(); self.inner.close(); }
 }
 
@@ -362,8 +376,9 @@ impl PaneFs for CachedPaneFs {
 #[cfg(test)]
 #[test]
 fn batch452_remote_browse_cache_enforces_age_and_budget() {
-    struct NeverFs;
+    struct NeverFs(Arc<std::sync::atomic::AtomicU64>);
     impl PaneFs for NeverFs {
+        fn browse_epoch(&self)->u64{self.0.load(Ordering::Relaxed)}
         fn pwd(&mut self)->Result<String,String>{unreachable!()}
         fn change_directory(&mut self,_:&str,_:&str)->Result<(String,Option<String>),String>{unreachable!()}
         fn list(&mut self,_:&str)->Result<Vec<RemoteEntry>,String>{unreachable!()}
@@ -376,7 +391,8 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
         fn command(&mut self,_:&str)->Result<String,String>{unreachable!()}
         fn close(&mut self){}
     }
-    let mut cache=CachedPaneFs::new(Box::new(NeverFs));
+    let epoch=Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut cache=CachedPaneFs::new(Box::new(NeverFs(epoch.clone())));
     let now=Instant::now();
     let rows:Arc<[RemoteEntry]>=Arc::from(vec![RemoteEntry{name:"sample".into(),..Default::default()}]);
     for i in 0..BROWSE_COUNT {cache.remember(&format!("/{i}"),rows.clone(),now);}
@@ -389,6 +405,16 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     let huge:Arc<[RemoteEntry]>=Arc::from(vec![RemoteEntry{name:"x".repeat(BROWSE_BYTES),..Default::default()}]);
     cache.remember("/huge",huge,now);
     assert!(cache.listings.is_empty());
+    // A reconnect invalidates all paths even if the next operation
+    // would otherwise hit the cache within the four-second TTL.
+    cache.remember("/first",rows.clone(),now);
+    cache.remember("/second",rows.clone(),now);
+    epoch.store(1,Ordering::Relaxed);
+    assert!(cache.hit("/first",now).is_none());
+    assert!(cache.listings.is_empty());assert_eq!(cache.bytes,0);
+    cache.remember("/first",rows.clone(),now);
+    assert!(Arc::ptr_eq(&cache.hit("/first",now).unwrap(),&rows));
+    assert_eq!(cache.browse_epoch(),1);
 }
 /// An FTP-mode pane's connection and its current remote folder.
 #[derive(Clone)]

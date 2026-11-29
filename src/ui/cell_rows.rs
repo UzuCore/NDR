@@ -13,7 +13,7 @@ const DENSE_CHECK_ROWS:usize=64;
 const INDEXED_SAMPLE_VALUES:usize=16;
 const INDEXED_MAX_VALUE_BYTES:usize=256;
 
-#[derive(Clone,Debug,Default)]
+#[derive(Clone,Debug)]
 struct Indexed {
     rows:Vec<u8>,
     values:Vec<Arc<str>>,
@@ -21,13 +21,17 @@ struct Indexed {
     // The producer already shares common Arc strings. A tiny verified
     // pointer cache avoids hashing them on every alternating row.
     // IDs only: no raw pointer is retained or dereferenced.
-    recent:[u8;32],
+    recent:[u8;64],
+}
+impl Default for Indexed{
+    fn default()->Self{Self{rows:Vec::new(),values:Vec::new(),lookup:HashMap::new(),recent:[0;64]}}
 }
 impl Indexed {
     fn get(&self,row:usize)->&Arc<str>{&self.values[usize::from(self.rows[row])]}
+    #[inline]
     fn index(&mut self,text:&Arc<str>)->Option<u8>{
         if let Some(&last)=self.rows.last(){
-            if &self.values[usize::from(last)]==text{return Some(last);}
+            if Arc::ptr_eq(&self.values[usize::from(last)],text){return Some(last);}
         }
         let address=Arc::as_ptr(text) as *const u8 as usize;
         let slot=((address>>4)^(address>>10)^(address>>18)) & (self.recent.len()-1);
@@ -77,7 +81,7 @@ struct Run {
 enum Column {
     Dense(Vec<Arc<str>>),
     Runs(Vec<Run>),
-    Indexed(Indexed),
+    Indexed(Box<Indexed>),
 }
 
 impl Column {
@@ -113,11 +117,12 @@ impl Column {
         if let Self::Runs(runs)=self{
             if len>=DENSE_CHECK_ROWS && runs.len()>len/4{
                 if let Some(index)=Indexed::from_runs(runs,len,reserve){
-                    *self=Self::Indexed(index);
+                    *self=Self::Indexed(Box::new(index));
                 }else{self.make_dense(len,reserve);}
             }
         }
     }
+    #[inline]
     fn push(&mut self,text:Arc<str>,old_len:usize,reserve:usize){
         match self {
             Self::Dense(rows)=>rows.push(text),
@@ -215,7 +220,7 @@ impl Column {
             Self::Dense(v)=>v.capacity()*std::mem::size_of::<Arc<str>>(),
             Self::Runs(v)=>v.capacity()*std::mem::size_of::<Run>(),
             Self::Indexed(v)=>v.rows.capacity()+v.values.capacity()*std::mem::size_of::<Arc<str>>()
-                +v.lookup.capacity()*(std::mem::size_of::<(Arc<str>,u8)>()+1),
+                +v.lookup.capacity()*(std::mem::size_of::<(Arc<str>,u8)>()+1)+std::mem::size_of::<Indexed>(),
         }
     }
 }
@@ -301,13 +306,12 @@ impl CellRows {
         self.range(0..self.len())
     }
     pub(super) fn push(&mut self,row:CellRow){
-        match Arc::make_mut(&mut self.0){
-            Storage::Dense(rows)=>rows.push(row),
-            Storage::Columns{len,reserve,columns}=>{
-                for (c,text) in columns.iter_mut().zip(row){c.push(text,*len,*reserve);}
-                *len+=1;
-            }
-        }
+        self.writer().push(row);
+    }
+    // One COW check per construction, rather than one per file. Existing
+    // partial edits still use the same underlying insertion contract.
+    pub(super) fn writer(&mut self)->CellWriter<'_>{
+        CellWriter(Arc::make_mut(&mut self.0))
     }
     /// Do not double a large dense allocation just to append a few drives.
     pub(super) fn reserve_suffix(&mut self, additional: usize) {
@@ -388,6 +392,21 @@ impl CellRows {
         match self.0.as_ref(){
             Storage::Dense(rows)=>rows.capacity()*std::mem::size_of::<CellRow>(),
             Storage::Columns{columns,..}=>columns.iter().map(Column::allocation_bytes).sum(),
+        }
+    }
+}
+/// Exclusive construction access; no sharing or snapshot mutation can
+/// occur while the writer holds the mutable borrow.
+pub(super) struct CellWriter<'a>(&'a mut Storage);
+impl CellWriter<'_>{
+    #[inline]
+    pub(super) fn push(&mut self,row:CellRow){
+        match &mut *self.0{
+            Storage::Dense(rows)=>rows.push(row),
+            Storage::Columns{len,reserve,columns}=>{
+                for (c,text) in columns.iter_mut().zip(row){c.push(text,*len,*reserve);}
+                *len+=1;
+            }
         }
     }
 }
@@ -490,6 +509,24 @@ mod tests{
     fn row(i:usize)->CellRow{
         [Arc::from(format!("name-{i}")),Arc::from("bin"),Arc::from("File"),
          Arc::from(format!("{}",i%3)),Arc::from("Today"),Arc::from("A"),Arc::from("")]
+    }
+    #[test]
+    fn batch2300_exclusive_writer_matches_push_and_detaches_only_once(){
+        let mut p=CellRows::default();p.reset_for_build(8192,true);
+        let mut dense=CellRows::default();dense.reset_for_build(8192,false);
+        {
+            let mut writer=p.writer();
+            for i in 0..8192{let r=row(i);writer.push(r.clone());dense.push(r);}
+        }
+        assert_eq!(p,dense);
+        let old=p.clone();
+        let ptr=p.as_ptr();
+        {
+            let mut writer=p.writer();
+            writer.push(row(9000));writer.push(row(9001));
+        }
+        assert_ne!(ptr,p.as_ptr());assert_eq!(old,dense);
+        dense.push(row(9000));dense.push(row(9001));assert_eq!(p,dense);
     }
     #[test]
     fn compressed_columns_match_dense_rows_and_preserve_cow(){

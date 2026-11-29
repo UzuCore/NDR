@@ -1,5 +1,5 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
@@ -17,13 +17,51 @@ $Exe=$copy
 @{Language='en';Theme='GitHub';ShowIcons=$true;UseSingleInstance=$false;CheckForUpdatesOnStartup=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding UTF8
 $env:NDR_RESOURCE_DIR=Join-Path $root 'Resources'
 $env:NDR_ALLOCATION_AUDIT='1'
-$env:NDR_ALLOCATION_AUDIT_CYCLES=[string]$Cycles
+if($IdleOnly -and $RedrawOnly){throw 'Select one control mode'}
+$env:NDR_ALLOCATION_AUDIT_CYCLES=if($IdleOnly){'0'}else{[string]$Cycles}
 $env:NDR_ALLOCATION_AUDIT_PERIOD_MS=[string]$PeriodMs
 if($RedrawOnly){$env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY -ErrorAction SilentlyContinue}
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Collections.Generic;
 public static class NdrAllocationQa {
+ // Only virtual allocation metadata of the explicitly launched QA
+ // process is inspected. No ReadProcessMemory or memory contents.
+ [StructLayout(LayoutKind.Sequential)]
+ struct MBI {
+    public IntPtr BaseAddress, AllocationBase;
+    public uint AllocationProtect;
+    public UIntPtr RegionSize;
+    public uint State, Protect, Type;
+ }
+ [DllImport("kernel32.dll",SetLastError=true)] static extern UIntPtr VirtualQueryEx(IntPtr h,IntPtr address,out MBI data,UIntPtr size);
+ public sealed class Region {
+    public ulong Base, Reserved, Committed, Guard, ReadWrite;
+ }
+ public static Region[] Regions(IntPtr process) {
+    var groups=new Dictionary<ulong,Region>();
+    ulong address=0;
+    // x64 QA executable, stop at the first inaccessible address.
+    if(IntPtr.Size!=8) throw new InvalidOperationException("x64 PowerShell required");
+    for(int i=0;i<100000;i++){
+       MBI m;
+       if(VirtualQueryEx(process,new IntPtr((long)address),out m,(UIntPtr)Marshal.SizeOf(typeof(MBI))).ToUInt64()==0){
+          if(address==0 || Marshal.GetLastWin32Error()!=87) throw new InvalidOperationException("VirtualQueryEx failed");
+          var result=new List<Region>(groups.Values);result.Sort((a,b)=>a.Base.CompareTo(b.Base));return result.ToArray();
+       }
+       ulong len=m.RegionSize.ToUInt64(), start=(ulong)m.BaseAddress.ToInt64(), next=start+len;
+       if(len==0||next<=address)throw new InvalidOperationException("Invalid region progression");
+       if(m.Type==0x20000 && (m.State==0x1000||m.State==0x2000)){
+          ulong key=(ulong)m.AllocationBase.ToInt64();Region g;
+          if(!groups.TryGetValue(key,out g)){g=new Region{Base=key};groups.Add(key,g);}
+          g.Reserved+=len;
+          if(m.State==0x1000){g.Committed+=len;if((m.Protect&0x100)!=0)g.Guard+=len;else if((m.Protect&0xff)==4)g.ReadWrite+=len;}
+       }
+       address=next;
+    }
+    throw new InvalidOperationException("Region walk exceeded bound");
+ }
  public delegate bool EnumProc(IntPtr h, IntPtr p);
  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc,IntPtr p);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
@@ -54,12 +92,47 @@ function Wait-For($check,[string]$message,[int]$seconds=20) {
 function Owned-Children {
     @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)"|Where-Object {$_.ExecutablePath -ieq $Exe -and $_.CommandLine -match '--ndr-fluent-settings-child'})
 }
+function Compare-Regions($before,$after){
+    $old=@{};$new=@{}
+    foreach($g in $before){$old[[string]$g.Base]=$g}
+    foreach($g in $after){$new[[string]$g.Base]=$g}
+    [long]$created=0;[long]$released=0;[long]$retained=0
+    $newCount=0;$releasedCount=0;$changes=@()
+    foreach($g in $after){
+        $prior=$old[[string]$g.Base]
+        if($null -eq $prior){$created+=[long]$g.Committed;$newCount++;$delta=[long]$g.Committed;$kind='new'}
+        else{$delta=[long]$g.Committed-[long]$prior.Committed;$retained+=$delta;$kind='retained-address'}
+        if($delta -ne 0){$changes+= [pscustomobject]@{kind=$kind;reserved=[long]$g.Reserved;before=if($prior){[long]$prior.Committed}else{0};after=[long]$g.Committed;delta=$delta;guard=[long]$g.Guard;readWrite=[long]$g.ReadWrite}}
+    }
+    foreach($g in $before){if(-not $new.ContainsKey([string]$g.Base)){$released+=[long]$g.Committed;$releasedCount++}}
+    # Do not persist raw allocation base addresses. Same address is not
+    # proof that a reservation was never freed/reused between samples.
+    [ordered]@{beforeGroups=$before.Count;afterGroups=$after.Count;newGroups=$newCount;releasedGroups=$releasedCount;newCommitted=$created;releasedCommitted=$released;retainedDelta=$retained;netCommitted=($created-$released+$retained);largestPositive=@($changes|Where-Object delta -gt 0|Sort-Object delta -Descending|Select-Object -First 12)}
+}
 $app=$null
 try{
     $app=Start-Process -FilePath $Exe -ArgumentList @('--profile',('"'+$profile+'"'),'--left',('"'+$left+'"'),'--right',('"'+$right+'"'),'--language','en') -PassThru
     $owner=Wait-For {$app.Refresh();if($app.MainWindowHandle -ne [IntPtr]::Zero){$app.MainWindowHandle}} 'No isolated owner'
     $audit=Join-Path $profile 'allocation-audit.jsonl'
+    $warmup=[math]::Min(20,$Cycles)
+    $regionStart=$null;$regionEnd=$null
+    $idleRows=@()
+    if($IdleOnly){Start-Sleep -Seconds 3}
     for($round=1;$round -le $Cycles;$round++){
+        if($IdleOnly){
+            $app.Refresh()
+            if($app.HasExited){throw 'Idle QA process exited'}
+            if(@(Owned-Children).Count){throw 'Idle control unexpectedly spawned preferences'}
+            $idleRows+= [pscustomobject]@{private=$app.PrivateMemorySize64;memory_valid=$true;phase='after-close';graceful=0;forced=0;retireFailed=0}
+            if($CaptureRegions -and ($round -eq $warmup -or $round -eq $Cycles)){
+                $snap=@([NdrAllocationQa]::Regions($app.Handle))
+                if($round -eq $warmup){$regionStart=$snap}
+                if($round -eq $Cycles){$regionEnd=$snap}
+            }
+            if($round%10 -eq 0 -or $round -eq $Cycles){Write-Host "Idle control PASS: $round/$Cycles"}
+            if($round -lt $Cycles){Start-Sleep -Milliseconds $PeriodMs}
+            continue
+        }
         if(-not $RedrawOnly){
         $window=Wait-For {
             foreach($child in (Owned-Children)){
@@ -87,23 +160,29 @@ try{
                 @(Get-Content -LiteralPath $audit|Where-Object {$_ -match '"phase":"after-close"'}).Count -ge $round
             }
         } "Missing close sample $round" ([math]::Max(5,[math]::Ceiling($PeriodMs/1000)+3))
+        if($CaptureRegions -and ($round -eq $warmup -or $round -eq $Cycles)){
+            $app.Refresh()
+            if($app.HasExited){throw 'QA process exited during region capture'}
+            $snap=@([NdrAllocationQa]::Regions($app.Handle))
+            if($round -eq $warmup){$regionStart=$snap}
+            if($round -eq $Cycles){$regionEnd=$snap}
+        }
         if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}else{'Direct native open/close'};Write-Host "$mode PASS: $round/$Cycles"}
     }
-    $rows=@(Get-Content -LiteralPath $audit|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.phase -eq 'after-close'})
+    $rows=if($IdleOnly){@($idleRows)}else{@(Get-Content -LiteralPath $audit|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.phase -eq 'after-close'})}
     if($rows.Count -ne $Cycles -or @($rows|Where-Object {-not $_.memory_valid}).Count){throw 'Incomplete allocation samples'}
-    $warmup=[math]::Min(20,$Cycles)
     $a=$rows[$warmup-1];$b=$rows[-1]
     $remaining=@(Owned-Children).Count
     if($remaining -ne 0){throw 'Owned renderer remained after final sample'}
     $retirementAvailable=$null -ne $b.PSObject.Properties['graceful']
     if($retirementAvailable){
-        $expectedRetirements=if($RedrawOnly){0}else{$Cycles}
+        $expectedRetirements=if($RedrawOnly -or $IdleOnly){0}else{$Cycles}
         if($b.retireFailed -ne 0 -or ($b.graceful+$b.forced) -ne $expectedRetirements){throw 'Unexpected renderer retirement counts'}
     }
     $measured=$Cycles -gt $warmup
     $delta=if($measured){($b.private-$a.private)/1MB}else{$null}
     $nativeDelta=$null
-    if($env:NDR_ALLOCATION_AUDIT_NATIVE -eq '1'){
+    if(-not $IdleOnly -and $env:NDR_ALLOCATION_AUDIT_NATIVE -eq '1'){
         if(@($rows|Where-Object {$null -eq $_.native}).Count){throw 'Missing native memory samples'}
         if($measured){
             $nativeDelta=[ordered]@{}
@@ -115,11 +194,13 @@ try{
     }
     # Passing the functional cycle test is independent of the memory budget.
     # Short runs and redraw controls are not settings-memory acceptance tests.
-    $targetMet=if($measured -and -not $RedrawOnly -and $Cycles -ge 100){$delta -le 3}else{$null}
+    $targetMet=if($measured -and -not $RedrawOnly -and -not $IdleOnly -and $Cycles -ge 100){$delta -le 3}else{$null}
     if((Get-FileHash -LiteralPath $Exe).Hash -ne $sourceHash){throw 'Isolated candidate changed during audit'}
-    $report=[ordered]@{status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured){$b.live-$a.live}else{$null};blocksDelta=if($measured){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
-    $report|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
-    $report|ConvertTo-Json -Depth 5
+    $regionDelta=if($CaptureRegions -and $measured){Compare-Regions $regionStart $regionEnd}else{$null}
+    if($IdleOnly){$idleRows|ConvertTo-Json -Depth 3|Set-Content -LiteralPath (Join-Path $qa 'idle-samples.json') -Encoding UTF8}
+    $report=[ordered]@{status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
+    $report|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
+    $report|ConvertTo-Json -Depth 8
 } finally{
     if($app){
         foreach($child in (Owned-Children)){

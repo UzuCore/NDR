@@ -169,10 +169,9 @@ impl App {
         let skin = self.current_skin();
         let shortcut_colors = skin.as_ref().map(super::skin_pane::skin_menu_shortcut_colors);
         let mut bar = egui::MenuBar::new();
-        if let Some(skin) = &skin {
+        if let Some((_,bar_style,popup_style))=super::skin_pane::prepare_menu_style(&ctx,skin.as_ref()){
             // Original menu colors (skin [Menu]): menu bar buttons and drop-down menus.
-            let (_, bar_style) = super::skin_pane::skin_menu_bar_style(skin);
-            bar = bar.style(bar_style).config(egui::containers::menu::MenuConfig::new().style(super::skin_pane::skin_menu_style(skin)));
+            bar=bar.style(bar_style).config(egui::containers::menu::MenuConfig::new().style(popup_style));
         }
         bar.ui(ui, |ui| {
             // Whether a menu bar menu was open last frame (moving to another menu by mouse).

@@ -2797,9 +2797,9 @@ impl eframe::App for App {
         }
         // Original menu bar background (tbMainMenuAdvancedCustomDraw): [Menu] mmainback.
         let skin_now = self.current_skin();
-        skin_pane::set_menu_style(ctx, skin_now.as_ref().map(skin_pane::skin_menu_style));
-        let menu_frame = match &skin_now {
-            Some(skin) => egui::Frame::side_top_panel(&ctx.style()).fill(skin_pane::skin_menu_bar_style(skin).0),
+        let menu_style=skin_pane::prepare_menu_style(ctx,skin_now.as_ref());
+        let menu_frame = match menu_style {
+            Some((background,_,_)) => egui::Frame::side_top_panel(&ctx.style()).fill(background),
             None => egui::Frame::side_top_panel(&ctx.style()),
         };
         // 18 px menu buttons + 2 px above (text row as on the captured original) + 1 px below = the original 21 px bar.

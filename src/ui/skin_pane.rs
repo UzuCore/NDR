@@ -146,8 +146,35 @@ pub(super) fn fill_menu_shortcut_column(ui: &egui::Ui, slot: egui::layers::Shape
 }
 
 /// Store this scene's dropdown menu appearance (skin_menu_style for a skin theme, otherwise none) in ctx. The right-click menu and NDR menu read it.
-pub(super) fn set_menu_style(ctx: &egui::Context, style: Option<egui::style::StyleModifier>) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(MENU_STYLE_ID), style));
+#[derive(Clone)]
+struct CachedMenuStyle {
+    skin:Skin,
+    background:Color32,
+    bar:egui::style::StyleModifier,
+    popup:egui::style::StyleModifier,
+}
+/// Reuse immutable menu modifiers until the loaded skin actually changes.
+/// Both the bar and the popup use the same snapshot.
+pub(super) fn prepare_menu_style(ctx:&egui::Context,skin:Option<&Skin>)->Option<(Color32,egui::style::StyleModifier,egui::style::StyleModifier)>{
+    let cache_id=egui::Id::new("ndr-skin-menu-cache");
+    let popup_id=egui::Id::new(MENU_STYLE_ID);
+    ctx.data_mut(|d|{
+        let Some(skin)=skin else{
+            d.remove::<CachedMenuStyle>(cache_id);
+            d.remove::<Option<egui::style::StyleModifier>>(popup_id);
+            return None;
+        };
+        if let Some(old)=d.get_temp::<CachedMenuStyle>(cache_id){
+            if old.skin.theme_name()==skin.theme_name()&&std::sync::Arc::ptr_eq(&old.skin.colors,&skin.colors){
+                return Some((old.background,old.bar,old.popup));
+            }
+        }
+        let (background,bar)=skin_menu_bar_style(skin);
+        let popup=skin_menu_style(skin);
+        d.insert_temp(popup_id,Some(popup.clone()));
+        d.insert_temp(cache_id,CachedMenuStyle{skin:skin.clone(),background,bar:bar.clone(),popup:popup.clone()});
+        Some((background,bar,popup))
+    })
 }
 
 /// Apply this scene's dropdown menu appearance to `ui` (leaves it as-is if none).

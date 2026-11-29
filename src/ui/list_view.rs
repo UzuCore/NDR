@@ -608,15 +608,20 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
     type ExtDisplay=(Arc<str>,Arc<str>,(u8,u8,u8));
     let mut extension_cells=HashMap::<&str,ExtDisplay>::new();
     let mut last_extension:Option<(&str,ExtDisplay)>=None;
-    let mut attr_cells=HashMap::<u32,Arc<str>>::new();
+    let mut description_cells=HashMap::<&str,Arc<str>>::new();
+    // Four relevant attribute bits: use the exact bounded mask rather
+    // than hash the same few values on every row.
+    let mut attr_cells:[Option<Arc<str>>;40]=std::array::from_fn(|_|None);
+    let mut cells=view.cells.writer();
+    let colors=&mut *view.colors;
     for (row, entry) in entries.iter().enumerate() {
         if row % 128 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return None; }
         if entry.drive {
             // Original DrawListItem kind 4: the drive name (item+8) after "%s:". Other cells (extension, size, date, attributes, description) are not drawn.
             let label = drive_infos.get(&entry.path).map(|(name, _, _)| name.as_str()).unwrap_or("");
             let name = if label.is_empty() { entry.name.clone() } else { format!("{} {label}", entry.name) };
-            view.cells.push([cell(name),owned(&empty),owned(&empty),owned(&empty),owned(&empty),owned(&empty),owned(&empty)]);
-            view.colors.push(Some(drive));
+            cells.push([cell(name),owned(&empty),owned(&empty),owned(&empty),owned(&empty),owned(&empty),owned(&empty)]);
+            colors.push(Some(drive));
             continue;
         }
         let extension = if entry.is_dir { "" } else { ndr::parity::list_extension(&entry.name) };
@@ -648,8 +653,16 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
                 };
             last_extension=Some((extension,value.clone()));value
         };
-        let description=if let Some(d)=description{Arc::from(d.as_str())}
-            else if show_file_type{owned(&kind)}else{owned(&empty)};
+        let description=if let Some(d)=description{
+            let d=d.as_str();
+            if sensitive||d.len()>256{Arc::from(d)}
+            else if let Some(text)=description_cells.get(d){text.clone()}
+            else{
+                let text:Arc<str>=Arc::from(d);
+                if description_cells.len()<256{description_cells.insert(d,text.clone());}
+                text
+            }
+        }else if show_file_type{owned(&kind)}else{owned(&empty)};
         let size=if entry.is_dir{owned(&dir_size)}
             else if sensitive{cell(ndr::parity::size_to_str(entry.size,&unit,thousands))}
             else{shared_cell(&mut size_texts,&mut last_size,entry.size,||cell(ndr::parity::size_to_str(entry.size,&unit,thousands)))};
@@ -659,10 +672,10 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
             (Some((directory,modes)),_)=>cell(modes.get(&super::ftp_pane::join_remote(directory,&entry.name)).map(|mode|permission_text(entry.is_dir,*mode)).unwrap_or_default()),
             (None,Some((directory,texts)))=>texts.get(&super::ftp_pane::join_remote(directory,&entry.name)).map(|s|Arc::from(s.as_str())).unwrap_or_else(||owned(&empty)),
             (None,None) if sensitive=>cell(ndr::listing::attr_string(entry.attributes)),
-            (None,None)=>attr_cells.entry(entry.attributes&0x27).or_insert_with(||cell(ndr::listing::attr_string(entry.attributes))).clone(),
+            (None,None)=>attr_cells[(entry.attributes&0x27) as usize].get_or_insert_with(||cell(ndr::listing::attr_string(entry.attributes))).clone(),
         };
-        view.cells.push([case_cell(stem),extension_text,kind,size,date,attr,description]);
-        view.colors.push(Some(color));
+        cells.push([case_cell(stem),extension_text,kind,size,date,attr,description]);
+        colors.push(Some(color));
     }
     Some(view)
 }

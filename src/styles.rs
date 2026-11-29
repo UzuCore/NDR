@@ -398,9 +398,34 @@ pub struct Skin {
     // not duplicate the complete INI and color tables on each clone.
     pub values: std::sync::Arc<BTreeMap<String, String>>,
     pub colors: std::sync::Arc<BTreeMap<String, Rgba>>,
-    directory: PathBuf,
+    directory: std::sync::Arc<Path>,
     theme: &'static str,
 }
+// The INI maps already contain lowercase keys. Common ASCII lookups
+// use a bounded stack buffer, including colors queried every frame.
+// Keep full Unicode lowercasing for arbitrary skin key spellings.
+fn skin_key<T>(section:&str,key:&str,f:impl FnOnce(&str)->T)->T{
+    let len=section.len().saturating_add(key.len()).saturating_add(1);
+    if len<=128&&section.is_ascii()&&key.is_ascii(){
+        let mut bytes=[0u8;128];
+        bytes[..section.len()].copy_from_slice(section.as_bytes());
+        bytes[section.len()]=b'.';
+        bytes[section.len()+1..len].copy_from_slice(key.as_bytes());
+        bytes[..len].make_ascii_lowercase();
+        f(std::str::from_utf8(&bytes[..len]).expect("ASCII key"))
+    }else{f(&format!("{section}.{key}").to_lowercase())}
+}
+
+#[cfg(test)]
+#[test]
+fn batch2320_skin_keys_match_unicode_and_long_reference(){
+    for (a,b) in [("List","lFILEBack"),("Menu","MMAINBACK"),("",""),("UNICODE","İΣ"),("A","long") ]{
+        assert_eq!(skin_key(a,b,str::to_owned),format!("{a}.{b}").to_lowercase());
+    }
+    let long="A".repeat(500);
+    assert_eq!(skin_key(&long,"KEY",str::to_owned),format!("{long}.KEY").to_lowercase());
+}
+
 impl Skin {
     pub fn load(directory: &Path, theme: &str) -> Result<Self, String> {
         let skin_dir = theme_skin_directory(theme)
@@ -438,7 +463,7 @@ impl Skin {
             .filter_map(|(key, value)| parse_color(value).map(|color| (key.clone(), color)))
             .collect();
         Ok(Self {
-            directory,
+            directory: directory.into(),
             theme: theme_name,
             values: std::sync::Arc::new(values),
             colors: std::sync::Arc::new(colors),
@@ -450,23 +475,16 @@ impl Skin {
 
     /// Original skin reader FUN_00463798: Values[key] through FUN_00463444 (exactly six hex digits RRGGBB, otherwise the default color).
     pub fn color(&self, section: &str, key: &str) -> Option<Rgba> {
-        self.colors
-            .get(&format!("{section}.{key}").to_lowercase())
-            .copied()
+        skin_key(section,key,|k|self.colors.get(k).copied())
     }
     /// Original skin readers FUN_0046385c (Values[key] with StrToIntDef, default otherwise) and FUN_0046366e (the string value or default).
     pub fn positive_integer(&self, section: &str, key: &str, fallback: u32) -> u32 {
-        self.values
-            .get(&format!("{section}.{key}").to_lowercase())
-            .and_then(|v| v.parse::<u32>().ok())
+        skin_key(section,key,|k|self.values.get(k).and_then(|v|v.parse::<u32>().ok()))
             .filter(|v| (1..=256).contains(v))
             .unwrap_or(fallback)
     }
     pub fn asset(&self, section: &str, key: &str) -> Option<PathBuf> {
-        self.image_path(
-            self.values
-                .get(&format!("{section}.{key}").to_lowercase())?,
-        )
+        skin_key(section,key,|k|self.values.get(k)).and_then(|file|self.image_path(file))
     }
     /// Resolve only existing files beneath the canonical skin directory, including a symlink escape check.
     pub fn image_path(&self, file_name: &str) -> Option<PathBuf> {
@@ -479,7 +497,7 @@ impl Skin {
             return None;
         }
         let path = std::fs::canonicalize(self.directory.join(file_name)).ok()?;
-        if path.starts_with(&self.directory) && path.is_file() {
+        if path.starts_with(self.directory.as_ref()) && path.is_file() {
             Some(path)
         } else {
             None
