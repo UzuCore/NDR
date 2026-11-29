@@ -163,10 +163,58 @@ struct ArchiveClipboard {
     sequence: u32,
     moving: bool,
 }
+/// Share only exact, verified ordinary local listings. Mutations detach
+/// the row vector; selection, navigation and presentation stay per pane.
+/// Vault/remote/archive/search rows never enter the shared snapshot path.
+#[derive(Clone,Default)]
+struct PaneEntries(Arc<Vec<Entry>>);
+impl From<Vec<Entry>> for PaneEntries{
+    fn from(entries:Vec<Entry>)->Self{Self(Arc::new(entries))}
+}
+impl std::ops::Deref for PaneEntries{
+    type Target=Vec<Entry>;
+    fn deref(&self)->&Vec<Entry>{&self.0}
+}
+impl std::ops::DerefMut for PaneEntries{
+    fn deref_mut(&mut self)->&mut Vec<Entry>{Arc::make_mut(&mut self.0)}
+}
+impl<'a> IntoIterator for &'a PaneEntries{
+    type Item=&'a Entry;
+    type IntoIter=std::slice::Iter<'a,Entry>;
+    fn into_iter(self)->Self::IntoIter{self.iter()}
+}
+impl PaneEntries{
+    fn clear(&mut self){
+        if let Some(rows)=Arc::get_mut(&mut self.0){rows.clear();}
+        else{self.0=Arc::new(Vec::new());}
+    }
+    fn exact_eq(&self,other:&Self)->bool{
+        Arc::ptr_eq(&self.0,&other.0)||(self.len()==other.len()&&self.iter().zip(other.iter()).all(|(a,b)|
+            a.path.as_os_str()==b.path.as_os_str()&&a.name==b.name&&a.size==b.size&&a.modified==b.modified
+            &&a.is_dir==b.is_dir&&a.hidden==b.hidden&&a.attributes==b.attributes&&a.drive==b.drive))
+    }
+    fn share_if_exact(&mut self,other:&Self)->bool{
+        if !self.exact_eq(other){return false;}
+        self.0=other.0.clone();true
+    }
+}
+#[cfg(test)]
+#[test]
+fn batch2620_exact_entry_sharing_detaches_mutations_and_rejects_mismatches(){
+    let entry=Entry{path:PathBuf::from(r"C:\Case\file.txt"),name:"file.txt".into(),is_dir:false,size:7,modified:None,hidden:false,attributes:32,drive:false};
+    let mut a:PaneEntries=vec![entry.clone()].into();
+    let mut b:PaneEntries=vec![entry].into();
+    assert!(a.share_if_exact(&b));assert!(Arc::ptr_eq(&a.0,&b.0));
+    a[0].size=8;assert_eq!(b[0].size,7);assert!(!Arc::ptr_eq(&a.0,&b.0));
+    assert!(!a.share_if_exact(&b));
+    a[0].size=7;a[0].path=PathBuf::from(r"C:\case\file.txt");assert!(!a.share_if_exact(&b));
+    a[0].path=b[0].path.clone();assert!(a.share_if_exact(&b));
+    b.clear();assert_eq!(a.len(),1);assert!(b.is_empty());
+}
 struct Pane {
     path: PathBuf,
     address: String,
-    entries: Vec<Entry>,
+    entries: PaneEntries,
     selected: BTreeSet<usize>,
     cursor: usize,
     anchor: usize,
@@ -198,6 +246,9 @@ struct Pane {
     view: PaneView,
     prepared_field_max: Option<(u64, panes::FieldMaxPlan, panes::FieldMax)>,
     local_snapshot: Option<panes::DisplayedSnapshot>,
+    // Valid only for a completed, prepared ordinary local listing, even
+    // when it exceeds the persistent listing-cache row budget.
+    entry_share_revision:Option<u64>,
     link_recheck: Option<Instant>,
     /// Listing summary for the info bar (C# PaneState.UpdateSummary). None when a new listing arrives.
     summary: Option<main_window::PaneSummary>,
@@ -333,7 +384,7 @@ impl Pane {
         Self {
             address: path.to_string_lossy().into_owned(),
             path: path.clone(),
-            entries: vec![],
+            entries:PaneEntries::default(),
             selected: BTreeSet::new(),
             cursor: 0,
             anchor: 0,
@@ -359,6 +410,7 @@ impl Pane {
             view: PaneView::default(),
             prepared_field_max: None,
             local_snapshot: None,
+            entry_share_revision:None,
             link_recheck: None,
             summary: None,
             disk: None,
@@ -774,6 +826,7 @@ enum AsyncResult {
         key: views::ThumbnailKey,
         cancel:Arc<AtomicBool>,
         image: Result<(usize, usize, Vec<u8>), String>,
+        credit:views::ThumbnailCredit,
     },
     Tree {
         /// Shell key (ndr::shell_tree: desktop = empty key).
@@ -943,6 +996,7 @@ pub struct App {
     images: HashMap<views::ThumbnailKey, views::CachedThumbnail>,
     image_bytes: usize,
     thumbnail_tx: Option<mpsc::SyncSender<views::ThumbnailRequest>>,
+    thumbnail_outstanding:Arc<std::sync::atomic::AtomicUsize>,
     thumbnail_visible:HashSet<views::ThumbnailKey>,
     /// C# FileVisualConverter.IconCache: a small shell icon per extension (lowercase, folder = "<DIR>"). None is remembered if unreadable.
     file_icons: HashMap<String, Option<egui::TextureHandle>>,
@@ -1156,6 +1210,7 @@ pub struct App {
     drive_list: Arc<Mutex<panes::DriveListCache>>,
     listing_cache: Arc<ndr::listing_cache::ListingCache>,
     listing_lanes:[panes::ListingLane;2],
+    entry_retire:Option<mpsc::SyncSender<Arc<Vec<Entry>>>>,
     listing_twin:Arc<panes::TwinPreparation>,
     drive_cache_pending: bool,
     drive_cache_generation: u64,
@@ -1337,6 +1392,7 @@ impl App {
             images: HashMap::new(),
             image_bytes: 0,
             thumbnail_tx: None,
+            thumbnail_outstanding:Default::default(),
             thumbnail_visible:HashSet::new(),
             file_icons: HashMap::new(),
             file_icon_used: HashMap::new(),
@@ -1471,6 +1527,7 @@ impl App {
             drive_list: Default::default(),
             listing_cache: if cfg!(test){Default::default()}else{ndr::listing_cache::ListingCache::managed()},
             listing_lanes:Default::default(),
+            entry_retire:None,
             listing_twin:Default::default(),
             drive_cache_pending: false,
             drive_cache_generation: 0,
@@ -1740,6 +1797,30 @@ impl App {
         pane.change_due = folder_change_due(now,pane.change_due);
     }
     /// Puts one result of the listing thread into the pane (shared by poll and the waiting refresh, like the original).
+    fn share_verified_local_entries(&mut self,index:usize){
+        let (left,right)=self.panes.split_at_mut(1);
+        let (pane,other)=if index==0{(&mut left[0],&right[0])}else{(&mut right[0],&left[0])};
+        let ordinary=|p:&Pane|!p.loading&&p.error.is_none()&&p.remote.is_none()&&p.archive.is_none()&&p.vault.is_none()
+            &&!panes::is_drives(&p.path)&&p.entry_share_revision==Some(p.thumb_content_revision);
+        if !ordinary(pane)||!ordinary(other)||pane.path.as_os_str()!=other.path.as_os_str(){return;}
+        if pane.entries.len()<4096||Arc::ptr_eq(&pane.entries.0,&other.entries.0)||!pane.entries.exact_eq(&other.entries){return;}
+        // The cache's 100k-row bound is unrelated to exact equality of
+        // two already-materialized local snapshots. Retire the duplicate
+        // vector off the UI thread, with one bounded retirement slot.
+        if self.entry_retire.is_none(){
+            let (tx,rx)=mpsc::sync_channel::<Arc<Vec<Entry>>>(1);
+            if thread::Builder::new().name("ndr-entry-retire".into()).spawn(move||{
+                for entries in rx{drop(entries);}
+            }).is_err(){return;}
+            self.entry_retire=Some(tx);
+        }
+        let old=std::mem::replace(&mut pane.entries.0,other.entries.0.clone());
+        match self.entry_retire.as_ref().unwrap().try_send(old){
+            Ok(())=>{},
+            Err(mpsc::TrySendError::Full(old))=>pane.entries.0=old,
+            Err(mpsc::TrySendError::Disconnected(old))=>{pane.entries.0=old;self.entry_retire=None;},
+        }
+    }
     fn apply_listing(&mut self, listing: Listing, auth_panes: &mut Vec<usize>) {
         if self.panes[listing.pane].generation != listing.generation {
             return;
@@ -1804,6 +1885,7 @@ impl App {
                 return;
             }
             pane.loading = false;
+            pane.entry_share_revision=None;
             self.crumb_cache.clear();
             let pane = &mut self.panes[listing.pane];
             // The original refresh (FUN_00487ce8, mostly called with (1, 1) after refreshes and operations) keeps, when rereading the same folder, the marks (CopySelection ->
@@ -1882,7 +1964,7 @@ impl App {
                             }
                         }
                     }
-                    pane.entries = entries;
+                    pane.entries = entries.into();
                     pane.first_column = 0;
                     pane.shift_anchor = None;
                     pane.descriptions = listing.descriptions;
@@ -1903,6 +1985,7 @@ impl App {
             if let Some(prepared) = prepared.take() {
                 let pane = &mut self.panes[listing.pane];
                 pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
+                pane.entry_share_revision=Some(pane.thumb_content_revision);
                 pane.view = prepared.view;
                 pane.summary=Some(prepared.summary);
                 pane.prepared_field_max = prepared.field.map(|(plan, fm)| (pane.thumb_content_revision, plan, fm));
@@ -1917,6 +2000,7 @@ impl App {
             } else {
                 self.sort_pane(listing.pane);
             }
+            self.share_verified_local_entries(listing.pane);
             let pane = &mut self.panes[listing.pane];
             // A new list starts at the top after sorting (sort_pane follows the cursor item, so set it again).
             pane.cursor = 0;
@@ -2070,7 +2154,7 @@ impl App {
                 AsyncResult::Text { title, text } => {
                     self.text = Some(TextDocument { title, text })
                 }
-                AsyncResult::Image { key, image, cancel } => {
+                AsyncResult::Image { key, image, cancel, credit:_credit } => {
                     self.finish_thumbnail(ctx,key,cancel,image);
                 }
                 AsyncResult::Tree { path, hidden, request, directories } => {
@@ -3012,6 +3096,10 @@ impl eframe::App for App {
                         let mut paths:Vec<_>=p.folder_auto_visible.iter().collect();paths.sort();
                         paths.into_iter().map(|path|serde_json::json!({"path":path.to_string_lossy(),"label":p.folder_size_display(path),"bytes":p.folder_bytes.get(path),"hintBytes":p.folder_hint_bytes.get(path)})).collect::<Vec<_>>()
                     }));
+                    report["sharedEntryRows"]=serde_json::json!(Arc::ptr_eq(&self.panes[0].entries.0,&self.panes[1].entries.0));
+                    report["entryCount"]=serde_json::json!(self.panes.each_ref().map(|p|p.entries.len()));
+                    report["thumbnailOutstanding"]=self.thumbnail_outstanding.load(Ordering::Acquire).into();
+                    report["thumbnailCacheBytes"]=self.image_bytes.into();
                     report["folderScheduler"]=self.folder_worker_stats.report();
                     report["folderFirstExactMs"]=serde_json::json!(self.smoke_folder_labels.each_ref().map(|t|&t.first_exact_ms));
                     report["folderTour"]=serde_json::json!(self.smoke_folder_tour);

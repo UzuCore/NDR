@@ -5,39 +5,52 @@
 use super::file_operation::n0;
 use super::*;
 
-/// Disk free-space providers can block on disconnected/network volumes.
-/// Keep at most one in-flight read and the newest queued path per pane.
-/// Exact generation and request identity prevent stale publication.
+/// Bounded per-pane volume queries. Allow a new direct disk to bypass
+/// blocked UNC/mapped volumes, but never multiply queries to the same
+/// volume. Reserve one of the three slots for direct-disk work.
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct DiskRequest{
     generation:u64,
     path:PathBuf,
+    root:PathBuf,
+    direct:bool,
     serial:u64,
 }
 #[derive(Default)]
 pub(super) struct DiskQueue{
     next:u64,
     desired:Option<DiskRequest>,
-    active:Option<DiskRequest>,
+    active:[Option<DiskRequest>;3],
 }
 impl DiskQueue{
     fn request(&mut self,generation:u64,path:Option<PathBuf>)->Option<DiskRequest>{
-        if self.desired.as_ref().is_some_and(|r|r.generation==generation&&path.as_ref()==Some(&r.path))
-            &&self.active.is_some(){return None;}
+        let classified=path.map(|path|{
+            let root=ndr::native::disk_capacity_root(&path).unwrap_or_else(||path.clone());
+            let direct=ndr::native::direct_disk_hint(&root);
+            (path,root,direct)
+        });
+        self.request_classified(generation,classified)
+    }
+    fn request_classified(&mut self,generation:u64,path:Option<(PathBuf,PathBuf,bool)>)->Option<DiskRequest>{
+        if self.desired.as_ref().is_some_and(|r|r.generation==generation&&path.as_ref().is_some_and(|(p,root,direct)|p==&r.path&&root==&r.root&&*direct==r.direct)){return None;}
         self.next=self.next.wrapping_add(1);
-        self.desired=path.map(|path|DiskRequest{generation,path,serial:self.next});
+        self.desired=path.map(|(path,root,direct)|DiskRequest{generation,path,root,direct,serial:self.next});
         self.start()
     }
     fn start(&mut self)->Option<DiskRequest>{
-        if self.active.is_some(){return None;}
-        let request=self.desired.clone()?;
-        self.active=Some(request.clone());
-        Some(request)
+        let request=self.desired.as_ref()?;
+        // Same volume can be an alias of the same blocking provider.
+        // Do not start another query even when the folder changes.
+        if self.active.iter().flatten().any(|r|r.root==request.root){return None;}
+        if !request.direct&&self.active.iter().flatten().filter(|r|!r.direct).count()>=2{return None;}
+        let slot=self.active.iter_mut().find(|s|s.is_none())?;
+        *slot=Some(request.clone());
+        Some(request.clone())
     }
     fn complete(&mut self,serial:u64,generation:u64,eligible:bool)->(bool,Option<DiskRequest>){
-        if self.active.as_ref().is_none_or(|r|r.serial!=serial){return (false,None);}
-        self.active=None;
-        // Never start an old queued request after the user navigated away.
+        let Some(slot)=self.active.iter_mut().find(|s|s.as_ref().is_some_and(|r|r.serial==serial)) else{return (false,None)};
+        *slot=None;
+        // Never publish an older request or an old listing generation.
         if !eligible||self.desired.as_ref().is_some_and(|r|r.generation!=generation){self.desired=None;}
         let publish=self.desired.as_ref().is_some_and(|r|r.serial==serial);
         if publish{self.desired=None;}
@@ -46,23 +59,32 @@ impl DiskQueue{
 }
 #[cfg(test)]
 #[test]
-fn batch2450_disk_queue_coalesces_and_rejects_stale_results(){
+fn batch2601_disk_queue_bypasses_slow_volumes_without_unbounded_workers(){
     let mut q=DiskQueue::default();
-    let first=q.request(1,Some(PathBuf::from("first"))).unwrap();
-    for i in 2..100{assert!(q.request(i,Some(PathBuf::from(format!("path-{i}")))).is_none());}
-    assert_eq!(q.active.as_ref(),Some(&first));
-    let (publish,next)=q.complete(first.serial,99,true);
-    assert!(!publish);
-    let last=next.unwrap();assert_eq!(last.path,PathBuf::from("path-99"));
-    assert!(q.request(99,Some(last.path.clone())).is_none());
-    assert_eq!(q.complete(first.serial,99,true),(false,None));
-    assert_eq!(q.complete(last.serial,99,true),(true,None));
-    let second=q.request(99,Some(last.path)).unwrap();
-    assert!(q.request(99,None).is_none());
-    assert_eq!(q.complete(second.serial,99,false),(false,None));
-    let third=q.request(100,Some(PathBuf::from("third"))).unwrap();
-    assert!(q.request(101,Some(PathBuf::from("queued"))).is_none());
-    assert_eq!(q.complete(third.serial,102,true),(false,None));
+    let classify=|path:&str,root:&str,direct|Some((PathBuf::from(path),PathBuf::from(root),direct));
+    let a=q.request_classified(1,classify("a/1","a",false)).unwrap();
+    for i in 2..100{assert!(q.request_classified(i,classify("a/2","a",false)).is_none());}
+    let b=q.request_classified(100,classify("b/1","b",false)).unwrap();
+    assert!(q.request_classified(101,classify("c/1","c",false)).is_none());
+    let local=q.request_classified(102,classify("d/1","d",true)).unwrap();
+    assert_eq!(q.active.iter().flatten().count(),3);
+    assert_eq!(q.complete(local.serial,102,true),(true,None));
+    let newest=q.request_classified(103,classify("d/2","d",true)).unwrap();
+    assert!(q.request_classified(104,classify("d/3","d",true)).is_none());
+    assert_eq!(q.complete(a.serial,104,true),(false,None));
+    let (publish,next)=q.complete(newest.serial,104,true);assert!(!publish);
+    let last=next.unwrap();assert_eq!(last.path,PathBuf::from("d/3"));
+    assert!(q.request_classified(104,classify("d/3","d",true)).is_none());
+    assert_eq!(q.complete(newest.serial,104,true),(false,None));
+    assert_eq!(q.complete(b.serial,104,true),(false,None));
+    assert_eq!(q.complete(last.serial,104,true),(true,None));
+    let x=q.request_classified(105,classify("x/1","x",false)).unwrap();
+    assert!(q.request_classified(105,None).is_none());
+    assert_eq!(q.complete(x.serial,105,false),(false,None));
+    let y=q.request_classified(106,classify("y/1","y",false)).unwrap();
+    assert!(q.request_classified(107,classify("y/2","y",false)).is_none());
+    assert_eq!(q.complete(y.serial,108,true),(false,None));
+    assert!(q.active.iter().all(Option::is_none));
 }
 
 /// A single uninterrupted update flow after the user approves the release.
@@ -193,7 +215,7 @@ fn marked_totals(pane:&Pane)->(usize,u64,bool) {
 fn batch555_selection_totals_match_reference_without_allocating() {
     let mut pane=Pane::new(PathBuf::from("C:/"),false);
     let make=|name:&str,dir:bool,size:u64,drive:bool|Entry{path:PathBuf::from(name),name:name.into(),is_dir:dir,size,modified:None,hidden:false,attributes:if dir{16}else{0},drive};
-    pane.entries=vec![Entry::parent_item(PathBuf::from("C:\\\\"),None),make("dir",true,0,false),make("a.txt",false,5,false),make("b.zip",false,9,false),make("C:\\\\",true,0,true)];
+    pane.entries=vec![Entry::parent_item(PathBuf::from("C:\\\\"),None),make("dir",true,0,false),make("a.txt",false,5,false),make("b.zip",false,9,false),make("C:\\\\",true,0,true)].into();
     pane.summary=Some(summarize(&pane.entries));
     for mask in 0..64 {
         pane.selected=(0..6).filter(|i|mask&(1<<i)!=0).collect();

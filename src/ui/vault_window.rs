@@ -108,7 +108,8 @@ impl App {
             self.vault_sessions.insert(key, container.database);
         }
         let state = &mut self.panes[pane];
-        for entry in &mut state.entries { entry.name.zeroize(); }
+        debug_assert_eq!(Arc::strong_count(&state.entries.0),1,"vault entries must never share");
+        for entry in state.entries.iter_mut() { entry.name.zeroize(); }
         state.entries.clear();
         state.selected.clear();
         state.cursor = 0;
@@ -406,7 +407,7 @@ impl App {
         state.generation = state.generation.wrapping_add(1);
         state.loading = false;
         state.address = current.to_string_lossy().into_owned();
-        state.entries = entries;
+        state.entries = entries.into();
         state.error = None;
         state.cursor = 0;
         state.selected.clear();

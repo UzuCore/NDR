@@ -144,6 +144,25 @@ pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
     }
 }
 
+/// A minimal real Glow window control for process-local allocation tests.
+/// It is never constructed in normal builds or normal invocations.
+pub(crate) struct MinimalRenderer{
+    pub profile:std::path::PathBuf,
+}
+impl eframe::App for MinimalRenderer{
+    fn update(&mut self,ctx:&eframe::egui::Context,_frame:&mut eframe::Frame){
+        eframe::egui::CentralPanel::default().show(ctx,|ui|{
+            ui.heading("NDR isolated renderer control");
+            for i in 0..24{ui.label(format!("Static row {i:02} - test data"));}
+        });
+        direct_open(Some(&self.profile),true,ctx);
+        renderer_probe(Some(&self.profile),ctx);
+    }
+}
+pub(crate) fn minimal_renderer_requested(profile:Option<&Path>)->bool{
+    profile.is_some()&&["NDR_ALLOCATION_AUDIT","NDR_ALLOCATION_AUDIT_REDRAW_ONLY","NDR_ALLOCATION_AUDIT_MINIMAL"].iter()
+        .all(|key|std::env::var_os(key).as_deref()==Some(std::ffi::OsStr::new("1")))
+}
 /// Control run: open real native preferences without UIA menu traversal.
 /// The external harness closes only its own renderer with WM_CLOSE.
 pub(crate) fn direct_open(profile: Option<&Path>, idle: bool, ctx: &eframe::egui::Context) -> bool {

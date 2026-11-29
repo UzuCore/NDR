@@ -1,5 +1,5 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish,[switch]$MinimalRenderer)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
@@ -18,6 +18,8 @@ $Exe=$copy
 $env:NDR_RESOURCE_DIR=Join-Path $root 'Resources'
 $env:NDR_ALLOCATION_AUDIT='1'
 if($GlFinish -and -not $RendererProbe){throw 'GlFinish requires RendererProbe'}
+if($MinimalRenderer -and (-not $RedrawOnly -or -not $RendererProbe -or $IdleOnly)){throw 'MinimalRenderer requires RedrawOnly and RendererProbe'}
+if($MinimalRenderer){$env:NDR_ALLOCATION_AUDIT_MINIMAL='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_MINIMAL -ErrorAction SilentlyContinue}
 if($RendererProbe){$env:NDR_ALLOCATION_AUDIT_RENDERER='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_RENDERER -ErrorAction SilentlyContinue}
 if($GlFinish){$env:NDR_ALLOCATION_AUDIT_GL_FINISH='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_GL_FINISH -ErrorAction SilentlyContinue}
 if($IdleOnly -and $RedrawOnly){throw 'Select one control mode'}
@@ -202,6 +204,7 @@ try{
     $regionDelta=if($CaptureRegions -and $measured){Compare-Regions $regionStart $regionEnd}else{$null}
     if($IdleOnly){$idleRows|ConvertTo-Json -Depth 3|Set-Content -LiteralPath (Join-Path $qa 'idle-samples.json') -Encoding UTF8}
     $renderer=$null;$paintedDelta=$null;$finishDelta=$null
+    if($MinimalRenderer -and (Get-Content -LiteralPath (Join-Path $profile 'allocation-minimal-marker') -Raw) -ne 'minimal-glow-control'){throw 'Minimal renderer was not entered'}
     if($RendererProbe){
         $renderer=Get-Content -LiteralPath (Join-Path $profile 'allocation-renderer.json') -Raw|ConvertFrom-Json
         if($renderer.finish -ne $GlFinish.IsPresent){throw 'Wrong renderer control mode'}
@@ -211,7 +214,7 @@ try{
             if($paintedDelta -le 0 -or ($GlFinish -and $finishDelta -ne $paintedDelta) -or (-not $GlFinish -and $finishDelta -ne 0)){throw 'Renderer intervention not observed'}
         }
     }
-    $report=[ordered]@{renderer=$renderer;paintedFramesDelta=$paintedDelta;glFinishedDelta=$finishDelta;status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
+    $report=[ordered]@{minimalRenderer=$MinimalRenderer.IsPresent;renderer=$renderer;paintedFramesDelta=$paintedDelta;glFinishedDelta=$finishDelta;status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
     $report|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $report|ConvertTo-Json -Depth 8
 } finally{

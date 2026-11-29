@@ -1817,8 +1817,8 @@ pub fn dos_device_unc(device: &str) -> Option<String> {
     (!rest.is_empty()).then(|| format!("\\\\{rest}"))
 }
 
-/// The network connection target (dos_device_unc) of a drive letter (root "X:\").
-pub(crate) fn drive_unc_target(root: &Path) -> Option<String> {
+/// Local object-manager name lookup only. No volume/provider I/O.
+fn dos_device_name(root:&Path)->Option<String>{
     use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
     let mut components=root.components();
     let Some(std::path::Component::Prefix(prefix))=components.next() else{return None};
@@ -1831,7 +1831,31 @@ pub(crate) fn drive_unc_target(root: &Path) -> Option<String> {
         return None;
     }
     let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
-    dos_device_unc(&String::from_utf16_lossy(&buffer[..end]))
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+/// The network connection target (dos_device_unc) of a drive letter.
+pub(crate) fn drive_unc_target(root:&Path)->Option<String>{
+    dos_device_unc(&dos_device_name(root)?)
+}
+/// A conservative foreground latency hint. Unknown/mapped/SUBST/UNC
+/// paths use the short wait. QueryDosDevice does not open the volume.
+pub fn direct_disk_hint(path:&Path)->bool{
+    dos_device_name(path).is_some_and(|name|direct_disk_device(&name))
+}
+fn direct_disk_device(name:&str)->bool{
+    name.strip_prefix("\\Device\\HarddiskVolume").is_some_and(|n|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit()))
+}
+/// Exact root used by pane_disk_info; used only for scheduling, not
+/// for path security or cache equivalence of filesystem operations.
+pub fn disk_capacity_root(path:&Path)->Option<PathBuf>{volume_root(path).map(|(root,_)|root)}
+#[cfg(test)]
+#[test]
+fn batch2600_direct_disk_hint_rejects_redirectors_and_unknown_devices(){
+    assert!(direct_disk_device(r"\Device\HarddiskVolume1"));
+    assert!(direct_disk_device(r"\Device\HarddiskVolume42"));
+    for name in [r"\Device\HarddiskVolume",r"\Device\HarddiskVolume1\dir",r"\Device\LanmanRedirector\;X:123\server\share",r"\??\UNC\server\share",r"\??\C:\dir",r"\Device\CdRom0",""]{
+        assert!(!direct_disk_device(name),"{name}");
+    }
 }
 
 /// Whether this is a connected (volume-readable) network drive: GetDriveTypeW == DRIVE_REMOTE and GetVolumeInformationW succeeds.
@@ -2125,7 +2149,10 @@ pub fn pane_disk_info(path: &Path) -> Option<(String, u64, u64)> {
     if unsafe { GetDiskFreeSpaceExW(name.as_ptr(), &mut free, &mut total, ptr::null_mut()) } == 0 {
         (free, total) = (0, 0);
     }
-    let drive = drive_name(&root);
+    // Reuse the already queried drive kind; never repeat the provider
+    // query just to format its label.
+    let label=(kind!=2).then(||volume_label(&root)).flatten();
+    let drive=drive_name_with_volume(&root,kind,label.as_deref());
     let text = match letter {
         Some(letter) if kind != 4 => format!("{drive} ({letter}:) "),
         _ => format!("{drive} "),

@@ -40,9 +40,37 @@ impl ThumbnailKey {
             modified: entry.modified, attributes: entry.attributes }
     }
 }
+/// Count all queued, decoding and completed-but-not-consumed jobs.
+/// Canceling a scrolled-off row does not release its credit until the
+/// worker/result drops it, so a fast scroll cannot accumulate images in
+/// the unbounded general event channel.
+pub(super) struct ThumbnailCredit(Arc<std::sync::atomic::AtomicUsize>);
+impl ThumbnailCredit{
+    fn reserve(count:&Arc<std::sync::atomic::AtomicUsize>)->Option<Self>{
+        count.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+            (n<THUMBNAIL_PENDING_LIMIT).then_some(n+1)).ok()?;
+        Some(Self(count.clone()))
+    }
+}
+impl Drop for ThumbnailCredit{
+    fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
+}
+#[cfg(test)]
+#[test]
+fn batch2640_thumbnail_credits_bound_canceled_and_unconsumed_results(){
+    let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut pending:Vec<_>=(0..THUMBNAIL_PENDING_LIMIT).map(|_|ThumbnailCredit::reserve(&count).unwrap()).collect();
+    for _ in 0..10000{assert!(ThumbnailCredit::reserve(&count).is_none());}
+    // Moving ownership to a completion result must not free a slot.
+    let completion=pending.pop().unwrap();
+    assert_eq!(count.load(Ordering::Acquire),THUMBNAIL_PENDING_LIMIT);
+    drop(completion);pending.push(ThumbnailCredit::reserve(&count).unwrap());
+    drop(pending);assert_eq!(count.load(Ordering::Acquire),0);
+}
 pub(super) struct ThumbnailRequest{
     pub(super) key:ThumbnailKey,
     pub(super) cancel:Arc<AtomicBool>,
+    pub(super) credit:ThumbnailCredit,
 }
 pub(super) struct CachedThumbnail {
     texture: Option<egui::TextureHandle>,
@@ -63,22 +91,23 @@ impl App {
         }
         self.thumbnail_visible.insert(key.clone());
         if self.image_requests.len()>=THUMBNAIL_PENDING_LIMIT||self.image_requests.contains_key(&key){return None}
+        let Some(credit)=ThumbnailCredit::reserve(&self.thumbnail_outstanding)else{return None};
         if self.thumbnail_tx.is_none() {
             let (tx,rx)=mpsc::sync_channel::<ThumbnailRequest>(THUMBNAIL_PENDING_LIMIT);
             let result = self.async_tx.clone();
             thread::spawn(move || {
-                for ThumbnailRequest{key,cancel} in rx {
+                for ThumbnailRequest{key,cancel,credit} in rx {
                     let image=if !cancel.load(Ordering::Relaxed)&&key.still_current(){
                         let image=native::thumbnail_cancel(&key.path,key.side,&cancel);
                         if !cancel.load(Ordering::Relaxed)&&key.still_current(){image}else{Err("Thumbnail request expired".into())}
                     }else{Err("Thumbnail request expired".into())};
-                    if result.send(AsyncResult::Image{key,cancel,image}).is_err(){break}
+                    if result.send(AsyncResult::Image{key,cancel,image,credit}).is_err(){break}
                 }
             });
             self.thumbnail_tx = Some(tx);
         }
         let cancel=Arc::new(AtomicBool::new(false));
-        match self.thumbnail_tx.as_ref().unwrap().try_send(ThumbnailRequest{key:key.clone(),cancel:cancel.clone()}){
+        match self.thumbnail_tx.as_ref().unwrap().try_send(ThumbnailRequest{key:key.clone(),cancel:cancel.clone(),credit}){
             Ok(())=>{self.image_requests.insert(key,cancel);}
             Err(mpsc::TrySendError::Full(_))=>{}, // never block a paint
             Err(mpsc::TrySendError::Disconnected(_))=>{

@@ -27,6 +27,58 @@ fn wait(app: &mut App, ctx: &egui::Context) {
     }
 }
 #[test]
+fn batch2621_large_exact_rows_share_without_cache_revision(){
+    let (root,ctx,mut app)=fixture("entry-share");
+    let path=root.join("left");
+    let rows:Vec<_>=(0..8192).map(|i|{
+        let name=format!("row-{i}.txt");
+        Entry{path:path.join(&name),name,is_dir:false,size:i,modified:None,hidden:false,attributes:32,drive:false}
+    }).collect();
+    for pane in &mut app.panes{
+        pane.path=path.clone();pane.loading=false;pane.error=None;
+        pane.entries=rows.clone().into();pane.local_snapshot=None;
+        pane.entry_share_revision=Some(pane.thumb_content_revision);
+    }
+    app.share_verified_local_entries(1);
+    assert!(Arc::ptr_eq(&app.panes[0].entries.0,&app.panes[1].entries.0));
+    app.panes[1].entries[0].size=123;
+    assert_eq!(app.panes[0].entries[0].size,0);
+    assert!(!Arc::ptr_eq(&app.panes[0].entries.0,&app.panes[1].entries.0));
+    app.panes[1].entries[0].size=0;app.panes[1].entry_share_revision=None;
+    app.share_verified_local_entries(1);
+    assert!(!Arc::ptr_eq(&app.panes[0].entries.0,&app.panes[1].entries.0),"unprepared/search listing cannot share");
+    drop(app);drop(ctx);fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn batch2641_thumbnail_cache_bound_and_stale_generation(){
+    let (root,ctx,mut app)=fixture("thumbnail-budget");
+    // 256x256 images: the 32MiB cache can retain at most 128 of them.
+    let pixels=vec![255u8;256*256*4];
+    let mut previous=None;
+    for i in 0..180{
+        let entry=Entry{path:root.join(format!("image-{i}.png")),name:format!("image-{i}.png"),size:10,modified:None,is_dir:false,hidden:false,attributes:32,drive:false};
+        let key=super::views::ThumbnailKey::new(&entry,256);
+        let token=Arc::new(AtomicBool::new(false));
+        app.image_requests.insert(key.clone(),token.clone());
+        app.finish_thumbnail(&ctx,key.clone(),token,Ok((256,256,pixels.clone())));
+        assert!(app.image_bytes<=32*1024*1024);
+        assert!(app.images.len()<=128);
+        let _=ctx.run(egui::RawInput::default(),|_|{});
+        if i==0{previous=Some(key);}
+    }
+    assert!(!app.images.contains_key(&previous.unwrap()));
+    let entry=Entry{path:root.join("same.png"),name:"same.png".into(),size:10,modified:None,is_dir:false,hidden:false,attributes:32,drive:false};
+    let key=super::views::ThumbnailKey::new(&entry,128);
+    let old=Arc::new(AtomicBool::new(true));let current=Arc::new(AtomicBool::new(false));
+    app.image_requests.insert(key.clone(),current.clone());
+    app.finish_thumbnail(&ctx,key.clone(),old,Ok((1,1,vec![255;4])));
+    assert!(app.image_requests.get(&key).is_some_and(|x|Arc::ptr_eq(x,&current)));
+    app.finish_thumbnail(&ctx,key.clone(),current,Ok((1,1,vec![255;4])));
+    assert!(app.images.contains_key(&key));
+    assert!(app.image_bytes<=32*1024*1024);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn thumbnail_cache_revision_is_invalidated_by_sort_and_refresh() {
     let (root, ctx, mut app) = fixture("thumbnail-revision");
     let initial = app.panes[0].thumb_content_revision;
@@ -912,7 +964,8 @@ fn foreground_listing_wait_prioritizes_network_ui_responsiveness() {
     assert_eq!(foreground_listing_wait(Path::new(r"\\server\share\slow")), Duration::from_millis(8));
     assert_eq!(foreground_listing_wait(Path::new(r"\\?\UNC\server\share")), Duration::from_millis(8));
     assert_eq!(foreground_listing_wait(Path::new(r"relative\local\folder")), Duration::from_millis(24));
-    assert_eq!(foreground_listing_wait(Path::new(r"C:\local\folder")), Duration::from_millis(24));
+    let local=Path::new(r"C:\local\folder");
+    assert_eq!(foreground_listing_wait(local), Duration::from_millis(if native::direct_disk_hint(local){24}else{8}));
 }
 
 #[test]
@@ -1312,7 +1365,7 @@ fn large_local_listing_worker_matches_synchronous_rows_and_widths() {
     let mut raw = fsops::list_dir(&left, app.panes[0].show_hidden).unwrap();
     raw.retain(|e| e.is_dir || filter.matches(&e.name));
     raw.insert(0, parent_item_for(&app.panes[0]).unwrap());
-    app.panes[0].entries = raw;
+    app.panes[0].entries = raw.into();
     app.sort_pane(0);
     assert_eq!(app.panes[0].entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), expected_paths);
     assert_eq!(app.panes[0].view.cells, expected_cells);

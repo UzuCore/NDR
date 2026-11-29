@@ -675,7 +675,9 @@ impl App {
         p.filter.clear();
         p.generation += 1;
         p.loading = false;
-        p.entries = results;
+        p.entries = results.into();
+        p.local_snapshot=None;
+        p.entry_share_revision=None;
         p.selected.clear();
         p.cursor = 0;
         p.error = None;

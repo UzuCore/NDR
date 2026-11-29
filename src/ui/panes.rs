@@ -15,20 +15,15 @@ pub(super) fn is_drives(path: &Path) -> bool {
 /// on the GUI thread. The same worker and results channel still complete the
 /// listing asynchronously, and refresh still uses its generation guard.
 pub(super) fn foreground_listing_wait(path: &Path) -> Duration {
-    let display = path.to_string_lossy();
-    if display.starts_with(r"\\") {
-        return Duration::from_millis(8);
-    }
-    let bytes = display.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-        && matches!(ndr::native::drive_type_name(Path::new(&display[..3])), "Removable" | "Network" | "CDRom" | "Unknown" | "NoRootDirectory")
-    {
-        return Duration::from_millis(8);
-    }
-    Duration::from_millis(24)
+    use std::path::{Component,Prefix};
+    // Avoid GetDriveTypeW/volume readiness calls on the UI thread:
+    // redirected and disconnected drives can block before enumeration.
+    let direct=match path.components().next(){
+        Some(Component::Prefix(p))=>matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_))
+            &&ndr::native::direct_disk_hint(path),
+        _=>!path.is_absolute(),
+    };
+    Duration::from_millis(if direct{24}else{8})
 }
 
 /// Original GetSelAreaAt(0x7dae7c): in non-thumbnail views, the left 12 pixels of the item cell (GetItemRect's left ~ left + 0xc).
@@ -1392,9 +1387,11 @@ impl App {
         if let Some((row,keep))=pane.adjust { pane.adjust=Some((row.min(last),keep)); }
         let prior=pane.thumb_content_revision;
         pane.thumb_content_revision=prior.wrapping_add(1);
+        if pane.entry_share_revision==Some(prior){pane.entry_share_revision=Some(pane.thumb_content_revision);}
         // Field widths and summary explicitly exclude drive items.
         if let Some((revision,_,_))=&mut pane.prepared_field_max { if *revision==prior { *revision=pane.thumb_content_revision; } }
         if let Some(snapshot)=&mut pane.local_snapshot { if snapshot.content_revision==prior { snapshot.content_revision=pane.thumb_content_revision; } }
+        self.share_verified_local_entries(index);
         true
     }
 
@@ -1523,7 +1520,9 @@ impl App {
             && self.job.as_ref().is_none_or(|job| job.finished);
         #[cfg(feature="winfsp-vault")]
         let cache_enabled=cache_enabled && self.vault_mounts.is_empty() && self.vault_trees.is_empty();
-        let coalesce= !cfg!(test) && local && !drives_view && ndr::listing_cache::supported_local_path(&path);
+        // The worker will verify actual filesystem/cache eligibility. Do
+        // not call GetDriveTypeW on a redirected volume from the UI.
+        let coalesce= !cfg!(test) && local && !drives_view && ndr::native::direct_disk_hint(&path);
         let reuse_listing = !same_folder || from_watch;
         // Tests keep fake drives per thread, so they bypass the cache (the cache itself is the cached_drive_items test).
         let drive_ctx = self.egui_ctx.clone();
@@ -2392,8 +2391,9 @@ impl App {
                         // Group headers do not consume a cell row. Walk
                         // the exact visible item interval with run cursors
                         // instead of searching every compressed column.
-                        let mut visible_cells=texts.cells.range(rows.visible_items(range.clone()));
-                        for (_, detail_row) in rows.visible(range) {
+                        let (item_span,visible)=rows.visible_span(range);
+                        let mut visible_cells=texts.cells.range(item_span);
+                        for (_, detail_row) in visible {
                             let row = match detail_row {
                                 super::detail_rows::DetailRowRef::Header(label) => {
                                     ui.add_sized([width, row_height], egui::Label::new(RichText::new(label).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())).color(ui.visuals().weak_text_color())));

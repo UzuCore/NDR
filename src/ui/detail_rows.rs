@@ -111,39 +111,28 @@ impl DetailRows {
             Self::Explicit(rows) => rows.get(line),
         }
     }
-    /// A visible range pays for one binary search, not one per row.
-    /// Keep the sparse storage and walk consecutive headers in order.
-    pub(crate) fn visible(&self, range: std::ops::Range<usize>)
-        -> impl Iterator<Item = (usize, DetailRowRef<'_>)> {
-        let headers: &[GroupHeader] = match self {
-            Self::Identity(_) => &[],
-            Self::Explicit(rows) => &rows.headers,
-        };
-        let mut cursor = headers.partition_point(|h| h.line < range.start);
-        (range.start..range.end.min(self.len())).map(move |line| {
-            let row = if let Some(h) = headers.get(cursor).filter(|h| h.line == line) {
-                cursor += 1;
-                DetailRowRef::Header(&h.label)
-            } else {
-                DetailRowRef::Item(line - cursor)
-            };
-            (line, row)
-        })
+    /// Return the exact item interval and a display iterator sharing its
+    /// initial header position. Group headers do not consume item cells.
+    pub(crate) fn visible_span(&self,range:std::ops::Range<usize>)
+        ->(std::ops::Range<usize>,impl Iterator<Item=(usize,DetailRowRef<'_>)>){
+        let headers:&[GroupHeader]=match self{Self::Identity(_)=>&[],Self::Explicit(rows)=>&rows.headers};
+        let end=range.end.min(self.len());let start=range.start.min(end);
+        let mut cursor=headers.partition_point(|h|h.line<start);
+        // Reuse the first partition for iteration; the full end search
+        // avoids the measured dense-header regression of a sliced search.
+        let through=headers.partition_point(|h|h.line<end);
+        let items=(start-cursor)..(end-through);
+        let visible=(start..end).map(move|line|{
+            let row=if let Some(h)=headers.get(cursor).filter(|h|h.line==line){
+                cursor+=1;DetailRowRef::Header(&h.label)
+            }else{DetailRowRef::Item(line-cursor)};
+            (line,row)
+        });
+        (items,visible)
     }
-    /// The contiguous item interval represented by a visible line range.
-    /// Group headers occupy display lines, not cell rows.
-    pub(crate) fn visible_items(&self,range:std::ops::Range<usize>)->std::ops::Range<usize>{
-        let end=range.end.min(self.len());
-        let start=range.start.min(end);
-        match self{
-            Self::Identity(_)=>start..end,
-            Self::Explicit(rows)=>{
-                let before=rows.headers.partition_point(|h|h.line<start);
-                let through=rows.headers.partition_point(|h|h.line<end);
-                (start-before)..(end-through)
-            }
-        }
-    }
+    pub(crate) fn visible(&self,range:std::ops::Range<usize>)
+        ->impl Iterator<Item=(usize,DetailRowRef<'_>)>{self.visible_span(range).1}
+    pub(crate) fn visible_items(&self,range:std::ops::Range<usize>)->std::ops::Range<usize>{self.visible_span(range).0}
     pub(crate) fn line_for_item(&self, item: usize) -> Option<usize> {
         match self {
             Self::Identity(n) => (item < *n).then_some(item),

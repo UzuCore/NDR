@@ -2210,7 +2210,7 @@ fn my_computer_info_bar_and_crumb_children_follow_the_original() {
     }
     let skin = app.current_skin().expect("the skin");
     app.panes[0].path = PathBuf::from(super::remote_window::DRIVES);
-    app.panes[0].entries = vec![Entry { name: "C:".into(), path: PathBuf::from("C:\\"), is_dir: true, size: 0, modified: None, hidden: false, attributes: 0x10, drive: true }];
+    app.panes[0].entries = vec![Entry { name: "C:".into(), path: PathBuf::from("C:\\"), is_dir: true, size: 0, modified: None, hidden: false, attributes: 0x10, drive: true }].into();
     app.panes[0].summary = None;
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 200.0))), ..Default::default() };
     let output = ctx.run(raw, |ctx| {

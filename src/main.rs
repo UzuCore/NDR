@@ -303,6 +303,14 @@ fn main() {
             renderer: eframe::Renderer::Glow,
             ..Default::default()
         };
+        #[cfg(feature="allocation-audit")]
+        if allocation_audit::minimal_renderer_requested(options.profile.as_deref()){
+            std::fs::write(profile.join("allocation-minimal-marker"),b"minimal-glow-control")
+                .map_err(|e|e.to_string())?;
+            return eframe::run_native("NDR renderer control",native,
+                Box::new(move|_|Ok(Box::new(allocation_audit::MinimalRenderer{profile}))))
+                .map_err(|e|e.to_string());
+        }
         eframe::run_native(
             "NDR",
             native,
