@@ -9,6 +9,8 @@ default = ["winfsp-vault"]
 winfsp-vault = ["dep:winfsp", "dep:widestring"]
 # Opt-in localization trace and headless layout sweep; absent from release packages.
 layout-audit = []
+# QA-only live Rust allocation accounting; never enabled in release packages.
+allocation-audit = []
 
 [dependencies]
 memchr = "=2.8.3"

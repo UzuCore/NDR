@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ui;
+#[cfg(feature = "allocation-audit")]
+mod allocation_audit;
 
 use std::path::PathBuf;
 

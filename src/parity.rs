@@ -217,6 +217,42 @@ pub fn matches_filter(pattern: &str, name: &str) -> bool {
     CompiledFilter::new(pattern).matches(name)
 }
 
+/// ASCII-folded byte substring search. Check the first byte before comparing
+/// a candidate suffix, and use the existing SIMD memchr dependency on longer
+/// names. Unicode matching callers still use their original folding path.
+pub fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, tail)) = needle.split_first() else { return true };
+    let Some(last) = haystack.len().checked_sub(needle.len()) else { return false };
+    let lo = first.to_ascii_lowercase();
+    let hi = first.to_ascii_uppercase();
+    let starts = &haystack[..=last];
+    let matches = |i: usize| haystack[i+1..i+needle.len()].eq_ignore_ascii_case(tail);
+    if starts.len() < 32 {
+        starts.iter().enumerate().any(|(i,&b)| (b == lo || b == hi) && matches(i))
+    } else if lo == hi {
+        memchr::memchr_iter(lo, starts).any(matches)
+    } else {
+        memchr::memchr2_iter(lo, hi, starts).any(matches)
+    }
+}
+
+#[test]
+fn ascii_substring_candidate_scan_matches_reference() {
+    let alphabet = b"aAbBcC0123.-_\x80\xff";
+    let mut seed = 27u32;
+    let mut bytes = |n: usize| -> Vec<u8> { (0..n).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); alphabet[(seed as usize >> 16) % alphabet.len()] }).collect() };
+    for len in [0,1,3,15,31,32,33,63,64,128,260] {
+        for n in [0,1,2,3,8,16,32,64,261] {
+            for _ in 0..25 {
+                let h=bytes(len); let p=bytes(n);
+                let expected=p.is_empty() || h.windows(p.len()).any(|w|w.eq_ignore_ascii_case(&p));
+                assert_eq!(ascii_contains_ignore_case(&h,&p),expected);
+                if n>0 && n<=len { let start=(len-n)/2; assert!(ascii_contains_ignore_case(&h,&h[start..start+n])); }
+            }
+        }
+    }
+}
+
 /// Parse the list mask once instead of once per row.
 pub struct CompiledFilter {
     masks: Vec<CompiledMask>,
@@ -252,7 +288,7 @@ impl AsciiMask{
             Self::Exact(p)=>name.eq_ignore_ascii_case(p),
             Self::Prefix(p)=>name.get(..p.len()).is_some_and(|s|s.eq_ignore_ascii_case(p)),
             Self::Suffix(p)=>name.len().checked_sub(p.len()).is_some_and(|n|name[n..].eq_ignore_ascii_case(p)),
-            Self::Contains(p)=>name.windows(p.len()).any(|s|s.eq_ignore_ascii_case(p)),
+            Self::Contains(p)=>ascii_contains_ignore_case(name,p),
         }
     }
 }

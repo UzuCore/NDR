@@ -3045,6 +3045,39 @@ pub fn path_match_spec(file: &str, spec: &str) -> bool {
     unsafe { PathMatchSpecW(file.as_ptr(), spec.as_ptr()) == 1 }
 }
 
+/// Reuse UTF-16 buffers for consecutive PathMatchSpecW calls. Keep the Windows
+/// wildcard and Unicode matching semantics authoritative.
+#[derive(Default)]
+pub struct PathSpecMatcher {
+    last_spec: String,
+    spec: Vec<u16>,
+    file: Vec<u16>,
+}
+impl PathSpecMatcher {
+    pub fn matches(&mut self, file: &str, spec: &str) -> bool {
+        if self.spec.is_empty() || self.last_spec != spec {
+            self.last_spec.clear(); self.last_spec.push_str(spec);
+            self.spec.clear(); self.spec.extend(spec.encode_utf16()); self.spec.push(0);
+        }
+        self.file.clear(); self.file.extend(file.encode_utf16()); self.file.push(0);
+        // SAFETY: both reusable buffers are NUL-terminated and live through
+        // the synchronous API call.
+        unsafe { PathMatchSpecW(self.file.as_ptr(), self.spec.as_ptr()) == 1 }
+    }
+}
+
+#[test]
+fn reusable_native_path_specs_preserve_windows_matching() {
+    let mut matcher = PathSpecMatcher::default();
+    for _ in 0..3 {
+        for spec in ["", "*", "*.*", "*.txt", "a?.*", "*.TXT;*.LOG", "\u{ac00}*", "\u{0130}*", "?", "*.\u{1f680}", "file\0ignored"] {
+            for name in ["", "file", "FILE.TXT", "a1.txt", "a b.log", "\u{ac00}\u{b098}.txt", "\u{0130}stanbul", "i\u{0307}stanbul", "x.\u{1f680}", "file\0suffix", "very-long-filename-for-scratch-buffer-reuse.txt"] {
+                assert_eq!(matcher.matches(name, spec), path_match_spec(name, spec), "{name:?} / {spec:?}");
+            }
+        }
+    }
+}
+
 /// .NET FileAttributes.ToString(): known flag names from smallest value, joined with ", ". If unknown bits remain, the number; "0" if 0.
 pub fn dotnet_attributes_text(attributes: u32) -> String {
     const NAMES: [(u32, &str); 16] = [

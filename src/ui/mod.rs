@@ -2925,6 +2925,10 @@ impl eframe::App for App {
         #[cfg(feature = "winfsp-vault")]
         self.vault_mount_ui(ctx);
         self.vault_transfer_progress_ui(ctx);
+        #[cfg(feature = "allocation-audit")]
+        if crate::allocation_audit::direct_open(self.options.profile.as_deref(), self.hwnd != 0 && self.original_dialogs.is_empty() && self.msgboxes.is_empty() && self.fluent_settings.is_none() && self.job.is_none(), ctx) {
+            self.open_settings_window();
+        }
         self.original_dialog_ui(ctx);
         // The modal progress window is drawn above the window under it (for example the custom search of the cleanup options window).
         self.modal_progress_ui(ctx);

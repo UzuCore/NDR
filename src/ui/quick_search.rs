@@ -245,7 +245,7 @@ pub(super) fn original_quick_search_by<T>(names: &[T], name: impl Fn(&T) -> &str
     let mut contains = |i: usize| {
         let s = name(&names[i]);
         if let Some(needle) = ascii.filter(|_| s.is_ascii()) {
-            return s.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+            return ndr::parity::ascii_contains_ignore_case(s.as_bytes(), needle);
         }
         lower.clear();
         lower.extend(s.chars().flat_map(char::to_lowercase));

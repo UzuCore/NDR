@@ -77,8 +77,18 @@ fn same_name(a: &str, b: &str) -> bool {
 /// lstrcmpiW order (case-insensitive).
 fn name_order(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii()&&b.is_ascii(){
-        a.bytes().map(|b|b.to_ascii_lowercase()).cmp(b.bytes().map(|b|b.to_ascii_lowercase()))
+        ascii_name_order(a.as_bytes(),b.as_bytes())
     }else{a.to_lowercase().cmp(&b.to_lowercase())}
+}
+
+fn ascii_name_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (&x,&y) in a.iter().zip(b) {
+        if x == y { continue; }
+        let order=x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if order != Ordering::Equal { return order; }
+    }
+    a.len().cmp(&b.len())
 }
 
 impl Tree {
@@ -735,7 +745,7 @@ pub fn read_child_names(folder:&Path,options:&ScanOptions,cancel:&AtomicBool,cac
 // allocating a lowercase sort key for every entry in that common ASCII case.
 // Unsorted and Unicode input still uses exactly the old stable key ordering.
 fn sort_unique_child_names(names: &mut [String]) -> bool {
-    if names.windows(2).all(|w| w[0].is_ascii() && w[1].is_ascii() && name_order(&w[0], &w[1]) == std::cmp::Ordering::Less) {
+    if names.iter().all(|s|s.is_ascii()) && names.windows(2).all(|w| ascii_name_order(w[0].as_bytes(),w[1].as_bytes()) == std::cmp::Ordering::Less) {
         return true;
     }
     names.sort_by_cached_key(|s| s.to_lowercase());

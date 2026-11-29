@@ -691,6 +691,31 @@ pub(crate) fn run_child() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Starting, Visible, Hiding, Suspended }
 
+// Keep two lightweight pipe workers for the lifetime of the owner process.
+// A session owns all of its pipes, messages and completion receivers; an
+// idle worker holds none of them. Repeated preferences no longer create
+// two Windows threads (and their per-thread heap state) on every open.
+type PipeJob = Box<dyn FnOnce() + Send + 'static>;
+struct PipeWorkers { reader: Sender<PipeJob>, writer: Sender<PipeJob> }
+impl PipeWorkers {
+    fn start(name: &str) -> Result<Sender<PipeJob>, String> {
+        let (send, receive) = mpsc::channel::<PipeJob>();
+        thread::Builder::new().name(name.into()).spawn(move || {
+            for job in receive { job(); }
+        }).map_err(|e| e.to_string())?;
+        Ok(send)
+    }
+    fn shared() -> Result<&'static Self, String> {
+        static WORKERS: std::sync::OnceLock<Result<PipeWorkers, String>> = std::sync::OnceLock::new();
+        WORKERS.get_or_init(|| Ok(Self { reader: Self::start("ndr-preferences-read")?, writer: Self::start("ndr-preferences-write")? })).as_ref().map_err(Clone::clone)
+    }
+    fn submit(worker: &Sender<PipeJob>, job: impl FnOnce() + Send + 'static) -> Result<Receiver<()>, String> {
+        let (done, receive) = mpsc::sync_channel(1);
+        worker.send(Box::new(move || { job(); let _ = done.send(()); })).map_err(|_| "Preferences pipe worker stopped".to_owned())?;
+        Ok(receive)
+    }
+}
+
 pub(in crate::ui) struct Session {
     serial: u64,
     child: Child,
@@ -703,10 +728,11 @@ pub(in crate::ui) struct Session {
     started: Instant,
     pending_action: Option<SettingsAction>,
     closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    workers: [Option<thread::JoinHandle<()>>; 2],
+    completions: [Option<Receiver<()>>; 2],
 }
 impl Session {
     fn spawn(serial: u64, view: View, ctx: &egui::Context) -> Result<Self, String> {
+        let workers = PipeWorkers::shared()?;
         let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--ndr-fluent-settings-child")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
@@ -718,7 +744,8 @@ impl Session {
         let wake = ctx.clone();
         let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_closing = closing.clone();
-        let reader = thread::spawn(move || {
+        let mut session = Self { serial, child, tx: Some(tx), rx, owner: view.owner, owner_pid: view.owner_pid, owner_disabled: false, phase: Phase::Suspended, started: Instant::now(), pending_action: None, closing, completions: [None, None] };
+        session.completions[0] = Some(PipeWorkers::submit(&workers.reader, move || {
             for line in BufReader::new(stdout).lines() {
                 if reader_closing.load(std::sync::atomic::Ordering::Acquire) { return; }
                 let event = match line {
@@ -726,19 +753,18 @@ impl Session {
                     Err(e) => Event::Error(e.to_string()),
                 };
                 if output.send(event).is_err() { return; }
-                wake.request_repaint();
+                if !reader_closing.load(std::sync::atomic::Ordering::Acquire) { wake.request_repaint(); }
             }
             if !reader_closing.load(std::sync::atomic::Ordering::Acquire) {
                 let _ = output.send(Event::Error("Preferences renderer exited".into()));
                 wake.request_repaint();
             }
-        });
-        let writer = thread::spawn(move || {
+        })?);
+        session.completions[1] = Some(PipeWorkers::submit(&workers.writer, move || {
             for request in input {
                 if write_message(&mut stdin, &request).is_err() { break; }
             }
-        });
-        let mut session = Self { serial, child, tx: Some(tx), rx, owner: view.owner, owner_pid: view.owner_pid, owner_disabled: false, phase: Phase::Suspended, started: Instant::now(), pending_action: None, closing, workers: [Some(reader), Some(writer)] };
+        })?);
         session.send(view)?;
         Ok(session)
     }
@@ -776,9 +802,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Only this explicitly spawned child can be terminated, never other NDR instances.
         self.closing.store(true, std::sync::atomic::Ordering::Release);
-        // Release the sender before joining its blocked writer. Once the
-        // child exits both pipes close, so no detached threads can accumulate
-        // across repeated dialogs or retain an old egui Context.
+        // Release the sender before waiting for the blocked writer. Child
+        // exit closes both pipes; idle workers retain no session context.
         drop(self.tx.take());
         let exited = match self.child.try_wait() {
             Ok(Some(_)) => true,
@@ -787,7 +812,11 @@ impl Drop for Session {
         };
         self.enable_owner();
         if exited {
-            for worker in &mut self.workers { if let Some(worker) = worker.take() { let _ = worker.join(); } }
+            for done in &mut self.completions {
+                if let Some(done) = done.take() {
+                    if done.recv_timeout(Duration::from_secs(2)).is_err() { log::warn!("Preferences pipe retirement delayed"); }
+                }
+            }
         }
     }
 }
@@ -849,7 +878,12 @@ impl App {
         }
         if let Some(action) = session.as_mut().and_then(|s| s.pending_action.take()) {
             self.settings_action(action, ctx);
-            if !self.original_dialogs.iter().any(|d| d.serial == serial) { drop(session); return false; }
+            if !self.original_dialogs.iter().any(|d| d.serial == serial) {
+                drop(session);
+                #[cfg(feature = "allocation-audit")]
+                crate::allocation_audit::sample(self.options.profile.as_deref(), "after-close");
+                return false;
+            }
             if !self.original_dialogs.last().is_some_and(|d| d.serial == serial) || !self.msgboxes.is_empty() {
                 self.fluent_settings = session;
                 return false;
@@ -883,6 +917,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusable_pipe_worker_runs_jobs_on_one_thread_and_releases_captures() {
+        let worker = PipeWorkers::start("preferences-test-worker").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut thread_id = None;
+        for _ in 0..100 {
+            let data = std::sync::Arc::new(vec![0u8; 4096]);
+            let capture = data.clone();
+            let tx = tx.clone();
+            let done = PipeWorkers::submit(&worker, move || {
+                assert_eq!(capture.len(), 4096);
+                tx.send(thread::current().id()).unwrap();
+            }).unwrap();
+            done.recv_timeout(Duration::from_secs(2)).unwrap();
+            let id = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(*thread_id.get_or_insert(id), id);
+            assert_eq!(std::sync::Arc::strong_count(&data), 1);
+        }
+    }
 
     #[test]
     fn high_dpi_minimum_never_exceeds_available_physical_space() {

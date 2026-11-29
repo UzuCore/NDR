@@ -3,7 +3,7 @@ use super::*;
 
 /// Selection in original FUN_00438034: split the text on ';', match every list item name against each filter with PathMatchSpecW,
 /// and select (or deselect) only matching files (kind 3). The previous selection is kept. An empty filter matches nothing.
-pub(super) fn advanced_select_rows(entries: &[Entry], filters: &str, matches: impl Fn(&str, &str) -> bool) -> Vec<usize> {
+pub(super) fn advanced_select_rows(entries: &[Entry], filters: &str, mut matches: impl FnMut(&str, &str) -> bool) -> Vec<usize> {
     let mut rows = Vec::new();
     // Preserve mask-major order and the first match, without an O(N^2)
     // linear scan of the already selected row indices.
@@ -17,6 +17,11 @@ pub(super) fn advanced_select_rows(entries: &[Entry], filters: &str, matches: im
         }
     }
     rows
+}
+
+fn advanced_select_rows_native(entries: &[Entry], filters: &str) -> Vec<usize> {
+    let mut matcher = native::PathSpecMatcher::default();
+    advanced_select_rows(entries, filters, |name, spec| matcher.matches(name, spec))
 }
 
 #[cfg(test)]
@@ -43,6 +48,7 @@ fn advanced_selection_deduplicates_without_changing_mask_order() {
     let entries=selection_fixture(251);
     for pattern in ["","*.log;*.txt;*","*.txt;file000???.*;*.log","*;*;*.txt","FILE??????.TXT"] {
         assert_eq!(advanced_select_rows(&entries,pattern,native::path_match_spec),old_advanced_rows(&entries,pattern));
+        assert_eq!(advanced_select_rows_native(&entries,pattern),old_advanced_rows(&entries,pattern));
     }
 }
 
@@ -60,6 +66,23 @@ fn benchmark_advanced_selection_20k() {
         if i>0 {old.push(a.0);new.push(b.0);}
     }
     eprintln!("BATCH76 select20k old_ms={old:?} new_ms={new:?}");
+}
+
+#[test]
+#[ignore = "explicit 100k native mask comparison"]
+fn benchmark_native_mask_buffers_100k() {
+    let entries = selection_fixture(100_000);
+    let pattern = "*.unknown;file009???.txt;*.log;*.txt";
+    let (mut old,mut new) = (Vec::new(),Vec::new());
+    for round in 0..13 {
+        let before = || { let t = std::time::Instant::now(); let r = advanced_select_rows(&entries,pattern,native::path_match_spec); (t.elapsed().as_secs_f64()*1000.0,r) };
+        let after = || { let t = std::time::Instant::now(); let r = advanced_select_rows_native(&entries,pattern); (t.elapsed().as_secs_f64()*1000.0,r) };
+        let (a,b) = if round%2 == 0 { (before(),after()) } else { let b=after(); (before(),b) };
+        assert_eq!(a.1,b.1);
+        if round>0 { old.push(a.0); new.push(b.0); }
+    }
+    old.sort_by(f64::total_cmp); new.sort_by(f64::total_cmp);
+    eprintln!("native_mask_100k old_ms={:.3} new_ms={:.3}", old[old.len()/2],new[new.len()/2]);
 }
 
 impl App {
@@ -83,7 +106,7 @@ impl App {
     pub(super) fn apply_advanced_select(&mut self, i: usize, filters: &str, select: bool) {
         self.last_selection[i] = self.panes[i].targets();
         let pane = &mut self.panes[i];
-        for row in advanced_select_rows(&pane.entries, filters, native::path_match_spec) {
+        for row in advanced_select_rows_native(&pane.entries, filters) {
             if select {
                 pane.selected.insert(row);
             } else {

@@ -1,6 +1,6 @@
 # Exercise the real preferences from a real NDR executable, using an isolated profile.
 # No Viewer, mock application, installed executable, or live user profile is used.
-param([string]$Exe = '', [string]$Language = 'en', [string]$Theme = 'GitHub', [switch]$CheckLayout, [ValidateRange(0,1000)][int]$RepeatOpen = 0, [switch]$CheckLocalizedTabs)
+param([string]$Exe = '', [string]$Language = 'en', [string]$Theme = 'GitHub', [switch]$CheckLayout, [ValidateRange(0,1000)][int]$RepeatOpen = 0, [switch]$CheckLocalizedTabs, [switch]$ReleaseAutomationRefs)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) { $Exe = Join-Path $root 'target\release\ndr.exe' }
@@ -307,7 +307,7 @@ function Assert-CapsuleSeams($window,[string]$name,$minus,$plus) {
 function Open-Preferences {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $issued = [Diagnostics.Stopwatch]::new()
-    if (Test-Path -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang'))) {
+    if(Test-Path -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang'))) {
         $toolsPattern='^Tools$'; $optionsPattern='^(O\.\s*)?(Options|Settings|Preferences)(\.{3})?(\s.*)?$'
         if($Language -ne 'en'){
             $catalog=Get-Content -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang')) -Encoding UTF8
@@ -417,6 +417,10 @@ try {
             if(-not @(Owned-Children|Where-Object {$_.ProcessId -eq $childId}).Count){throw 'Renderer ownership mismatch'}
             $null=[NdrFluentQa]::PostMessage([IntPtr]$window.Current.NativeWindowHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
             $null=Wait-For {[NdrFluentQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 0} ('Renderer did not retire at round '+$round) 10
+            if($ReleaseAutomationRefs){
+                $window=$null; $opened=$null; $first.Window=$null; $w=$null
+                [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect()
+            }
             if($round % 10 -eq 0 -or $round -eq $RepeatOpen -or $round -eq $warmupRound){
                 $app.Refresh()
                 $samples+=[pscustomobject]@{round=$round;privateBytes=$app.PrivateMemorySize64;workingSetBytes=$app.WorkingSet64;threads=$app.Threads.Count;handles=$app.HandleCount}

@@ -1703,6 +1703,8 @@ impl App {
 
     /// C# ShowOptionsAsync: the preferences window.
     pub(super) fn open_settings_window(&mut self) {
+        #[cfg(feature = "allocation-audit")]
+        crate::allocation_audit::sample(self.options.profile.as_deref(), "before-form");
         let mut form = SettingsForm::new(&self.settings, &self.language_pack, &self.resources);
         // The "default/internal command/user command" texts of the function key list use the current UI language (like C# FunctionKeyEditorWindow).
         form.function_keys = super::function_key_editor::FunctionKeyEditorForm::new(&self.settings, self.language == "ko");
@@ -1713,6 +1715,8 @@ impl App {
                 app.apply_settings(settings);
             }
         });
+        #[cfg(feature = "allocation-audit")]
+        crate::allocation_audit::sample(self.options.profile.as_deref(), "after-form");
     }
 
     /// After OK (the rest of C# ShowOptionsAsync): normalize, language, theme, both panes, hidden display, view, save, refresh both panes.
