@@ -1017,8 +1017,13 @@ pub fn color_sort_key(entry: &Entry, extension_colors: Option<&serde_json::Map<S
 }
 
 pub fn color_sort_key_with_palette(entry: &Entry, extension_colors: Option<&serde_json::Map<String, Value>>, nexus_colors: Option<&serde_json::Map<String, Value>>, theme: &str) -> u32 {
-    let tcolor = |value: Option<&str>| value.and_then(hex_color).map(|(r, g, b)| (u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r));
     let element = |key: &str| lookup(nexus_colors, key).filter(|v| hex_color(v).is_some()).or_else(|| crate::styles::theme_element_color(theme, key));
+    let classic=crate::styles::canonical_theme_name(theme)=="Classic";
+    let back=if classic{element("NXBACK").and_then(crate::styles::parse_color).unwrap_or([250,250,251,255])}else{[0,0,0,255]};
+    let tcolor=|value:Option<&str>|value.and_then(hex_color).map(|(r,g,b)|{
+        let [r,g,b,_]=if classic{crate::styles::classic_text_on([r,g,b,255],back,5.5)}else{[r,g,b,255]};
+        (u32::from(b)<<16)|(u32::from(g)<<8)|u32::from(r)
+    });
     if entry.is_dir {
         return tcolor(element("NXFOLDER")).unwrap_or(u32::MAX);
     }

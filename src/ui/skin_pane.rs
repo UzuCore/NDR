@@ -279,6 +279,10 @@ pub(super) fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()))
 }
 
+pub(super) fn classic_text_color(fore:Color32,back:Color32,minimum:f64)->Color32{
+    let [r,g,b,_]=ndr::styles::classic_text_on([fore.r(),fore.g(),fore.b(),255],[back.r(),back.g(),back.b(),255],minimum);
+    Color32::from_rgb(r,g,b)
+}
 pub(super) fn readable_color(fore:Color32,back:Color32,minimum:f64)->Color32{
     let rgba=|c:Color32|[c.r(),c.g(),c.b(),255];
     let [r,g,b,_]=ndr::styles::readable_on(rgba(fore),rgba(back),minimum);
@@ -590,7 +594,7 @@ fn skin_markup_job(text: &str, base: Color32, back: Color32) -> egui::text::Layo
     for span in ndr::markup::render(text) {
         let family = if span.bold { egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()) } else { egui::FontFamily::Proportional };
         let color = if ndr::styles::luminance([back.r(),back.g(),back.b(),255])>0.5 {
-            readable_color(span.color.map_or(base, |(r,g,b)| Color32::from_rgb(r,g,b)), back, 4.5)
+            classic_text_color(span.color.map_or(base, |(r,g,b)| Color32::from_rgb(r,g,b)), back, 5.5)
         } else { span.color.map_or(base, |(r,g,b)| Color32::from_rgb(r,g,b)) };
         let underline = if span.underline { egui::Stroke::new(1.0_f32, color) } else { egui::Stroke::NONE };
         job.append(&span.text, 0.0, egui::TextFormat { font_id: egui::FontId::new(super::BASE_TEXT_SIZE, family), color, italics: span.italic, underline, ..Default::default() });
@@ -1466,13 +1470,13 @@ impl App {
         let color=self.raw_basic_list_color(key);
         // Preserve user maps on disk and the chosen surface. Adapt only
         // text roles in Classic; structural colors remain user-defined.
-        if ndr::styles::canonical_theme_name(&self.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+        if ndr::styles::canonical_theme_name(self.settings.text_ref("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
             let bg=match key{
                 "NXFORE"|"NXFOLDER"|"NXDRIVE"|"NXREADONLY"|"NXHIDDEN"|"NXDESC"|"NXMB"|"NXGB"|"NXSIZE"|"NXTIME"|"NXATTR"=>Some("NXBACK"),
-                "NXTFORE"|"NXTHINT"=>Some("NXTBACK"),
+                "NXTFORE"|"NXTOPENED"|"NXTFOCUSED"|"NXTHINT"=>Some("NXTBACK"),
                 _=>None
             };
-            if let Some(bg)=bg{return readable_color(color,self.raw_basic_list_color(bg),5.5);}
+            if let Some(bg)=bg{return classic_text_color(color,self.raw_basic_list_color(bg),5.5);}
         }
         color
     }
@@ -1483,7 +1487,7 @@ impl App {
             .and_then(|map| map.get(key))
             .and_then(|v| v.as_str())
             .and_then(ndr::styles::parse_color)
-            .or_else(|| ndr::styles::theme_element_color(&self.settings.text("Theme", ndr::styles::DEFAULT_THEME), key).and_then(ndr::styles::parse_color))
+            .or_else(|| ndr::styles::theme_element_color(self.settings.text_ref("Theme", ndr::styles::DEFAULT_THEME), key).and_then(ndr::styles::parse_color))
             .map(|[r, g, b, _]| Color32::from_rgb(r, g, b))
             .unwrap_or(Color32::BLACK)
     }
@@ -1516,8 +1520,8 @@ impl App {
             let mode = column.sort_mode();
             let sorted = mode.is_some() && mode == Some(current.as_str());
             let color = mix_color(fore, back, if sorted { 0.6 } else { 0.4 });
-            let color=if ndr::styles::canonical_theme_name(&self.settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
-                readable_color(color,back,4.5)
+            let color=if ndr::styles::canonical_theme_name(self.settings.text_ref("Theme",ndr::styles::DEFAULT_THEME))=="Classic"{
+                classic_text_color(color,back,5.5)
             }else{color};
             if sorted {
                 let mark = mix_color(fore, back, 0.3);

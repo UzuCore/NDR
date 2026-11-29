@@ -35,6 +35,11 @@ pub(crate) fn decode(bytes: &[u8], utf16_default: bool) -> String {
 }
 fn parse_resource(text: &str, only:Option<&HashSet<String>>) -> HashMap<String, String> {
     let mut section = "Root";
+    let section_needed=|name:&str|only.is_none_or(|keys|{
+        let prefix=format!("{}.",name.to_lowercase());
+        keys.iter().any(|key|key.starts_with(&prefix))
+    });
+    let mut include_section=section_needed(section);
     let mut values = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -43,8 +48,10 @@ fn parse_resource(text: &str, only:Option<&HashSet<String>>) -> HashMap<String, 
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             section = &trimmed[1..trimmed.len() - 1];
+            include_section=section_needed(section);
             continue;
         }
+        if !include_section{continue;}
         if let Some((key, value)) = line.split_once('=')
             && !key.trim().is_empty()
         {

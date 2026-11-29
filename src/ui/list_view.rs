@@ -442,8 +442,10 @@ pub(super) struct ViewPlan {
     folder: (u8, u8, u8),
     drive: (u8, u8, u8),
     fore: (u8, u8, u8),
-    pub(super) extension_colors: Option<serde_json::Map<String, serde_json::Value>>,
-    group_labels: HashMap<String, String>,
+    // A prepared listing, displayed snapshot, and twin preparation can
+    // retain the same immutable presentation data without cloning maps.
+    pub(super) extension_colors: Option<std::sync::Arc<serde_json::Map<String, serde_json::Value>>>,
+    group_labels: std::sync::Arc<HashMap<String, String>>,
 }
 impl ViewPlan {
     pub(super) fn capture(app: &App, index: usize) -> Self {
@@ -463,7 +465,7 @@ impl ViewPlan {
             if let Some(map)=&mut extension_colors{
                 for value in map.values_mut(){
                     if let Some([r,g,b,_])=value.as_str().and_then(ndr::styles::parse_color){
-                        let color=super::skin_pane::readable_color(Color32::from_rgb(r,g,b),bg,5.5);
+                        let color=super::skin_pane::classic_text_color(Color32::from_rgb(r,g,b),bg,5.5);
                         *value=serde_json::Value::String(format!("#{:02X}{:02X}{:02X}",color.r(),color.g(),color.b()));
                     }
                 }
@@ -488,7 +490,7 @@ impl ViewPlan {
             group_mode, category_mode: app.side_text(index, "FolderCategoryMode", "Auto"),
             show_group_name, show_file_type: app.settings.flag("ShowFileType", true),
             folder: rgb("NXFOLDER"), drive: rgb("NXDRIVE"), fore: rgb("NXFORE"),
-            extension_colors, group_labels,
+            extension_colors:extension_colors.map(std::sync::Arc::new), group_labels:std::sync::Arc::new(group_labels),
         }
     }
     // Full views and structural patches use the same sparse header
@@ -581,7 +583,7 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
         let ext_display=|| {
             let ext=case_cell(extension.trim_start_matches('.'));
             let kind=if !local{owned(&empty)}else{cell(native::shell_type_name(&extension.to_lowercase(),false))};
-            let color=ndr::listing::original_item_color(entry,extension_colors.as_ref(),basic);
+            let color=ndr::listing::original_item_color(entry,extension_colors.as_deref(),basic);
             (ext,kind,color)
         };
         let (extension_text,kind,color)=if entry.is_dir{

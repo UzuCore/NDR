@@ -226,7 +226,7 @@ impl TreeColors {
     pub(super) fn read(settings: &ndr::settings::Settings) -> Self {
         let back=color_of(settings,"NXTBACK");
         let classic=ndr::styles::canonical_theme_name(&settings.text("Theme",ndr::styles::DEFAULT_THEME))=="Classic";
-        let text=|key|{let c=color_of(settings,key);if classic{super::skin_pane::readable_color(c,back,5.5)}else{c}};
+        let text=|key|{let c=color_of(settings,key);if classic{super::skin_pane::classic_text_color(c,back,5.5)}else{c}};
         Self {
             back,
             line: color_of(settings, "NXTLINE"),

@@ -10,13 +10,10 @@ pub const THEMES: [&str; 3] = ["GitHub", "Nexus", "Classic"];
 
 /// Black is the prior name of Nexus and still uses its existing resource path.
 pub fn canonical_theme_name(value: &str) -> &'static str {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "classic" => "Classic",
-        // Removed theme: restore existing profiles to the default skin.
-        "cyan" => DEFAULT_THEME,
-        "black" | "nexus" | "dark" | "gray" | "grey" => "Nexus",
-        _ => DEFAULT_THEME,
-    }
+    let value=value.trim();
+    if value.eq_ignore_ascii_case("classic"){"Classic"}
+    else if ["black","nexus","dark","gray","grey"].iter().any(|name|value.eq_ignore_ascii_case(name)){"Nexus"}
+    else{DEFAULT_THEME}
 }
 
 pub fn theme_skin_directory(theme: &str) -> Option<&'static str> {
@@ -99,21 +96,26 @@ const NEXUS_TREE_ELEMENTS: &[(&str, &str)] = &[
 
 // Classic uses its own light file and tree palette.
 const CLASSIC_ELEMENTS: &[(&str, &str)] = &[
-    ("NXBACK", "FAFAFB"), ("NXFORE", "191A1B"),
-    ("NXFOLDER", "AE2929"), ("NXDRIVE", "39438D"),
-    ("NXREADONLY", "695908"), ("NXHIDDEN", "A63538"),
-    ("NXDESC", "285E85"), ("NXMB", "9C362D"), ("NXGB", "9C362D"),
-    ("NXSIZE", "50555D"), ("NXTIME", "50555D"), ("NXATTR", "56595E"),
+    ("NXBACK", "FAFAFB"), ("NXFORE", "202020"),
+    ("NXFOLDER", "202020"), ("NXDRIVE", "202020"),
+    ("NXREADONLY", "404040"), ("NXHIDDEN", "606060"),
+    ("NXDESC", "505050"), ("NXMB", "505050"), ("NXGB", "505050"),
+    ("NXSIZE", "505050"), ("NXTIME", "505050"), ("NXATTR", "505050"),
     ("NXSELECT", "245FAD"), ("NXLINE", "BDC1C7"),
-    ("NXTBACK", "FAFAFB"), ("NXTFORE", "202124"),
-    ("NXTOPENED", "AB3434"), ("NXTFOCUSED", "245FAD"),
-    ("NXTLINE", "9A9FA7"), ("NXTHINT", "565C65"),
+    ("NXTBACK", "FAFAFB"), ("NXTFORE", "202020"),
+    ("NXTOPENED", "202020"), ("NXTFOCUSED", "202020"),
+    ("NXTLINE", "9A9FA7"), ("NXTHINT", "505050"),
 ];
 
 /// WCAG relative luminance, using the stored sRGB colors (opaque surfaces).
 pub fn luminance(c: Rgba) -> f64 {
-    let linear = |v:u8| { let v=f64::from(v)/255.0; if v<=0.04045 {v/12.92} else {((v+0.055)/1.055).powf(2.4)} };
-    0.2126*linear(c[0])+0.7152*linear(c[1])+0.0722*linear(c[2])
+    // An eight-bit input has only 256 possible sRGB transfer values.
+    // Exact same formula, computed once rather than per cell/role.
+    static LINEAR:std::sync::OnceLock<[f64;256]>=std::sync::OnceLock::new();
+    let linear=LINEAR.get_or_init(||std::array::from_fn(|i|{
+        let v=i as f64/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}
+    }));
+    0.2126*linear[c[0] as usize]+0.7152*linear[c[1] as usize]+0.0722*linear[c[2] as usize]
 }
 
 pub fn contrast_ratio(a:Rgba,b:Rgba)->f64{
@@ -139,6 +141,31 @@ pub fn readable_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
         if contrast_ratio(mix(mid),back)>=target{hi=mid}else{lo=mid+1}
     }
     mix(hi)
+}
+
+/// Classic keeps authored/imported colors intact, but displays neutral ink.
+/// For a user-supplied dark background, choose sufficiently light gray
+/// rather than making the text unreadable just to preserve a dark shade.
+pub fn classic_text_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
+    let gray=((299*u32::from(fore[0])+587*u32::from(fore[1])+114*u32::from(fore[2])+500)/1000) as u8;
+    readable_on([gray,gray,gray,255],back,minimum)
+}
+
+#[test]
+fn batch1411_classic_ink_is_neutral_and_contrasting(){
+    let bg=parse_color(theme_element_color("Classic","NXBACK").unwrap()).unwrap();
+    for key in ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
+        let c=parse_color(theme_element_color("Classic",key).unwrap()).unwrap();
+        assert_eq!([c[0],c[0],c[0]],c[..3],"{key}");assert!(contrast_ratio(c,bg)>=5.5,"{key}");
+    }
+    for back in [[250,250,251,255],[16,16,16,255]]{
+        for c in [[255,255,0,255],[255,0,0,255],[0,0,255,255],[25,25,25,255]]{
+            let adjusted=classic_text_on(c,back,5.5);
+            assert_eq!([adjusted[0];3],adjusted[..3]);assert!(contrast_ratio(adjusted,back)>=5.5);
+            assert_eq!(classic_text_on(adjusted,back,5.5),adjusted);
+        }
+    }
+    for v in 0..=255u8{let f=f64::from(v)/255.;let linear=if f<=0.04045{f/12.92}else{((f+0.055)/1.055).powf(2.4)};assert!((luminance([v,v,v,255])-linear).abs()<1e-15);}
 }
 
 /// Theme defaults are only used when a user override does not supply the role.

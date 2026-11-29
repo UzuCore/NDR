@@ -94,7 +94,7 @@ SKINS = {
     },
     "classic": {
         "surface": "EFEFF0", "chrome": "EBEBED", "raised": "FBFBFC", "edge": "ADAFB3",
-        "ink": "191A1B", "strong": "111316", "soft": "56595E", "muted": "74777D",
+        "ink": "202020", "strong": "111111", "soft": "505050", "muted": "707070",
         "accent": "245FAD", "amber": "90541F", "active": "DDE5F0", "back": "FAFAFB",
         "local": "8D9197", "network": "478139", "archive": "6D602D", "hover": "DADDE2",
     },
@@ -109,13 +109,15 @@ SKINS = {
 
 def skin_config(path, skin):
     c = skin
+    neutral = c["ink"] if c["back"] == "FAFAFB" else c["accent"]
+    secondary = c["soft"] if c["back"] == "FAFAFB" else c["amber"]
     values = {
         "Menu": {
             "mmainback": c["chrome"], "mmaintext": c["ink"], "mmainoverback": c["hover"],
             "mmainover": c["strong"], "mback": c["surface"], "mborder": c["edge"],
             "mtext": c["ink"], "mdisabled": c["muted"], "mhighlight": c["hover"],
             "mover": c["strong"], "mrback": c["surface"], "mrtext": c["soft"],
-            "mrover": c["accent"], "mdivider": c["edge"],
+            "mrover": neutral, "mdivider": c["edge"],
         },
         "Toolbar": {
             "tbbackimg": "toolbar_back.bmp", "tbbtnwidth": 20,
@@ -123,15 +125,15 @@ def skin_config(path, skin):
             "tbtopoffset": 8, "tbtext": c["ink"],
         },
         "List": {
-            "ldrivesback": c["surface"], "ldrivestext": c["ink"], "ldriveshot": c["accent"], "ldrivesframe": c["edge"],
+            "ldrivesback": c["surface"], "ldrivestext": c["ink"], "ldriveshot": neutral, "ldrivesframe": c["edge"],
             "labtnimgs": "addressbtns.png", "labtnheight": 18, "labtnwidth": 18, "laback": c["surface"],
-            "latext": c["soft"], "laover": c["accent"], "lacurr": c["strong"], "ladivider": c["edge"],
-            "lafocus": c["active"], "lfileback": c["surface"], "lfiletext": c["ink"], "lfilesubtext1": c["amber"],
-            "lfolderback": c["back"], "lfoldertext": c["ink"], "lfoldersubtext1": c["accent"],
+            "latext": c["soft"], "laover": neutral, "lacurr": c["strong"], "ladivider": c["edge"],
+            "lafocus": c["active"], "lfileback": c["surface"], "lfiletext": c["ink"], "lfilesubtext1": secondary,
+            "lfolderback": c["back"], "lfoldertext": c["ink"], "lfoldersubtext1": neutral,
             "lfolderdivider": c["edge"], "ldisksubtext1": c["soft"], "lframelocal": c["local"],
             "lframenet": c["network"], "lframearc": c["archive"], "lframeftp": c["network"],
             "lframeinactive": c["edge"], "lframetree": c["chrome"], "lframewidth": 1,
-            "lselinfotext": c["accent"], "lback": c["back"],
+            "lselinfotext": neutral, "lback": c["back"],
             "tabback": c["back"], "tabtext": c["soft"], "tabhot": c["strong"], "tabactive": c["strong"],
             "tabimgs": "tab.png", "tabbtnimgs": "tabbtns.png",
             "scrollbg": "scroll_bg.png", "scrollbtn": "scroll_btn.png", "scrollthumb": "scroll_thumb.png",
@@ -144,7 +146,7 @@ def skin_config(path, skin):
         },
         "ButtonBar": {
             "bbbackimg": "btnbar_back.bmp", "bbdividerimg": "btnbar_divider.bmp",
-            "bbkeytext": c["amber"], "bbtext": c["ink"], "bbover": c["accent"],
+            "bbkeytext": secondary, "bbtext": c["ink"], "bbover": neutral,
         },
         "FTP": {"ftplogback": c["back"], "ftplogtext": c["ink"], "ftpprogback": c["back"], "ftpprogtext": c["ink"]},
     }

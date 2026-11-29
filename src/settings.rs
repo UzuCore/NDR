@@ -1,7 +1,7 @@
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 /// Default file list (pane) font size (ListFontSize, pixels). User decision: 16 px (the original default\nexusfile.ini has "Segoe UI",9 = 12 px).
 pub const DEFAULT_LIST_FONT_PIXELS: f64 = 16.;
@@ -79,12 +79,11 @@ impl Settings {
             serde_json::to_vec_pretty(&normalized.values).map_err(|error| error.to_string())?;
         atomic_write(path, &bytes)
     }
-    pub fn text(&self, key: &str, default: &str) -> String {
-        self.values
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or(default)
-            .to_owned()
+    pub fn text_ref<'a>(&'a self,key:&str,default:&'a str)->&'a str{
+        self.values.get(key).and_then(Value::as_str).unwrap_or(default)
+    }
+    pub fn text(&self,key:&str,default:&str)->String{
+        self.text_ref(key,default).to_owned()
     }
     pub fn flag(&self, key: &str, default: bool) -> bool {
         self.values
@@ -391,6 +390,22 @@ impl Settings {
             let colors=default_extension_palette(&self.text("Theme",crate::styles::DEFAULT_THEME));
             self.values.insert("ExtensionColors".into(),Value::Object(colors));
         }
+        // Only replace the exact old stock map. Imported base roles,
+        // deliberately empty maps and even a single edited value survive.
+        if original_schema<8{
+            let old=Value::Object(extension_palette(Some(&BUILD48_CLASSIC_EXTENSION_SWATCHES)));
+            let new=Value::Object(default_extension_palette("Classic"));
+            if self.text_ref("Theme",crate::styles::DEFAULT_THEME)=="Classic"&&no_import
+                &&self.values.get("ExtensionColors")==Some(&old){
+                self.values.insert("ExtensionColors".into(),new.clone());
+            }
+            if let Some(stored)=self.values.get_mut("SkinColorOverrides").and_then(Value::as_object_mut){
+                let stock=stored.get("Classic").is_some_and(|s|s.get("ExtensionColors")==Some(&old)
+                    &&s.get("UseNexusFileColorMap").and_then(Value::as_bool)!=Some(true)
+                    &&s.get("NexusFileColorMapValues").and_then(Value::as_object).is_none_or(Map::is_empty));
+                if stock{stored.remove("Classic");}
+            }
+        }
         for (key, default) in [
             ("LastDestination", ""),
             ("LeftStartPath", ""),
@@ -602,7 +617,8 @@ const GITHUB_EXTENSION_SWATCHES:[&str;14]=[
     "#FF7B72","#D2A8FF","#7EE787","#8B949E","#E3B341","#BC8CFF","#79C0FF",
     "#FFA657","#F2CC60","#3FB950","#F0883E","#56D4DD","#A5D6FF","#D29922",
 ];
-const CLASSIC_EXTENSION_SWATCHES:[&str;14]=[
+// Exact Build 48 stock map, for non-destructive schema-8 migration.
+const BUILD48_CLASSIC_EXTENSION_SWATCHES:[&str;14]=[
     "#A12626","#7936A5","#22665B","#56595E","#865315","#8C258B","#4248A3",
     "#9B4A19","#695908","#176D36","#A2432B","#17637E","#245C8D","#71610D",
 ];
@@ -618,7 +634,7 @@ fn extension_palette(swatches:Option<&[&str;14]>)->Map<String,Value>{
 pub fn default_extension_palette(theme:&str)->Map<String,Value>{
     match crate::styles::canonical_theme_name(theme){
         "GitHub"=>extension_palette(Some(&GITHUB_EXTENSION_SWATCHES)),
-        "Classic"=>extension_palette(Some(&CLASSIC_EXTENSION_SWATCHES)),
+        "Classic"=>extension_palette(Some(&["#202020";14])),
         _=>extension_palette(None),
     }
 }
@@ -658,6 +674,21 @@ mod tests {
         imported.normalize();assert_eq!(imported.values["ExtensionColors"],Value::Object(extension_palette(None)));
     }
 
+    #[test]
+    fn batch1412_classic_stock_migrates_without_editing_custom_colors(){
+        let old=extension_palette(Some(&BUILD48_CLASSIC_EXTENSION_SWATCHES));
+        let mut stock=Settings::default();stock.set_text("Theme","Classic");stock.values.insert("SchemaVersion".into(),json!(7));
+        stock.values.insert("ExtensionColors".into(),json!(old));stock.normalize();
+        assert_eq!(stock.values["ExtensionColors"],json!(default_extension_palette("Classic")));
+        assert!(default_extension_palette("Classic").values().all(|v|v=="#202020"));
+        let mut custom=old.clone();custom.insert(".jpg".into(),json!("#123456"));
+        stock.values.insert("SchemaVersion".into(),json!(7));stock.values.insert("ExtensionColors".into(),json!(custom));stock.normalize();
+        assert_eq!(stock.values["ExtensionColors"],json!(custom));
+        stock.set_text("Theme","GitHub");stock.values.insert("SchemaVersion".into(),json!(7));
+        stock.values["SkinColorOverrides"]["Classic"]=json!({"ExtensionColors":old,"NexusFileColorMapValues":{},"UseNexusFileColorMap":false});
+        stock.normalize();stock.set_text("Theme","Classic");assert_eq!(stock.values["ExtensionColors"],json!(default_extension_palette("Classic")));
+        let once=stock.values.clone();stock.normalize();assert_eq!(stock.values,once);
+    }
     #[test]
     fn skin_palette_overrides_survive_switch_restart_and_empty_maps(){
         let mut s=Settings::default();

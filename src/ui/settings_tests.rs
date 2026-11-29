@@ -749,9 +749,10 @@ fn batch1292_classic_dialog_and_file_map_contrast_are_independent(){
     assert_eq!(tree.back,back);
     assert!(ratio(tree.fore,tree.back)>=4.5);
     let plan=super::list_view::ViewPlan::capture(&app,0);
+    let cloned=plan.clone();assert!(std::sync::Arc::ptr_eq(plan.extension_colors.as_ref().unwrap(),cloned.extension_colors.as_ref().unwrap()));
     for value in plan.extension_colors.unwrap().values(){
         let [r,g,b,_]=ndr::styles::parse_color(value.as_str().unwrap()).unwrap();
-        assert!(ratio(Color32::from_rgb(r,g,b),back)>=5.5);
+        assert_eq!(r,g);assert_eq!(g,b);assert!(ratio(Color32::from_rgb(r,g,b),back)>=5.5);
     }
     assert_eq!(app.settings.values,original);
     let output=ctx.run(egui::RawInput::default(),|ctx|{
@@ -766,7 +767,7 @@ fn batch1292_classic_dialog_and_file_map_contrast_are_independent(){
         let tree=super::folder_tree_dialog::TreeColors::read(&app.settings);
         assert!(ratio(tree.fore,tree.back)>=5.5);
         let job=super::original_dialogs::markup_job("<b>Bold</b> regular <c0000FF>blue</c> <cFF0000>red</c> <c666666>muted</c> <c000000>plain</c>",13.,visuals.text_color(),visuals.window_fill(),300.);
-        assert!(job.sections.iter().all(|part|ratio(part.format.color,visuals.window_fill())>=4.5));
+        assert!(job.sections.iter().all(|part|{let c=part.format.color;c.r()==c.g()&&c.g()==c.b()&&ratio(c,visuals.window_fill())>=5.5}));
     });
     drop(output);drop(app);fs::remove_dir_all(root).unwrap();
 }

@@ -948,7 +948,9 @@ impl App {
                     .filter(|p| !pane.folder_auto_pending.contains_key(*p)
                         && !pane.folder_manual_pending.contains_key(*p) && !pane.folder_auto_visible.contains(*p))
                     .collect();
-                evictable.sort_unstable_by_key(|p| pane.folder_auto_times.get(*p));
+                if excess<evictable.len(){
+                    evictable.select_nth_unstable_by_key(excess,|p|pane.folder_auto_times.get(*p));
+                }
                 let evict: Vec<_> = evictable.into_iter().take(excess).cloned().collect();
                 for path in evict {
                     pane.folder_auto_times.remove(&path);
@@ -1074,9 +1076,10 @@ impl App {
             let mut oldest: Vec<_> = self.folder_size_cache.iter_mut()
                 .filter(|(_, o)| o.watch.is_some())
                 .map(|(path, o)| (visible.iter().any(|p| p.folder_auto_visible.contains(path)), o)).collect();
-            oldest.sort_unstable_by_key(|(visible, o)| (*visible, o.last_used));
+            let count=(active-MAX_WATCHES+15).min(oldest.len());
+            if count<oldest.len(){oldest.select_nth_unstable_by_key(count,|(visible,o)|(*visible,o.last_used));}
             // Evict old/off-screen watches first; retain their byte totals.
-            for (_, o) in oldest.into_iter().take(active - MAX_WATCHES + 15) {
+            for (_, o) in oldest.into_iter().take(count) {
                 o.watch = None;
                 o.invalidate_verification();
             }
@@ -1090,11 +1093,18 @@ impl App {
         const MAX_CACHED: usize = 2048;
         if self.folder_size_cache.len() >= MAX_CACHED && !self.folder_size_cache.contains_key(&path) {
             let visible = &self.panes;
-            if let Some(oldest) = self.folder_size_cache.iter().min_by_key(|(path, observation)| (
-                visible.iter().any(|p| p.folder_auto_visible.contains(*path)), observation.last_used
-            )).map(|(path, _)| path.clone()) {
-                self.folder_size_cache.remove(&oldest);
+            // Retire a small batch of old, offscreen totals at the cap.
+            // Never evict an additional visible row merely to make room.
+            let mut candidates:Vec<_>=self.folder_size_cache.iter()
+                .filter(|(p,_)|!visible.iter().any(|pane|pane.folder_auto_visible.contains(*p)))
+                .map(|(p,o)|(p,o.last_used)).collect();
+            let count=candidates.len().min(64);
+            if count<candidates.len(){candidates.select_nth_unstable_by_key(count,|(_,at)|*at);}
+            let mut retired:Vec<_>=candidates.into_iter().take(count).map(|(p,_)|p.clone()).collect();
+            if retired.is_empty(){
+                retired.extend(self.folder_size_cache.iter().min_by_key(|(_,o)|o.last_used).map(|(p,_)|p.clone()));
             }
+            for old in retired{self.folder_size_cache.remove(&old);}
         }
         let now = Instant::now();
         let new_watch = watch.as_ref().is_some_and(|w| self.folder_size_cache.get(&path)

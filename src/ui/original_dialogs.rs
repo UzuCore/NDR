@@ -290,7 +290,11 @@ pub(super) fn markup_job(text: &str, size: f32, color: Color32, back: Color32, w
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     for span in ndr::markup::render(text) {
-        let mut format = egui::TextFormat { font_id: FontId::proportional(size), color: super::skin_pane::readable_color(span.color.map_or(color, |(r, g, b)| Color32::from_rgb(r, g, b)), back, 4.5), ..Default::default() };
+        let ink=span.color.map_or(color,|(r,g,b)|Color32::from_rgb(r,g,b));
+        let ink=if ndr::styles::luminance([back.r(),back.g(),back.b(),255])>0.5{
+            super::skin_pane::classic_text_color(ink,back,5.5)
+        }else{super::skin_pane::readable_color(ink,back,4.5)};
+        let mut format = egui::TextFormat { font_id: FontId::proportional(size), color:ink, ..Default::default() };
         if span.bold {
             // Bold is a font style, not a hardcoded white foreground.
             // The caller's current theme text color must remain visible.

@@ -44,7 +44,7 @@ impl ThemePalette {
 /// egui base colors per skin (places the skin does not paint, such as dialogs). Unknown names are black.
 pub(super) fn theme_palette(theme: &str) -> ThemePalette {
     match ndr::styles::canonical_theme_name(theme) {
-        "Classic" => ThemePalette { app: [0xEB, 0xEB, 0xED], panel: [0xEF, 0xEF, 0xF0], raised: [0xFB, 0xFB, 0xFC], border: [0xAD, 0xAF, 0xB3], text: [0x19, 0x1A, 0x1B], muted: [0x56, 0x59, 0x5E], accent: [0x24, 0x5F, 0xAD] },
+        "Classic" => ThemePalette { app: [0xEB, 0xEB, 0xED], panel: [0xEF, 0xEF, 0xF0], raised: [0xFB, 0xFB, 0xFC], border: [0xAD, 0xAF, 0xB3], text: [0x20;3], muted: [0x50;3], accent: [0x24, 0x5F, 0xAD] },
         "GitHub" => ThemePalette { app: [0x21, 0x26, 0x2D], panel: [0x16, 0x1B, 0x22], raised: [0x30, 0x36, 0x3D], border: [0x3D, 0x44, 0x4D], text: [0xE6, 0xED, 0xF3], muted: [0xA0, 0xAB, 0xB7], accent: [0x58, 0xA6, 0xFF] },
         _ => ThemePalette { app: [0x2B, 0x2C, 0x2E], panel: [0x19, 0x1A, 0x1C], raised: [0x25, 0x26, 0x29], border: [0x49, 0x4A, 0x4D], text: [0xC5, 0xC6, 0xC8], muted: [0xA1, 0xA2, 0xA5], accent: [0x53, 0x8B, 0xE5] },
     }
@@ -66,7 +66,7 @@ pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
         visuals.selection.bg_fill=Color32::from_rgb(0xCC,0xDF,0xF6);
         visuals.selection.stroke.color=c(palette.accent);
     }
-    visuals.hyperlink_color = c(palette.accent);
+    visuals.hyperlink_color = if palette.dark(){c(palette.accent)}else{c(palette.text)};
     visuals.widgets.noninteractive.bg_stroke.color = c(palette.border);
     visuals.widgets.noninteractive.fg_stroke.color = c(palette.muted);
     visuals.window_stroke.color = c(palette.border);

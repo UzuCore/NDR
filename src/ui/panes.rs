@@ -1096,7 +1096,7 @@ pub(super) struct LocalListingPlan {
     theme: String,
     group_descending: bool,
     filter: String,
-    nexus_colors: Option<serde_json::Map<String, serde_json::Value>>,
+    nexus_colors: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
     view: super::list_view::ViewPlan,
     field: FieldMaxPlan,
 }
@@ -1270,7 +1270,7 @@ impl LocalListingPlan {
             theme: app.settings.text("Theme", ndr::styles::DEFAULT_THEME),
             group_descending: app.side_flag(index, "GroupDescending", false),
             filter: app.panes[index].filter.clone(),
-            nexus_colors: app.color_maps().1.cloned(),
+            nexus_colors: app.color_maps().1.cloned().map(Arc::new),
             view: super::list_view::ViewPlan::capture(app, index),
             field: FieldMaxPlan::capture(app, index),
         }
@@ -1310,7 +1310,7 @@ impl LocalListingPlan {
             entries.insert(0, parent);
         }
         let color = |entry: &Entry| ndr::listing::color_sort_key_with_palette(entry,
-            self.view.extension_colors.as_ref(), self.nexus_colors.as_ref(), &self.theme);
+            self.view.extension_colors.as_deref(), self.nexus_colors.as_deref(), &self.theme);
         ndr::listing::sort_pane_entries(entries, &self.options, &color, &self.view.group_mode,
             &self.view.category_mode, self.group_descending);
         let sort_us=sorting.elapsed().as_micros() as u64;
@@ -1853,8 +1853,8 @@ impl App {
     }
     /// VCL Canvas.TextHeight of the list font (GDI tmHeight), the unit of the original list, header and thumbnail text layouts. None without GDI.
     pub(super) fn list_text_height(&self) -> Option<f32> {
-        let face = self.settings.text("ListFont", "Segoe UI");
-        ndr::native::gdi_text_height(&face, self.list_font_size.round() as i32, self.list_font_style).map(|h| h as f32)
+        let face=self.settings.text_ref("ListFont","Segoe UI");
+        ndr::native::gdi_text_height(face, self.list_font_size.round() as i32, self.list_font_style).map(|h| h as f32)
     }
     /// Original DrawListItem (+0x387): an NXLINE horizontal line (integer division, thickness 1) on the pixel row below the item (bottom + LineSpace / 2 − 1).
     /// Here the center of that pixel row (bottom + floor(LineSpace / 2) − 0.5) is aligned to a screen pixel center.
