@@ -743,7 +743,8 @@ impl App {
         let active = progress.phase != UpdatePhase::Failed;
         let screen = ctx.content_rect();
         let width = (screen.width() - 32.0).clamp(160.0, 420.0);
-        let mut dismiss = false;
+        let mut dismiss = !active && self.original_dialogs.is_empty() && self.msgboxes.is_empty()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let title = self.catalog("NDR.UPD_TITLE", "NDR 업데이트", "NDR Update");
         let window_id = egui::Id::new("ndr-update-progress");
         super::keep_opaque(ctx, window_id);

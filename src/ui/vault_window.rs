@@ -2731,7 +2731,7 @@ impl VaultDialog {
         let response = ui.put(at(122.0 + delta, 43.0, 307.0, 23.0),
             egui::TextEdit::singleline(&mut self.folder_name)
                 .id(egui::Id::new("ndr-vault-folder-name")));
-        if self.name_select_pending {
+        if ui.is_enabled() && self.name_select_pending {
             response.request_focus();
             super::original_dialogs::select_all(ui, response.id, self.folder_name.chars().count());
             self.name_select_pending = false;
@@ -2755,8 +2755,8 @@ impl VaultDialog {
         if ui.put(at(351.0 + delta, 215.0 + extra, 79.0, 25.0), egui::Button::new(lang.text("NDRVault.Cancel", "Cancel"))).clicked() {
             close = true;
         }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) { close = true; }
-        if ui.input(|input| input.key_pressed(egui::Key::Enter)) && !close && self.created_path.is_none() {
+        if ui.is_enabled() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { close = true; }
+        if ui.is_enabled() && ui.input(|input| input.key_pressed(egui::Key::Enter)) && !close && self.created_path.is_none() {
             self.authenticate();
         }
         if let Some(error) = error {
@@ -2791,7 +2791,7 @@ impl VaultDialog {
         let edit = ui.put(at(122.0 + delta, 47.0, 307.0, 23.0),
             egui::TextEdit::singleline(&mut self.password).password(true)
                 .id(egui::Id::new("ndr-vault-unlock-password")));
-        if self.name_select_pending {
+        if ui.is_enabled() && self.name_select_pending {
             edit.request_focus();
             self.name_select_pending = false;
         }
@@ -2807,8 +2807,8 @@ impl VaultDialog {
             egui::Button::new(lang.text("NDRVault.Cancel", "Cancel"))).clicked() {
             close = true;
         }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) { close = true; }
-        if !close && (submit || ui.input(|input| input.key_pressed(egui::Key::Enter))) {
+        if ui.is_enabled() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { close = true; }
+        if ui.is_enabled() && !close && (submit || ui.input(|input| input.key_pressed(egui::Key::Enter))) {
             self.authenticate();
         }
         close
@@ -2838,6 +2838,12 @@ impl App {
 
     pub(super) fn vault_window_ui(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.vault_dialog.take() else { return };
+        let covered = self.modal_keyboard_blocked();
+        if !covered && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            // Drop the password buffers without touching the file system.
+            return;
+        }
         if self.settings.flag("VaultLockOnMinimize", false)
             && ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
             dialog.lock();
@@ -2850,6 +2856,7 @@ impl App {
             let id = egui::Id::new("ndr-vault-create-modal");
             super::keep_opaque(ctx, id);
             super::movable_modal(ctx, id).show(ctx, |ui| {
+                if covered { ui.disable(); }
                 let title = super::modal_title_start(ui, &self.language_pack.text("NDRVault.CreateTitle", "New encrypted folder"));
                 close = dialog.draw_create(ui, &self.language_pack);
                 close |= super::modal_title_finish(ui, id, title);
@@ -2858,6 +2865,7 @@ impl App {
             let id = egui::Id::new("ndr-vault-unlock-modal");
             super::keep_opaque(ctx, id);
             super::movable_modal(ctx, id).show(ctx, |ui| {
+                if covered { ui.disable(); }
                 let title = super::modal_title_start(ui, &self.language_pack.text("NDRVault.UnlockTitle", "Unlock encrypted folder"));
                 close = dialog.draw_unlock(ui, &self.language_pack);
                 close |= super::modal_title_finish(ui, id, title);

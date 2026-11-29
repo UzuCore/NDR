@@ -1,6 +1,6 @@
 # Exercise the real preferences from a real NDR executable, using an isolated profile.
 # No Viewer, mock application, installed executable, or live user profile is used.
-param([string]$Exe = '', [string]$Language = 'en', [string]$Theme = 'GitHub', [switch]$CheckLayout, [ValidateRange(0,1000)][int]$RepeatOpen = 0, [switch]$CheckLocalizedTabs, [switch]$ReleaseAutomationRefs)
+param([string]$Exe = '', [string]$Language = 'en', [string]$Theme = 'GitHub', [switch]$CheckLayout, [ValidateRange(0,1000)][int]$RepeatOpen = 0, [switch]$CheckLocalizedTabs, [switch]$ReleaseAutomationRefs, [switch]$CheckEscape, [ValidateSet('All','Initial','Checkbox','Text','Dropdown')][string]$EscapeCase='All')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) { $Exe = Join-Path $root 'target\release\ndr.exe' }
@@ -13,8 +13,16 @@ $left = Join-Path $qa 'left'
 $right = Join-Path $qa 'right'
 New-Item -ItemType Directory -Path $profile,$left,$right -Force | Out-Null
 $settings = Join-Path $profile 'settings.json'
-@{Language=$Language; Theme=$Theme; ShowIcons=$true; UseSingleInstance=$false; CheckForUpdatesOnStartup=$false} | ConvertTo-Json | Set-Content -LiteralPath $settings -Encoding UTF8
+@{Language=$Language; Theme=$Theme; ShowIcons=$true; UseSingleInstance=$false; CheckForUpdatesOnStartup=$false; EscapeKeyAction=0} | ConvertTo-Json | Set-Content -LiteralPath $settings -Encoding UTF8
 $env:NDR_RESOURCE_DIR = Join-Path $root 'Resources'
+# Direct single-case mode uses a feature-gated audit build to open the
+# actual native child without relying on desktop foreground or menu UIA.
+if($EscapeCase -ne 'All'){
+    if(-not $CheckEscape){throw 'Direct EscapeCase requires CheckEscape'}
+    $env:NDR_ALLOCATION_AUDIT='1'
+    $env:NDR_ALLOCATION_AUDIT_CYCLES='1'
+    Remove-Item Env:NDR_ALLOCATION_AUDIT_REDRAW_ONLY -ErrorAction SilentlyContinue
+}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Drawing
 Add-Type @'
 using System;
@@ -50,6 +58,7 @@ public static class NdrFluentQa {
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
  [StructLayout(LayoutKind.Sequential)] public struct Point { public int X,Y; }
  [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref Point p);
@@ -81,6 +90,21 @@ function Find-Control($window,[string]$Name,[string]$Type) {
     return $null
 }
 function Invoke-Control($e) { $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
+function Send-OwnedEscape($window) {
+    $h=[IntPtr]$window.Current.NativeWindowHandle
+    [uint32]$pidForWindow=0
+    $null=[NdrFluentQa]::GetWindowThreadProcessId($h,[ref]$pidForWindow)
+    if(-not @(Owned-Children|Where-Object {$_.ProcessId -eq $pidForWindow}).Count){throw 'Refusing Escape outside isolated preferences'}
+    if(-not [NdrFluentQa]::PostMessage($h,0x100,[IntPtr]27,[IntPtr]65537)){throw 'Escape keydown failed'}
+    if(-not [NdrFluentQa]::PostMessage($h,0x101,[IntPtr]27,[IntPtr]3221291009)){throw 'Escape keyup failed'}
+}
+function Assert-EscapeRetired($window,[string]$label) {
+    Send-OwnedEscape $window
+    $null=Wait-For {[NdrFluentQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 0} ("Escape did not retire "+$label) 10
+    $app.Refresh()
+    if($app.HasExited -or [NdrFluentQa]::IsIconic($owner)){throw "Escape closed or minimized the main window: $label"}
+    Write-Host "Escape PASS: $label"
+}
 function Get-WorkArea([IntPtr]$h) {
     $m=New-Object 'NdrFluentQa+MonitorInfo';$m.Size=[Runtime.InteropServices.Marshal]::SizeOf($m)
     if(-not [NdrFluentQa]::GetMonitorInfo([NdrFluentQa]::MonitorFromWindow($h,2),[ref]$m)){throw 'Monitor work area unavailable'}
@@ -308,7 +332,9 @@ function Assert-CapsuleSeams($window,[string]$name,$minus,$plus) {
 function Open-Preferences {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $issued = [Diagnostics.Stopwatch]::new()
-    if(Test-Path -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang'))) {
+    if($EscapeCase -ne 'All'){
+        $issued.Restart()
+    } elseif(Test-Path -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang'))) {
         $toolsPattern='^Tools$'; $optionsPattern='^(O\.\s*)?(Options|Settings|Preferences)(\.{3})?(\s.*)?$'
         if($Language -ne 'en'){
             $catalog=Get-Content -LiteralPath (Join-Path $root ('Resources\Languages\'+$Language+'.lang')) -Encoding UTF8
@@ -402,7 +428,80 @@ try {
     $formatFields=0
     $repeatStats=$null
     $localizedTabs=0
-    if ($RepeatOpen -gt 0) {
+    $escapeChecks=0
+    if ($CheckEscape) {
+        if($Language -ne 'en'){throw 'Escape control labels currently require English QA'}
+        if($EscapeCase -ne 'All'){
+            switch($EscapeCase){
+                'Initial' { Assert-EscapeRetired $w 'initial focus'; $escapeChecks++ }
+                'Checkbox' {
+                    $icon=Wait-For {Find-Control $w '^Show (file )?Icon(s)?$' 'CheckBox'} 'Show Icon missing'
+                    $toggle=$icon.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+                    $toggle.Toggle()
+                    $null=Wait-For {$toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off} 'Draft checkbox did not change'
+                    Assert-EscapeRetired $w 'edited checkbox'; $escapeChecks++
+                    if((Get-Content -LiteralPath $settings -Raw|ConvertFrom-Json).ShowIcons -ne $true){throw 'Escape saved draft checkbox'}
+                }
+                'Text' {
+                    $field=Wait-For {Find-Control $w '^Date format$' 'Edit'} 'Date format field missing'
+                    $v=$field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+                    $original=$v.Current.Value
+                    $r=$field.Current.BoundingRectangle
+                    Click-QaPoint $w ($r.Left+$r.Width/2) ($r.Top+$r.Height/2)
+                    $v.SetValue('dd.MM.yyyy')
+                    $null=Wait-For {$v.Current.Value -ceq 'dd.MM.yyyy'} 'Text draft was not edited'
+                    Assert-EscapeRetired $w 'focused text input'; $escapeChecks++
+                    $saved=Get-Content -LiteralPath $settings -Raw|ConvertFrom-Json
+                    if($saved.DateFormat -and $saved.DateFormat -cne $original){throw 'Escape persisted edited format'}
+                }
+                'Dropdown' {
+                    $arrow=Wait-For {Find-Control $w ('^Date format '+[char]0x25BE+'$') 'Button'} 'Date format arrow missing'
+                    $bounds=$arrow.Current.BoundingRectangle
+                    Click-QaPoint $w ($bounds.Left+$bounds.Width/2) ($bounds.Top+$bounds.Height/2)
+                    $null=Wait-For {Find-Control $w '^dd-MMM-yyyy$' 'Button'} 'Date format popup did not open' 5
+                    Send-OwnedEscape $w
+                    $null=Wait-For {try{(-not (Find-Control $w '^dd-MMM-yyyy$' 'Button')) -and -not [NdrFluentQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 1}catch{$false}} 'Escape did not close only the dropdown' 5
+                    Write-Host 'Escape PASS: dropdown closes first'; $escapeChecks++
+                    Assert-EscapeRetired $w 'after dropdown'; $escapeChecks++
+                }
+            }
+        } else {
+        Assert-EscapeRetired $w 'initial focus'
+        $escapeChecks++
+        $w=(Open-Preferences).Window
+        $icon=Wait-For {Find-Control $w '^Show (file )?Icon(s)?$' 'CheckBox'} 'Show Icon missing'
+        $toggle=$icon.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+        $toggle.Toggle()
+        $null=Wait-For {$toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::Off} 'Draft checkbox did not change'
+        Assert-EscapeRetired $w 'edited checkbox'
+        $escapeChecks++
+        $w=(Open-Preferences).Window
+        $icon=Wait-For {Find-Control $w '^Show (file )?Icon(s)?$' 'CheckBox'} 'Show Icon missing after Escape'
+        if($icon.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [Windows.Automation.ToggleState]::On){throw 'Escape saved an uncommitted draft'}
+        $field=Wait-For {Find-Control $w '^Date format$' 'Edit'} 'Date format field missing'
+        $value=$field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        $original=$value.Current.Value
+        $arrow=Wait-For {Find-Control $w ('^Date format '+[char]0x25BE+'$') 'Button'} 'Date format arrow missing'
+        $bounds=$arrow.Current.BoundingRectangle
+        Click-QaPoint $w ($bounds.Left+$bounds.Width/2) ($bounds.Top+$bounds.Height/2)
+        $null=Wait-For {Find-Control $w '^dd-MMM-yyyy$' 'Button'} 'Date format popup did not open' 5
+        Send-OwnedEscape $w
+        $null=Wait-For {try{(-not (Find-Control $w '^dd-MMM-yyyy$' 'Button')) -and -not [NdrFluentQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 1}catch{$false}} 'Escape did not close only the dropdown' 5
+        $escapeChecks++
+        Write-Host 'Escape PASS: dropdown closes first'
+        $field=Wait-For {Find-Control $w '^Date format$' 'Edit'} 'Date format field missing after dropdown'
+        $r=$field.Current.BoundingRectangle
+        Click-QaPoint $w ($r.Left+$r.Width/2) ($r.Top+$r.Height/2)
+        $field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue('dd.MM.yyyy')
+        Assert-EscapeRetired $w 'focused text input'
+        $escapeChecks++
+        $w=(Open-Preferences).Window
+        $field=Wait-For {Find-Control $w '^Date format$' 'Edit'} 'Date format field missing after cancel'
+        if($field.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -cne $original){throw 'Escape persisted edited format'}
+        Assert-EscapeRetired $w 'reopen unchanged'
+        $escapeChecks++
+        }
+    } elseif ($RepeatOpen -gt 0) {
         # Close only the verified owned renderer; never reuse/kill another app.
         $latencies=@()
         $app.Refresh(); $beforePrivate=$app.PrivateMemorySize64
@@ -608,7 +707,7 @@ try {
         Invoke-Control $lab; Start-Sleep -Milliseconds 250; Capture-Preferences $w 'Laboratory'
     }
     if((Get-FileHash -LiteralPath $Exe).Hash -ne $candidateHash){throw 'Candidate changed during native preferences QA'}
-    $report = [ordered]@{status='PASS'; language=$Language; theme=$Theme; profile=$profile; candidateSha256=(Get-FileHash -LiteralPath $Exe).Hash; openMs=$first.OpenMs; commandOpenMs=$first.CommandMs; rendererWorkingSetMiB=$memory/1MB; idleCpuSingleCorePct=$idleCpu; checkedApplyCancel=($Language -eq 'en' -and $RepeatOpen -eq 0 -and -not $CheckLocalizedTabs); immediateSave=$immediateSave; savedAfterClose=$savedAfterClose; checkedOriginalLayout=($CheckLayout.IsPresent -and $Language -eq 'en' -and $RepeatOpen -eq 0 -and -not $CheckLocalizedTabs); checkedForegroundRestore=$focusChecked; browseButtons=$pathButtons; stepperButtons=$stepperButtons; capsuleFields=$capsuleFields; formatFields=$formatFields; centered=$true;captionMatchesOwner=$true;iconMatchesOwner=$true;repeat=$repeatStats;localizedTabs=$localizedTabs}
+    $report = [ordered]@{status='PASS'; language=$Language; theme=$Theme; profile=$profile; candidateSha256=(Get-FileHash -LiteralPath $Exe).Hash; openMs=$first.OpenMs; commandOpenMs=$first.CommandMs; rendererWorkingSetMiB=$memory/1MB; idleCpuSingleCorePct=$idleCpu; checkedApplyCancel=($Language -eq 'en' -and $RepeatOpen -eq 0 -and -not $CheckLocalizedTabs -and -not $CheckEscape);escapeChecks=$escapeChecks;escapeCase=$EscapeCase; immediateSave=$immediateSave; savedAfterClose=$savedAfterClose; checkedOriginalLayout=($CheckLayout.IsPresent -and $Language -eq 'en' -and $RepeatOpen -eq 0 -and -not $CheckLocalizedTabs); checkedForegroundRestore=$focusChecked; browseButtons=$pathButtons; stepperButtons=$stepperButtons; capsuleFields=$capsuleFields; formatFields=$formatFields; centered=$true;captionMatchesOwner=$true;iconMatchesOwner=$true;repeat=$repeatStats;localizedTabs=$localizedTabs}
     $report | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $report | ConvertTo-Json
 } finally {

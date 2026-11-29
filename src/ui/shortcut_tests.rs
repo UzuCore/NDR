@@ -1154,6 +1154,96 @@ fn names(app: &App, pane: usize) -> Vec<String> {
     v
 }
 
+// Exercise the same ordering as the live frame: main keyboard first,
+// then internal popups and modal dialogs. Inspect the actual viewport
+// commands, not just whether the popup disappeared.
+fn escape_dialog_frame(app: &mut App, ctx: &egui::Context, escape: bool) -> egui::FullOutput {
+    let events=if escape { vec![
+        egui::Event::Key { key:egui::Key::Escape, physical_key:None, pressed:true, repeat:false, modifiers:NONE },
+        egui::Event::Key { key:egui::Key::Escape, physical_key:None, pressed:false, repeat:false, modifiers:NONE },
+    ] } else { vec![] };
+    ctx.run(egui::RawInput {
+        events, screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1400.,850.))),
+        ..Default::default()
+    }, |ctx| {
+        app.keyboard(ctx);
+        app.dialogs(ctx);
+        app.popup_menu_ui(ctx);
+        app.shortcut_window_ui(ctx);
+        app.vault_window_ui(ctx);
+        app.vault_transfer_progress_ui(ctx);
+        app.original_dialog_ui(ctx);
+        app.modal_progress_ui(ctx);
+        app.update_progress_ui(ctx);
+        app.msgbox_ui(ctx);
+    })
+}
+
+fn escape_main_command(output:&egui::FullOutput)->bool {
+    output.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v|
+        v.commands.iter().any(|c|matches!(c,egui::ViewportCommand::Minimized(true)|egui::ViewportCommand::Close)))
+}
+
+#[test]
+fn batch2200_escape_only_cancels_vault_create_and_unlock() {
+    for action in [0,1,3,4] {
+        let (root,ctx,mut app)=fixture("escape-vault","en");
+        app.settings.values.insert("EscapeKeyAction".into(),serde_json::json!(action));
+        let original=app.panes[0].path.clone();
+        let row=app.panes[0].entries.iter().position(|e|e.name=="a.txt").unwrap();
+        app.panes[0].selected.insert(row);
+        let path=root.join("left/cancelled.ndr");
+        for creating in [true,false] {
+            app.open_vault(if creating { root.join("left") } else { path.clone() },creating);
+            assert!(app.vault_dialog.is_some());
+            // Also cancel immediately before the first text edit has focus.
+            let out=escape_dialog_frame(&mut app,&ctx,true);
+            assert!(!escape_main_command(&out),"main window received Escape action {action}");
+            assert!(app.vault_dialog.is_none(),"vault dialog should close");
+            assert_eq!(app.panes[0].path,original);
+            assert!(app.panes[0].selected.contains(&row));
+            assert!(!path.exists(),"cancel must not create encrypted data");
+        }
+        app.open_vault(root.join("left"),true);
+        escape_dialog_frame(&mut app,&ctx,false);
+        app.system_box("","Above vault",ndr::msgbox::MB_OKCANCEL,|_,_,_|{});
+        let out=escape_dialog_frame(&mut app,&ctx,true);
+        assert!(!escape_main_command(&out));
+        assert!(app.msgboxes.is_empty());
+        assert!(app.vault_dialog.is_some(),"only topmost dialog should close");
+        let out=escape_dialog_frame(&mut app,&ctx,true);
+        assert!(!escape_main_command(&out));
+        assert!(app.vault_dialog.is_none());
+        drop(app);fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn batch2200_escape_preserves_main_action_and_cancels_internal_windows() {
+    let (root,ctx,mut app)=fixture("escape-internal","en");
+    app.settings.values.insert("EscapeKeyAction".into(),serde_json::json!(0));
+    app.open_settings_window();
+    // Fallback egui settings path is exercised separately from the native
+    // Slint child (tested by the native-window QA harness).
+    let out=escape_dialog_frame(&mut app,&ctx,true);
+    assert!(app.original_dialogs.is_empty());
+    assert!(!escape_main_command(&out));
+    app.show_shortcut_window();
+    let out=escape_dialog_frame(&mut app,&ctx,true);
+    assert!(app.shortcut_window.is_none());
+    assert!(!escape_main_command(&out));
+    app.text=Some(TextDocument{title:"Results".into(),text:"test".into()});
+    let out=escape_dialog_frame(&mut app,&ctx,true);
+    assert!(app.text.is_none());
+    assert!(!escape_main_command(&out));
+    // Once the last popup is closed, the user's original main-window
+    // Escape action still works on a separate key press.
+    ctx.memory_mut(|m|{if let Some(id)=m.focused(){m.surrender_focus(id);}});
+    let out=escape_dialog_frame(&mut app,&ctx,true);
+    assert!(escape_main_command(&out));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn keyboard_follows_the_csharp_shortcut_engine() {
     let (root, ctx, mut app) = fixture("ko", "ko");

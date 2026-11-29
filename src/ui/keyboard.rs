@@ -200,12 +200,7 @@ impl App {
                 self.tree_focus = None;
             }
         }
-        if self.job.as_ref().is_some_and(|j| !j.finished && j.progress.is_some() && j.reservation.is_none())
-            || !self.msgboxes.is_empty()
-            || !self.original_dialogs.is_empty()
-            || self.job.as_ref().is_some_and(|j| j.modal.is_some())
-            || self.popup.is_some()
-        {
+        if self.modal_keyboard_blocked() || self.popup.is_some() {
             self.pending_numpad.clear();
             self.pending_list_command=None;
             return;
@@ -236,6 +231,30 @@ impl App {
             }
             return;
         }
+        // Internal non-modal windows keep ordinary pane shortcuts when
+        // inactive, but an Escape aimed at the active window must not
+        // reach EscapeKeyAction, even if egui released its text focus.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.skin_crumb_menu.is_some() || self.update_progress.is_some() {
+                self.pending_numpad.clear();
+                self.pending_list_command=None;
+                return;
+            }
+            if self.shortcut_window.as_ref().is_some_and(|s| s.active || s.focus_search) {
+                self.shortcut_window=None;
+                self.consume_shortcut_input(ctx);
+                self.pending_numpad.clear();
+                self.pending_list_command=None;
+                return;
+            }
+            if self.text.is_some() {
+                self.text=None;
+                self.consume_shortcut_input(ctx);
+                self.pending_numpad.clear();
+                self.pending_list_command=None;
+                return;
+            }
+        }
         self.drop_widget_focus(ctx);
         // Discard native events when a real text widget owns focus.
         let numpad=std::mem::take(&mut self.pending_numpad);
@@ -259,7 +278,7 @@ impl App {
         // snapshot, not the end-of-frame state (keys may already be up).
         let (keys,has_text,has_ime)=ctx.input(|i|{
             let keys=i.events.iter().filter_map(|event|match event {
-                egui::Event::Key{key,pressed:true,modifiers,..}=>Some((*key,*modifiers)),
+                egui::Event::Key{key,pressed:true,modifiers,repeat,..} if *key!=egui::Key::Escape || !repeat=>Some((*key,*modifiers)),
                 _=>None,
             }).collect::<Vec<_>>();
             (keys,i.events.iter().any(|e|matches!(e,egui::Event::Text(t) if !t.is_empty())),
@@ -450,19 +469,22 @@ impl App {
     pub(super) fn list_has_focus(&self, ctx: &egui::Context) -> bool {
         ctx.input(|i| i.focused)
             && !ctx.wants_keyboard_input()
-            && self.msgboxes.is_empty()
-            && self.original_dialogs.is_empty()
-            && !self.job.as_ref().is_some_and(|j| j.modal.is_some() || (!j.finished && j.progress.is_some() && j.reservation.is_none()))
+            && !self.modal_keyboard_blocked()
     }
 
     /// State where the list does not take keys (a dialog, message box, progress window or menu is open). Same as the first check in keyboard.
-    pub(super) fn keyboard_blocked(&self, ctx: &egui::Context) -> bool {
-        self.job.as_ref().is_some_and(|j| !j.finished && j.progress.is_some() && j.reservation.is_none())
+    pub(super) fn modal_keyboard_blocked(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.modal.is_some() || (!j.finished && j.progress.is_some() && j.reservation.is_none()))
             || !self.msgboxes.is_empty()
             || !self.original_dialogs.is_empty()
-            || self.job.as_ref().is_some_and(|j| j.modal.is_some())
-            || self.popup.is_some()
-            || egui::Popup::is_any_open(ctx)
+            || self.vault_dialog.is_some()
+            || self.vault_transfer.is_some()
+            || self.fluent_settings.is_some()
+            || self.password_request.is_some()
+    }
+
+    pub(super) fn keyboard_blocked(&self, ctx: &egui::Context) -> bool {
+        self.modal_keyboard_blocked() || self.popup.is_some() || egui::Popup::is_any_open(ctx)
     }
 
     /// Runs the item chosen by the original shortcut table (a menu item or an internal command).
@@ -500,6 +522,9 @@ impl App {
             return true;
         }
         if key == egui::Key::Escape {
+            // Defensive guard for callers other than the normal key pump.
+            if self.keyboard_blocked(ctx) || self.skin_crumb_menu.is_some() || self.update_progress.is_some()
+                || self.shortcut_window.as_ref().is_some_and(|s| s.active || s.focus_search) || self.text.is_some() { return false; }
             match self.settings.values.get("EscapeKeyAction").and_then(|v| v.as_i64()) {
                 Some(0) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
                 Some(1) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),

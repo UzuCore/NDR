@@ -560,6 +560,21 @@ fn child_main() -> Result<(), String> {
     let weak = ui.as_weak();
     let chrome_state = state.clone();
     ui.window().on_winit_window_event(move |window, event| {
+        use winit::{event::{ElementState, WindowEvent}, keyboard::{Key, NamedKey}};
+        if let WindowEvent::KeyboardInput { event, .. } = event {
+            if event.logical_key == Key::Named(NamedKey::Escape) {
+                if event.state == ElementState::Pressed && !event.repeat {
+                    let inner = i_slint_core::window::WindowInner::from_pub(window);
+                    let popup_open = !inner.active_popups().is_empty();
+                    if popup_open {
+                        inner.close_top_popup();
+                    } else if let Some(ui) = weak.upgrade() {
+                        ui.invoke_finish(0);
+                    }
+                }
+                return EventResult::PreventDefault;
+            }
+        }
         if let Some(ui) = weak.upgrade() { sync_theme_accent(&ui); }
         if matches!(event, winit::event::WindowEvent::ThemeChanged(_)) {
             if let Ok(editor) = chrome_state.try_borrow() {

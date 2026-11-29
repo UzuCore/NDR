@@ -120,7 +120,7 @@ impl App {
         let mut close = false;
         // The edit dialog captures key presses (including Esc). The F12
         // list underneath must not consume them or steal search focus.
-        let covered = !self.original_dialogs.is_empty() || !self.msgboxes.is_empty() || self.job.as_ref().is_some_and(|job| job.modal.is_some());
+        let covered = self.modal_keyboard_blocked();
         let screen = ctx.content_rect();
         let font = egui::TextStyle::Body.resolve(&ctx.style());
         let bold_font = egui::FontId::new(font.size, egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()));
