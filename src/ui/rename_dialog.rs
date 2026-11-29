@@ -193,7 +193,17 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
             selected_page = 0;
         }
     }
-    let body = at(3.0, tab_height + 5.0, width - 6.0, (height - tab_height - button_height - 15.0).max(40.0));
+    // Keep the essential action(s) visible while the editor/rule list scrolls.
+    // At the smallest window sizes, scrolling must not hide the Add/Save/Delete
+    // commands or require a particular scroll offset after a language change.
+    let add_caption = raw("Caption.btnAddAction", "&Add >");
+    let macro_captions = [t("Button.btnSaveMacro", "Save Macro"), t("Button.btnDeleteMacro", "Delete Macro")];
+    let action_height = match selected_page {
+        0 => compact_button_height(ui, std::slice::from_ref(&add_caption), width - 6.0) + 5.0,
+        1 => compact_button_height(ui, &macro_captions, button_width) + 5.0,
+        _ => 0.0,
+    };
+    let body = at(3.0, tab_height + 5.0, width - 6.0, (height - tab_height - button_height - action_height - 15.0).max(24.0));
     let mut choice = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(body));
@@ -236,6 +246,10 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                 return;
             }
             egui::ScrollArea::vertical().id_salt("compact-rename-body").max_height(body.height()).min_scrolled_height(0.0).max_width(body.width()).auto_shrink([false, false]).show(ui, |ui| {
+                // Reserve the scrollbar gutter before measuring wrapped labels.
+                // Otherwise adding the bar on the next pass can reflow the
+                // buttons beyond the initially calculated scroll content.
+                ui.set_width((body.width() - 12.0).max(80.0));
                 let field = |ui: &mut egui::Ui, label: &str, value: &mut String, enabled: bool| {
                     ui.add(egui::Label::new(label).wrap());
                     ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(value)));
@@ -315,11 +329,6 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                         radio(ui, &mut editor.target, "Name", &raw("Caption.rbApplyToName", "Name"));
                         radio(ui, &mut editor.target, "Extension", &raw("Caption.rbApplyToExt", "Extension"));
                     });
-                    let caption = raw("Caption.btnAddAction", "&Add >");
-                    let bw = ui.available_width();
-                    let bh = compact_button_height(ui, std::slice::from_ref(&caption), bw);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(bw, bh), egui::Sense::hover());
-                    if vcl_wrapped_button(ui, rect, true, &caption).1 { choice = Some(2); }
                 } else {
                     let selected = form.selected_rule.filter(|i| *i < form.rules.len());
                     let captions = [raw("Caption.btnDeleteAction", "< &Delete"), raw("Caption.btnUp", "Up"), raw("Caption.btnDown", "Down")];
@@ -349,21 +358,6 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                         if let Some(found) = name.as_ref().and_then(|n| form.macros.iter().find(|m| m.name.eq_ignore_ascii_case(n))) { form.rules = found.rules.clone(); form.selected_rule = None; }
                         form.macro_name = name;
                     }
-                    // The tiny glyphs were ambiguous on a narrow display.
-                    // Reuse the localized macro-dialog titles and keep
-                    // the established save/overwrite/delete handlers.
-                    let captions = [t("Button.btnSaveMacro", "Save Macro"), t("Button.btnDeleteMacro", "Delete Macro")];
-                    let hints = [t("Caption.macroSaveTitle", "Save Rename Macro"), t("Caption.macroDeleteTitle", "Delete Rename Macro")];
-                    let bw = (ui.available_width() - 4.0) / 2.0;
-                    let bh = compact_button_height(ui, &captions, bw);
-                    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), bh), egui::Sense::hover());
-                    for (i, caption) in captions.iter().enumerate() {
-                        let rect = egui::Rect::from_min_size(row.min + egui::vec2(i as f32 * (bw + 4.0), 0.0), egui::vec2(bw, bh));
-                        let enabled = if i == 0 { !form.rules.is_empty() } else { form.macro_name.is_some() };
-                        let (response, pressed) = vcl_wrapped_button(ui, rect, enabled, caption);
-                        response.on_hover_text(&hints[i]);
-                        if pressed { choice = Some(3 + i); }
-                    }
                     ui.separator();
                     ui.label(t("Caption.lAppliedList", "Applied Actions"));
                     for (index, rule) in form.rules.iter().enumerate() {
@@ -375,6 +369,19 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
         });
     });
     form.compact_page = selected_page;
+    let action_y = height - button_height - action_height - 3.0;
+    if selected_page == 0 {
+        if vcl_wrapped_button(ui, at(3.0, action_y, width - 6.0, action_height - 5.0), true, &add_caption).1 { choice = Some(2); }
+    } else if selected_page == 1 {
+        let hints = [t("Caption.macroSaveTitle", "Save Rename Macro"), t("Caption.macroDeleteTitle", "Delete Rename Macro")];
+        for (i, caption) in macro_captions.iter().enumerate() {
+            let x = if i == 0 { 3.0 } else { width - button_width - 3.0 };
+            let enabled = if i == 0 { !form.rules.is_empty() } else { form.macro_name.is_some() };
+            let (response, pressed) = vcl_wrapped_button(ui, at(x, action_y, button_width, action_height - 5.0), enabled, caption);
+            response.on_hover_text(&hints[i]);
+            if pressed { choice = Some(3 + i); }
+        }
+    }
     if vcl_wrapped_button(ui, at(3.0, height - button_height - 3.0, button_width, button_height), true, &footer[0]).1 { choice = Some(0); }
     if ui.put(at(width - button_width - 3.0, height - button_height - 3.0, button_width, button_height), egui::Button::new(&footer[1]).wrap()).clicked() { choice = Some(1); }
     choice

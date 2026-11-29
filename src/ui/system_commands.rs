@@ -90,7 +90,9 @@ pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
         (&mut visuals.widgets.open,active,accent,1.0_f32),
     ]{
         state.bg_fill=fill;state.weak_bg_fill=fill;
-        state.bg_stroke=egui::Stroke::new(width,border);
+        // The contrast must be measured against each state's actual fill,
+        // not just the (darker) panel behind the button.
+        state.bg_stroke=egui::Stroke::new(width,super::skin_pane::readable_color(border,fill,3.0));
         state.fg_stroke=egui::Stroke::new(1.5_f32,text);
         state.corner_radius=egui::CornerRadius::same(4);
         state.expansion=0.0;

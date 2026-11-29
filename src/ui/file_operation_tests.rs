@@ -274,7 +274,9 @@ fn file_exists_buttons_answer_their_access_keys() {
 fn in_app_windows_move_by_their_title_bar() {
     let (root, ctx, mut app) = fixture("dragtitle");
     app.system_box("Title", "Text", ndr::msgbox::MB_OK, |_, _, _| {});
-    draw(&mut app, &ctx);
+    // Egui centers a new modal using its measured size on the next frame.
+    // Measure the actual settled origin, not its provisional first-frame origin.
+    for _ in 0..4 { draw(&mut app, &ctx); }
     draw(&mut app, &ctx);
     let before = app.msgboxes[0].layout.as_ref().unwrap().origin;
     // The title bar is right above the body (origin).
