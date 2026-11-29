@@ -4,6 +4,10 @@ pub mod cache;
 pub mod folder_cache;
 pub mod compat;
 pub mod fsops;
+#[cfg(windows)]
+mod wsl_delete;
+#[cfg(windows)]
+mod wsl_path;
 mod operation_diagnostic;
 pub mod native;
 pub mod remote;

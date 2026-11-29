@@ -4,7 +4,7 @@
 //! cbAddress (49,4 449×21), btnOk (511,4 70×22, Default), btnCancel (587,4 70×22)), pMain (0,51: pDrives (1,1 width 43), Shape1 (44), TreeView (45,1)),
 //! bbFunctions (0,608 657×19).
 //! Difference (HANDOFF): folder/drive icons are drawn shapes instead of the original ImageList. No drive-button images. Window size/position saving (TntFormClose) is not done yet.
-use super::original_dialogs::{DialogKind, DialogResult};
+use super::original_dialogs::{DialogKind,DialogResult,DeleteWarningMode,DeleteWarningChoice};
 use super::*;
 use ndr::folder_tree::{self, ScanOptions, Tree};
 use ndr::msgbox::MB_ICONASTERISK;
@@ -1933,11 +1933,36 @@ impl App {
         if Some(item) == form.tree.root || Path::new(&path).parent().is_none() {
             return;
         }
+        // WSL has no Windows Recycle Bin. Use the same explicit permanent
+        // confirmation and cancellable worker as the main file pane, rather
+        // than blocking the F10 window inside SHFileOperation.
+        if fsops::is_wsl_unc(Path::new(&path)){
+            let target=PathBuf::from(path);
+            let name=super::file_commands::display_name(&target);
+            self.delete_warning(DeleteWarningMode::Delete,1,&name,move|app,choice,_|{
+                if matches!(choice,DeleteWarningChoice::Yes|DeleteWarningChoice::Delete){app.delete_tree_confirmed(target);}
+            });
+            return;
+        }
         if shell_delete(Path::new(&path), recycle) == 0 && !Path::new(&path).exists() {
             let next = form.tree.items[item].next.or(form.tree.items[item].parent);
             form.tree.remove(item);
             form.dirty = true;
             form.focus(next.or(form.tree.root), 1);
+        }
+    }
+
+    pub(super) fn folder_tree_delete_checked(&mut self,path:&Path,gone:bool){
+        let Some(form)=self.folder_tree_form() else{return};
+        let shown=path.to_string_lossy();
+        let Some(item)=form.tree.find_path(&shown).filter(|i|Some(*i)!=form.tree.root&&form.tree.full_path(*i)==shown)else{return};
+        if gone{
+            let next=form.tree.items[item].next.or(form.tree.items[item].parent);
+            form.tree.remove(item);form.dirty=true;form.focus(next.or(form.tree.root),1);
+        }else{
+            // Partial deletion or an error: refresh only that subtree on the
+            // existing tree worker, retaining the selection if it survives.
+            form.start_scan(Some(shown.to_string()),Some(shown.to_string()));
         }
     }
 

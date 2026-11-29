@@ -2408,8 +2408,8 @@ impl App {
                             if let (Some(slot), Some(o)) = (bar_slot, original) {
                                 let rect = egui::Rect::from_min_size(line.response.rect.left_top(), egui::vec2(width, row_height));
                                 if cursor_row || selected {
-                                    let bar = super::skin_pane::focus_bar(color, o.back, o.select, cursor_row, selected, list_focus);
-                                    ui.painter().set(slot, egui::Shape::Vec(super::skin_pane::focus_bar_shapes(rect, &bar)));
+                                    let bar = o.focus(color,cursor_row,selected,list_focus);
+                                    ui.painter().set(slot, egui::Shape::Vec(o.focus_shapes(rect,&bar)));
                                 }
                                 if selected {
                                     ui.painter().extend(super::skin_pane::selection_mark_shapes(rect, o.select));

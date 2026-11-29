@@ -968,13 +968,20 @@ pub(super) fn delete_button_rule(rows: &mut [Row]) {
     }
 }
 
+// A 21-unit legacy edit is 24 logical pixels. Scale the entire form so
+// larger controls cannot collide with their neighbours or group boundaries.
+const SETTINGS_Y:f32=24.0/21.0;
+const SETTINGS_FIELD_HEIGHT:f32=24.0;
+fn settings_edit(ui:&mut egui::Ui,rect:egui::Rect,edit:egui::TextEdit<'_>)->egui::Response{
+    ui.put(rect,edit.margin(egui::Margin::symmetric(5,2)).min_size(rect.size()).desired_width((rect.width()-10.0).max(1.0)))
+}
 fn put_label(ui: &mut egui::Ui, rect: egui::Rect, text: &str) {
-    super::original_dialogs::put_left(ui, rect, egui::Label::new(text.replace('&', "")).truncate());
+    super::original_dialogs::put_left_centered(ui, rect, egui::Label::new(text.replace('&', "")).truncate());
 }
 
 fn put_check(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui::Rect) {
     if let Some(Row::Check { label, value, .. }) = index_of(rows, key).map(|i| &mut rows[i]) {
-        super::original_dialogs::access_checkbox(ui, rect, value, label);
+        super::original_dialogs::access_checkbox_centered(ui, rect, value, label);
     }
 }
 
@@ -982,12 +989,12 @@ fn put_check(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui::Rect) {
 fn put_edit(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui::Rect) {
     match index_of(rows, key).map(|i| &mut rows[i]) {
         Some(Row::Text { value, read_only: false, max, upper, .. }) => {
-            if ui.put(rect, egui::TextEdit::singleline(value).char_limit(*max)).changed() && *upper {
+            if settings_edit(ui,rect,egui::TextEdit::singleline(value).char_limit(*max)).changed() && *upper {
                 *value = value.to_uppercase();
             }
         }
         Some(Row::Folder { value, .. } | Row::Program { value, .. }) => {
-            ui.put(rect, egui::TextEdit::singleline(value));
+            settings_edit(ui,rect,egui::TextEdit::singleline(value));
         }
         _ => {}
     }
@@ -998,7 +1005,9 @@ fn put_combo(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui::Rect) {
     if let Some(Row::Combo { key: id, choices, selected, .. }) = index_of(rows, key).map(|i| &mut rows[i]) {
         let text = selected.and_then(|i| choices.get(i)).map(|(_, d)| d.clone()).unwrap_or_default();
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            egui::ComboBox::from_id_salt(("settings-combo", id.as_str())).width(rect.width() - 8.0).selected_text(text).show_opaque(ui, |ui| {
+            ui.spacing_mut().interact_size.y=rect.height();
+            ui.spacing_mut().button_padding=egui::vec2(4.0,2.0);
+            egui::ComboBox::from_id_salt(("settings-combo", id.as_str())).width((rect.width()-8.0).max(1.0)).selected_text(text).show_opaque(ui, |ui| {
                 for (i, (_, display)) in choices.iter().enumerate() {
                     ui.selectable_value(selected, Some(i), display.as_str());
                 }
@@ -1010,31 +1019,34 @@ fn put_combo(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui::Rect) {
 /// In place of the original TComboBox (csDropDown, text can be typed): a text field plus a button for the original Items list.
 fn put_dropdown_edit(ui: &mut egui::Ui, rows: &mut [Row], key: &str, rect: egui::Rect, items: &[&str]) {
     let Some(Row::Text { value, .. }) = index_of(rows, key).map(|i| &mut rows[i]) else { return };
-    ui.put(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() - 18.0, rect.height())), egui::TextEdit::singleline(value));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(rect.min + egui::vec2(rect.width() - 17.0, 0.0), egui::vec2(17.0, rect.height()))), |ui| {
-        ui.menu_button("▼", |ui| {
-            for item in items {
-                if ui.button(*item).clicked() {
-                    *value = (*item).to_owned();
-                    ui.close();
-                }
-            }
-        });
+    let arrow=rect.height().min(rect.width()*0.35);
+    let field=egui::Rect::from_min_max(rect.min,egui::pos2(rect.right()-arrow-2.0,rect.bottom()));
+    let button=egui::Rect::from_min_max(egui::pos2(rect.right()-arrow,rect.top()),rect.max);
+    settings_edit(ui,field,egui::TextEdit::singleline(value));
+    let response=ui.scope(|ui|{
+        ui.spacing_mut().button_padding=egui::vec2(2.0,1.0);
+        ui.put(button,egui::Button::new(RichText::new("▼").size(9.0)))
+    }).inner;
+    egui::Popup::menu(&response).show(|ui|{
+        for item in items{
+            if ui.button(*item).clicked(){*value=(*item).to_owned();ui.close();}
+        }
     });
 }
 
 /// In place of the original TEdit + TUpDown (Associate): 16-wide up/down buttons right of the text field (Min-Max, step 1).
 fn put_updown(ui: &mut egui::Ui, rows: &mut [Row], key: &str, edit: egui::Rect, min: i64, max: i64) {
     let Some(Row::Text { value, .. }) = index_of(rows, key).map(|i| &mut rows[i]) else { return };
-    ui.put(edit, egui::TextEdit::singleline(value));
+    settings_edit(ui,edit,egui::TextEdit::singleline(value));
     let half = edit.height() / 2.0;
     let current = value.trim().parse::<i64>().ok();
     for (dy, glyph, step) in [(0.0, "▲", 1i64), (half, "▼", -1)] {
         let rect = egui::Rect::from_min_size(edit.right_top() + egui::vec2(0.0, dy), egui::vec2(16.0, half));
         let clicked = ui
             .scope(|ui| {
-                ui.spacing_mut().button_padding = egui::Vec2::ZERO;
-                ui.put(rect, egui::Button::new(RichText::new(glyph).size(7.0))).clicked()
+                ui.spacing_mut().button_padding=egui::Vec2::ZERO;
+                ui.spacing_mut().interact_size.y=half;
+                ui.put(rect,egui::Button::new(RichText::new(glyph).size(8.0))).clicked()
             })
             .inner;
         if clicked {
@@ -1051,7 +1063,7 @@ fn list_frame(ui: &egui::Ui, rect: egui::Rect) {
 /// One original page (TabSheet background = origin). Positions as in the DFM; positions inside a group add the group's Left/Top.
 fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin: egui::Pos2, scale_x: f32, enter: bool, delete: bool) -> Option<SettingsAction> {
     use super::original_dialogs::{group_box, put_left};
-    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(origin + egui::vec2(x * scale_x, y), egui::vec2(w * scale_x, h));
+    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(origin+egui::vec2(x*scale_x,y*SETTINGS_Y),egui::vec2(w*scale_x,h*SETTINGS_Y));
     let captions = form.captions.clone();
     let cap = |key: &str, fallback: &str| captions.get(key).cloned().unwrap_or_else(|| fallback.to_owned()).replace('&', "");
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -1079,7 +1091,7 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             group_box(ui, at(7.0, 107.0, 208.0, 112.0), &cap("RadioGroup.rgCharCase", "Charcase"));
             if let Some(Row::Combo { choices, selected, .. }) = index_of(rows, "CharacterCase").map(|i| &mut rows[i]) {
                 for (i, (_, display)) in choices.iter().enumerate() {
-                    if put_left(ui, at(15.0, 107.0 + 20.0 + i as f32 * 24.0, 196.0, 17.0), egui::RadioButton::new(*selected == Some(i), display.as_str())).clicked() {
+                    if super::original_dialogs::put_left_centered(ui, at(15.0, 107.0 + 20.0 + i as f32 * 24.0, 196.0, 17.0), egui::RadioButton::new(*selected == Some(i), display.as_str())).clicked() {
                         *selected = Some(i);
                     }
                 }
@@ -1104,8 +1116,8 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             put_updown(ui, rows, "ListLineSpace", at(vx + 102.0, vy + 128.0, 40.0, 21.0), 0, 10);
             put_label(ui, at(vx + 166.0, vy + 131.0, 82.0, 15.0), &label_of(rows, "ThumbnailSize"));
             put_updown(ui, rows, "ThumbnailSize", at(vx + 249.0, vy + 128.0, 40.0, 21.0), 64, 300);
-            ui.painter().hline(origin.x + (vx + 10.0) * scale_x..=origin.x + (vx + 304.0) * scale_x, origin.y + vy + 160.0, stroke);
-            ui.painter().vline(origin.x + (vx + 160.0) * scale_x, origin.y + vy + 166.0..=origin.y + vy + 405.0, stroke);
+            ui.painter().hline(origin.x + (vx + 10.0) * scale_x..=origin.x + (vx + 304.0) * scale_x, origin.y+(vy+160.0)*SETTINGS_Y, stroke);
+            ui.painter().vline(origin.x + (vx + 160.0) * scale_x, origin.y+(vy+166.0)*SETTINGS_Y..=origin.y+(vy+405.0)*SETTINGS_Y, stroke);
             for (side, n, x) in [("Left", "1", 10.0), ("Right", "2", 167.0)] {
                 let title = cap(&format!("Caption.lListView{n}"), if n == "1" { "Left Pane" } else { "Right Pane" });
                 put_left(ui, at(vx + x, vy + 164.0, 140.0, 16.0), egui::Label::new(RichText::new(title).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())).color(blue)));
@@ -1260,7 +1272,7 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
             // Previously the row was left out, leaving a gap.
             ui.add_enabled_ui(false, |ui| {
                 let mut unused = false;
-                super::original_dialogs::access_checkbox(ui, at(24.0, 61.0, 505.0, 17.0), &mut unused, &cap("Caption.chkUseExtArcProgram", "Use external archive programs"));
+                super::original_dialogs::access_checkbox_centered(ui, at(24.0, 61.0, 505.0, 17.0), &mut unused, &cap("Caption.chkUseExtArcProgram", "Use external archive programs"));
             });
             put_label(ui, at(46.0, 253.0, 300.0, 15.0), &label_of(rows, "DefaultDeleteButton"));
             put_combo(ui, rows, "DefaultDeleteButton", at(46.0, 270.0, 101.0, 21.0));
@@ -1282,7 +1294,7 @@ fn original_page(ui: &mut egui::Ui, form: &mut SettingsForm, tab: usize, origin:
                 for (ly, label) in [(29.0, "ARJ:"), (65.0, "RAR:"), (101.0, "7Z:"), (137.0, "ALZ:")] {
                     put_label(ui, at(32.0 + 26.0, 24.0 + ly, 50.0, 15.0), label);
                     let mut empty = String::new();
-                    ui.put(at(32.0 + 77.0, 24.0 + ly - 4.0, 356.0, 21.0), egui::TextEdit::singleline(&mut empty));
+                    settings_edit(ui,at(32.0+77.0,24.0+ly-4.0,356.0,21.0),egui::TextEdit::singleline(&mut empty));
                     let _ = ui.put(at(32.0 + 439.0, 24.0 + ly - 6.0, 30.0, 23.0), egui::Button::new("..."));
                 }
             });
@@ -1408,10 +1420,12 @@ fn list_page(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsActio
     let browse_folder = form.browse_folder.as_str();
     let browse_program = form.browse_program.as_str();
     let tab = form.tab;
+    ui.spacing_mut().interact_size.y=SETTINGS_FIELD_HEIGHT;
+    ui.spacing_mut().item_spacing.y=5.0;
     egui::ScrollArea::vertical().id_salt(("settings-tab", tab)).auto_shrink([false, false]).show(ui, |ui| {
         let label_width = (ui.available_width() * 0.42).clamp(120.0, 280.0);
         let label_cell = |ui: &mut egui::Ui, text: &str| {
-            ui.allocate_ui_with_layout(egui::vec2(label_width, 24.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.allocate_ui_with_layout(egui::vec2(label_width, SETTINGS_FIELD_HEIGHT), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_width(label_width);
                 ui.set_max_width(label_width);
                 ui.add(egui::Label::new(text.replace('&', "")).wrap());
@@ -1434,8 +1448,8 @@ fn list_page(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsActio
                     ui.horizontal(|ui| {
                         label_cell(ui, label);
                         if *read_only {
-                            ui.add(egui::TextEdit::singleline(&mut value.as_str()).desired_width(f32::INFINITY));
-                        } else if ui.add(egui::TextEdit::singleline(value).char_limit(*max).desired_width(f32::INFINITY)).changed() && *upper {
+                            ui.add(egui::TextEdit::singleline(&mut value.as_str()).min_size(egui::vec2(0.0,SETTINGS_FIELD_HEIGHT)).margin(egui::Margin::symmetric(5,2)).desired_width(f32::INFINITY));
+                        } else if ui.add(egui::TextEdit::singleline(value).min_size(egui::vec2(0.0,SETTINGS_FIELD_HEIGHT)).margin(egui::Margin::symmetric(5,2)).char_limit(*max).desired_width(f32::INFINITY)).changed() && *upper {
                             *value = value.to_uppercase();
                         }
                     });
@@ -1443,7 +1457,7 @@ fn list_page(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsActio
                 Row::Folder { label, value, .. } => {
                     ui.horizontal(|ui| {
                         label_cell(ui, label);
-                        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - 96.0));
+                        ui.add(egui::TextEdit::singleline(value).min_size(egui::vec2(0.0,SETTINGS_FIELD_HEIGHT)).margin(egui::Margin::symmetric(5,2)).desired_width(ui.available_width() - 96.0));
                         if ui.button(browse_folder).clicked() {
                             action = Some(SettingsAction::BrowseFolder(index));
                         }
@@ -1452,7 +1466,7 @@ fn list_page(ui: &mut egui::Ui, form: &mut SettingsForm) -> Option<SettingsActio
                 Row::Program { label, value, .. } => {
                     ui.horizontal(|ui| {
                         label_cell(ui, label);
-                        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - 96.0));
+                        ui.add(egui::TextEdit::singleline(value).min_size(egui::vec2(0.0,SETTINGS_FIELD_HEIGHT)).margin(egui::Margin::symmetric(5,2)).desired_width(ui.available_width() - 96.0));
                         if ui.button(browse_program).clicked() {
                             action = Some(SettingsAction::BrowseProgram(index));
                         }
@@ -1532,9 +1546,9 @@ pub(super) fn settings_ui(ui: &mut egui::Ui, form: &mut SettingsForm, enter: boo
     // On a small logical viewport, scroll the page instead of hiding the
     // footer outside the modal. Desktop layouts retain the original geometry.
     let screen = ui.ctx().content_rect();
-    if screen.width() < 620.0 || screen.height() < 600.0 {
+    if screen.width() < 620.0 || screen.height() < 660.0 {
         let viewport_width = (screen.width() - 40.0).max(120.0).min(width);
-        let viewport_height = (screen.height() - 155.0).clamp(60.0, 437.0);
+        let viewport_height = (screen.height()-155.0).clamp(60.0,437.0*SETTINGS_Y);
         ui.set_width(viewport_width);
         ui.set_max_width(viewport_width);
         // Follow keyboard tab changes (and the initial selected tab), but
@@ -1560,7 +1574,7 @@ pub(super) fn settings_ui(ui: &mut egui::Ui, form: &mut SettingsForm, enter: boo
         let tab = form.tab.min(form.tabs.len().saturating_sub(1));
         if tab < 8 && !(tab == 0 && reflow_display) {
             action = egui::ScrollArea::both().id_salt(("settings-compact-page", tab)).max_width(viewport_width).max_height(viewport_height).auto_shrink([false, false]).show(ui, |ui| {
-                let (page, _) = ui.allocate_exact_size(egui::vec2(553.0 * scale_x, 437.0), egui::Sense::hover());
+                let (page, _) = ui.allocate_exact_size(egui::vec2(553.0*scale_x,437.0*SETTINGS_Y), egui::Sense::hover());
                 original_page(ui, form, tab, page.min, scale_x, enter, delete)
             }).inner;
         } else {
@@ -1586,10 +1600,10 @@ pub(super) fn settings_ui(ui: &mut egui::Ui, form: &mut SettingsForm, enter: boo
         }
         return action;
     }
-    let (area, _) = ui.allocate_exact_size(egui::vec2(width, 512.0), egui::Sense::hover());
-    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x * scale_x, y), egui::vec2(w * scale_x, h));
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width,512.0*SETTINGS_Y), egui::Sense::hover());
+    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min+egui::vec2(x*scale_x,y*SETTINGS_Y),egui::vec2(w*scale_x,h*SETTINGS_Y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(at(9.0, 8.0, 557.0, 22.0)), |ui| {
-        egui::ScrollArea::horizontal().id_salt("settings-tabs").max_height(22.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt("settings-tabs").max_height(22.0*SETTINGS_Y).auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
                 for (index, title) in form.tab_titles.iter().enumerate() {

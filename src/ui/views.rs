@@ -921,7 +921,7 @@ impl App {
                                     let line_height = gdi_line.unwrap_or_else(|| fonts.row_height(&font));
                                     thumbnail_text_height(&caption, thumb, 4, 2.0, line_height, entry.drive, &mut |c| fonts.glyph_width(&font, c))
                                 });
-                                let (top, bottom, line) = super::skin_pane::thumbnail_focus(o.select, o.back, cursor_row, marked, false, list_focused);
+                                let (top, bottom, line) = o.thumbnail_focus(cursor_row,marked,list_focused);
                                 let bar = super::skin_pane::thumbnail_focus_rect(response.rect, thumb, text_height);
                                 ui.painter().set(slot, egui::Shape::Vec(super::skin_pane::rounded_gradient_shapes(bar, 4.0, top, bottom, line)));
                             }

@@ -183,6 +183,13 @@ impl App {
             }
         }
         if close_modal || finished.is_some() {
+            if let Some(path)=self.job.as_mut().and_then(|job|job.tree_delete.take()){
+                let tx=self.async_tx.clone();
+                thread::spawn(move||{
+                    let gone=std::fs::symlink_metadata(&path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+                    let _=tx.send(AsyncResult::TreeDeleteChecked{path,gone});
+                });
+            }
             if let Some(scope) = self.job.as_mut().and_then(|job| job.folder_mutations.take()) {
                 self.invalidate_folder_mutations(&scope);
             }

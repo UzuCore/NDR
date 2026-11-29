@@ -87,7 +87,10 @@ impl App {
     /// the name after its width + 8 (bbtext, bbover when hovered), a pressed cell shifts by (1, 1), and bbdividerimg at the cell's right end - 2 (vertically centered).
     pub(super) fn skin_function_key_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, skin: &ndr::styles::Skin) {
         let rect = ui.max_rect();
-        if let Some(back) = skin.values.get("buttonbar.bbbackimg").cloned().and_then(|file| self.skin_bitmap(ctx, &file)) {
+        if skin.theme_name()=="GitHub"{
+            let fill=skin.color("Menu","mmainback").map(rgba).unwrap_or(Color32::from_rgb(0x21,0x26,0x2D));
+            ui.painter().rect_filled(rect,0.0,fill);
+        }else if let Some(back) = skin.values.get("buttonbar.bbbackimg").cloned().and_then(|file| self.skin_bitmap(ctx, &file)) {
             let size = back.size_vec2();
             let mut x = rect.left();
             while x < rect.right() {

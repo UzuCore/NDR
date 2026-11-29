@@ -3690,8 +3690,9 @@ fn batch78_repeated_navigation_and_selection_soak() {
         fs::write(large.join(format!("file{i:05}.{}",if i%2==0{"txt"}else{"log"})), [i as u8]).unwrap();
     }
     fs::write(small.join("only.txt"),b"x").unwrap();
+    let cycles=std::env::var("NDR_QA_NAV_CYCLES").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(50).clamp(1,1000);
     let start=Instant::now();
-    for cycle in 0..50 {
+    for cycle in 0..cycles {
         app.navigate(0,large.clone(),false);wait(&mut app,&ctx);
         app.quick_filter(0,"");wait(&mut app,&ctx);
         assert_eq!(app.panes[0].entries.len(),4001);

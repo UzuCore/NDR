@@ -122,6 +122,9 @@ fn concurrent_transfer_refuses_overlapping_destination_but_accepts_distinct_file
     let adjacent = make(&[r"E:\elsewhere\item.txt"], r"D:\target\folder-other", false);
     assert!(folder.overlaps(&inside) && inside.overlaps(&folder));
     assert!(!folder.overlaps(&adjacent));
+    let alias_a=TransferReservation::from_operation(&Operation::Copy{sources:vec![PathBuf::from(r"C:\a\file.txt")],destination:PathBuf::from(r"\\wsl$\Ubuntu\tmp"),move_files:false}).unwrap();
+    let alias_b=TransferReservation::from_operation(&Operation::Copy{sources:vec![PathBuf::from(r"D:\b\file.txt")],destination:PathBuf::from(r"\\wsl.localhost\ubuntu\tmp"),move_files:false}).unwrap();
+    assert!(alias_a.overlaps(&alias_b));
 }
 
 #[test]

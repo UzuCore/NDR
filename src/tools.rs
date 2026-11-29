@@ -488,6 +488,28 @@ pub fn folder_size_summary(roots: &[PathBuf], cancel: &AtomicBool) -> Option<Fol
             summary.add_file(root,metadata.len(),crate::native::folder_size_local_volume(root),&mut Vec::new());
             continue;
         }
+        // Only the non-checkpoint scan uses WSL-local totals. Do not attach
+        // Windows watch identities to native inode observations.
+        #[cfg(windows)]
+        if crate::fsops::is_wsl_unc(root){
+            // Small WSL directories enumerate quickly through Windows and
+            // do not justify starting a process in the distribution. Publish
+            // only a complete bounded scan; otherwise switch to Linux-local
+            // enumeration, never combine partial counts from two backends.
+            let mut quick=FolderSizeSummary::default();
+            let mut budget=(2048,std::time::Instant::now()+std::time::Duration::from_millis(65));
+            if scan_known_directory(root,cancel,&mut quick,false,Some(&mut budget)).is_some()&&quick.errors.is_empty(){
+                summary.merge(quick);continue;
+            }
+            if check_cancel(cancel).is_err(){return None;}
+            if let Some(Ok(out))=crate::wsl_delete::try_size(root,cancel){
+                summary.add_bytes(out.bytes);summary.files+=out.files;summary.folders+=out.folders;
+                // The native scan counts hard-link names but cannot provide
+                // Win32 alias identities for a reusable watch checkpoint.
+                summary.link_overflow=true;continue;
+            }
+            if check_cancel(cancel).is_err(){return None;}
+        }
         let verify=crate::native::folder_size_local_volume(root);
         scan_known_directory(root,cancel,&mut summary,verify,None)?;
     }

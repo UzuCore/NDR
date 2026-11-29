@@ -24,6 +24,13 @@ fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
 /// cached folder-size observations, not for filesystem authorization.
 pub fn folder_paths_related(a: &Path, b: &Path) -> bool {
     use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    // Only differing roots need alias resolution; same-root cache checks
+    // retain the cheap ordinal component comparison used on local disks.
+    if a.components().next()!=b.components().next(){
+        if let (Some(a),Some(b))=(crate::wsl_path::parse(a),crate::wsl_path::parse(b)){
+            let (a,b)=(a.key(),b.key());return a==b||a.starts_with(&format!("{b}\\"))||b.starts_with(&format!("{a}\\"));
+        }
+    }
     let mut a = a.components();
     let mut b = b.components();
     loop {
@@ -1811,13 +1818,15 @@ pub fn dos_device_unc(device: &str) -> Option<String> {
 }
 
 /// The network connection target (dos_device_unc) of a drive letter (root "X:\").
-fn drive_unc_target(root: &Path) -> Option<String> {
+pub(crate) fn drive_unc_target(root: &Path) -> Option<String> {
     use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
-    let text = root.to_string_lossy();
-    let letter = text.chars().next().filter(|c| c.is_ascii_alphabetic() && text[1..].starts_with(':'))?;
-    let mut buffer = vec![0u16; 1024];
+    let mut components=root.components();
+    let Some(std::path::Component::Prefix(prefix))=components.next() else{return None};
+    let letter=match prefix.kind(){std::path::Prefix::Disk(d)|std::path::Prefix::VerbatimDisk(d)=>d,_=>return None};
+    let device=[u16::from(letter),b':' as u16,0];
+    let mut buffer=[0u16;1024];
     // SAFETY: NUL-terminated device name and a buffer of the stated length.
-    let count = unsafe { QueryDosDeviceW(wide(format!("{letter}:")).as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    let count=unsafe{QueryDosDeviceW(device.as_ptr(),buffer.as_mut_ptr(),buffer.len() as u32)};
     if count == 0 {
         return None;
     }

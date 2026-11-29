@@ -1834,6 +1834,35 @@ fn skin_address_segments_shrink_like_the_original_update_display_info() {
 }
 
 #[test]
+fn batch1611_control_borders_and_github_flat_focus(){
+    let ratio=|a:Color32,b:Color32|ndr::styles::contrast_ratio([a.r(),a.g(),a.b(),255],[b.r(),b.g(),b.b(),255]);
+    for theme in ndr::styles::THEMES{
+        let palette=super::system_commands::theme_palette(theme);let v=super::system_commands::palette_visuals(&palette);
+        for state in [&v.widgets.inactive,&v.widgets.hovered,&v.widgets.active,&v.widgets.open]{
+            assert!(state.bg_stroke.width>=1.0,"{theme}");assert!(ratio(state.bg_stroke.color,state.bg_fill)>=3.0,"{theme} {:?}",state.bg_stroke);
+            assert!(ratio(state.fg_stroke.color,state.bg_fill)>=4.5,"{theme}");
+        }
+        assert!(v.selection.stroke.width>=1.0);assert!(ratio(v.selection.stroke.color,v.extreme_bg_color)>=3.0);
+    }
+    let (root,ctx,mut app)=fixture("flat-github","en");app.apply_theme("GitHub");
+    let c=app.original_list_colors();assert!(c.flat);
+    for focus in [true,false]{for cursor in [true,false]{for marked in [true,false]{
+        let bar=c.focus(Color32::from_rgb(0x80,0x42,0x05),cursor,marked,focus);assert_eq!(bar.top,bar.bottom);
+        if cursor&&focus{assert!(ratio(bar.top,c.back)>=4.5);}
+        let (top,bottom,_)=c.thumbnail_focus(cursor,marked,focus);assert_eq!(top,bottom);
+        assert!(matches!(c.focus_shapes(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(100.0,20.0)),&bar)[0],egui::Shape::Rect(_)));
+    }}}
+    let skin=app.current_skin().unwrap();let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,600.0))),..Default::default()},|ctx|{
+        egui::TopBottomPanel::top("flat-test-toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
+        egui::TopBottomPanel::bottom("flat-test-functionbar").exact_height(20.0).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_function_key_bar(ui,ctx,&skin));
+    });
+    let fill=Color32::from_rgb(0x21,0x26,0x2D);
+    assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.fill==fill&&r.rect.width()>990.0)).count(),2);
+    for theme in ["Nexus","Classic"]{app.apply_theme(theme);assert!(!app.original_list_colors().flat);}
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn skin_thumbnail_focus_follows_the_original_draw_focus_style_3() {
     use super::skin_pane::{rounded_gradient_shapes, thumbnail_focus, thumbnail_focus_rect};
     let gray = Color32::from_gray;

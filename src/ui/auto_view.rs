@@ -443,8 +443,8 @@ impl App {
                                 if let (Some(slot), Some(o), Some((color, cursor_row, marked))) = (bar_slot, original, bar_state) {
                                     let rect = egui::Rect::from_min_size(response.rect.min, egui::vec2(column_width, row_height));
                                     if cursor_row || marked {
-                                        let bar = super::skin_pane::focus_bar(color, o.back, o.select, cursor_row, marked, bar_focus);
-                                        ui.painter().set(slot, egui::Shape::Vec(super::skin_pane::focus_bar_shapes(rect, &bar)));
+                                        let bar = o.focus(color,cursor_row,marked,bar_focus);
+                                        ui.painter().set(slot, egui::Shape::Vec(o.focus_shapes(rect,&bar)));
                                     }
                                     if marked {
                                         ui.painter().extend(super::skin_pane::selection_mark_shapes(rect, o.select));
@@ -688,8 +688,8 @@ impl App {
                         let color = pane.view.colors[row].map_or(default, |(r, g, b)| Color32::from_rgb(r, g, b));
                         let label = if auto || entry.drive || original.is_some() { texts[0].as_ref() } else { entry.name.as_str() };
                         if let Some(o) = original.filter(|_| cursor_row || marked) {
-                            let bar = super::skin_pane::focus_bar(color, o.back, o.select, cursor_row, marked, bar_focus);
-                            ui.painter().extend(super::skin_pane::focus_bar_shapes(cell, &bar));
+                            let bar = o.focus(color,cursor_row,marked,bar_focus);
+                            ui.painter().extend(o.focus_shapes(cell,&bar));
                         }
                         let name_color = match original {
                             Some(o) if cursor_row && bar_focus => o.back,

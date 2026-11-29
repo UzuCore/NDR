@@ -456,6 +456,7 @@ pub(super) fn thumbnail_focus_rect(cell: egui::Rect, thumb: f32, text_height: f3
 
 /// Fills the original FUN_007d7b3c (a rounded rectangle path with radius 4) with a vertical gradient brush and strokes it with a 1-pixel pen (GDI+ anti-aliasing).
 pub(super) fn rounded_gradient_shapes(rect: egui::Rect, radius: f32, top: Color32, bottom: Color32, line: Color32) -> Vec<egui::Shape> {
+    if top==bottom{return vec![egui::Shape::rect_filled(rect,radius,top),egui::Shape::rect_stroke(rect,radius,egui::Stroke::new(1.0,line),egui::StrokeKind::Inside)];}
     let lerp = |y: f32| {
         let t = if rect.height() > 0.0 { ((y - rect.top()) / rect.height()).clamp(0.0, 1.0) } else { 0.0 };
         let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
@@ -498,6 +499,7 @@ pub(super) fn selection_mark_shapes(rect: egui::Rect, color: Color32) -> Vec<egu
 /// Original list row colors (skin theme, DrawListItem·DrawFocus·InitSelMarkBitmap): NX default colors.
 #[derive(Clone, Copy)]
 pub(super) struct ListColors {
+    pub flat: bool,
     pub back: Color32,
     pub select: Color32,
     pub size: Color32,
@@ -511,6 +513,36 @@ pub(super) struct ListColors {
 }
 
 impl ListColors {
+    /// The GitHub skin uses one solid fill, without emboss lighting.
+    /// Keep the focus/mark distinctions and ensure inverted cursor text remains readable.
+    pub(super) fn focus(&self,item:Color32,cursor:bool,selected:bool,focused:bool)->FocusBar{
+        if !self.flat{return focus_bar(item,self.back,self.select,cursor,selected,focused)}
+        let base=if !cursor&&selected{self.select}else{item};
+        let fill=match (focused,cursor){
+            (true,true)=>readable_color(base,self.back,4.5),
+            (true,false)=>mix_color(base,self.back,0.15),
+            (false,true)=>mix_color(base,self.back,0.06),
+            (false,false)=>mix_color(base,self.back,0.10),
+        };
+        FocusBar{top:fill,bottom:fill,lines:cursor.then(||if focused{mix_color(self.back,fill,0.20)}else{mix_color(item,self.back,0.25)})}
+    }
+    pub(super) fn focus_shapes(&self,rect:egui::Rect,bar:&FocusBar)->Vec<egui::Shape>{
+        if !self.flat{return focus_bar_shapes(rect,bar)}
+        let mut shapes=vec![egui::Shape::rect_filled(rect,0.0,bar.top)];
+        if let Some(line)=bar.lines{shapes.push(egui::Shape::rect_stroke(rect,0.0,egui::Stroke::new(1.0,line),egui::StrokeKind::Inside));}
+        shapes
+    }
+    pub(super) fn thumbnail_focus(&self,cursor:bool,marked:bool,focused:bool)->(Color32,Color32,Color32){
+        if !self.flat{return thumbnail_focus(self.select,self.back,cursor,marked,false,focused)}
+        let (fill,line)=match (focused,cursor){
+            (true,true)=>(0.4,if marked{0.9}else{0.6}),
+            (true,false)=>(0.2,0.4),
+            (false,true)=>(0.2,if marked{0.7}else{0.4}),
+            (false,false)=>(0.1,0.3),
+        };
+        let color=mix_color(self.select,self.back,fill);
+        (color,color,mix_color(self.select,self.back,line))
+    }
     /// Cell text color of the original DrawListItem: for the cursor row, NXBACK if focused (SetCanvasColor inverts it), otherwise the item color.
     /// Otherwise size NXSIZE (read-only NXREADONLY, hidden NXHIDDEN), date NXTIME, attributes NXATTR, description NXDESC, and the rest the item color.
     pub(super) fn cell(&self, column: super::list_view::DetailColumn, item: Color32, attributes: u32, cursor: bool, focused: bool) -> Color32 {
@@ -1452,6 +1484,7 @@ impl App {
     pub(super) fn original_list_colors(&self) -> ListColors {
         let c = |key: &str| self.basic_list_color(key);
         ListColors {
+            flat: self.settings.text_ref("Theme",ndr::styles::DEFAULT_THEME)=="GitHub",
             back: c("NXBACK"),
             select: c("NXSELECT"),
             size: c("NXSIZE"),

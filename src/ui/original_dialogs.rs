@@ -35,6 +35,7 @@ pub(super) enum DialogKind {
     Rename { message: String, name: String, extension: String },
     DeleteWarning { message: String, show_delete: bool, default_button: usize },
     DeleteConfirm { message: String, attributes: String },
+    DeletePreparing { message:String,cancel:Arc<AtomicBool> },
     Attributes(AttributeForm),
     Split(super::split_dialogs::SplitForm),
     Join(super::split_dialogs::JoinForm),
@@ -691,6 +692,15 @@ impl App {
         super::movable_modal(ctx, modal_id).show(ctx, |ui| {
             let title_row = super::modal_title_start(ui, &title);
             match &mut dialog.kind {
+                DialogKind::DeletePreparing{message,..}=>{
+                    ui.set_min_width(280.0);
+                    ui.horizontal(|ui|{ui.spinner();ui.label(message.as_str());});
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        if ui.add_sized([90.0,25.0],egui::Button::new(get_text_buttons.1.as_str())).clicked(){outcome=Outcome::Cancel;}
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
                 DialogKind::Prompt { message, value, history, password, .. } => {
                     if screen.width() < 500.0 || screen.height() < 230.0 {
                         let width = (screen.width() - 40.0).clamp(120.0, 444.0);
@@ -1275,6 +1285,7 @@ impl App {
             // Original TfDelConfirm: btnAll 8, btnYes 4, btnNo 2 (0x41ee68/0x41ee7c/0x41ee90); closing with × leaves 0 and OnClose (0x41eea4) makes it 0x10.
             (Outcome::Cancel, DialogKind::DeleteConfirm { .. }) => DialogResult::DeleteConfirm(DeleteConfirmChoice::Cancel),
             (_, DialogKind::DeleteConfirm { .. }) => DialogResult::DeleteConfirm(DeleteConfirmChoice::No),
+            (_,DialogKind::DeletePreparing{..})=>DialogResult::DeleteConfirm(DeleteConfirmChoice::Cancel),
             (_, DialogKind::Prompt { .. }) => DialogResult::Text(None),
         };
         self.answer_dialog(result, ctx);
@@ -1434,8 +1445,15 @@ pub(super) fn caption_width(ui: &egui::Ui, caption: &str) -> f32 {
 
 /// VCL TCheckBox ('&' accelerator character in Caption): typing the accelerator character toggles the value. true if it changed.
 pub(super) fn access_checkbox(ui: &mut egui::Ui, rect: egui::Rect, value: &mut bool, caption: &str) -> bool {
-    let (job, access) = access_job(ui, caption);
-    let mut changed = put_left(ui, rect, egui::Checkbox::new(value, job)).changed();
+    access_checkbox_aligned(ui,rect,value,caption,false)
+}
+pub(super) fn access_checkbox_centered(ui:&mut egui::Ui,rect:egui::Rect,value:&mut bool,caption:&str)->bool{
+    access_checkbox_aligned(ui,rect,value,caption,true)
+}
+fn access_checkbox_aligned(ui:&mut egui::Ui,rect:egui::Rect,value:&mut bool,caption:&str,center:bool)->bool{
+    let (job,access)=access_job(ui,caption);
+    let widget=egui::Checkbox::new(value,job);
+    let mut changed=if center{put_left_centered(ui,rect,widget)}else{put_left(ui,rect,widget)}.changed();
     if ui.is_enabled() && take_dialog_char(ui.ctx(), access) {
         *value = !*value;
         changed = true;
@@ -1444,6 +1462,10 @@ pub(super) fn access_checkbox(ui: &mut egui::Ui, rect: egui::Rect, value: &mut b
 }
 
 /// Original TLabel/TCheckBox placement (top-left aligned). Since ui.put stretches and centers in the rect, labels and checkboxes are placed with this.
+pub(super) fn put_left_centered(ui:&mut egui::Ui,rect:egui::Rect,widget:impl egui::Widget)->egui::Response{
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),|ui|ui.add(widget)).inner
+}
+
 pub(super) fn put_left(ui: &mut egui::Ui, rect: egui::Rect, widget: impl egui::Widget) -> egui::Response {
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| ui.add(widget)).inner
 }

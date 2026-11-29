@@ -659,6 +659,7 @@ struct Job {
     serial: u64,
     reservation: Option<file_operation::TransferReservation>,
     folder_mutations: Option<pane_chrome::FolderMutationScope>,
+    tree_delete:Option<PathBuf>,
     /// Apply-to-all conflicts are scoped to one copy job, never shared across
     /// concurrently running copy/move workers.
     conflict_policy: Option<ConflictChoice>,
@@ -701,6 +702,7 @@ impl Job {
             serial: 0,
             reservation: None,
             folder_mutations: None,
+            tree_delete:None,
             conflict_policy: None,
             receiver,
             cancel,
@@ -782,6 +784,7 @@ enum AsyncResult {
     /// Original TNXShellChangeNotify thread notification (ThreadNotification 0x7b3830): the folder that panel was watching changed.
     FolderChanged { pane: usize, path: PathBuf, watch: Arc<AtomicBool>, queued: Arc<AtomicBool> },
     ProtectedItems(file_commands::DeleteRun),
+    TreeDeleteChecked{path:PathBuf,gone:bool},
     AttributesApplied(pane_commands::AttributeRun),
     SplitDone { source: PathBuf, outcome: Result<ndr::split::SplitResult, String>, cancelled: bool },
     JoinDone { count: usize, outcome: Result<(), String>, cancelled: bool },
@@ -2064,6 +2067,7 @@ impl App {
                     self.folder_changed(pane, &path, &watch);
                 }
                 AsyncResult::ProtectedItems(run) => self.protected_step(run),
+                AsyncResult::TreeDeleteChecked{path,gone}=>self.folder_tree_delete_checked(&path,gone),
                 AsyncResult::AttributesApplied(run) => self.attribute_step(run),
                 AsyncResult::SplitDone { source, outcome, cancelled } => self.split_done(source, outcome, cancelled),
                 AsyncResult::JoinDone { count, outcome, cancelled } => self.join_done(count, outcome, cancelled),

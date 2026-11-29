@@ -244,9 +244,9 @@ pub fn run_with_locale(
                     }
                 }
                 fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
-                if let Some((files, bytes)) =
-                    tree_totals(&sources, &destination, move_files, j.options.use_descriptions, &j.cancel)
-                {
+                // UNC file enumeration can be slow even for a progress-only
+                // count. Let the worker report actual work for WSL transfers.
+                if let Some((files,bytes))=(!is_wsl_unc(&destination)&&!sources.iter().any(|p|is_wsl_unc(p))).then(||tree_totals(&sources,&destination,move_files,j.options.use_descriptions,&j.cancel)).flatten(){
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: Some(bytes) });
                 }
                 let count = sources.len();
@@ -259,7 +259,7 @@ pub fn run_with_locale(
                         let mut target = destination.join(name);
                         let mut source_absolute=absolute(&s)?;
                         let mut target_absolute=absolute(&target)?;
-                        if source_absolute.to_string_lossy().eq_ignore_ascii_case(&target_absolute.to_string_lossy()) {
+                        if same_transfer_path(&source_absolute,&target_absolute) {
                             // A move in place has nothing to do.
                             if move_files {
                                 return Ok(());
@@ -314,8 +314,12 @@ pub fn run_with_locale(
                 // report as done (chosen items for the Recycle Bin, every file, folder and link otherwise); the original counts files only.
                 let total = if use_bin {
                     Some(sources.iter().filter(|p| fs::symlink_metadata(p).is_ok()).count() as u64)
-                } else {
-                    delete_totals(&sources, &[], true, &j.cancel).map(|total| total.0)
+                }else if sources.iter().any(|p|is_wsl_unc(p)){
+                    // The protected-item preparation has already enumerated
+                    // the tree. Do not scan WSL again just for a progress total.
+                    None
+                }else{
+                    delete_totals(&sources,&[],true,&j.cancel).map(|total|total.0)
                 };
                 if let Some(files) = total {
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: None });
@@ -326,6 +330,12 @@ pub fn run_with_locale(
                     let boundary = index + 1 < count;
                     if !use_bin { j.prepare_description_delete(&p); }
                     let result = if use_bin {
+                        if is_wsl_unc(&p){
+                            // Never let the Windows shell silently turn a
+                            // requested recycle operation into permanent delete.
+                            j.report(p,"WSL does not support the Windows Recycle Bin. Confirm permanent deletion instead.".into(),boundary)?;
+                            continue;
+                        }
                         if fs::symlink_metadata(&p).is_err() {
                             continue;
                         }
@@ -356,7 +366,7 @@ pub fn run_with_locale(
                 }
             }
             Operation::DeleteSkipping { sources, skipped } => {
-                if let Some((files, _)) = delete_totals(&sources, &skipped, true, &j.cancel) {
+                if let Some((files,_))=(!sources.iter().any(|p|is_wsl_unc(p))).then(||delete_totals(&sources,&skipped,true,&j.cancel)).flatten(){
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: None });
                 }
                 let count = sources.len();
@@ -413,7 +423,14 @@ pub fn run_with_locale(
                     return Err("Invalid rename destination".into());
                 }
                 let description = j.description(&source)?;
-                rename_new(&source, &destination)?;
+                if let Err(original)=rename_new(&source,&destination){
+                    #[cfg(windows)]
+                    match crate::wsl_delete::try_transfer(&source,&destination,true,j.options.use_descriptions,&j.cancel,|_|Ok(())){
+                        Some(Ok(_))=>{},Some(Err(e))=>return Err(e),None=>return Err(original),
+                    }
+                    #[cfg(not(windows))]
+                    return Err(original);
+                }
                 j.record_description(&source, &destination, description, true);
                 j.files += 1;
                 j.progress(&destination);
@@ -2228,6 +2245,9 @@ impl Job {
         depth: usize,
         boundary: bool,
     ) -> Result<bool, String> {
+        self.copy_depth_impl(s,d,moving,depth,boundary,true)
+    }
+    fn copy_depth_impl(&mut self,s:&Path,d:&Path,moving:bool,depth:usize,boundary:bool,native_wsl:bool)->Result<bool,String>{
         if depth > 256 {
             return Err(Diag::CopyDepth.render(self.language.as_ref()));
         }
@@ -2235,6 +2255,7 @@ impl Job {
         let m = plain_metadata(s)?.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).to_string())?;
         let existing = plain_metadata(d)?;
         let description = self.description(s)?;
+        let fresh=existing.is_none();
         let mut d = d.to_owned();
         let mut overwrite = false;
         if let Some(existing) = existing {
@@ -2293,6 +2314,15 @@ impl Job {
                 self.copy_progress(s, &d);
                 self.record_description(s, &d, description, true);
                 return Ok(true);
+            }
+        }
+        // Only a fresh top-level destination can use the atomic WSL path.
+        // Existing conflicts, merges, and cross-distribution/Windows paths
+        // keep the original engine and its per-item conflict rules.
+        #[cfg(windows)]
+        if native_wsl&&fresh&&depth==0&&(moving||m.is_dir()||m.len()>=8*1024*1024){
+            if let Some(result)=self.copy_wsl_native(s,&d,moving,description.clone()){
+                return result;
             }
         }
         if m.is_dir() {
@@ -2474,13 +2504,65 @@ impl Job {
         }
         result
     }
+    #[cfg(windows)]
+    fn copy_wsl_native(&mut self,source:&Path,target:&Path,moving:bool,description:Option<String>)->Option<Result<bool,String>>{
+        use crate::wsl_delete::Notice;
+        let cancel=self.cancel.clone();let (files,bytes)=(self.files,self.bytes);
+        let result=crate::wsl_delete::try_transfer(source,target,moving,self.options.use_descriptions,&cancel,|notice|match notice{
+            Notice::Progress{path,files:n,bytes:b}=>{
+                self.files=files.saturating_add(n);self.bytes=bytes.saturating_add(b);
+                self.copy_progress(&path,target);Ok(())
+            },
+            Notice::Error{message,..}=>Err(message),
+        })?;
+        Some(match result{
+            Ok(out)=>{self.files=files.saturating_add(out.files);self.bytes=bytes.saturating_add(out.bytes);self.copy_progress(source,target);self.record_description(source,target,description,moving);if let Some(warning)=out.warning{let _=self.events.send(Event::Error{path:target.to_owned(),message:warning});}Ok(true)},
+            Err(e)=>{self.files=files;self.bytes=bytes;Err(e)},
+        })
+    }
     /// C# DeleteFilteredPath: keeps items under skipped paths and does not delete their parent folders either. Links (reparse points) are not followed;
     /// only the link itself is deleted. The read-only attribute is cleared before deleting. A missing item counts as deleted.
     /// Each deleted file, folder or link increments files (C# deletedItems). Inner errors are reported at once (boundary = work remaining after).
     /// Same rules as the original delete engine: FUN_004156c4 (loop over the chosen items), FUN_00414884 (one file: SetFileAttributesW 0x20 when R/H/S, then DeleteFileW),
     /// FUN_00414dfc (a chosen folder) and FUN_00414b50 (its contents): a reparse point is removed with RemoveDirectoryW without entering it, otherwise the contents first,
     /// then SetFileAttributesW 0x10 and RemoveDirectoryW). The protected-item question (FUN_004150ac) is asked before the job here.
-    fn delete_filtered(&mut self, p: &Path, skipped: &[PathBuf], depth: usize, boundary: bool) -> Result<Disposition, String> {
+    fn delete_filtered(&mut self,p:&Path,skipped:&[PathBuf],depth:usize,boundary:bool)->Result<Disposition,String>{
+        let wsl=is_wsl_unc(p);
+        self.check()?;
+        #[cfg(windows)]
+        if wsl&&(p.file_name().is_none()||crate::wsl_path::parse(p).is_some_and(|p|p.components.is_empty())){
+            return Err("The WSL distribution root cannot be deleted".into());
+        }
+        if skipped.iter().any(|root|delete_path_contains(p,root)){return Ok(Disposition::Skipped);}
+        #[cfg(windows)]
+        let initial=if wsl&&depth==0{fs::symlink_metadata(p).ok()}else{None};
+        #[cfg(windows)]
+        if initial.as_ref().is_some_and(|m|m.is_dir()||is_reparse(m)){
+            if self.deleted_descriptions.as_ref().is_some_and(|batch|!batch.names.is_empty()){
+                self.flush_deleted_descriptions();self.prepare_description_delete(p);
+            }
+            if let Some(result)=self.delete_wsl_native(p,skipped,boundary){return result;}
+        }
+        let before_files=self.files;
+        let result=self.delete_filtered_listed(p,skipped,depth,boundary,None,wsl);
+        #[cfg(windows)]
+        if initial.as_ref().is_some_and(|m|!m.is_dir()&&!is_reparse(m))&&self.files==before_files&&result.is_err()&&!self.cancel.load(Ordering::Relaxed)&&fs::symlink_metadata(p).is_ok_and(|m|!m.is_dir()){
+            // Some Linux symlinks look like regular files to the 9P client.
+            // The failed single-leaf delete can safely use the Linux unlink.
+            if let Some(result)=self.delete_wsl_native(p,skipped,boundary){return result;}
+        }
+        result
+    }
+    #[cfg(windows)]
+    fn delete_wsl_native(&mut self,p:&Path,skipped:&[PathBuf],boundary:bool)->Option<Result<Disposition,String>>{
+        use crate::wsl_delete::{Notice,State};
+        let cancel=self.cancel.clone();let (files,bytes)=(self.files,self.bytes);
+        crate::wsl_delete::try_delete(p,skipped,&cancel,|notice|match notice{
+            Notice::Progress{path,files:n,bytes:b}=>{self.files=files.saturating_add(n);self.bytes=bytes.saturating_add(b);self.delete_progress(&path);Ok(())},
+            Notice::Error{path,message,more}=>self.report(path,message,boundary||more),
+        }).map(|r|r.map(|state|match state{State::Deleted=>Disposition::Deleted,State::Skipped=>Disposition::Skipped,State::Failed=>Disposition::Failed}))
+    }
+    fn delete_filtered_listed(&mut self,p:&Path,skipped:&[PathBuf],depth:usize,boundary:bool,listed:Option<fs::Metadata>,wsl:bool)->Result<Disposition,String>{
         if depth > 256 {
             return Err(Diag::DeleteDepth.render(self.language.as_ref()));
         }
@@ -2495,6 +2577,13 @@ impl Job {
         }
         #[cfg(not(windows))]
         if let Some(parent)=p.parent(){ensure_plain_path(parent)?;}
+        // A normal file can be unlinked without opening it a second time.
+        // Never apply this to directories, reparse points or read-only leaves.
+        // All ancestor checks above remain intact; remove_file never recurses.
+        if wsl && let Some(m)=listed.as_ref().filter(|m|m.is_file()&&!is_reparse(m)&&!m.permissions().readonly()){
+            if fs::remove_file(p).is_ok(){self.files+=1;self.bytes=self.bytes.saturating_add(m.len());self.delete_progress(p);return Ok(Disposition::Deleted);}
+            // A replacement or error is handled by the original fresh path.
+        }
         let m = match fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Disposition::Deleted),
@@ -2526,13 +2615,15 @@ impl Job {
             let mut children = Vec::new();
             for item in fs::read_dir(p).map_err(|e| e.to_string())? {
                 self.check()?;
-                children.push(item.map_err(|e| e.to_string())?.file_name());
+                let item=item.map_err(|e|e.to_string())?;
+                let listed=if wsl{item.metadata().ok()}else{None};
+                children.push((item.file_name(),listed));
             }
-            let count = children.len();
-            for (index, name) in children.into_iter().enumerate() {
-                let child = p.join(name);
-                let child_boundary = boundary || index + 1 < count;
-                match self.delete_filtered(&child, skipped, depth + 1, child_boundary) {
+            let count=children.len();
+            for (index,(name,listed)) in children.into_iter().enumerate(){
+                let child=p.join(name);
+                let child_boundary=boundary||index+1<count;
+                match self.delete_filtered_listed(&child,skipped,depth+1,child_boundary,listed,wsl){
                     Ok(Disposition::Deleted) => {}
                     Ok(other) => kept = Some(kept.map_or(other, |k| if k == Disposition::Failed { k } else { other })),
                     Err(message) => {
@@ -2891,6 +2982,11 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
     }
     Ok(clean)
 }
+fn same_transfer_path(source:&Path,target:&Path)->bool{
+    #[cfg(windows)]
+    if let Some((s,t))=crate::wsl_path::parse(source).and_then(|s|crate::wsl_path::parse(target).map(|t|(s,t))){return s.key()==t.key();}
+    source.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy())
+}
 fn inside(source: &Path, target: &Path) -> Result<bool, String> {
     Ok(inside_absolute(&absolute(source)?,&absolute(target)?))
 }
@@ -2917,8 +3013,10 @@ fn recursive_transfer(source: &Path, destination: &Path, destination_absolute: O
 fn inside_absolute(source:&Path,target:&Path)->bool{
     #[cfg(windows)]
     {
-        let s=source.to_string_lossy().to_lowercase();
-        let t=target.to_string_lossy().to_lowercase();
+        // Resolve the second root only if the first is WSL. Preserve the
+        // root/trailing-separator normalization even for same-prefix UNC.
+        let aliases=crate::wsl_path::parse(source).and_then(|s|crate::wsl_path::parse(target).map(|t|(s.key(),t.key())));
+        let (s,t)=aliases.unwrap_or_else(||(source.to_string_lossy().to_lowercase(),target.to_string_lossy().to_lowercase()));
         s==t || t.strip_prefix(s.as_str()).is_some_and(|suffix|suffix.starts_with('\\'))
     }
     #[cfg(not(windows))]
@@ -3394,6 +3492,10 @@ enum Disposition {
 /// C# IsUnderSkippedPath: case-insensitive comparison after normalizing with Path.GetFullPath.
 pub fn same_or_inside(path: &Path, root: &Path) -> bool {
     let normal = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    #[cfg(windows)]
+    if let Some((path,root))=crate::wsl_path::parse(path).and_then(|p|crate::wsl_path::parse(root).map(|r|(p,r))){
+        let (path,root)=(path.key(),root.key());return path==root||path.starts_with(&(root+"\\"));
+    }
     let (path, root) = (normal(path), normal(root));
     path == root || path.starts_with(&(root + "\\"))
 }
@@ -3443,23 +3545,59 @@ fn clear_read_only(path: &Path, metadata: &fs::Metadata) {
 /// C# FindProtectedDeleteItems: finds items with read-only, system or hidden attributes depth first (selection order).
 /// Links are not followed. Results are (path, those attribute bits).
 pub fn find_protected_delete_items(paths: &[PathBuf]) -> Vec<(PathBuf, u32)> {
+    find_protected_delete_items_cancellable(paths,&AtomicBool::new(false)).unwrap_or_default()
+}
+
+/// Lexical WSL UNC recognition: never query a remote server on the UI thread.
+pub fn is_wsl_unc(path:&Path)->bool{
+    #[cfg(windows)] {crate::wsl_path::is_wsl(path)}
+    #[cfg(not(windows))] {let _=path;false}
+}
+
+pub fn same_wsl_unc_location(a:&Path,b:&Path)->bool{
+    #[cfg(windows)] {crate::wsl_path::same_unc_location(a,b)}
+    #[cfg(not(windows))] {let _=(a,b);false}
+}
+
+/// Native WSL deletion uses exact Linux names; keep case-distinct skipped
+/// siblings separate. The compatibility delete still checks conservatively.
+pub fn delete_path_contains(path:&Path,root:&Path)->bool{
+    #[cfg(windows)]
+    if let Some((path,root))=crate::wsl_path::parse(path).and_then(|p|crate::wsl_path::parse(root).map(|r|(p,r))){
+        return path.distro.eq_ignore_ascii_case(&root.distro)&&path.components.starts_with(&root.components);
+    }
+    same_or_inside(path,root)
+}
+
+/// A conservative path key for overlapping transfers and WSL aliases.
+pub fn operation_path_key(path:&Path)->String{
+    #[cfg(windows)]
+    if let Some(p)=crate::wsl_path::parse(path){return p.key();}
+    path.to_string_lossy().replace('/',"\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// Enumerate no-follow attributes without reopening every ordinary child.
+/// Recheck directories before descending so a replaced link is not traversed.
+pub fn find_protected_delete_items_cancellable(paths:&[PathBuf],cancel:&AtomicBool)->Option<Vec<(PathBuf,u32)>>{
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     const PROTECTED: u32 = 0x1 | 0x2 | 0x4;
     let mut result = Vec::new();
     let mut visited = std::collections::HashSet::new();
-    fn walk(path: &Path, result: &mut Vec<(PathBuf, u32)>, visited: &mut std::collections::HashSet<String>, depth: usize) {
-        if depth > 256 {
-            return;
-        }
-        let Ok(full) = std::path::absolute(path) else { return };
-        let Ok(m) = fs::symlink_metadata(&full) else { return };
+    fn walk(path:&Path,listed:Option<fs::Metadata>,result:&mut Vec<(PathBuf,u32)>,visited:&mut std::collections::HashSet<String>,depth:usize,cancel:&AtomicBool,wsl:bool){
+        if depth>256||cancel.load(Ordering::Relaxed){return;}
+        let Ok(full)=std::path::absolute(path) else{return};
+        // Windows DirEntry metadata comes from directory enumeration. Ordinary
+        // leaves do not require an additional SMB/9P attribute round trip.
+        let m=match listed.filter(|m|!m.is_dir()){
+            Some(m)=>m,None=>match fs::symlink_metadata(&full){Ok(m)=>m,Err(_)=>return},
+        };
         #[cfg(windows)]
         let attributes = m.file_attributes();
         #[cfg(not(windows))]
         let attributes = 0u32;
         let important = attributes & PROTECTED;
-        if (m.is_dir() || important != 0) && !visited.insert(full.to_string_lossy().to_lowercase()) {
+        if (m.is_dir()||important!=0)&&!visited.insert(if wsl{full.to_string_lossy().into_owned()}else{full.to_string_lossy().to_lowercase()}){
             return;
         }
         if important != 0 {
@@ -3469,15 +3607,19 @@ pub fn find_protected_delete_items(paths: &[PathBuf]) -> Vec<(PathBuf, u32)> {
             return;
         }
         if let Ok(children) = fs::read_dir(&full) {
-            for child in children.flatten() {
-                walk(&child.path(), result, visited, depth + 1);
+            for child in children.flatten(){
+                if cancel.load(Ordering::Relaxed){return;}
+                // On non-WSL retain the existing fresh-attribute behavior.
+                let listed=if wsl{child.metadata().ok()}else{None};
+                walk(&child.path(),listed,result,visited,depth+1,cancel,wsl);
             }
         }
     }
-    for path in paths {
-        walk(path, &mut result, &mut visited, 0);
+    for path in paths{
+        if cancel.load(Ordering::Relaxed){return None;}
+        walk(path,None,&mut result,&mut visited,0,cancel,is_wsl_unc(path));
     }
-    result
+    (!cancel.load(Ordering::Relaxed)).then_some(result)
 }
 
 /// Metadata::is_dir() of a link is false, so whether a link is a directory is decided by FILE_ATTRIBUTE_DIRECTORY.
@@ -3496,6 +3638,107 @@ fn attribute_directory(m: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod optimized_delete_tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn batch1620_wsl_unc_classification_and_cancel(){
+        for p in [r"\\wsl$\Ubuntu\tmp\file",r"\\WSL.LOCALHOST\Ubuntu\tmp",r"\\?\UNC\wsl.localhost\Ubuntu\tmp"]{assert!(is_wsl_unc(Path::new(p)),"{p}");}
+        for p in [r"C:\wsl.localhost\tmp",r"\\wsl.localhost.other\Ubuntu\tmp",r"\\server\wsl$\tmp"]{assert!(!is_wsl_unc(Path::new(p)),"{p}");}
+        assert!(find_protected_delete_items_cancellable(&[PathBuf::from(r"\\wsl.localhost\Ubuntu\tmp")],&AtomicBool::new(true)).is_none());
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires explicitly prepared, NDR-owned Ubuntu WSL fixture"]
+    fn batch1621_real_wsl_delete_fixture(){
+        use std::os::windows::fs::MetadataExt;
+        let root=PathBuf::from(std::env::var_os("NDR_WSL_DELETE_FIXTURE").expect("test fixture path"));
+        assert!(is_wsl_unc(&root));assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("ndr-delete-qa-"));
+        assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-owned-qa");
+        fn legacy_scan(p:&Path,out:&mut Vec<(PathBuf,u32)>){let m=fs::symlink_metadata(p).unwrap();let flags=m.file_attributes()&7;if flags!=0{out.push((p.to_path_buf(),flags));}if m.is_dir()&&!is_reparse(&m){for e in fs::read_dir(p).unwrap(){legacy_scan(&e.unwrap().path(),out);}}}
+        for name in ["a","c"]{
+            let path=root.join(name);let start=Instant::now();let mut old=vec![];legacy_scan(&path,&mut old);let old_ms=start.elapsed().as_secs_f64()*1000.0;
+            let start=Instant::now();let mut new=find_protected_delete_items(&[path]);let new_ms=start.elapsed().as_secs_f64()*1000.0;
+            old.sort();new.sort();assert_eq!(old,new);println!("PROTECTION {name} old_ms={old_ms:.3} new_ms={new_ms:.3} items={}",new.len());
+        }
+        for (name,wsl) in [("a",false),("b",true)]{
+            let path=root.join(name);let mut expected=vec![];legacy_scan(&path,&mut expected);assert_eq!(fs::read_dir(path.join("nested")).unwrap().count(),12);
+            for i in 0..12{let children=path.join("nested").join(i.to_string());assert_eq!(fs::read_dir(&children).unwrap().count(),40);for j in 0..40{let p=children.join(format!("file-{j:03}.txt"));let m=fs::symlink_metadata(&p).unwrap();assert!(m.is_file()&&!is_reparse(&m));assert_eq!(fs::read(&p).unwrap(),b"qa");}}
+            let (events,_rx)=mpsc::channel();let mut j=Job{events,cancel:Arc::new(AtomicBool::new(false)),files:0,bytes:0,descriptions:Default::default(),transfers:vec![],deleted_descriptions:None,options:OperationOptions::default(),language:None,last_copy_progress:None,last_progress:None,copy_buffer:vec![],verify_buffer:vec![],skipped_count:0};
+            let start=Instant::now();let result=j.delete_filtered_listed(&path,&[],0,false,None,wsl);let ms=start.elapsed().as_secs_f64()*1000.0;
+            println!("DELETE {name} optimized={wsl} ms={ms:.3} files={} bytes={} result={result:?}",j.files,j.bytes);assert_eq!(result.unwrap(),Disposition::Deleted);assert_eq!((j.files,j.bytes),(494,960));assert!(!path.exists());
+        }
+        let d=root.join("d");assert_eq!(fs::read_dir(d.join("nested")).unwrap().count(),12);
+        for i in 0..12{let children=d.join("nested").join(i.to_string());assert_eq!(fs::read_dir(&children).unwrap().count(),40);for j in 0..40{let p=children.join(format!("file-{j:03}.txt"));let m=fs::symlink_metadata(&p).unwrap();assert!(m.is_file()&&!is_reparse(&m));assert_eq!(fs::read(&p).unwrap(),b"qa");}}
+        let (tx,rx)=mpsc::channel();let started=Instant::now();run(Operation::Delete{sources:vec![d.clone()],recycle:false},tx,Arc::new(AtomicBool::new(false)));let events:Vec<_>=rx.try_iter().collect();
+        println!("NATIVE_DELETE ms={:.3} events={events:?}",started.elapsed().as_secs_f64()*1000.0);assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:494,bytes:960})));assert!(!d.exists());assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})));
+        let c=root.join("c");let keep=c.join("keep.txt");let (tx,rx)=mpsc::channel();run(Operation::DeleteSkipping{sources:vec![c.clone()],skipped:vec![keep.clone()]},tx,Arc::new(AtomicBool::new(false)));
+        let events:Vec<_>=rx.try_iter().collect();println!("SKIP_EVENTS {events:?}");assert_eq!(fs::read_to_string(&keep).unwrap(),"keep");assert_eq!(fs::read_to_string(root.join("protected-target/sentinel.txt")).unwrap(),"keep");assert!(!c.join("ordinary.txt").exists());assert!(!c.join("link").exists());
+        assert!(!events.iter().any(|e|matches!(e,Event::Fatal(_)|Event::Error{..}|Event::Failure{..})),"{events:?}");
+        assert!(fs::read_dir(&c).unwrap().all(|e|e.unwrap().file_name()=="keep.txt"));
+        let cancelled=root.join("cancelled");let (tx,rx)=mpsc::channel();run(Operation::Delete{sources:vec![cancelled.clone()],recycle:false},tx,Arc::new(AtomicBool::new(true)));assert!(matches!(rx.try_iter().last(),Some(Event::Finished{cancelled:true,files:0,..})));assert_eq!(fs::read_to_string(cancelled.join("keep.txt")).unwrap(),"keep");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn batch1625_wsl_operation_keys_and_case_distinct_delete_skips(){
+        let a=Path::new(r"\\wsl$\Ubuntu\tmp\Case");let b=Path::new(r"\\wsl.localhost\ubuntu\tmp\Case\file");
+        assert!(same_or_inside(b,a));assert!(delete_path_contains(b,a));
+        assert!(!delete_path_contains(Path::new(r"\\wsl.localhost\Ubuntu\tmp\case\file"),a));
+        assert!(inside_absolute(a,b));assert!(same_transfer_path(a,Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\tmp\Case")));
+        assert!(!inside_absolute(a,Path::new(r"\\wsl.localhost\Ubuntu\tmp\Case2")));
+        let share=Path::new(r"\\wsl.localhost\Ubuntu\");
+        assert!(inside_absolute(share,Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+        assert!(inside_absolute(share,Path::new(r"\\wsl$\Ubuntu\tmp")));
+        assert!(!inside_absolute(share,Path::new(r"\\wsl.localhost\Other\tmp")));
+        assert!(crate::native::folder_paths_related(a,b));
+        assert!(!crate::native::folder_paths_related(a,Path::new(r"\\wsl.localhost\Ubuntu\tmp\Case2")));
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires explicitly prepared NDR-owned Ubuntu WSL I/O fixture"]
+    fn batch1626_real_wsl_file_processing(){
+        let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("test fixture path"));
+        assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("ndr-wsl-io-qa-"));
+        assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+        fn sample_tree(root:&Path)->Vec<Vec<u8>>{let mut out=Vec::new();for i in 0..20{let d=root.join("nested").join(i.to_string());assert_eq!(fs::read_dir(&d).unwrap().count(),12);for j in 0..12{let p=d.join(format!("file-{j:03}.txt"));let m=fs::symlink_metadata(&p).unwrap();assert!(m.is_file()&&!is_reparse(&m));let bytes=fs::read(&p).unwrap();assert_eq!(bytes,format!("{i}:{j}:").repeat(20).as_bytes());out.push(bytes);}}out}
+        let source=root.join("legacy");let expected=sample_tree(&source);let total=expected.iter().map(|v|v.len() as u64).sum::<u64>();
+        let old=root.join("dest-old/legacy");let new=root.join("dest-new/native");assert!(!old.exists()&&!new.exists());
+        let (events,_rx)=mpsc::channel();let mut j=Job{events,cancel:Arc::new(AtomicBool::new(false)),files:0,bytes:0,descriptions:Default::default(),transfers:vec![],deleted_descriptions:None,options:OperationOptions::default(),language:None,last_copy_progress:None,last_progress:None,copy_buffer:vec![],verify_buffer:vec![],skipped_count:0};
+        let start=Instant::now();assert!(j.copy_depth_impl(&source,&old,false,0,false,false).unwrap());let old_ms=start.elapsed().as_secs_f64()*1000.0;
+        assert_eq!((j.files,j.bytes),(240,total));
+        let (tx,rx)=mpsc::channel();let start=Instant::now();run(Operation::Copy{sources:vec![root.join("native")],destination:root.join("dest-new"),move_files:false},tx,Arc::new(AtomicBool::new(false)));let new_ms=start.elapsed().as_secs_f64()*1000.0;let events=rx.try_iter().collect::<Vec<_>>();
+        assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:240,bytes}) if *bytes==total),"{events:?}");assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})),"{events:?}");
+        assert_eq!(sample_tree(&old),expected);assert_eq!(sample_tree(&new),expected);assert_eq!(sample_tree(&root.join("native")),expected);assert_eq!(sample_tree(&source),expected);
+        println!("WSL_COPY old_ms={old_ms:.3} new_ms={new_ms:.3} files=240 bytes={total}");
+        let cancel=AtomicBool::new(false);let path=root.join("size-tree");let start=Instant::now();let old=crate::tools::folder_size_summary_known_directory(&path,&cancel,false).unwrap();let old_ms=start.elapsed().as_secs_f64()*1000.0;let start=Instant::now();let n=crate::wsl_delete::try_size(&path,&cancel).expect("native size supported").unwrap();let new_ms=start.elapsed().as_secs_f64()*1000.0;
+        assert_eq!((n.files,n.bytes,n.folders),(old.files,old.total_bytes,old.folders));assert_eq!((n.files,n.bytes,n.folders),(240,total,22));println!("WSL_SIZE old_ms={old_ms:.3} new_ms={new_ms:.3} files={} folders={}",n.files,n.folders);
+        let summary=crate::tools::folder_size_summary(&[path],&cancel).unwrap();assert_eq!((summary.files,summary.total_bytes,summary.folders),(240,total,22));
+        let source=root.join("move-me");let target=root.join("moved");assert!(!target.exists());let alias=PathBuf::from(source.to_string_lossy().replacen(r"\\wsl.localhost\",r"\\wsl$\",1));
+        let start=Instant::now();let outcome=crate::wsl_delete::try_transfer(&alias,&target,true,true,&cancel,|_|Ok(())).expect("native move supported").unwrap();assert_eq!(outcome.state,"moved");assert!(!source.exists());assert_eq!(fs::read_to_string(target.join("Keep Case.txt")).unwrap(),"move sentinel");println!("WSL_MOVE ms={:.3}",start.elapsed().as_secs_f64()*1000.0);
+        let source=root.join("native");let target=root.join("dest-other");assert!(matches!(crate::wsl_delete::try_transfer(&source,&target,false,true,&cancel,|_|Ok(())),Some(Err(_))));assert_eq!(fs::read_to_string(target.join("collision")).unwrap(),"unchanged");
+        assert!(crate::wsl_delete::try_transfer(&root.join("description-source"),&root.join("desc-copy"),false,true,&cancel,|_|Ok(())).is_none());assert!(!root.join("desc-copy").exists());
+        assert!(matches!(crate::wsl_delete::try_transfer(&root.join("link-source"),&root.join("link-copy"),false,true,&cancel,|_|Ok(())),Some(Err(_))));assert!(!root.join("link-copy").exists());
+        let source=root.join("cancel-source");let target=root.join("cancel-copy");let stop=AtomicBool::new(false);let mut saw_progress=false;
+        let result=crate::wsl_delete::try_transfer(&source,&target,false,true,&stop,|notice|{if let crate::wsl_delete::Notice::Progress{..}=notice{saw_progress=true;stop.store(true,Ordering::Relaxed);}Ok(())});
+        assert!(saw_progress);assert!(stop.load(Ordering::Relaxed));assert_eq!(fs::read_dir(&source).unwrap().count(),1800);
+        match result{Some(Err(_))=>assert!(!target.exists()),Some(Ok(out))=>{assert_eq!(out.files,1800);assert_eq!(fs::read_dir(&target).unwrap().count(),1800);},None=>panic!("native cancellation path unsupported")}
+        assert!(!fs::read_dir(&root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".ndr-wsl-copy-")));println!("WSL_CANCEL committed={} source_intact=true stage_clean=true",target.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires explicitly prepared WSL size fixture"]
+    fn batch1627_adaptive_wsl_folder_sizes(){
+        let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").unwrap());
+        assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+        let stop=AtomicBool::new(false);
+        for (name,files,folders,bytes) in [("size-tree",240,22,22400),("size-large",1200,601,9600)]{
+            let path=root.join(name);let t=Instant::now();let old=crate::tools::folder_size_summary_known_directory(&path,&stop,false).unwrap();let old_ms=t.elapsed().as_secs_f64()*1000.0;
+            let t=Instant::now();let new=crate::tools::folder_size_summary(&[path],&stop).unwrap();let new_ms=t.elapsed().as_secs_f64()*1000.0;
+            assert_eq!((old.files,old.folders,old.total_bytes),(files,folders,bytes));assert_eq!((new.files,new.folders,new.total_bytes),(files,folders,bytes));assert!(new.errors.is_empty());
+            println!("WSL_ADAPTIVE {name} old_ms={old_ms:.3} new_ms={new_ms:.3} native={}",new.link_overflow);
+            if name=="size-large"{assert!(new.link_overflow,"large scan must choose native path");}
+        }
+    }
     #[test]
     fn permanent_delete_coalesces_progress_and_preserves_final_counts() {
         let root=std::env::temp_dir().join(format!("ndr-delete-budget-{}-{}",std::process::id(),

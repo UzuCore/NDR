@@ -1,0 +1,74 @@
+//! Opt-in contract for real WSL <-> Windows transfers. It operates only in
+//! a freshly allocated fixture with an explicit ownership marker.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires NDR_WSL_IO_FIXTURE, an NDR-owned Ubuntu WSL test directory"]
+fn wsl_cross_boundary_file_contract(){
+    use ndr::fsops::{self,Operation,Event};
+    use std::{fs,path::{Path,PathBuf},sync::{Arc,atomic::AtomicBool,mpsc},time::{Instant,SystemTime,UNIX_EPOCH}};
+    let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+    assert!(root.file_name().unwrap().to_string_lossy().starts_with("ndr-wsl-io-qa-"));
+    assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+    let id=format!("ndr-cross-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let windows=std::env::temp_dir().join(&id);let linux=root.join(&id);
+    fs::create_dir(&windows).unwrap();fs::create_dir(&linux).unwrap();
+    let mib=std::env::var("NDR_WSL_QA_TRANSFER_MIB").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(1).clamp(1,128);
+    let data=(0..mib*1_048_576u32).map(|x|(x.wrapping_mul(17)%251) as u8).collect::<Vec<_>>();
+    for (label,source_dir,target_dir,moving) in [("wsl-to-windows-copy",&linux,&windows,false),("windows-to-wsl-copy",&windows,&linux,false),("wsl-to-windows-move",&linux,&windows,true),("windows-to-wsl-move",&windows,&linux,true)]{
+        let source=source_dir.join(format!("{label}.bin"));let target=target_dir.join(source.file_name().unwrap());
+        assert!(!source.exists()&&!target.exists());fs::write(&source,&data).unwrap();
+        let (tx,rx)=mpsc::channel();let start=Instant::now();fsops::run(Operation::Copy{sources:vec![source.clone()],destination:target_dir.clone(),move_files:moving},tx,Arc::new(AtomicBool::new(false)));let events=rx.try_iter().collect::<Vec<_>>();
+        let failed=events.iter().any(|e|matches!(e,Event::Fatal(_)|Event::Error{..}|Event::Failure{..}));
+        assert_eq!(fs::read(&target).unwrap(),data,"destination bytes {label}: {events:?}");
+        if moving&&failed{
+            // A filesystem that does not implement delete-by-handle must
+            // keep the source. Never weaken this invariant for speed.
+            assert_eq!(fs::read(&source).unwrap(),data,"unsafe failed move {label}: {events:?}");
+        }else if moving{assert!(!source.exists(),"move did not remove source: {events:?}");}
+        else{assert!(!failed,"copy failed: {events:?}");assert_eq!(fs::read(&source).unwrap(),data);}
+        println!("CROSS {label} ms={:.3} success={} source_present={} bytes={}",start.elapsed().as_secs_f64()*1000.0,!failed,source.exists(),data.len());
+        if failed{println!("CROSS_DETAIL {events:?}");}
+    }
+    // Keep Linux evidence for the handoff; remove only our generated Windows fixture.
+    fs::remove_dir_all(windows).unwrap();
+}
+
+/// Opt-in fixture: created under the test-owned Ubuntu directory, never in a
+/// user's source tree. Verify Linux inode relation, bytes, mode and mtime.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires NDR_WSL_IO_FIXTURE and Ubuntu Python 3"]
+fn wsl_hardlink_copy_contract(){
+    use ndr::fsops::{self,Operation,Event};
+    use std::{fs,path::{Path,PathBuf},process::Command,sync::{Arc,atomic::AtomicBool,mpsc},time::{SystemTime,UNIX_EPOCH}};
+    let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+    let name=root.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("ndr-wsl-io-qa-")&&name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'));
+    assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+    let id=format!("hardlink-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let base=root.join(&id);let linux=format!("/tmp/{name}");
+    let python=|script:&str|{
+        let result=Command::new("wsl.exe").args(["--distribution","Ubuntu","--exec","/usr/bin/python3","-I","-S","-c",script,&linux,&id]).output().unwrap();
+        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    };
+    python(r#"import pathlib,os,sys
+r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
+p=r/sys.argv[2];p.mkdir();s=p/'src';s.mkdir();(p/'dest').mkdir();(s/'nested').mkdir()
+f=s/'Case';f.write_bytes(bytes(range(256))*4096);os.chmod(f,0o640);os.utime(f,ns=(1710000000000000000,1710000000000000000))
+os.link(f,s/'case');os.link(f,s/'nested'/'alias');(s/'independent').write_bytes(b'other')"#);
+    let (tx,rx)=mpsc::channel();fsops::run(Operation::Copy{sources:vec![base.join("src")],destination:base.join("dest"),move_files:false},tx,Arc::new(AtomicBool::new(false)));
+    let events=rx.try_iter().collect::<Vec<_>>();
+    assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:4,bytes:3145733})),"{events:?}");
+    assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})),"{events:?}");
+    python(r#"import pathlib,os,sys,stat
+r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
+p=r/sys.argv[2];a=p/'src';b=p/'dest'/'src'
+for rel in ('Case','case','nested/alias','independent'):
+ x=a/rel;y=b/rel;mx=x.stat();my=y.stat();assert x.read_bytes()==y.read_bytes() and stat.S_IMODE(mx.st_mode)==stat.S_IMODE(my.st_mode) and mx.st_mtime_ns==my.st_mtime_ns
+x=(a/'Case').stat();y=(b/'Case').stat();assert x.st_ino!=y.st_ino and y.st_nlink==3
+assert (b/'case').stat().st_ino==y.st_ino and (b/'nested'/'alias').stat().st_ino==y.st_ino
+assert not any(p.name.startswith('.ndr-wsl-copy-') for p in (p/'dest').iterdir())"#);
+    println!("WSL_HARDLINK 3 names, shared destination inode, distinct source inode, 4 files and 3145733 logical bytes");
+}

@@ -1,6 +1,6 @@
 //! Ports the C# NDR name, description, open and delete flows. Each function notes the original address and the C# name.
 //! Dialogs return results through callbacks, so loops that show a dialog per item pass their state on to the next step.
-use super::original_dialogs::{DeleteConfirmChoice, DeleteWarningChoice, DeleteWarningMode};
+use super::original_dialogs::{DeleteConfirmChoice, DeleteWarningChoice, DeleteWarningMode, DialogKind};
 use super::*;
 use super::file_operation::JobReport;
 use ndr::msgbox::{IDYES, MB_ICONHAND, MB_OK, MB_YESNO};
@@ -21,6 +21,8 @@ struct RenameRun {
 
 /// Progress state of the DeleteAsync protected item checks.
 pub(super) struct DeleteRun {
+    pub scan:Option<Arc<AtomicBool>>,
+    pub tree_target:Option<PathBuf>,
     pub paths: Vec<PathBuf>,
     pub items: Vec<(PathBuf, u32)>,
     pub index: usize,
@@ -389,6 +391,9 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        // WSL cannot use the Windows Recycle Bin. Require explicit permanent
+        // confirmation even when the user's ordinary recycle warning is off.
+        let recycle=recycle&&!paths.iter().any(|p|fsops::is_wsl_unc(p));
         if self.settings.flag("ConfirmDelete", true) || !recycle {
             let mode = if recycle { DeleteWarningMode::Recycle } else { DeleteWarningMode::Delete };
             let first = display_name(&paths[0]);
@@ -402,25 +407,45 @@ impl App {
         self.delete_confirmed(paths, recycle);
     }
 
-    fn delete_confirmed(&mut self, paths: Vec<PathBuf>, recycle: bool) {
-        self.original_take_marks(&paths);
+    fn delete_confirmed(&mut self,paths:Vec<PathBuf>,recycle:bool){
+        self.delete_confirmed_impl(paths,recycle,None);
+    }
+    pub(super) fn delete_tree_confirmed(&mut self,path:PathBuf){
+        self.delete_confirmed_impl(vec![path.clone()],false,Some(path));
+    }
+    fn delete_confirmed_impl(&mut self,paths:Vec<PathBuf>,recycle:bool,tree_target:Option<PathBuf>){
+        if tree_target.is_none(){self.original_take_marks(&paths);}
         if recycle {
             let progress = super::file_operation::delete_progress(&paths, false);
             return self.start_job("Delete".into(), Operation::Delete { sources: paths, recycle: true }, JobReport::Delete { recycle: true, skipped: 0 }, Some(progress));
         }
         // C# FindProtectedDeleteItems runs in Task.Run. Search separately so large trees do not freeze the screen, and pick up the result in poll.
-        let tx = self.async_tx.clone();
-        thread::spawn(move || {
-            let items = fsops::find_protected_delete_items(&paths);
-            let _ = tx.send(AsyncResult::ProtectedItems(DeleteRun { paths, items, index: 0, approve_all: false, skipped: vec![] }));
+        let tx=self.async_tx.clone();
+        let wsl=paths.iter().any(|p|fsops::is_wsl_unc(p));
+        let cancel=Arc::new(AtomicBool::new(false));
+        if wsl{
+            let abort=cancel.clone();
+            let title=self.language_pack.text("RES.DELETING","Deleting...");
+            let message=self.language_pack.text("NDR.OP_TRANSFER_PREPARING_THE_OPERATION","Preparing the operation.");
+            self.push_original_dialog(title,DialogKind::DeletePreparing{message,cancel:cancel.clone()},move|_,_,_|{abort.store(true,Ordering::Relaxed);});
+            self.egui_ctx.request_repaint();
+        }
+        thread::spawn(move||{
+            if let Some(items)=fsops::find_protected_delete_items_cancellable(&paths,&cancel){
+                let _=tx.send(AsyncResult::ProtectedItems(DeleteRun{scan:wsl.then_some(cancel),tree_target,paths,items,index:0,approve_all:false,skipped:vec![]}));
+            }
         });
     }
 
     /// TfDelConfirm for each protected item (QUE_DELCONFIRM with %s = path, HAS_ATTRIBUTES with %s = attribute names).
     /// Yes to all approves the rest, No keeps that item (for a folder, everything inside). At the end the delete job starts.
     pub(super) fn protected_step(&mut self, mut run: DeleteRun) {
+        if let Some(scan)=run.scan.take(){
+            self.original_dialogs.retain(|d|!matches!(&d.kind,DialogKind::DeletePreparing{cancel,..} if Arc::ptr_eq(cancel,&scan)));
+            if scan.load(Ordering::Relaxed){return;}
+        }
         while let Some((path, attributes)) = run.items.get(run.index).cloned() {
-            if run.approve_all || run.skipped.iter().any(|root| fsops::same_or_inside(&path, root)) {
+            if run.approve_all || run.skipped.iter().any(|root| fsops::delete_path_contains(&path, root)) {
                 run.index += 1;
                 continue;
             }
@@ -459,7 +484,11 @@ impl App {
         } else {
             Operation::DeleteSkipping { sources: run.paths, skipped: run.skipped }
         };
-        self.start_job("Delete".into(), operation, JobReport::Delete { recycle: false, skipped }, Some(progress));
+        let serial=self.next_job_serial;
+        self.start_job("Delete".into(),operation,JobReport::Delete{recycle:false,skipped},Some(progress));
+        if self.next_job_serial!=serial{
+            if let Some(job)=self.job.as_mut(){job.tree_delete=run.tree_target;}
+        }
     }
 
     /// C# ShredAsync (original FUN_0042c734 mode 2): the MSG_DELWARN_SHRED warning always shows and has no Delete button. Only Yes proceeds.

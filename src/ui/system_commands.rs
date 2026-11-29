@@ -67,8 +67,31 @@ pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
         visuals.selection.stroke.color=c(palette.accent);
     }
     visuals.hyperlink_color = if palette.dark(){c(palette.accent)}else{c(palette.text)};
-    visuals.widgets.noninteractive.bg_stroke.color = c(palette.border);
+    // Explicit borders for editable fields, check/radio controls, buttons,
+    // combo boxes and grouped forms. The stock inactive stroke can be invisible
+    // against our custom skin backgrounds. Keep labels and menu rows frameless.
+    let outline=if palette.dark(){Color32::from_rgb(0x83,0x8B,0x94)}else{Color32::from_rgb(0x70,0x75,0x7B)};
+    let input=if palette.dark(){c(palette.panel)}else{Color32::WHITE};
+    let text=c(palette.text);
+    let accent=super::skin_pane::readable_color(c(palette.accent),input,3.0);
+    visuals.widgets.noninteractive.bg_stroke=egui::Stroke::new(1.0_f32,outline);
     visuals.widgets.noninteractive.fg_stroke.color = c(palette.muted);
+    let hover=super::skin_pane::mix_color(accent,input,0.10);
+    let active=super::skin_pane::mix_color(accent,input,0.17);
+    for (state,fill,border,width) in [
+        (&mut visuals.widgets.inactive,input,outline,1.0),
+        (&mut visuals.widgets.hovered,hover,accent,1.0),
+        (&mut visuals.widgets.active,active,accent,1.5),
+        (&mut visuals.widgets.open,active,accent,1.0),
+    ]{
+        state.bg_fill=fill;state.weak_bg_fill=fill;
+        state.bg_stroke=egui::Stroke::new(width,border);
+        state.fg_stroke=egui::Stroke::new(1.5_f32,text);
+        state.corner_radius=egui::CornerRadius::same(3);
+        state.expansion=0.0;
+    }
+    visuals.selection.stroke=egui::Stroke::new(1.5_f32,accent);
+    if palette.dark(){visuals.selection.bg_fill=super::skin_pane::mix_color(accent,input,0.30);}
     visuals.window_stroke.color = c(palette.border);
     visuals
 }

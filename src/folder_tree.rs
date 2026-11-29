@@ -709,8 +709,9 @@ fn checked_child_folder_names(folder:&Path,options:&ScanOptions)->Option<Vec<Str
 /// Fall back to fresh filesystem data when a pane snapshot is unavailable.
 pub fn read_child_names(folder:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<Vec<String>>{
     if cancel.load(Ordering::Relaxed){return None;}
-    crate::fsops::ensure_plain_path(folder).ok()?;
-    let meta=fs::symlink_metadata(folder).ok()?;
+    // plain_metadata already validated and returned the root attributes.
+    // Avoid opening a second remote handle immediately before enumeration.
+    let meta=crate::fsops::plain_metadata(folder).ok()??;
     if !meta.is_dir()||meta.file_attributes()&0x400!=0{return None;}
     let excluded=excluded_keys(options);
     let mut names=if let Some(names)=cache.and_then(|c|c.current_folder_names(folder,options.show_hidden,cancel)){

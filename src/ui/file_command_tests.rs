@@ -2594,6 +2594,30 @@ fn batch1010_f10_drive_and_search_backgrounds_follow_tree_theme(){
 }
 
 #[test]
+fn batch1628_wsl_tree_delete_uses_permanent_confirmation_and_verified_removal(){
+    let (root,ctx,mut app)=fixture("wsl-tree-delete","en");
+    app.system.shell_delete=|_,_|panic!("WSL must not use synchronous shell delete");
+    let base=r"\\wsl.localhost\Ubuntu\tmp";
+    let mut form=super::folder_tree_dialog::FolderTreeForm::new(&app.settings,&app.profile,vec![],vec![]);
+    form.drive=base.into();form.tree=ndr::folder_tree::Tree::with_root(base);
+    let item=form.tree.add_child(form.tree.root.unwrap(),"test-only").unwrap();
+    form.tree.assign_rows();form.focused=Some(item);
+    let path=PathBuf::from(form.tree.full_path(item));
+    app.push_original_dialog("Tree".into(),DialogKind::FolderTree(Box::new(form)),|_,_,_|{});
+    app.folder_tree_action(super::folder_tree_dialog::FolderTreeAction::Delete{recycle:true},&ctx);
+    assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{show_delete:false,..}));
+    app.answer_dialog(DialogResult::DeleteWarning(DeleteWarningChoice::No),&ctx);
+    assert!(app.job.is_none());
+    let DialogKind::FolderTree(form)=&app.original_dialogs.last().unwrap().kind else{panic!("tree must remain open")};
+    assert_eq!(form.tree.count(),2);
+    // This callback is purely a tree update: it must not perform file I/O.
+    app.folder_tree_delete_checked(&path,true);
+    let DialogKind::FolderTree(form)=&app.original_dialogs.last().unwrap().kind else{panic!("tree must remain open")};
+    assert_eq!(form.tree.count(),1);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn folder_tree_window_follows_the_original_tffoldertree() {
     let (root, ctx, mut app) = fixture("foldertree", "ko");
     // This test exercises grandchildren regardless of the absolute depth

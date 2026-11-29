@@ -1521,7 +1521,8 @@ fn take_matching_automatic_jobs(queue: &mut std::collections::VecDeque<FolderSiz
         // Stable linear partition instead of repeated middle removals.
         for _ in 0..queue.len() {
             let job = queue.pop_front().expect("original queue length");
-            if job.automatic && job.path == completed.path && !job.cancel.load(Ordering::Relaxed) {
+            if job.automatic && !job.cancel.load(Ordering::Relaxed)
+                && (job.path==completed.path||ndr::fsops::same_wsl_unc_location(&job.path,&completed.path)) {
                 matching.push(job);
             } else { queue.push_back(job); }
         }
@@ -1550,6 +1551,15 @@ fn matching_folder_size_jobs_only_reuse_complete_live_automatic_results() {
     assert!(!queue[0].automatic);
     assert!(queue[1].cancel.load(Ordering::Relaxed));
     assert_eq!(queue[2].path, PathBuf::from("other"));
+    let first=job(0,r"\\wsl$\Ubuntu\tmp\Case",true,false);
+    let mut queue=std::collections::VecDeque::from([
+        job(1,r"\\wsl.localhost\ubuntu\tmp\Case",true,false),
+        job(1,r"\\wsl.localhost\Ubuntu\tmp\case",true,false),
+        job(1,r"\\wsl.localhost\Ubuntu\tmp\Case",false,false),
+    ]);
+    assert_eq!(take_matching_automatic_jobs(&mut queue,&first,true).len(),1);
+    assert_eq!(queue.len(),2);
+    assert!(queue[0].path.ends_with("case"));
 }
 
 #[test]

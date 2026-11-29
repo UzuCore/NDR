@@ -16,6 +16,7 @@
 !/tests/archive_local_iso.rs
 !/tests/archive_local_bk3.rs
 !/tests/ndr_catalog_resources.rs
+!/tests/wsl_io_contract.rs
 /.cargo/
 /THIRD-PARTY-NOTICES.txt
 /Resources/*

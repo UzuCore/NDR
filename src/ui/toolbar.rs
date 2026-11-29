@@ -220,11 +220,11 @@ impl App {
     /// Original skin of the current theme (black, classic). conf.ini is reread only when the theme changes. For names that are not original skins or unreadable skins,
     /// the original default black (Black) is used.
     pub(super) fn current_skin(&mut self) -> Option<ndr::styles::Skin> {
-        let theme = self.settings.text("Theme", ndr::styles::DEFAULT_THEME);
-        if self.skin_cache.as_ref().map(|(name, _)| name.as_str()) != Some(theme.as_str()) {
+        let theme = self.settings.text_ref("Theme", ndr::styles::DEFAULT_THEME);
+        if self.skin_cache.as_ref().map(|(name, _)| name.as_str()) != Some(theme) {
             let folder = self.resources.join("Skins");
             let skin = ndr::styles::Skin::load(&folder, &theme).ok().or_else(|| ndr::styles::Skin::load(&folder, "Nexus").ok());
-            self.skin_cache = Some((theme, skin));
+            self.skin_cache = Some((theme.to_owned(), skin));
         }
         self.skin_cache.as_ref().and_then(|(_, skin)| skin.clone())
     }
@@ -250,7 +250,12 @@ impl App {
     /// as tbbtnwidth x tbbtnheight at top tbtopoffset (default 4). Separator cells are 15. Items without an image use the skin tb_noimage.png.
     pub(super) fn skin_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, skin: &ndr::styles::Skin) {
         let rect = ui.max_rect();
-        if let Some(back) = skin.values.get("toolbar.tbbackimg").cloned().and_then(|file| self.skin_bitmap(ctx, &file)) {
+        if skin.theme_name()=="GitHub"{
+            // Solid chrome removes the old tiled relief and replaces hundreds
+            // of identical background draw shapes with a single rectangle.
+            let fill=skin.color("Menu","mmainback").map(|[r,g,b,a]|Color32::from_rgba_unmultiplied(r,g,b,a)).unwrap_or(Color32::from_rgb(0x21,0x26,0x2D));
+            ui.painter().rect_filled(rect,0.0,fill);
+        }else if let Some(back) = skin.values.get("toolbar.tbbackimg").cloned().and_then(|file| self.skin_bitmap(ctx, &file)) {
             let tile_width = back.size_vec2().x.max(1.0);
             let mut x = rect.left();
             while x < rect.right() {

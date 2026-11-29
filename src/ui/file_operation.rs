@@ -50,9 +50,7 @@ impl TransferReservation {
             keys.dedup();
             keys
         }
-        let normalize = |path: &Path| {
-            path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
-        };
+        let normalize=fsops::operation_path_key;
         let targets = sorted_keys(sources.iter().map(|source|
             normalize(&destination.join(source.file_name().unwrap_or_default()))));
         let sources = sorted_keys(sources.iter().map(|source| normalize(source)));
@@ -501,6 +499,7 @@ pub(super) fn progress_target_line(from: Option<&str>, to: Option<&str>, current
 /// C# GetFileOperationSourcePath: a folder itself, or the folder containing a file.
 pub(super) fn source_folder(path: &Path) -> Option<String> {
     let full = std::path::absolute(path).ok()?;
+    if fsops::is_wsl_unc(&full){return Some(full.to_string_lossy().into_owned());}
     let metadata = fs::metadata(&full).ok()?;
     let folder = if metadata.is_dir() { full } else { full.parent()?.to_path_buf() };
     Some(folder.to_string_lossy().into_owned())
@@ -509,7 +508,10 @@ pub(super) fn source_folder(path: &Path) -> Option<String> {
 /// Original FUN_00411cbc: delete (Recycle Bin or permanent) and shred also open TfProgress (caption RECYCLING / DELETING). The totals arrive
 /// from the job (Event::Totals, GetFileListToWork mode 2); shred measures bytes (flag 0x8), the others count items. No destination row.
 pub(super) fn delete_progress(paths: &[PathBuf], shred: bool) -> ProgressInfo {
-    ProgressInfo { from: if paths.len() == 1 { source_folder(&paths[0]) } else { None }, prefer_bytes: shred, ..Default::default() }
+    // This label is presentation-only. Do not perform synchronous remote
+    // metadata I/O while opening the deletion progress window.
+    let from=if paths.len()==1{if fsops::is_wsl_unc(&paths[0]){Some(paths[0].to_string_lossy().into_owned())}else{source_folder(&paths[0])}}else{None};
+    ProgressInfo{from,prefer_bytes:shred,..Default::default()}
 }
 
 /// C# TryGetFlatFileProgressTotals: (count, size) only when all are ordinary files.
@@ -672,7 +674,7 @@ impl App {
         };
         // Large selections get their totals from the worker. A single
         // selection retains the immediately available progress labels.
-        let totals = if sources.len() == 1 { flat_totals(&sources) } else { None };
+        let totals=if sources.len()==1&&!fsops::is_wsl_unc(&sources[0]){flat_totals(&sources)}else{None};
         let progress = ProgressInfo {
             from: if sources.len() == 1 { source_folder(&sources[0]) } else { None },
             to: Some(destination.to_string_lossy().into_owned()),
