@@ -91,12 +91,110 @@ pub fn register_ndr_taskbar_identity(executable: &Path) -> Result<String, String
     Ok(id)
 }
 
+// WSL's UNC provider need not deliver Win32 change notifications.
+// Poll only the active directory, not a recursive tree. A fingerprint is
+// advisory: it can schedule a read but never authorizes a file mutation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum WslWatchSample{
+    Missing,
+    Complete{rows:usize,sum:u64,xor:u64,stamp:u64},
+    Bounded{stamp:u64},
+}
+fn wsl_watch_sample(path:&Path,stop:&std::sync::atomic::AtomicBool,max_rows:usize,budget:std::time::Duration)->WslWatchSample{
+    use std::hash::{Hash,Hasher};
+    use std::os::windows::fs::MetadataExt;
+    use std::sync::atomic::Ordering;
+    let start=std::time::Instant::now();
+    if stop.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(path).is_err(){return WslWatchSample::Missing;}
+    let Ok(root)=std::fs::symlink_metadata(path)else{return WslWatchSample::Missing;};
+    if !root.is_dir()||crate::fsops::is_reparse(&root){return WslWatchSample::Missing;}
+    let stamp=root.last_write_time();
+    let Ok(items)=std::fs::read_dir(path)else{return WslWatchSample::Missing;};
+    let mut rows=0usize;
+    let mut sum=0u64;
+    let mut xor=0u64;
+    for item in items{
+        if stop.load(Ordering::Relaxed)||rows>=max_rows||start.elapsed()>=budget{return WslWatchSample::Bounded{stamp};}
+        let Ok(item)=item else{return WslWatchSample::Bounded{stamp};};
+        let Ok(info)=item.metadata()else{return WslWatchSample::Bounded{stamp};};
+        let mut h=std::collections::hash_map::DefaultHasher::new();
+        item.file_name().hash(&mut h);
+        info.file_attributes().hash(&mut h);
+        info.file_size().hash(&mut h);
+        info.last_write_time().hash(&mut h);
+        let value=h.finish();
+        // File-system enumeration order may change even when the
+        // directory is unchanged. These accumulators are commutative.
+        sum=sum.wrapping_add(value);
+        xor^=value.rotate_left((value&63) as u32);
+        rows+=1;
+    }
+    WslWatchSample::Complete{rows,sum,xor,stamp}
+}
+fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<std::sync::atomic::AtomicBool>,on_change:impl Fn()+Send+'static){
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration,Instant};
+    // Only this worker does the UNC I/O. Rapid navigation cancels the
+    // old watcher, and each completed scan has a bounded entry/time cost.
+    std::thread::spawn(move||{
+        const MAX_ROWS:usize=32768;
+        const SCAN_BUDGET:Duration=Duration::from_millis(500);
+        let mut previous=None;
+        let mut last_full_notice=Instant::now();
+        while !stop.load(Ordering::Relaxed){
+            let start=Instant::now();
+            let sample=wsl_watch_sample(&path,&stop,MAX_ROWS,SCAN_BUDGET);
+            if stop.load(Ordering::Relaxed){break;}
+            let bounded=matches!(sample,WslWatchSample::Bounded{..});
+            // The first sample closes the asynchronous arm/list race.
+            // Thereafter notify only on a change. Very large or incomplete
+            // scans receive a sparse full recheck, never a partial list.
+            let changed=previous.as_ref()!=Some(&sample);
+            if changed||(bounded&&last_full_notice.elapsed()>=Duration::from_secs(30)){
+                on_change();
+                last_full_notice=Instant::now();
+            }
+            previous=Some(sample);
+            let interval=if bounded{Duration::from_secs(10)}
+                else{start.elapsed().saturating_mul(8).clamp(Duration::from_secs(3),Duration::from_secs(10))};
+            let due=Instant::now()+interval;
+            while !stop.load(Ordering::Relaxed)&&Instant::now()<due{
+                std::thread::sleep(due.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
+            }
+        }
+    });
+}
+
+#[test]
+fn batch6361_wsl_watch_signature_detects_changes_and_bounds_scan(){
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    let dir=std::env::temp_dir().join(format!("ndr-watch-signature-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let a=dir.join("first-\u{d55c}.txt");let b=dir.join("second.txt");
+    std::fs::write(&a,b"one").unwrap();std::fs::write(&b,b"two").unwrap();
+    let stop=AtomicBool::new(false);
+    let sample=||wsl_watch_sample(&dir,&stop,100,Duration::from_secs(2));
+    let first=sample();
+    assert!(matches!(first,WslWatchSample::Complete{rows:2,..}));
+    assert_eq!(first,sample());
+    std::fs::write(&a,b"longer").unwrap();
+    let modified=sample();assert_ne!(first,modified);
+    let renamed=dir.join("renamed.txt");std::fs::rename(&b,&renamed).unwrap();
+    let moved=sample();assert_ne!(modified,moved);
+    std::fs::write(dir.join("added"),b"new").unwrap();assert!(matches!(sample(),WslWatchSample::Complete{rows:3,..}));
+    assert!(matches!(wsl_watch_sample(&dir,&stop,1,Duration::from_secs(2)),WslWatchSample::Bounded{..}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(sample(),WslWatchSample::Missing);
+}
+
 /// Original TNXShellChangeNotify thread (ResetThread 0x7b37b8 → FUN_007b3060): watches a single folder (not subfolders, SetSubFolder default 0)
 /// with filter 0x0B (file name / folder name / size changes, constructor 0x7b3304) and calls `on_change` when something changes. Stops when `stop` is set.
 /// If the watch cannot be started (missing folder, etc.) it does nothing. The handle is created on the calling thread, so changes after it returns are not missed.
 pub fn spawn_folder_watch(path: PathBuf, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, on_change: impl Fn() + Send + 'static) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    if crate::wsl_path::is_wsl(&path){return spawn_wsl_folder_watch(path,stop,on_change);}
     let path = wide(path.as_os_str());
     // SAFETY: the path buffer lives through the call; the returned change handle is moved to the watch thread and closed there.
     let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0,

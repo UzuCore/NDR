@@ -1470,8 +1470,15 @@ impl App {
         // Fix: previously, 1.5 seconds after a new folder or rename, the same folder was re-read once more.
         self.panes[index].change_due = None;
         if let Some(wanted) = self.watch_wanted(index) {
-            let ctx = self.egui_ctx.clone();
-            self.arm_folder_watch(index, Some(wanted.to_path_buf()), &ctx);
+            // WSL's background signature watcher must keep its baseline
+            // across a same-directory refresh. Restarting it would emit
+            // another initial verification notification and loop forever.
+            let preserve=self.panes[index].watch.as_ref().is_some_and(|(p,_)|p==wanted)
+                &&fsops::is_wsl_unc(wanted);
+            if !preserve{
+                let ctx=self.egui_ctx.clone();
+                self.arm_folder_watch(index,Some(wanted.to_path_buf()),&ctx);
+            }
         }
         // Pane folder tree: also re-read that folder's subfolder list (so newly created or deleted folders appear in the tree).
         // Original TNXCustomShellTreeView.Refresh(node) (0x7ee25c) rebuilds the node from a fresh TNXShellFolder (PopulateNode), keeps the
