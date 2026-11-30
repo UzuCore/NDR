@@ -1681,11 +1681,13 @@ impl App {
         // A heavy directory copy can trigger bursts of watcher/listing
         // notifications. Keep the UI frame bounded instead of applying all
         // queued filesystem changes before handling pointer input.
-        let listings = self.listing_rx.try_iter().take(16).collect::<Vec<_>>();
-        if listings.len() == 16 { ctx.request_repaint(); }
-        for listing in listings {
-            self.apply_listing(listing, &mut auth_panes);
+        let mut applied=0;
+        while applied<16{
+            let Ok(listing)=self.listing_rx.try_recv()else{break};
+            self.apply_listing(listing,&mut auth_panes);
+            applied+=1;
         }
+        if applied==16{ctx.request_repaint();}
         self.after_listings(auth_panes, ctx);
         // A slow provider may complete after the ordinary directory rows.
         // Reconcile only the drive suffix after pending results settle.

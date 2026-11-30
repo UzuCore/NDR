@@ -216,6 +216,7 @@ impl Drop for Lease<'_>{
 pub struct ListingCache {
     store:Mutex<Store>,
     ready:Condvar,
+    expiry_thread:OnceLock<std::thread::Thread>,
     coalesced:AtomicU64,
     hits:AtomicU64,
     deltas:AtomicU64,
@@ -749,17 +750,29 @@ impl ListingCache {
         Some((Lease{cache:self,key,epoch:store.epoch,bytes},old))
     }
     fn expire(&self){
+        let _=self.expire_and_next();
+    }
+    // Return the next absolute deadline while retiring expired snapshots
+    // outside the lock. Empty caches have no periodic expiry work.
+    fn expire_and_next(&self)->Option<Instant>{
         let mut retired=Vec::new();
+        let mut next=None;
         if let Ok(mut store)=self.store.lock(){
-            let expired:Vec<_>=store.items.iter().filter(|(_,s)|s.created.elapsed()>=MAX_AGE)
+            let now=Instant::now();
+            let expired:Vec<_>=store.items.iter().filter(|(_,s)|now.saturating_duration_since(s.created)>=MAX_AGE)
                 .map(|(k,_)|k.clone()).collect();
             for key in expired{
                 if let Some(old)=store.items.remove(&key){
                     store.bytes=store.bytes.saturating_sub(old.bytes);retired.push(old);
                 }
             }
+            next=store.items.values().map(|s|s.created+MAX_AGE).min();
         }
         drop(retired);
+        next
+    }
+    fn wake_expiry(&self){
+        if let Some(thread)=self.expiry_thread.get(){thread.unpark();}
     }
     fn clear(&self){
         let retired=if let Ok(mut store)=self.store.lock(){
@@ -767,40 +780,57 @@ impl ListingCache {
             std::mem::take(&mut store.items)
         }else{return};
         drop(retired);
+        self.wake_expiry();
+    }
+    fn start_expiry_worker(cache:&Arc<Self>)->std::io::Result<std::thread::JoinHandle<()>>{
+        let weak=Arc::downgrade(cache);
+        std::thread::Builder::new().name("ndr-list-cache-expiry".into()).spawn(move||{
+            // park/unpark preserves a wake token even when publication races
+            // with the transition into sleep. Do not hold a strong Arc
+            // while waiting, otherwise dropping the cache could never exit.
+            if let Some(cache)=weak.upgrade(){
+                let _=cache.expiry_thread.set(std::thread::current());
+            }else{return}
+            loop{
+                let Some(cache)=weak.upgrade()else{break};
+                let next=cache.expire_and_next();
+                drop(cache);
+                if let Some(deadline)=next{
+                    std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                }else{std::thread::park();}
+            }
+        })
     }
     pub fn managed()->Arc<Self>{
         let cache=Arc::new(Self::default());
-        if !cfg!(test){
-            let weak=Arc::downgrade(&cache);
-            let _=std::thread::Builder::new().name("ndr-list-cache-expiry".into()).spawn(move||loop{
-                std::thread::sleep(Duration::from_secs(5));
-                let Some(cache)=weak.upgrade()else{break};
-                cache.expire();
-            });
-        }
+        if !cfg!(test){let _=Self::start_expiry_worker(&cache);}
         cache
     }
-    fn put(&self,lease:&Lease<'_>,snapshot:Snapshot){
-        if snapshot.bytes>CACHE_BYTES{return}
+    fn put(&self,lease:&mut Lease<'_>,snapshot:Snapshot)->bool{
+        if snapshot.bytes>CACHE_BYTES{return false}
         let mut retired=Vec::new();
         if let Ok(mut store)=self.store.lock(){
-            if store.epoch!=lease.epoch{return}
+            if store.epoch!=lease.epoch{return false}
             let key=lease.key.clone();
             if let Some(old)=store.items.remove(&key){store.bytes=store.bytes.saturating_sub(old.bytes);retired.push(old)}
             let other_leased=store.leased.saturating_sub(lease.bytes);
-            if other_leased.saturating_add(snapshot.bytes)>CACHE_BYTES{return}
+            if other_leased.saturating_add(snapshot.bytes)>CACHE_BYTES{return false}
             while store.items.len()>=MAX_SNAPSHOTS || store.bytes.saturating_add(other_leased).saturating_add(snapshot.bytes)>CACHE_BYTES{
                 let Some(old)=store.items.iter().min_by_key(|(_,s)|s.verified).map(|(k,_)|k.clone())else{break};
                 if let Some(old)=store.items.remove(&old){store.bytes=store.bytes.saturating_sub(old.bytes);retired.push(old)}
             }
             store.bytes+=snapshot.bytes;
-            // The lease accounts for an old snapshot until the caller
-            // exits; exclude its bytes here when it is published again.
-            store.peak=store.peak.max(store.bytes.saturating_add(store.leased.saturating_sub(lease.bytes)));
+            // Transfer ownership and accounting in the same critical
+            // section. The active key still prevents competing readers.
+            store.leased=other_leased;
+            lease.bytes=0;
+            store.peak=store.peak.max(store.bytes.saturating_add(store.leased));
             store.items.insert(key,snapshot);
-        }
+        }else{return false}
         // Cancel retired I/O outside the shared lock.
         drop(retired);
+        self.wake_expiry();
+        true
     }
     pub fn read(&self,path:&Path,show_hidden:bool,allow_reuse:bool,enabled:bool,cancel:&AtomicBool)->Result<Vec<Entry>,String>{
         self.read_revision(path,show_hidden,allow_reuse,enabled,cancel,None).map(|r|r.entries)
@@ -835,7 +865,7 @@ impl ListingCache {
                 if lease.as_ref().is_some_and(|(_,s)|s.is_some()){self.coalesced.fetch_add(1,Ordering::Relaxed);}
             }
         }
-        let Some((lease,old))=lease else{
+        let Some((mut lease,old))=lease else{
             self.full.fetch_add(1,Ordering::Relaxed);
             return list_with_alias_check(path,show_hidden,cancel).map(scan_read)
         };
@@ -883,23 +913,36 @@ impl ListingCache {
                     // alias without notifying this directory. For small
                     // cached listings, periodically verify all displayed
                     // ordinary files, not just already-known aliases.
-                    if clean&&old.entries.len()<=ALIAS_AUDIT_ROWS&&old.alias_audited.elapsed()>=ALIAS_AUDIT_AGE{
-                        let names:HashSet<_>=old.entries.iter()
-                            .filter(|e|!e.is_dir&&e.attributes&FILE_ATTRIBUTE_REPARSE_POINT==0)
-                            .map(|e|e.name.to_os_string()).collect();
-                        match update_modified(path,&mut old.entries,&names,&mut old.linked,show_hidden,cancel){
-                            Ok(changed)=>{
-                                changed_names.extend(changed);
-                                old.alias_audited=Instant::now();
-                                self.alias_audits.fetch_add(1,Ordering::Relaxed);
-                            }
-                            Err(_)=>clean=false,
+                    if clean{
+                        let audit=old.entries.len()<=ALIAS_AUDIT_ROWS&&old.alias_audited.elapsed()>=ALIAS_AUDIT_AGE;
+                        // Periodic alias discovery already visits every
+                        // ordinary displayed file. Include hidden known
+                        // aliases in that pass instead of verifying the
+                        // known displayed aliases a second time.
+                        let prior_links=if audit{Some(old.linked.clone())}else{None};
+                        let mut names=old.linked.clone();
+                        if audit{
+                            names.extend(old.entries.iter()
+                                .filter(|e|!e.is_dir&&e.attributes&FILE_ATTRIBUTE_REPARSE_POINT==0)
+                                .map(|e|e.name.to_os_string()));
                         }
-                    }
-                    if clean&&!old.linked.is_empty(){
-                        let names=old.linked.clone();
-                        match update_modified(path,&mut old.entries,&names,&mut old.linked,show_hidden,cancel){
-                            Ok(changed)=>changed_names.extend(changed),Err(_)=>clean=false,
+                        if !names.is_empty(){
+                            match update_modified(path,&mut old.entries,&names,&mut old.linked,show_hidden,cancel){
+                                Ok(changed)=>changed_names.extend(changed),Err(_)=>clean=false,
+                            }
+                        }
+                        if clean&&audit{
+                            let discovered:HashSet<_>=old.linked.iter()
+                                .filter(|name|!prior_links.as_ref().unwrap().contains(name.as_os_str())).cloned().collect();
+                            if !discovered.is_empty(){
+                                match update_modified(path,&mut old.entries,&discovered,&mut old.linked,show_hidden,cancel){
+                                    Ok(changed)=>changed_names.extend(changed),Err(_)=>clean=false,
+                                }
+                            }
+                        }
+                        if clean&&audit{
+                            old.alias_audited=Instant::now();
+                            self.alias_audits.fetch_add(1,Ordering::Relaxed);
                         }
                     }
                     if clean&&(!old.watch.clean()||changed_names.len().saturating_add(removed.len())>MAX_CHANGED){
@@ -934,7 +977,9 @@ impl ListingCache {
                             else{old.bytes.saturating_sub(linked_before).saturating_sub(delta_before)};
                         old.bytes=base_weight.saturating_add(link_weight(&old.linked))
                             .saturating_add(old.last_delta.as_ref().map_or(0,LastDelta::bytes));
-                        self.put(&lease,old);
+                        // A rejected publication must not pretend to own cache bytes.
+                        // The returned delta remains valid for the supplied base.
+                        let _=self.put(&mut lease,old);
                         if partial{self.partial.fetch_add(1,Ordering::Relaxed);}
                         if !partial{removed.clear();}
                         if replay||changed_names.is_empty()&&removed.is_empty(){self.hits.fetch_add(1,Ordering::Relaxed);}
@@ -975,8 +1020,9 @@ impl ListingCache {
                         let bytes=weight(&compact).saturating_add(link_weight(&linked)).saturating_add(folder_rows_weight(&folder_rows));
                         if bytes<=CACHE_BYTES && !cancel.load(Ordering::Relaxed) && watch.clean(){
                             let id=self.serial.fetch_add(1,Ordering::Relaxed)+1;
-                            revision=Some(id);
-                            self.put(&lease,Snapshot{entries:compact,folder_rows,folder_coverage,watch,identity,verified:Instant::now(),created,bytes,revision:id,linked,alias_audited:Instant::now(),order_dirty:false,last_delta:None});
+                            if self.put(&mut lease,Snapshot{entries:compact,folder_rows,folder_coverage,watch,identity,verified:Instant::now(),created,bytes,revision:id,linked,alias_audited:Instant::now(),order_dirty:false,last_delta:None}){
+                                revision=Some(id);
+                            }
                         }
                     }
                 }
@@ -994,6 +1040,10 @@ impl ListingCache {
             "enumerateUs":self.enumerate_us.load(Ordering::Relaxed),"compactUs":self.compact_us.load(Ordering::Relaxed),
             "reuseUs":self.reuse_us.load(Ordering::Relaxed),"aliasRows":self.alias_rows.load(Ordering::Relaxed),"aliasAudits":self.alias_audits.load(Ordering::Relaxed),"unverifiedRows":self.unverified.load(Ordering::Relaxed),"structuralReads":self.structural.load(Ordering::Relaxed),"deltaReplays":self.replays.load(Ordering::Relaxed)})
     }
+}
+
+impl Drop for ListingCache{
+    fn drop(&mut self){self.wake_expiry();}
 }
 
 #[cfg(test)]
@@ -1220,6 +1270,55 @@ mod tests{
         assert_eq!(exact_present(&root,OsStr::new("missing.txt"),&mut wide),Ok(false));
         assert_eq!(exact_present(&root,OsStr::new("folder"),&mut wide),Err(()));
         assert_eq!(wide.as_ptr(),ptr);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn batch4681_publish_transfers_lease_accounting_and_clear_rejects_old_epoch(){
+        let root=std::env::temp_dir().join(format!("ndr-lease-transfer-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();fs::write(root.join("owned.txt"),b"x").unwrap();
+        let cache=ListingCache::default();let cancel=AtomicBool::new(false);
+        let read=cache.read_revision(&root,false,false,true,&cancel,None).unwrap();
+        if read.revision.is_some(){
+            let key=(root.clone(),false);
+            let (mut lease,old)=cache.begin(key.clone()).unwrap();
+            let old=old.unwrap();let bytes=old.bytes;
+            assert_eq!(cache.report()["leasedBytes"],bytes);
+            assert!(cache.put(&mut lease,old));
+            assert_eq!(cache.report()["leasedBytes"],0);
+            assert_eq!(cache.report()["estimatedBytes"],bytes);
+            assert_eq!(cache.report()["activeReads"],1);
+            assert!(cache.begin(key.clone()).is_none());
+            drop(lease);
+            let (mut lease,old)=cache.begin(key).unwrap();
+            cache.clear();
+            assert!(!cache.put(&mut lease,old.unwrap()));
+            drop(lease);
+            assert_eq!(cache.report()["leasedBytes"],0);
+            assert_eq!(cache.report()["entries"],0);
+        }
+        drop(cache);fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn batch4682_expiry_worker_wakes_on_publication_and_exits_when_empty(){
+        let root=std::env::temp_dir().join(format!("ndr-expiry-wake-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();fs::write(root.join("owned.txt"),b"x").unwrap();
+        let cache=Arc::new(ListingCache::default());
+        let worker=ListingCache::start_expiry_worker(&cache).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while cache.expiry_thread.get().is_none(){assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
+        let cancel=AtomicBool::new(false);
+        if cache.read_revision(&root,false,false,true,&cancel,None).unwrap().revision.is_some(){
+            let key=(root.clone(),false);
+            let (mut lease,old)=cache.begin(key).unwrap();
+            let mut old=old.unwrap();old.created=Instant::now()-MAX_AGE+Duration::from_millis(120);
+            assert!(cache.put(&mut lease,old));drop(lease);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while cache.report()["entries"]!=0{assert!(Instant::now()<deadline,"expiry worker did not wake");std::thread::sleep(Duration::from_millis(10));}
+        }
+        let weak=Arc::downgrade(&cache);drop(cache);
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !worker.is_finished(){assert!(Instant::now()<deadline,"worker retained cache while parked");std::thread::sleep(Duration::from_millis(10));}
+        worker.join().unwrap();assert!(weak.upgrade().is_none());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
