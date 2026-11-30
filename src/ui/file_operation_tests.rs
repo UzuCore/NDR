@@ -914,3 +914,122 @@ fn batch8041_destination_probe_rejects_stale_dialog_and_edited_path() {
     assert_eq!(&*accepted.borrow(),&[chosen]);
     drop(app);fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn batch8281_tree_destination_rejects_stale_result_and_preserves_unrelated_node(){
+    use super::folder_tree_dialog::{DirectoryCheck,FolderTreeAction};
+    let (root,ctx,mut app)=fixture("tree-destination-stale");
+    let chosen=root.join("right");
+    let accepted=std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let open=|app:&mut App|{
+        let accepted=accepted.clone();
+        app.folder_tree_dialog(&chosen,None,move |_,p,_|{
+            if let Some(p)=p{accepted.borrow_mut().push(p);}
+        });
+    };
+    open(&mut app);
+    let first=app.original_dialogs.last().unwrap().serial;
+    let shown=chosen.to_string_lossy().into_owned();
+    app.destination_checks.insert(first);
+    app.folder_tree_action(FolderTreeAction::Cancel,&ctx);
+    open(&mut app);
+    let second=app.original_dialogs.last().unwrap().serial;
+    assert_ne!(first,second);
+    app.tree_destination_checked(first,shown.clone(),shown.clone(),DirectoryCheck::Directory,&ctx);
+    assert!(accepted.borrow().is_empty());
+    let missing=root.join("missing").to_string_lossy().into_owned();
+    if let DialogKind::FolderTree(form)=&mut app.original_dialogs.last_mut().unwrap().kind{
+        form.address=missing.clone();
+    }
+    let before=match &app.original_dialogs.last().unwrap().kind{
+        DialogKind::FolderTree(form)=>(form.focused,form.tree.items.len()),
+        _=>panic!("tree expected"),
+    };
+    app.destination_checks.insert(second);
+    app.tree_destination_checked(second,missing.clone(),missing.clone(),DirectoryCheck::Unavailable,&ctx);
+    let after=match &app.original_dialogs.last().unwrap().kind{
+        DialogKind::FolderTree(form)=>(form.focused,form.tree.items.len()),
+        _=>panic!("tree expected"),
+    };
+    assert_eq!(before,after,"access failure is not deletion");
+    app.msgboxes.clear();
+    app.destination_checks.insert(second);
+    app.tree_destination_checked(second,missing.clone(),missing,DirectoryCheck::Missing,&ctx);
+    let after=match &app.original_dialogs.last().unwrap().kind{
+        DialogKind::FolderTree(form)=>(form.focused,form.tree.items.len()),
+        _=>panic!("tree expected"),
+    };
+    assert_eq!(before,after,"typed missing path must not prune another node");
+    app.msgboxes.clear();
+    app.destination_checks.insert(second);
+    app.tree_destination_checked(second,shown.clone(),shown.clone(),DirectoryCheck::Directory,&ctx);
+    assert!(accepted.borrow().is_empty(),"edited address must not be accepted");
+    if let DialogKind::FolderTree(form)=&mut app.original_dialogs.last_mut().unwrap().kind{form.address=shown.clone();}
+    app.destination_checks.insert(second);
+    app.tree_destination_checked(second,shown.clone(),shown,DirectoryCheck::Directory,&ctx);
+    assert_eq!(&*accepted.borrow(),&[chosen]);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch8341_optional_history_worker_limit_and_invalid_completion_release(){
+    let (root,_ctx,mut app)=fixture("history-bound");
+    let path=Path::new(r"\\wsl.localhost\ndr-unreachable-test-distro\missing");
+    // Emulate four blocked providers without contacting unknown hosts.
+    app.destination_history_pending=4;
+    app.remember_destination(path);
+    assert_eq!(app.destination_history_pending,4);
+    let serial=app.destination_history_serial;
+    let before=app.settings.text("LastDestination","");
+    app.destination_history_checked(serial,"missing".into(),"2026-12-01T00:00:00Z".into(),false);
+    assert_eq!(app.destination_history_pending,3);
+    assert_eq!(app.settings.text("LastDestination",""),before);
+    app.destination_history_floor=serial;
+    app.destination_history_checked(serial,"obsolete".into(),"2026-12-01T00:00:00Z".into(),true);
+    assert_eq!(app.destination_history_pending,2);
+    assert_eq!(app.settings.text("LastDestination",""),before);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch8401_exclusive_io_guard_includes_background_and_external_modes(){
+    use super::vault_transfer_ui::VaultTransferKind;
+    let (root,_ctx,mut app)=fixture("exclusive-io");
+    let (_tx,rx)=mpsc::channel();
+    app.background_jobs.push(Job::new(rx,Arc::new(AtomicBool::new(false)),"background".into()));
+    assert!(app.native_jobs_busy());
+    assert!(!app.exclusive_io_available());
+    app.begin_vault_transfer(VaultTransferKind::Import,0,1,false,vec!["b.txt".into()],vec![root.join("left/b.txt")],None);
+    assert!(app.vault_transfer.is_none());
+    app.background_jobs.clear();
+    assert!(app.exclusive_io_available());
+    app.external_copy_scope=Some(pane_chrome::FolderMutationScope::external_transfer(&[],&root.join("right"),false));
+    assert!(app.exclusive_io_busy());
+    assert!(!app.start_task("blocked".into(),|_,_|panic!("must not start")));
+    app.begin_vault_transfer(VaultTransferKind::Import,0,1,false,vec!["b.txt".into()],vec![root.join("left/b.txt")],None);
+    assert!(app.vault_transfer.is_none());
+    app.external_copy_scope=None;
+    assert!(app.exclusive_io_available());
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore="requires NDR_WSL_IO_FIXTURE, an owned Ubuntu WSL fixture"]
+fn batch8282_real_wsl_tree_destination_validation_is_async(){
+    use super::folder_tree_dialog::FolderTreeAction;
+    let owned=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("owned fixture"));
+    assert_eq!(fs::read_to_string(owned.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+    let (root,ctx,mut app)=fixture("real-wsl-tree-dest");
+    let local=root.join("right");
+    let accepted=std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let out=accepted.clone();
+    app.folder_tree_dialog(&local,None,move |_,p,_|{if let Some(p)=p{out.borrow_mut().push(p);}});
+    let path=owned.join("empty");let shown=path.to_string_lossy().into_owned();
+    if let DialogKind::FolderTree(form)=&mut app.original_dialogs.last_mut().unwrap().kind{form.address=shown.clone();}
+    app.folder_tree_action(FolderTreeAction::Accept(shown),&ctx);
+    assert!(accepted.borrow().is_empty(),"the click does not wait for WSL");
+    assert_eq!(app.destination_checks.len(),1);
+    wait(&mut app,&ctx,|a|a.destination_checks.is_empty());
+    assert_eq!(&*accepted.borrow(),&[path]);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}

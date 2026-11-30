@@ -1057,12 +1057,28 @@ impl App {
         self.transfer_from(source, sources, destination, moving, super::file_operation::TransferKind::OtherPane);
         true
     }
+    pub(super) fn native_jobs_busy(&self)->bool{
+        self.job.as_ref().is_some_and(|j|!j.finished)||self.background_jobs.iter().any(|j|!j.finished)
+    }
+    pub(super) fn exclusive_io_busy(&self)->bool{
+        self.external_copy_scope.is_some()
+            || self.vault_transfer.as_ref().is_some_and(|j|j.finished.is_none())
+            || self.disk_copy_active()
+            || self.original_dialogs.iter().any(|d|matches!(&d.kind,super::original_dialogs::DialogKind::RemoteTransfer(_)))
+    }
+    pub(super) fn exclusive_io_available(&mut self)->bool{
+        if self.exclusive_io_busy()||self.native_jobs_busy(){
+            self.status=self.language_pack.text("NDR.OP_JOB_FINISH_FIRST","Finish the current operation first.");
+            false
+        }else{true}
+    }
+
     pub(super) fn start_task(
         &mut self,
         title: String,
         task: impl FnOnce(Sender<Event>, Arc<AtomicBool>) -> Result<(), String> + Send + 'static,
     ) -> bool {
-        if self.external_copy_scope.is_some() || self.job.as_ref().is_some_and(|j| !j.finished) || !self.background_jobs.is_empty() {
+        if self.exclusive_io_busy() || self.native_jobs_busy() {
             self.status = self.catalog("NDR.UI_OPERATION_RUNNING", "이미 다른 작업을 진행 중입니다.", "An operation is already running");
             return false;
         }

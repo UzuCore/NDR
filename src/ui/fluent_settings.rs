@@ -382,9 +382,23 @@ fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, mnemonic:
     edit
 }
 
+fn complete_row_viewport(height:f32,row_height:f32)->f32{
+    if height<row_height{height.max(0.0)}else{(height/row_height).floor()*row_height}
+}
+
+#[test]
+fn batch8641_settings_lists_fit_complete_rows_without_changing_outer_geometry(){
+    for height in [0.0,10.0,23.0,24.0,45.9,46.0,100.0,450.0]{
+        let visible=complete_row_viewport(height,23.0);
+        assert!(visible<=height);
+        if height>=23.0{assert_eq!(visible%23.0,0.0);assert!(height-visible<23.0);}
+    }
+}
+
 fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Option<SettingsAction>) {
     let header = if item.presentation == 3 { 27.0 } else { 23.0 };
-    let row_width=(rect.width()-4.0-if item.choices.len() as f32*23.0>rect.height()-header-4.0{12.0}else{0.0}).max(12.0);
+    let viewport_height=complete_row_viewport(rect.height()-header-4.0,23.0);
+    let row_width=(rect.width()-4.0-if item.choices.len() as f32*23.0>viewport_height{12.0}else{0.0}).max(12.0);
     if item.presentation == 3 {
         let mut x = rect.left()+2.0;
         for (i, title) in item.headers.iter().enumerate().take(3) {
@@ -399,7 +413,10 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
     }
     let body = egui::Rect::from_min_max(rect.min+egui::vec2(0.0,header),rect.max);
     ui.painter().rect(body, 3, panel(ui),ui.visuals().widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
-    let inner = body.shrink(2.0);
+    let mut inner = body.shrink(2.0);
+    // Fit complete rows in the nested viewport. The outer list frame and
+    // all surrounding controls retain their original sizes and positions.
+    inner.max.y=inner.min.y+complete_row_viewport(inner.height(),23.0);
     let mut activate = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(inner));

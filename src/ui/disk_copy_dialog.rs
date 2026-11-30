@@ -609,6 +609,7 @@ impl App {
     }
 
     fn begin_disk_copy(&mut self, plan: DiskPlan) {
+        if !self.exclusive_io_available(){return;}
         let hooks = self.disk;
         let Some(form) = self.disk_copy_form() else { return };
         if form.run.is_some() {

@@ -55,7 +55,7 @@ impl App {
         report: file_operation::JobReport,
         progress: Option<file_operation::ProgressInfo>,
     ) {
-        if self.external_copy_scope.is_some() {
+        if self.exclusive_io_busy() {
             self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
             return;
         }

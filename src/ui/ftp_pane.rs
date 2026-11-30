@@ -1672,7 +1672,7 @@ impl App {
     /// Whether an FTP transfer is in progress (original [+0xd6c]+0x14).
     // A refused second job must not erase the active transfer queue.
     fn ftp_transfer_slot_available(&mut self) -> bool {
-        if self.job.as_ref().is_some_and(|j| !j.finished) || !self.background_jobs.is_empty() {
+        if self.exclusive_io_busy() || self.native_jobs_busy() {
             self.status = self.catalog("NDR.UI_OPERATION_RUNNING", "이미 다른 작업을 진행 중입니다.", "An operation is already running");
             false
         } else { true }

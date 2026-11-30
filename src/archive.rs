@@ -1113,13 +1113,22 @@ fn inspect_tree(path: &Path) -> Result<(), String> {
 /// belong to the already validated archive transaction.
 #[cfg(windows)]
 fn copy_existing_archive(source:&Path,target:&Path,cancel:&AtomicBool)->Result<(),String>{
+    copy_existing_archive_inner(source,target,cancel,None)
+}
+
+#[cfg(windows)]
+fn copy_existing_archive_inner(source:&Path,target:&Path,cancel:&AtomicBool,cancel_after_bytes:Option<u64>)->Result<(),String>{
     use std::os::windows::ffi::OsStrExt;
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::{Foundation::HANDLE,Storage::FileSystem::{CopyFileExW,COPY_FILE_FAIL_IF_EXISTS,PROGRESS_CANCEL,PROGRESS_CONTINUE}};
-    unsafe extern "system" fn progress(_:i64,_:i64,_:i64,_:i64,_:u32,_:u32,_:HANDLE,_:HANDLE,data:*const std::ffi::c_void)->u32{
-        // CopyFileEx invokes this synchronously; the AtomicBool outlives it.
-        let flag=unsafe{&*data.cast::<AtomicBool>()};
-        if flag.load(Ordering::Relaxed){PROGRESS_CANCEL}else{PROGRESS_CONTINUE}
+    struct CopyContext<'a>{cancel:&'a AtomicBool,cancel_after_bytes:Option<u64>}
+    unsafe extern "system" fn progress(_:i64,transferred:i64,_:i64,_:i64,_:u32,_:u32,_:HANDLE,_:HANDLE,data:*const std::ffi::c_void)->u32{
+        // CopyFileEx invokes this synchronously; context outlives the call.
+        let context=unsafe{&*data.cast::<CopyContext<'_>>()};
+        if context.cancel_after_bytes.is_some_and(|n|transferred>=0&&transferred as u64>=n){
+            context.cancel.store(true,Ordering::Relaxed);
+        }
+        if context.cancel.load(Ordering::Relaxed){PROGRESS_CANCEL}else{PROGRESS_CONTINUE}
     }
     check_cancel(cancel)?;
     ensure_plain_path(source)?;
@@ -1128,7 +1137,8 @@ fn copy_existing_archive(source:&Path,target:&Path,cancel:&AtomicBool)->Result<(
     let target=parent.join(target.file_name().ok_or("Archive staging path has no name")?);
     let wide=|p:&Path|p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let (src,dst)=(wide(&source),wide(&target));
-    let result=unsafe{CopyFileExW(src.as_ptr(),dst.as_ptr(),Some(progress),std::ptr::from_ref(cancel).cast(),std::ptr::null_mut(),COPY_FILE_FAIL_IF_EXISTS)};
+    let context=CopyContext{cancel,cancel_after_bytes};
+    let result=unsafe{CopyFileExW(src.as_ptr(),dst.as_ptr(),Some(progress),std::ptr::from_ref(&context).cast(),std::ptr::null_mut(),COPY_FILE_FAIL_IF_EXISTS)};
     if result==0{
         let error=std::io::Error::last_os_error();
         check_cancel(cancel)?;
@@ -1168,6 +1178,32 @@ fn batch8101_existing_archive_native_copy_preserves_streams_and_refuses_overwrit
     assert!(!root.join("cancelled.zip").exists());
     assert_eq!(fs::read(&src).unwrap(),data);
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn batch8521_native_archive_copy_cancels_in_callback_and_retains_readonly_source(){
+    let root=unique_path(&std::env::temp_dir(),"ndr-archive-cancel-callback");
+    fs::create_dir(&root).unwrap();
+    let src=root.join("source.zip");let dst=root.join("staged.zip");
+    let data=vec![0x59u8;16*1024*1024];
+    fs::write(&src,&data).unwrap();
+    let mut permission=fs::metadata(&src).unwrap().permissions();
+    permission.set_readonly(true);fs::set_permissions(&src,permission).unwrap();
+    let flag=AtomicBool::new(false);
+    let interrupted=copy_existing_archive_inner(&src,&dst,&flag,Some(1));
+    assert_eq!(interrupted.unwrap_err(),"Cancelled");
+    assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!dst.exists(),"CopyFileEx PROGRESS_CANCEL removes partial destination");
+    assert_eq!(fs::read(&src).unwrap(),data);
+    assert!(fs::metadata(&src).unwrap().permissions().readonly());
+    flag.store(false,std::sync::atomic::Ordering::Relaxed);
+    copy_existing_archive(&src,&dst,&flag).unwrap();
+    assert!(!fs::metadata(&dst).unwrap().permissions().readonly());
+    assert!(fs::metadata(&src).unwrap().permissions().readonly());
+    let mut permission=fs::metadata(&src).unwrap().permissions();
+    permission.set_readonly(false);fs::set_permissions(&src,permission).unwrap();
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// The snapshot owns its destination and never changes the original.

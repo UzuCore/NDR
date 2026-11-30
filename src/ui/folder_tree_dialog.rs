@@ -1962,6 +1962,63 @@ impl App {
         }
     }
 
+    /// Network providers may take seconds to answer metadata queries.
+    /// Share the destination dialog's bounded probe slots and never close
+    /// a different dialog or accept an address edited while a probe ran.
+    fn check_tree_destination(&mut self,path:String,ctx:&egui::Context){
+        let Some(dialog)=self.original_dialogs.last() else{return;};
+        let DialogKind::FolderTree(form)=&dialog.kind else{return;};
+        let serial=dialog.serial;
+        let shown=form.address.clone();
+        if self.destination_checks.contains(&serial){return;}
+        if path.is_empty() || native::direct_disk_hint(Path::new(&path)){
+            let result=check_directory(Path::new(&path));
+            self.finish_tree_destination(path,result,ctx);
+            return;
+        }
+        if self.destination_checks.len()>=4{
+            self.status=self.language_pack.text("NDR.OP_JOB_FINISH_FIRST","Finish the current operation first.");
+            return;
+        }
+        self.destination_checks.insert(serial);
+        self.status=self.language_pack.text("RES.CALCULATING","Calculating...");
+        let tx=self.async_tx.clone();
+        if let Err(error)=thread::Builder::new().name("ndr-tree-destination".into()).spawn(move||{
+            let result=check_directory(Path::new(&path));
+            let _=tx.send(AsyncResult::TreeDestinationChecked{serial,shown,path,result});
+        }){
+            self.destination_checks.remove(&serial);
+            self.status=error.to_string();
+        }
+    }
+
+    pub(super) fn tree_destination_checked(&mut self,serial:u64,shown:String,path:String,result:DirectoryCheck,ctx:&egui::Context){
+        if !self.destination_checks.remove(&serial){return;}
+        let current=self.original_dialogs.last().is_some_and(|d|d.serial==serial&&matches!(&d.kind,DialogKind::FolderTree(form) if form.address==shown));
+        if current{self.finish_tree_destination(path,result,ctx);}
+    }
+
+    fn finish_tree_destination(&mut self,path:String,result:DirectoryCheck,ctx:&egui::Context){
+        if result==DirectoryCheck::Directory{
+            self.answer_dialog(DialogResult::FolderTree(Some(PathBuf::from(path))),ctx);
+            return;
+        }
+        // A network/access failure is not proof of disappearance. Even for
+        // confirmed absence, never remove an unrelated focused tree node.
+        if result==DirectoryCheck::Missing && !path.is_empty() && native::direct_disk_hint(Path::new(&path)){
+            if let Some(DialogKind::FolderTree(form))=self.original_dialogs.last_mut().map(|d|&mut d.kind){
+                if let Some(item)=form.focused.filter(|i|Some(*i)!=form.tree.root && fsops::operation_path_key(Path::new(&form.tree.full_path(*i)))==fsops::operation_path_key(Path::new(&path))){
+                    let parent=form.tree.items[item].parent;
+                    form.tree.remove(item);
+                    form.dirty=true;
+                    form.focus(parent.or(form.tree.root),1);
+                }
+            }
+        }
+        let text=self.language_pack.text("RES.TREE_INVALIDPATH","Invalid Path");
+        self.message_box("","",&text,MB_ICONASTERISK,|_,_,_|{});
+    }
+
     /// The action returned by the window.
     pub(super) fn folder_tree_action(&mut self, action: FolderTreeAction, ctx: &egui::Context) {
         match action {
@@ -1978,7 +2035,9 @@ impl App {
             }
             FolderTreeAction::Special(id) => {
                 // FUN_00425904: SetPath to the folder from FUN_0040db88(number).
-                if let Some(path) = self.special_folder_path(id) {
+                // SetPath already validates direct local paths. Remote
+                // candidates are resolved by its background tree scan.
+                if let Some(path) = self.special_folder_candidate(id) {
                     if let Some(form) = self.folder_tree_form() {
                         form.set_path(&path.to_string_lossy());
                     }
@@ -1987,27 +2046,25 @@ impl App {
             FolderTreeAction::NewFolder => self.folder_tree_new_folder(),
             FolderTreeAction::Rename => self.folder_tree_rename(),
             FolderTreeAction::Delete { recycle } => self.folder_tree_delete(recycle),
-            FolderTreeAction::Accept(path) => {
-                // FUN_00424a68: if PathFileExistsW, close with that path; otherwise report NXSTR_TREE_INVALIDPATH and remove the selected item from the tree.
-                if !path.is_empty() && Path::new(&path).is_dir() {
-                    self.answer_dialog(DialogResult::FolderTree(Some(PathBuf::from(path))), ctx);
-                } else {
-                    if let Some(DialogKind::FolderTree(form)) = self.original_dialogs.last_mut().map(|d| &mut d.kind) {
-                        if let Some(item) = form.focused.filter(|i| Some(*i) != form.tree.root) {
-                            let parent = form.tree.items[item].parent;
-                            form.tree.remove(item);
-                            form.dirty = true;
-                            form.focus(parent.or(form.tree.root), 1);
-                        }
-                    }
-                    let text = self.language_pack.text("RES.TREE_INVALIDPATH", "Invalid Path");
-                    self.message_box("", "", &text, MB_ICONASTERISK, |_, _, _| {});
-                }
-            }
+            FolderTreeAction::Accept(path) => self.check_tree_destination(path,ctx),
         }
     }
 }
 
+
+/// Distinguish a missing path from inaccessible network metadata.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum DirectoryCheck { Directory, Missing, Unavailable }
+
+fn check_directory(path:&Path)->DirectoryCheck{
+    if path.as_os_str().is_empty(){return DirectoryCheck::Missing;}
+    match fs::metadata(path){
+        Ok(metadata) if metadata.is_dir()=>DirectoryCheck::Directory,
+        Ok(_)=>DirectoryCheck::Missing,
+        Err(error) if matches!(error.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory)=>DirectoryCheck::Missing,
+        Err(_)=>DirectoryCheck::Unavailable,
+    }
+}
 
 #[cfg(test)]
 mod tests {

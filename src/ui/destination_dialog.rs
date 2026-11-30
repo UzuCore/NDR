@@ -84,7 +84,7 @@ fn visible_destination(path:&Path)->bool{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum DestinationCheckKind { Accept, History, Work(usize), Browse }
 
-/// List of original FUN_004532d4: the initial folder (if any), recent folders other than it, non-empty existing work folders, drives other than CD/DVD.
+/// List of original FUN_004532d4: initial folder, recent folders, work folders and drives other than CD/DVD. Remote rows are advisory until selected.
 /// Returns (row, whether it is the first row of a group).
 pub(super) fn original_items(form: &DestinationForm) -> Vec<(DestinationItem, bool)> {
     let mut items = Vec::new();
@@ -728,6 +728,7 @@ impl App {
     /// Original FUN_0046e6ec: ignores an empty path, drops a trailing '\' except at a root, then raises the count and sets the date of the
     /// entry with the same path (case-insensitive) or adds one with count 1. Folders that no longer exist are dropped when saving (FUN_0046e4dc).
     pub(super) fn remember_destination(&mut self, destination: &Path) {
+        if destination.as_os_str().is_empty(){return;}
         self.destination_history_serial=self.destination_history_serial.saturating_add(1);
         let serial=self.destination_history_serial;
         let destination=std::path::absolute(destination).unwrap_or_else(|_|destination.to_path_buf());
@@ -739,11 +740,22 @@ impl App {
         if native::direct_disk_hint(&destination){
             if destination.is_dir(){self.apply_destination_history(serial,full,now);}
         }else{
+            // History is advisory, never a reason to stall a transfer or
+            // spawn an unbounded collection of blocked network threads.
+            if self.destination_history_pending>=4{return;}
+            self.destination_history_pending+=1;
             let tx=self.async_tx.clone();
-            thread::spawn(move||{
-                if destination.is_dir(){let _=tx.send(AsyncResult::DestinationRemembered{serial,full,utc:now});}
-            });
+            if thread::Builder::new().name("ndr-destination-history".into()).spawn(move||{
+                let exists=destination.is_dir();
+                let _=tx.send(AsyncResult::DestinationRemembered{serial,full,utc:now,exists});
+            }).is_err(){
+                self.destination_history_pending-=1;
+            }
         }
+    }
+    pub(super) fn destination_history_checked(&mut self,serial:u64,full:String,utc:String,exists:bool){
+        self.destination_history_pending=self.destination_history_pending.saturating_sub(1);
+        if exists{self.apply_destination_history(serial,full,utc);}
     }
     pub(super) fn apply_destination_history(&mut self,serial:u64,full:String,now:String){
         if serial<=self.destination_history_floor{return}

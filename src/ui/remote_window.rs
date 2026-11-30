@@ -1833,6 +1833,7 @@ impl App {
 
     /// Opens the transfer progress window and runs the worker.
     fn remote_start_transfer(&mut self, title: String, kind: TransferKind, job: impl FnOnce(&mut Client, &AtomicBool, &AtomicBool, &dyn Fn(String, u64, Option<u64>, usize)) -> (Result<(), String>, usize, usize) + Send + 'static) {
+        if !self.exclusive_io_available(){return;}
         let language = self.language_pack.clone();
         let Some(form) = self.remote_form() else { return };
         let Some(client) = form.client.clone() else { return };
@@ -1953,6 +1954,7 @@ impl App {
 
     /// C# UploadSelectedLocalAsync: folders one by one as folder uploads, then the files.
     fn remote_upload_selected_local(&mut self) {
+        if !self.exclusive_io_available(){return;}
         let Some(form) = self.remote_form() else { return };
         if form.busy.is_some() {
             return;
@@ -2018,6 +2020,7 @@ impl App {
     }
 
     fn remote_begin_download(&mut self, destination: String, selected: Vec<RemoteRow>, overwrite: bool) {
+        if !self.exclusive_io_available(){return;}
         let language = self.language_pack.clone();
         if let Err(error) = std::fs::create_dir_all(&destination) {
             return self.remote_box(language.text("NDR.NET_DOWNLOAD_FAILED", "Download failed"), &error.to_string());

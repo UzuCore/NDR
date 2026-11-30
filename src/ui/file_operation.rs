@@ -680,7 +680,7 @@ impl App {
         let program=self.settings.flag("UseCopyHandler",false)
             .then(||compat::expand_setting(&self.settings.text("CopyHandlerPath","")))
             .filter(|p|!p.trim().is_empty());
-        if self.external_copy_scope.is_some() || (program.is_some() && (self.job.as_ref().is_some_and(|j| !j.finished) || self.background_jobs.iter().any(|j| !j.finished))) {
+        if self.exclusive_io_busy() || (program.is_some() && self.native_jobs_busy()) {
             self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
             return;
         }
@@ -1221,6 +1221,9 @@ impl App {
                 estimate<30_000
             };
             let result=run_external_copy(&language,runner,&program,&paths,&target,moving,kill_gui,kill_console,teracopy);
+            // Some handlers return after submitting work to another process.
+            // Never consume an outstanding cut selection on exit code alone.
+            let clipboard_sequence=clipboard_sequence.filter(|_|result.is_ok()&&external_move_paths_confirmed(&sources,&destination));
             let _=tx.send(AsyncResult::ExternalCopy{result,status:done,clipboard_sequence});
         });
         if let Err(error)=spawned {
@@ -1263,6 +1266,40 @@ impl App {
 fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+}
+
+/// This is only conservative evidence for clearing the cut clipboard.
+/// It is not a content-integrity proof or a detached-process lifecycle
+/// guarantee. Unknown provider errors must not be treated as absence.
+fn external_move_paths_confirmed(sources:&[PathBuf],destination:&Path)->bool{
+    !sources.is_empty()&&sources.iter().all(|source|{
+        let Some(name)=source.file_name() else{return false;};
+        let target=destination.join(name);
+        if fsops::operation_path_key(source)==fsops::operation_path_key(&target){return false;}
+        matches!(fs::symlink_metadata(source),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
+            &&fs::symlink_metadata(&target).is_ok()
+    })
+}
+
+#[test]
+fn batch8461_external_exit_does_not_prove_cut_completed(){
+    let root=list_path("qa").unwrap();
+    fs::create_dir(&root).unwrap();
+    let source=root.join("src");let target=root.join("dst");
+    fs::create_dir_all(&source).unwrap();fs::create_dir_all(&target).unwrap();
+    let a=source.join("a.txt");let b=source.join("b.txt");
+    fs::write(&a,b"a").unwrap();fs::write(&b,b"b").unwrap();
+    fs::write(target.join("a.txt"),b"old").unwrap();
+    let sources=vec![a.clone(),b.clone()];
+    assert!(!external_move_paths_confirmed(&sources,&target),"exit with source still present");
+    fs::remove_file(&a).unwrap();
+    assert!(!external_move_paths_confirmed(&sources,&target),"partial move");
+    fs::rename(&b,target.join("b.txt")).unwrap();
+    assert!(external_move_paths_confirmed(&sources,&target));
+    fs::remove_file(target.join("a.txt")).unwrap();
+    assert!(!external_move_paths_confirmed(&sources,&target),"missing destination");
+    assert!(!external_move_paths_confirmed(&[],&target));
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// Linear deduplication, retaining original order and exact Linux names.

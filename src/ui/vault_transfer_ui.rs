@@ -165,7 +165,7 @@ impl App {
         if self.vault_transfer.as_ref().is_some_and(|job| job.finished.is_some()) {
             self.vault_transfer = None;
         }
-        if self.vault_transfer.is_some() || self.job.as_ref().is_some_and(|job| !job.finished) {
+        if self.vault_transfer.is_some() || self.exclusive_io_busy() || self.native_jobs_busy() {
             self.status = self.language_pack.text("NDRVault.JobBusy", "Finish the current transfer first.");
             return;
         }
