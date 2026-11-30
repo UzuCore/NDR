@@ -43,6 +43,22 @@ $required = @(
     'THIRD-PARTY-NOTICES.txt',
     'assets/winfsp-2.1.25156.msi'
 )
+# Verify all 30 styles and their two contrast variants before packaging.
+$toolbarRoot = Join-Path $project 'Resources/Skins/toolbar-sets'
+$toolbarManifest = Get-Content -LiteralPath (Join-Path $toolbarRoot 'manifest.json') -Raw | ConvertFrom-Json
+if ($toolbarManifest.sets.Count -ne 30 -or $toolbarManifest.cell[0] -ne 32 -or $toolbarManifest.cell[1] -ne 32) {
+    throw 'Invalid toolbar concept manifest'
+}
+foreach ($style in $toolbarManifest.sets) {
+    foreach ($variant in @('dark','light')) {
+        $name = '{0:D2}-{1}.png' -f [int]$style.id,$variant
+        $asset = Join-Path $toolbarRoot $name
+        $expected = $style.PSObject.Properties[($variant + '_sha256')].Value
+        if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+            throw "Invalid toolbar atlas: $name"
+        }
+    }
+}
 foreach ($file in $required) {
     $path = Join-Path $project $file
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -101,6 +117,17 @@ try {
         if (-not ($entries | Where-Object { $_.FullName.Replace('\', '/') -eq $item })) {
             throw "Missing required file in ZIP: $item"
         }
+    }
+    foreach ($style in $toolbarManifest.sets) {
+        foreach ($variant in @('dark','light')) {
+            $name = 'Skins/toolbar-sets/{0:D2}-{1}.png' -f [int]$style.id,$variant
+            if (-not ($entries | Where-Object { $_.FullName.Replace('\', '/') -eq $name })) {
+                throw "Missing toolbar atlas in ZIP: $name"
+            }
+        }
+    }
+    if (-not ($entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'Skins/toolbar-sets/manifest.json' })) {
+        throw 'Missing toolbar concept manifest in ZIP'
     }
     $archiveExecutable = $entries | Where-Object { $_.FullName -eq 'NDR.exe' } | Select-Object -First 1
     $stream = $archiveExecutable.Open()

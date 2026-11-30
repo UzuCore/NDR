@@ -162,6 +162,9 @@ impl Settings {
     pub fn normalize(&mut self) {
         use serde_json::json;
         let original_schema = self.integer("SchemaVersion", 0);
+        if self.values.contains_key("ToolbarIconSet") && crate::commands::toolbar_icon_set_id(self.text_ref("ToolbarIconSet", "default")).is_none() {
+            self.values.insert("ToolbarIconSet".into(), json!("default"));
+        }
         let mut path_click = self.integer("PathClickMode", 0);
         if path_click == 0 && self.flag("NavigateOnPathClick", false) {
             path_click = 1;

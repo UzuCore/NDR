@@ -2490,3 +2490,53 @@ fn control_panel_and_add_remove_programs_follow_original() {
     assert_eq!(launched(), vec![("rundll32.exe".to_owned(), "shell32.dll,Control_RunDLL appwiz.cpl".to_owned(), PathBuf::new())]);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn concept_toolbar_settings_roundtrip_and_texture_switch(){
+    use super::settings_window::{SettingsForm,Row};
+    let (root,ctx,mut app)=fixture("concept-toolbar","en");
+    let original=app.toolbar.items.clone();
+    let baseline=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
+    assert_eq!(baseline.size(),[20,20]);
+    let mut form=SettingsForm::new(&app.settings,&app.language_pack,&app.resources);
+    let row=form.row_mut("ToolbarIconSet").unwrap();
+    match row{
+        Row::Combo{choices,selected,..}=>{
+            assert_eq!(choices.len(),31);
+            assert_eq!(choices[0].0,"default");
+            assert_eq!(choices[30].0,"30");
+            *selected=Some(21);
+        }
+        _=>panic!("expected icon-set combo"),
+    }
+    let committed=form.commit().unwrap();
+    assert_eq!(committed.text("ToolbarIconSet",""),"21");
+    app.apply_settings(committed);
+    assert_eq!(app.toolbar.items,original);
+    for id in 1..=30{
+        app.settings.set_text("ToolbarIconSet",&format!("{id:02}"));
+        let texture=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
+        assert_eq!(texture.size(),[32,32]);
+        assert_eq!(app.toolbar_icon(&ctx,"TB_BACK.PNG").unwrap().id(),texture.id());
+        assert_eq!(app.toolbar_icon(&ctx,"tb_downloads.png").unwrap().size(),[32,32]);
+        assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[20,20]);
+    }
+    app.settings.set_text("Theme","Classic");
+    let light=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
+    assert_eq!(light.size(),[32,32]);
+    let skin=app.current_skin().unwrap();
+    let plus=app.toolbar_icon(&ctx,"tb_addpath.png").unwrap();
+    let raw=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,700.0))),..Default::default()};
+    let output=ctx.run(raw,|ctx|{
+        egui::TopBottomPanel::top("concept-toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
+    });
+    let meshes=output.shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Mesh(m) if m.texture_id==plus.id()=>Some(m.calc_bounds()),_=>None}).collect::<Vec<_>>();
+    assert_eq!(meshes.len(),1);
+    assert_eq!(meshes[0].size(),egui::vec2(32.0,32.0));
+    app.toolbar_command("addToFavorites",&ctx);
+    assert!(!app.original_dialogs.is_empty(),"Plus uses the existing favorite path dialog");
+    app.settings.set_text("ToolbarIconSet","default");
+    assert_eq!(app.toolbar_icon(&ctx,"tb_back.png").unwrap().size(),[20,20]);
+    assert_eq!(app.toolbar.items,original);
+    drop(app);let _=fs::remove_dir_all(root);
+}

@@ -426,6 +426,22 @@ pub struct ToolbarConfig {
     pub warning: Option<String>,
 }
 
+/// Stable identifiers and names for the supplied concept-board styles.
+pub const TOOLBAR_ICON_SET_NAMES: [&str; 30] = [
+    "Fluent", "Outline", "Filled", "Rounded", "Geometric", "Minimal",
+    "Glossy", "Subtle Gradient", "Monochrome", "High Contrast",
+    "Neon Line", "Soft Pastel", "Glassmorphism", "Skeuomorphic", "Pixel",
+    "Duotone", "Metallic", "Ribbon", "Technical", "Accent Block",
+    "Claymorphism", "Origami", "Holographic", "Stencil", "Isometric",
+    "Cut Paper", "Sticker", "Blueprint", "Crystal", "Soft Shadow",
+];
+
+/// Only known identifiers can select a resource; never interpret a setting as a path.
+pub fn toolbar_icon_set_id(value: &str) -> Option<u8> {
+    let id = value.parse::<u8>().ok()?;
+    (value.len() == 2 && (1..=30).contains(&id) && value == format!("{id:02}")).then_some(id)
+}
+
 /// Built-in actions are native; XML is only for customized profiles.
 pub fn default_toolbar() -> ToolbarConfig {
     let button = |action: &str, icon: &str, align_right| ToolbarItem {

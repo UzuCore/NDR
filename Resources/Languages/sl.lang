@@ -591,6 +591,7 @@ JobCancelled=Šifrirani prenos je preklican. Dokončani elementi so ohranjeni.
 JobDone=Prenos šifriranih elementov je končan
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Nabor ikon orodne vrstice
 UI_SETTINGS_LABORATORY=Laboratorij
 UI_SETTINGS_SHORTCUT_FALLBACK=Če Win+črka ni na voljo, NDR poskusi Win+Shift+črka.
 UI_PAIR_7DCDE919960FFABC=Nastavitve NDR

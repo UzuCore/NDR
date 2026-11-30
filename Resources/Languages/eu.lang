@@ -591,6 +591,7 @@ JobCancelled=Transferentzia zifratua bertan behera utzi da. Burututako elementua
 JobDone=Elementu zifratuen transferentzia amaitu da
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Tresna-barrako ikono multzoa
 UI_SETTINGS_LABORATORY=Laborategia
 UI_SETTINGS_SHORTCUT_FALLBACK=Win+letra erabilgarri ez badago, NDRk Win+Shift+letra probatzen du.
 UI_PAIR_7DCDE919960FFABC=NDR ezarpenak

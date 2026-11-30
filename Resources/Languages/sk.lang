@@ -1131,6 +1131,7 @@ InvalidVersion=Zdroj aktualizácií neobsahuje platnú verziu.
 InvalidDownloadUrl=Zdroj aktualizácií neobsahuje platnú adresu na stiahnutie cez HTTPS.
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Súprava ikon panela nástrojov
 UI_SETTINGS_LABORATORY=Laboratórium
 UI_SETTINGS_SHORTCUT_FALLBACK=Ak Win+písmeno nie je dostupné, NDR skúsi Win+Shift+písmeno.
 UI_PAIR_7DCDE919960FFABC=Nastavenia NDR

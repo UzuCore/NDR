@@ -8,6 +8,40 @@ const TOOLBAR_ICON_NAMES: [&str; 10] = [
     "tb_music.png", "tb_videos.png", "tb_favorites.png", "tb_recyclebin.png", "tb_noimage.png",
 ];
 
+// Concept-board order is different from the legacy theme strip. Downloads
+// and Videos are separate commands; only the ten illustrated icons change.
+const CONCEPT_ICON_NAMES: [&str; 10] = [
+    "tb_back.png", "tb_forward.png", "tb_desktop.png", "tb_documents.png", "tb_pictures.png",
+    "tb_music.png", "tb_downloads.png", "tb_recyclebin.png", "tb_favorites.png", "tb_addpath.png",
+];
+
+pub(super) struct ToolbarSetTextures {
+    id:u8,
+    light:bool,
+    textures:Option<Vec<egui::TextureHandle>>,
+}
+
+fn concept_icon_index(icon:&str)->Option<usize>{
+    // An explicit custom path supplied by toolbar.xml keeps its own image.
+    CONCEPT_ICON_NAMES.iter().position(|name|name.eq_ignore_ascii_case(icon))
+}
+
+fn decode_concept_atlas(path:&Path)->Result<Vec<Vec<u8>>,String>{
+    let (w,h,rgba)=decode_png(path)?;
+    if w!=320||h!=32{return Err("Invalid toolbar concept atlas dimensions".into());}
+    let mut result=Vec::with_capacity(10);
+    for i in 0..10{
+        let mut pixels=Vec::with_capacity(32*32*4);
+        for y in 0..32{
+            let start=(y*320+i*32)*4;
+            pixels.extend_from_slice(&rgba[start..start+32*4]);
+        }
+        if !pixels.chunks_exact(4).any(|p|p[3]>=128){return Err("Empty toolbar concept icon".into());}
+        result.push(pixels);
+    }
+    Ok(result)
+}
+
 /// Entries of C# LanguageService.MenuKeys used by toolbar commands (createZip is not in the C# table).
 fn menu_key(action: &str) -> Option<&'static str> {
     Some(match action {
@@ -30,6 +64,7 @@ fn menu_key(action: &str) -> Option<&'static str> {
         "music" => "Menu.miToMusic",
         "videos" => "Menu.miToVideos",
         "favorites" => "Menu.miFavorites",
+        "addToFavorites" => "Menu.miAddToFavorites",
         "openRecycle" => "Menu.miRecycleBin",
         "search" => "Menu.miSearchFile",
         "browseFolder" => "Menu.miFolderTree",
@@ -145,6 +180,7 @@ impl App {
         let mut text = match menu_action {
             "createZip" => self.language_pack.text("NDR.UI_TOOLS_TOOLBAR_CREATE_ZIP", "Create ZIP"),
             "downloads" => self.language_pack.text("RES.FUNC_GOTODOWNLOADS", fallback),
+            "addToFavorites" => self.menu_access_text("Menu.miAddToFavorites", "Add to Favorites"),
             "newTab" => self.menu_access_text("Menu.pmiNewTab", fallback),
             "closeTab" => self.menu_access_text("Menu.pmiCloseTab", fallback),
             other => {
@@ -173,10 +209,41 @@ impl App {
         }
     }
 
+    /// Cache one selected concept set only, releasing its textures when the
+    /// style or background changes. Invalid or missing resources use the
+    /// existing skin without changing the user's saved choice.
+    fn ensure_toolbar_set(&mut self,ctx:&egui::Context)->bool{
+        let Some(id)=ndr::commands::toolbar_icon_set_id(self.settings.text_ref("ToolbarIconSet","default"))else{
+            self.toolbar_set_textures=None;
+            return false;
+        };
+        let light=ndr::styles::canonical_theme_name(self.settings.text_ref("Theme",ndr::styles::DEFAULT_THEME))=="Classic";
+        if !self.toolbar_set_textures.as_ref().is_some_and(|set|set.id==id&&set.light==light){
+            let variant=if light{"light"}else{"dark"};
+            let path=self.resources.join("Skins").join("toolbar-sets").join(format!("{id:02}-{variant}.png"));
+            let textures=decode_concept_atlas(&path).ok().map(|tiles|{
+                tiles.into_iter().enumerate().map(|(i,pixels)|ctx.load_texture(
+                    format!("toolbar-concept:{id:02}:{variant}:{i}"),
+                    egui::ColorImage::from_rgba_unmultiplied([32,32],&pixels),
+                    egui::TextureOptions::LINEAR
+                )).collect()
+            });
+            self.toolbar_set_textures=Some(ToolbarSetTextures{id,light,textures});
+        }
+        self.toolbar_set_textures.as_ref().is_some_and(|set|set.textures.is_some())
+    }
+
     /// C# RefreshMainToolbarIcons: images from the current theme's skin (NexusFileSkinService.LoadImage); None when missing or unreadable (text button).
     pub(super) fn toolbar_icon(&mut self, ctx: &egui::Context, icon: &str) -> Option<egui::TextureHandle> {
         if icon.is_empty() {
             return None;
+        }
+        if let Some(index)=concept_icon_index(icon){
+            if self.ensure_toolbar_set(ctx){
+                if let Some(texture)=self.toolbar_set_textures.as_ref().and_then(|set|set.textures.as_ref()).and_then(|textures|textures.get(index)){
+                    return Some(texture.clone());
+                }
+            }
         }
         let theme = self.settings.text("Theme", ndr::styles::DEFAULT_THEME);
         let key = format!("{theme}|{icon}");
@@ -264,9 +331,23 @@ impl App {
                 x += tile_width;
             }
         }
-        let button = egui::vec2(skin.positive_integer("Toolbar", "tbbtnwidth", 35) as f32, skin.positive_integer("Toolbar", "tbbtnheight", 35) as f32);
-        let top = skin.positive_integer("Toolbar", "tbtopoffset", 4) as f32;
-        let items: Vec<ToolbarItem> = self.toolbar.items.iter().filter(|item| item.kind != ToolbarKind::Command || self.toolbar_button_visible(&item.action)).cloned().collect();
+        let selected_set=self.ensure_toolbar_set(ctx);
+        let mut items:Vec<ToolbarItem>=self.toolbar.items.iter().filter(|item|item.kind!=ToolbarKind::Command||self.toolbar_button_visible(&item.action)).cloned().collect();
+        // The supplied board includes a Plus for adding the current path.
+        // Only add it to the built-in toolbar while a new set is selected;
+        // never rewrite an existing customized toolbar.xml or its commands.
+        if selected_set&&self.toolbar.items==ndr::commands::default_toolbar().items{
+            items.push(ToolbarItem{kind:ToolbarKind::Command,action:"addToFavorites".into(),icon:"tb_addpath.png".into(),caption:String::new(),align_right:true,width:1.0,children:Vec::new()});
+        }
+        let standard=egui::vec2(skin.positive_integer("Toolbar","tbbtnwidth",35) as f32,skin.positive_integer("Toolbar","tbbtnheight",35) as f32);
+        let wide_needed: f32=items.iter().map(|item|match item.kind{
+            ToolbarKind::Separator=>15.0,
+            ToolbarKind::QuickSearch=>item.width as f32,
+            ToolbarKind::Command=>32.0,
+        }).sum::<f32>()+4.0*items.len() as f32+10.0;
+        let use_large=selected_set&&rect.height()>=32.0&&wide_needed<=rect.width();
+        let button=if use_large{egui::vec2(32.0,32.0)}else{standard};
+        let top=if use_large{((rect.height()-32.0)*0.5).max(0.0)}else{skin.positive_integer("Toolbar","tbtopoffset",4) as f32};
         let width_of = |item: &ToolbarItem| match item.kind {
             ToolbarKind::Separator => 15.0,
             ToolbarKind::QuickSearch => item.width as f32,
@@ -347,7 +428,11 @@ impl App {
                         } else {
                             Color32::WHITE
                         };
-                        ui.painter().image(texture.id(), slot, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
+                        let draw=if slot.width()==32.0&&slot.height()==32.0&&texture.size()!=[32,32]{
+                            let size=texture.size_vec2();
+                            egui::Rect::from_center_size(slot.center(),size*(32.0/size.x.max(size.y)).min(1.0))
+                        }else{slot};
+                        ui.painter().image(texture.id(), draw, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
                     }
                     None => {
                         ui.painter().text(slot.center(), egui::Align2::CENTER_CENTER, &label, egui::FontId::proportional(11.0), ui.visuals().text_color());
@@ -471,6 +556,34 @@ mod tests {
         assert_eq!(to_access_text("&C. Copy && paste_x"), "_C. Copy & paste__x");
         assert_eq!(access_display("_C. Copy & paste__x"), "C. Copy & paste_x");
         assert_eq!(access_display("plain"), "plain");
+    }
+
+    #[test]
+    fn all_concept_atlases_are_complete_distinct_and_transparent(){
+        let dir=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins/toolbar-sets");
+        let manifest:serde_json::Value=serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["sets"].as_array().unwrap().len(),30);
+        let mut distinct=std::collections::HashSet::new();
+        for id in 1..=30{
+            assert_eq!(ndr::commands::toolbar_icon_set_id(&format!("{id:02}")),Some(id));
+            for variant in ["dark","light"]{
+                let path=dir.join(format!("{id:02}-{variant}.png"));
+                let tiles=decode_concept_atlas(&path).unwrap();
+                assert_eq!(tiles.len(),10);
+                assert!(tiles.iter().all(|t|t.len()==4096&&t.chunks_exact(4).any(|p|p[3]==0)));
+                assert!(distinct.insert(std::fs::read(path).unwrap()));
+            }
+        }
+        for invalid in ["default","0","00","31","../01","1","001","+1","-1"]{
+            assert_eq!(ndr::commands::toolbar_icon_set_id(invalid),None);
+        }
+        assert_eq!(concept_icon_index("tb_downloads.png"),Some(6));
+        assert_eq!(concept_icon_index("tb_recyclebin.png"),Some(7));
+        assert_eq!(concept_icon_index("tb_favorites.png"),Some(8));
+        assert_eq!(concept_icon_index("tb_addpath.png"),Some(9));
+        assert_eq!(concept_icon_index("tb_videos.png"),None);
+        assert_eq!(concept_icon_index("tb_noimage.png"),None);
+        assert_eq!(concept_icon_index("custom/tb_back.png"),None);
     }
 
     #[test]

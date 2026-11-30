@@ -591,6 +591,7 @@ JobCancelled=Šifrovani prenos je otkazan. Završene stavke su zadržane.
 JobDone=Prenos šifrovanih stavki je završen
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Skup ikona trake sa alatkama
 UI_SETTINGS_LABORATORY=Laboratorija
 UI_SETTINGS_SHORTCUT_FALLBACK=Ako Win+slovo nije dostupno, NDR pokušava Win+Shift+slovo.
 UI_PAIR_7DCDE919960FFABC=Podešavanja NDR-a

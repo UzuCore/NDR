@@ -125,6 +125,7 @@ pub(super) fn arrange(form: &SettingsForm, tab: usize, mut items: Vec<Item>) -> 
             row(&mut items,"UseWindowAlpha",40.,249.,287.,20.,0.);
             row(&mut items,"WindowAlpha",40.,276.,287.,50.,0.);
             row(&mut items,"UseMenuAlpha",40.,340.,287.,20.,0.);
+            row(&mut items,"ToolbarIconSet",24.,392.,505.,27.,200.);
         }
         _ => {}
     }

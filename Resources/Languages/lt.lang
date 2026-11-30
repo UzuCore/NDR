@@ -1144,6 +1144,7 @@ RenameTitle=Pervadinti
 ProgressCancel=Atšaukti
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Įrankių juostos piktogramų rinkinys
 UI_SETTINGS_LABORATORY=Laboratorija
 UI_SETTINGS_SHORTCUT_FALLBACK=Jei Win+raidė nepasiekiama, NDR bando Win+Shift+raidė.
 UI_PAIR_7DCDE919960FFABC=NDR nustatymai

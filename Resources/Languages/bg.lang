@@ -1144,6 +1144,7 @@ RenameTitle=Преименуване
 ProgressCancel=Отказ
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Набор икони на лентата с инструменти
 UI_SETTINGS_LABORATORY=Лаборатория
 UI_SETTINGS_SHORTCUT_FALLBACK=Ако Win+буква е недостъпна, NDR опитва Win+Shift+буква.
 UI_PAIR_7DCDE919960FFABC=Настройки на NDR

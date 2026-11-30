@@ -591,6 +591,7 @@ JobCancelled=Transferul criptat a fost anulat. Elementele finalizate sunt păstr
 JobDone=Transferul elementelor criptate s-a încheiat
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Set de pictograme pentru bara de instrumente
 UI_SETTINGS_LABORATORY=Laborator
 UI_SETTINGS_SHORTCUT_FALLBACK=Dacă Win+literă nu este disponibilă, NDR încearcă Win+Shift+literă.
 UI_PAIR_7DCDE919960FFABC=Setări NDR

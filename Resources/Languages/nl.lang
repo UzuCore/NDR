@@ -1131,6 +1131,7 @@ InvalidVersion=De updatebron bevat geen geldig versienummer.
 InvalidDownloadUrl=De updatebron bevat geen geldige HTTPS-downloadlink.
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Pictogrammenset voor werkbalk
 UI_SETTINGS_LABORATORY=Laboratorium
 UI_SETTINGS_SHORTCUT_FALLBACK=Als Win+letter niet beschikbaar is, probeert NDR Win+Shift+letter.
 UI_PAIR_7DCDE919960FFABC=NDR-instellingen

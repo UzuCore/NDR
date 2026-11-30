@@ -591,6 +591,7 @@ JobCancelled=Geënkripteerde oordrag gekanselleer. Voltooide items bly behoue.
 JobDone=Oordrag van geënkripteerde items voltooi
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Nutsbalkikoonstel
 UI_SETTINGS_LABORATORY=Laboratorium
 UI_SETTINGS_SHORTCUT_FALLBACK=As Win+letter nie beskikbaar is nie, probeer NDR Win+Shift+letter.
 UI_PAIR_7DCDE919960FFABC=NDR-instellings

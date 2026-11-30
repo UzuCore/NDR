@@ -1131,6 +1131,7 @@ InvalidVersion=La fuente de actualizaciones no incluye una versión válida.
 InvalidDownloadUrl=La fuente de actualizaciones no incluye una URL de descarga HTTPS válida.
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Conjunto de iconos de la barra de herramientas
 UI_SETTINGS_LABORATORY=Laboratorio
 UI_PAIR_7DCDE919960FFABC=Configuración de NDR
 UI_PAIR_C9E5FF21A7C4799A=Cancelando búsqueda…

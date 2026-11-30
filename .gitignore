@@ -7,6 +7,7 @@
 /docs/
 /scripts/*
 !/scripts/package-ci.ps1
+!/scripts/import-toolbar-boards.py
 !/scripts/release.ps1
 !/scripts/build-and-deploy-local.ps1
 !/scripts/archive_web_corpus.ps1

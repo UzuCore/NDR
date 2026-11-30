@@ -1144,6 +1144,7 @@ RenameTitle=Nimeta ümber
 ProgressCancel=Loobu
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Tööriistariba ikoonikomplekt
 UI_SETTINGS_LABORATORY=Labor
 UI_SETTINGS_SHORTCUT_FALLBACK=Kui Win+täht pole saadaval, proovib NDR kombinatsiooni Win+Shift+täht.
 UI_PAIR_7DCDE919960FFABC=NDR-i sätted

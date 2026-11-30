@@ -1131,6 +1131,7 @@ InvalidVersion=Die Aktualisierungsquelle enthält keine gültige Versionsangabe.
 InvalidDownloadUrl=Die Aktualisierungsquelle enthält keinen gültigen HTTPS-Downloadlink.
 
 [NDR]
+UI_SETTINGS_TOOLBAR_ICON_SET=Symbolsatz der Symbolleiste
 UI_SETTINGS_LABORATORY=Labor
 UI_PAIR_7DCDE919960FFABC=NDR-Einstellungen
 UI_PAIR_C9E5FF21A7C4799A=Suche wird abgebrochen…

@@ -997,6 +997,7 @@ pub struct App {
     instance_guard: Option<ndr::lifecycle::InstanceGuard>,
     /// Toolbar images (theme|file name -> image; None if unreadable).
     toolbar_icons: HashMap<String, Option<egui::TextureHandle>>,
+    toolbar_set_textures: Option<toolbar::ToolbarSetTextures>,
     profile_load_error: bool,
     preferences_dirty: bool,
     close_when_idle: bool,
@@ -1411,6 +1412,7 @@ impl App {
             navigation: None,
             instance_guard: None,
             toolbar_icons: HashMap::new(),
+            toolbar_set_textures: None,
             profile_load_error: error.is_some(),
             preferences_dirty: true,
             close_when_idle: false,
