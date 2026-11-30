@@ -2150,9 +2150,13 @@ impl App {
         self.poll_disk_copy(ctx);
         self.poll_remote_window(ctx);
         self.sync_folder_size_activity();
-        let results = self.async_rx.try_iter().take(96).collect::<Vec<_>>();
-        if results.len() == 96 { ctx.request_repaint(); }
-        for result in results {
+        // Apply one message at a time, so queued thumbnails and listings
+        // are not kept in an additional heap array across this frame.
+        // Preserve the original per-frame raw-message limit.
+        let mut applied=0;
+        while applied<96{
+            let Ok(result)=self.async_rx.try_recv()else{break};
+            applied+=1;
             match result {
                 AsyncResult::FtpPasteMovedLocal { sequence } => {
                     if self.clipboard_sequence == Some(sequence) {
@@ -2348,6 +2352,7 @@ impl App {
                 AsyncResult::DrivesChanged => self.drives_changed(),
             }
         }
+        if applied==96{ctx.request_repaint();}
     }
 
     /// Original FUN_00442bc8 -> FUN_00442d80: when a drive appears or disappears, each pane rebuilds its drive rows (FUN_00459628: re-appends the drive items at the end of

@@ -868,14 +868,18 @@ impl App {
         // instead of scanning up to 2048 keys on every frame.
         self.folder_hint_checked.retain(|_,at|now.saturating_duration_since(*at)<Duration::from_secs(30));
         if self.folder_hint_checked.len()+paths.len()>2048{
-            let mut oldest:Vec<_>=self.folder_hint_checked.iter().map(|(p,t)|(p.clone(),*t)).collect();
-            oldest.sort_unstable_by_key(|(_,t)|*t);
-            for (p,_) in oldest.into_iter().take(self.folder_hint_checked.len()+paths.len()-2048){self.folder_hint_checked.remove(&p);}
+            let count=self.folder_hint_checked.len()+paths.len()-2048;
+            let mut oldest:Vec<_>=self.folder_hint_checked.iter().map(|(p,t)|(p,*t)).collect();
+            if count<oldest.len(){oldest.select_nth_unstable_by_key(count,|(_,t)|*t);}
+            // Clone only the bounded set of keys that must be removed.
+            let retired:Vec<_>=oldest.into_iter().take(count).map(|(p,_)|p.clone()).collect();
+            for p in retired{self.folder_hint_checked.remove(&p);}
         }
         for path in &paths{self.folder_hint_checked.insert(path.clone(),now);}
         let profile=self.profile.clone();
         let tx=self.async_tx.clone();let stop=self.folder_size_shutdown.clone();let epoch=self.folder_hint_epoch;
         let stats=self.folder_worker_stats.clone();
+        let repaint=self.egui_ctx.clone();
         let spawned=thread::Builder::new().name("ndr-folder-hint-batch".into()).spawn(move||{
             unsafe{
                 use windows_sys::Win32::System::Threading::{GetCurrentThread,SetThreadPriority,THREAD_MODE_BACKGROUND_BEGIN};
@@ -891,7 +895,9 @@ impl App {
                 if stop.load(Ordering::Relaxed){break}
                 if let Some(bytes)=hint.validated(&path){values.push((path,bytes));}
             }
-            let _=tx.send(AsyncResult::FolderHintBatch{epoch,values});
+            // Retire the pending token promptly even if no hints matched.
+            // Idle panes no longer need to wait for the safety heartbeat.
+            if tx.send(AsyncResult::FolderHintBatch{epoch,values}).is_ok(){repaint.request_repaint();}
         });
         self.folder_hint_pending=spawned.is_ok();
     }

@@ -419,10 +419,10 @@ impl App {
         // repeatedly while painting. The GDI width call creates a Win32 DC;
         // cache the invariant probes for the current face, size and style.
         // Dynamic filenames continue through the existing measured path.
-        let reference = matches!(text, "WWWWW" | "WAA" | "WWWWAAAA" | "WWA" | "AHRS" | "drwxrwxrwx");
+        let reference = matches!(text, "WWWWW" | "WAA" | "WWWWAAAA" | "WWA" | "AHRS" | "ARHS" | "drwxrwxrwx");
         let width_id = reference.then(|| egui::Id::new((
             "ndr-reference-text-width", text,
-            self.settings.text("ListFont", "Segoe UI"),
+            self.settings.text_ref("ListFont", "Segoe UI"),
             self.list_font_size.to_bits(), self.list_font_style,
         )));
         if let Some(cached) = width_id.and_then(|id| ui.data(|d| d.get_temp::<f32>(id))) {
@@ -440,8 +440,8 @@ impl App {
 
     /// GDI widths of texts in the list font (face, size, style), as the original Canvas.TextWidth measures them. None without GDI.
     pub(super) fn gdi_list_widths<S: AsRef<str>>(&self, texts: &[S]) -> Option<Vec<f32>> {
-        let face = self.settings.text("ListFont", "Segoe UI");
-        ndr::native::gdi_text_widths(&face, self.list_font_size.round() as i32, self.list_font_style, texts).map(|w| w.into_iter().map(|w| w as f32).collect())
+        let face = self.settings.text_ref("ListFont", "Segoe UI");
+        ndr::native::gdi_text_widths(face, self.list_font_size.round() as i32, self.list_font_style, texts).map(|w| w.into_iter().map(|w| w as f32).collect())
     }
 
     /// The worker measures large lists using GDI and the same text inputs.

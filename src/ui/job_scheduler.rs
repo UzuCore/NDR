@@ -2,6 +2,51 @@
 //! Keep per-job conflict state, bounded event polling and completion reports together.
 use super::*;
 
+/// Keep at most one look-ahead control event. Coalesce consecutive
+/// progress messages without allocating a per-frame event Vec, while
+/// charging the budget for every message removed from the receiver.
+fn next_job_event(receiver:&mpsc::Receiver<Event>,remaining:&mut usize,deferred:&mut Option<Event>)->Option<Event>{
+    let mut take=||{
+        if *remaining==0{return None;}
+        let event=receiver.try_recv().ok()?;
+        *remaining-=1;
+        Some(event)
+    };
+    let mut event=deferred.take().or_else(&mut take)?;
+    if matches!(event,Event::Progress{..}){
+        while let Some(next)=take(){
+            if matches!(next,Event::Progress{..}){event=next;}
+            else{*deferred=Some(next);break;}
+        }
+    }
+    Some(event)
+}
+
+#[cfg(test)]
+mod bounded_events_tests{
+    use super::*;
+    #[test]
+    fn batch4981_progress_coalescing_preserves_control_order_and_raw_budget(){
+        let (tx,rx)=mpsc::channel();
+        for i in 0..3{
+            tx.send(Event::Progress{path:PathBuf::from("owned"),bytes:i,files:i}).unwrap();
+        }
+        tx.send(Event::Fatal("marker".into())).unwrap();
+        tx.send(Event::Progress{path:PathBuf::from("owned"),bytes:4,files:4}).unwrap();
+        tx.send(Event::Finished{cancelled:false,files:5,bytes:5}).unwrap();
+        let mut budget=4;
+        let mut deferred=None;
+        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Progress{bytes:2,..})));
+        assert_eq!(budget,0);
+        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Fatal(s)) if s=="marker"));
+        assert!(next_job_event(&rx,&mut budget,&mut deferred).is_none());
+        budget=2;
+        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Progress{bytes:4,..})));
+        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Finished{bytes:5,..})));
+        assert!(next_job_event(&rx,&mut budget,&mut deferred).is_none());
+    }
+}
+
 impl App {
     pub(super) fn start_job(
         &mut self,
@@ -80,19 +125,9 @@ impl App {
         // one UI frame. Retain the last progress snapshot between important
         // events, but preserve the ordering of conflicts, errors and finish.
         const MAX_EVENTS_PER_JOB_PER_FRAME: usize = 96;
-        let mut events: Vec<Event> = Vec::new();
-        if let Some(job) = self.job.as_ref() {
-            for event in job.receiver.try_iter().take(MAX_EVENTS_PER_JOB_PER_FRAME) {
-                if matches!(event, Event::Progress { .. })
-                    && matches!(events.last(), Some(Event::Progress { .. }))
-                {
-                    *events.last_mut().unwrap() = event;
-                } else {
-                    events.push(event);
-                }
-            }
-        }
-        for event in events {
+        let mut remaining=MAX_EVENTS_PER_JOB_PER_FRAME;
+        let mut deferred=None;
+        while let Some(event)=self.job.as_ref().and_then(|job|next_job_event(&job.receiver,&mut remaining,&mut deferred)){
             let Some(job) = self.job.as_mut() else { break };
             match event {
                 Event::Progress { path, bytes, files } => {
@@ -202,6 +237,7 @@ impl App {
         }
     }
     pub(super) fn poll_background_jobs(&mut self) {
+        if self.background_jobs.is_empty(){return;}
         let primary = self.job.take();
         // Keep the existing allocation across frames. Taking the whole Vec
         // discarded its capacity and allocated a new Vec on every repaint
