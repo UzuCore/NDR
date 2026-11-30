@@ -759,14 +759,21 @@ impl ListingCache {
         let mut next=None;
         if let Ok(mut store)=self.store.lock(){
             let now=Instant::now();
-            let expired:Vec<_>=store.items.iter().filter(|(_,s)|now.saturating_duration_since(s.created)>=MAX_AGE)
-                .map(|(k,_)|k.clone()).collect();
-            for key in expired{
-                if let Some(old)=store.items.remove(&key){
-                    store.bytes=store.bytes.saturating_sub(old.bytes);retired.push(old);
+            let mut retired_bytes=0usize;
+            // Remove expired snapshots in one map traversal. No cloned keys
+            // and no second pass over the live snapshots. The expensive
+            // watch/entry destruction remains outside the shared lock.
+            for (_,old) in store.items.extract_if(|_,s|{
+                let due=s.created+MAX_AGE;
+                if due<=now{true}else{
+                    next=Some(next.map_or(due,|earliest:Instant|earliest.min(due)));
+                    false
                 }
+            }){
+                retired_bytes=retired_bytes.saturating_add(old.bytes);
+                retired.push(old);
             }
-            next=store.items.values().map(|s|s.created+MAX_AGE).min();
+            store.bytes=store.bytes.saturating_sub(retired_bytes);
         }
         drop(retired);
         next

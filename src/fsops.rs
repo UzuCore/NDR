@@ -1518,12 +1518,69 @@ fn tree_totals(sources: &[PathBuf], destination: &Path, moving: bool, descriptio
 /// Totals for the delete progress window (original GetFileListToWork FUN_00413ac4, mode 2). `with_folders`: also count folders and links,
 /// as permanent delete reports them done; otherwise (shred) only regular files with their bytes. Links are never followed and
 /// `skipped` subtrees are left out.
+/// Precomputed keys for the advisory delete totals. Actual deletion still
+/// uses its original fresh protection checks. Preserve legacy path matching
+/// including WSL spelling aliases, Unicode case folding, and boundaries.
+struct ProgressSkipRoots<'a>{
+    absolute:Vec<(String,Option<String>)>,
+    relative:Vec<&'a Path>,
+}
+fn progress_path_key(path:&Path)->String{
+    std::path::absolute(path).unwrap_or_else(|_|path.to_path_buf()).to_string_lossy()
+        .replace('/',"\\").trim_end_matches('\\').to_lowercase()
+}
+fn progress_wsl_key(path:&Path)->Option<String>{
+    #[cfg(windows)]
+    {crate::wsl_path::parse(path).map(|p|p.key())}
+    #[cfg(not(windows))]
+    {let _=path;None}
+}
+fn progress_key_contains(path:&str,root:&str)->bool{
+    path==root||path.strip_prefix(root).is_some_and(|suffix|suffix.starts_with('\\'))
+}
+impl<'a> ProgressSkipRoots<'a>{
+    fn new(paths:&'a [PathBuf])->Self{
+        let mut keys=Self{absolute:Vec::new(),relative:Vec::new()};
+        for path in paths{
+            if path.is_absolute(){
+                keys.absolute.push((progress_path_key(path),progress_wsl_key(path)));
+            }else{keys.relative.push(path);}
+        }
+        keys
+    }
+    fn contains(&self,path:&Path)->bool{
+        if !self.absolute.is_empty(){
+            let key=progress_path_key(path);
+            let wsl=progress_wsl_key(path);
+            if self.absolute.iter().any(|(root,wsl_root)|{
+                if let Some((p,r))=wsl.as_deref().zip(wsl_root.as_deref()){
+                    progress_key_contains(p,r)
+                }else{progress_key_contains(&key,root)}
+            }){return true;}
+        }
+        self.relative.iter().any(|root|same_or_inside(path,root))
+    }
+}
+#[test]
+fn batch5331_progress_skip_keys_match_legacy_boundaries_and_aliases(){
+    let paths=[r"C:\Data",r"C:\Data\a",r"C:\Data2",r"c:\DATA\A",r"C:\Data\..\Other",
+        r"C:\",r".\a",r".\a\..\b",r"\\server\share\folder",r"\\server\share\folder2",
+        r"\\wsl$\Ubuntu\home\A",r"\\wsl.localhost\Ubuntu\home\a\b",
+        "C:\\\u{00c9}","C:\\\u{00e9}\\file"];
+    for root in paths{
+        let roots=[PathBuf::from(root)];
+        let keys=ProgressSkipRoots::new(&roots);
+        for p in paths{
+            assert_eq!(keys.contains(Path::new(p)),same_or_inside(Path::new(p),&roots[0]),"{p} vs {root}");
+        }
+    }
+}
 fn delete_totals(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, cancel: &AtomicBool) -> Option<(u64, u64)> {
     struct Scan<'a> {
         remaining: usize,
         deadline: Instant,
         cancel: &'a AtomicBool,
-        skipped: &'a [PathBuf],
+        skipped: ProgressSkipRoots<'a>,
         with_folders: bool,
         files: u64,
         bytes: u64,
@@ -1535,7 +1592,7 @@ fn delete_totals(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, c
             if depth > 256 || self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline {
                 return None;
             }
-            if self.skipped.iter().any(|root| same_or_inside(path, root)) {
+            if self.skipped.contains(path) {
                 return Some(());
             }
             let Some(m) = listed.or_else(|| fs::symlink_metadata(path).ok()) else { return Some(()) };
@@ -1575,11 +1632,12 @@ fn delete_totals(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, c
     // Counting is only for the progress display, not the separate protected
     // item confirmation or the operation's safety checks. Never report a
     // partial count: the UI already handles unknown totals.
+    if skipped.len()>PROGRESS_SCAN_LIMIT||cancel.load(Ordering::Relaxed){return None;}
     let mut scan = Scan {
         remaining: PROGRESS_SCAN_LIMIT,
         deadline: Instant::now() + PROGRESS_SCAN_TIME,
         cancel,
-        skipped,
+        skipped: ProgressSkipRoots::new(skipped),
         with_folders,
         files: 0,
         bytes: 0,

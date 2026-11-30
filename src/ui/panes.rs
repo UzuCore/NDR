@@ -1849,13 +1849,27 @@ impl App {
             }
         }
     }
+    /// Read-only pane settings commonly fit into this stack buffer. Writes
+    /// still use the original owned key and long/custom names fall back.
+    fn with_side_key<T>(index:usize,name:&str,read:impl FnOnce(&str)->T)->T{
+        let prefix=if index==0{"Left"}else{"Right"};
+        let mut buf=[0u8;96];
+        if name.len()<=buf.len()-prefix.len(){
+            let end=prefix.len()+name.len();
+            buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            buf[prefix.len()..end].copy_from_slice(name.as_bytes());
+            read(std::str::from_utf8(&buf[..end]).expect("UTF-8 prefix and name"))
+        }else{
+            read(&Self::side_key(index,name))
+        }
+    }
     /// Pane setting name ("Left…"/"Right…").
     pub(super) fn side_key(index: usize, name: &str) -> String {
         format!("{}{name}", if index == 0 { "Left" } else { "Right" })
     }
     /// Original TNXScrollStep (scrollstep1/2, initial value 2 = 0x46f20f): 1 = line step, 2 = page step ("page-wise scroll").
     pub(super) fn scroll_by_page(&self, index: usize) -> bool {
-        self.settings.values.get(&Self::side_key(index, "ScrollStep")).and_then(|v| v.as_i64()).unwrap_or(2) != 1
+        Self::with_side_key(index,"ScrollStep",|key|self.settings.values.get(key).and_then(|v|v.as_i64()).unwrap_or(2)!=1)
     }
     /// Original WMMouseWheel(0x7d5ba0)/UpdateScrollBar(0x7db270): page step scrolls by the number of rows visible in one page, line step by Mouse.WheelScrollLines rows.
     pub(super) fn wheel_step(by_page: bool, view_height: f32, row_height: f32, wheel_lines: u32) -> f32 {
@@ -1891,10 +1905,10 @@ impl App {
         page.min(pages.saturating_sub(1)) as f32 * page_px
     }
     pub(super) fn side_text(&self, index: usize, name: &str, default: &str) -> String {
-        self.settings.text(&Self::side_key(index, name), default)
+        Self::with_side_key(index,name,|key|self.settings.text(key,default))
     }
     pub(super) fn side_flag(&self, index: usize, name: &str, default: bool) -> bool {
-        self.settings.flag(&Self::side_key(index, name), default)
+        Self::with_side_key(index,name,|key|self.settings.flag(key,default))
     }
     /// Extension colors (ExtensionColors) and, when using a color map, the NexusFile element colors (NexusFileColorMapValues).
     pub(super) fn color_maps(&self) -> (Option<&serde_json::Map<String, serde_json::Value>>, Option<&serde_json::Map<String, serde_json::Value>>) {
@@ -2975,5 +2989,20 @@ impl App {
         self.smoke_partial_lists+=1;
         self.smoke_partial_rows+=count as u64;
         true
+    }
+}
+
+#[test]
+fn batch5282_borrowed_pane_keys_match_owned_keys_at_all_boundaries(){
+    let long="LongCustom".repeat(30);
+    for index in [0,1,2]{
+        for name in ["","SortMode","ShowFolderTree","AutoFolderSize","\u{d55c}\u{ae00}",long.as_str()]{
+            let expected=App::side_key(index,name);
+            App::with_side_key(index,name,|key|assert_eq!(key,expected));
+        }
+        for len in 85..=100{
+            let name="x".repeat(len);
+            App::with_side_key(index,&name,|key|assert_eq!(key,App::side_key(index,&name)));
+        }
     }
 }

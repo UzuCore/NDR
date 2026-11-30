@@ -242,22 +242,58 @@ pub fn reject_nul(text: &str) -> Result<(), String> {
     }
 }
 
-/// VCL TCanvas.TextHeight of a font (GetTextExtentPoint32 height = TEXTMETRIC tmHeight) for `face` at `pixels` em height
-/// (TFont.Height = -pixels), `style` bit 1 bold and bit 2 italic. GDI rounds the ascent and the descent separately (Tahoma 16 px: 16 + 3 = 19),
-/// while egui's line height keeps the fraction (19.3). Cached per font; None when GDI cannot create the font.
-pub fn gdi_text_height(face: &str, pixels: i32, style: u8) -> Option<i32> {
-    use std::{collections::HashMap, sync::Mutex};
+// Text heights are looked up repeatedly for the same font on each pane.
+// Borrow the face on a cache hit; bound the number of retained font variants
+// even when a user explores many font sizes in preferences.
+#[derive(Default)]
+struct GdiHeightCache{
+    rows:std::collections::VecDeque<((String,i32,u8),Option<i32>)>,
+}
+impl GdiHeightCache{
+    const LIMIT:usize=64;
+    fn get_or_measure(&mut self,face:&str,pixels:i32,style:u8,measure:impl FnOnce()->Option<i32>)->Option<i32>{
+        let style=style&3;
+        if let Some(index)=self.rows.iter().position(|((f,p,s),_)|f==face&&*p==pixels&&*s==style){
+            if index==0{return self.rows[0].1;}
+            let row=self.rows.remove(index).expect("matched metric row");
+            let height=row.1;
+            self.rows.push_front(row);
+            return height;
+        }
+        let height=measure();
+        if self.rows.len()>=Self::LIMIT{self.rows.pop_back();}
+        self.rows.push_front(((face.to_owned(),pixels,style),height));
+        height
+    }
+}
+
+#[test]
+fn batch5281_font_height_cache_is_bounded_and_reuses_style_equivalent_metrics(){
+    let mut cache=GdiHeightCache::default();
+    assert_eq!(cache.get_or_measure("Tahoma",16,1,||Some(19)),Some(19));
+    assert_eq!(cache.get_or_measure("Tahoma",16,5,||panic!("cache hit must not remeasure")),Some(19));
+    assert_eq!(cache.get_or_measure("Tahoma",16,2,||Some(20)),Some(20));
+    assert_eq!(cache.get_or_measure("Tahoma",16,1,||panic!("cached metric")),Some(19));
+    assert_eq!(cache.get_or_measure("invalid",0,0,||None),None);
+    assert_eq!(cache.get_or_measure("invalid",0,0,||panic!("negative cache hit")),None);
+    for i in 1..=64{cache.get_or_measure("other",i,0,||Some(i));}
+    assert_eq!(cache.rows.len(),64);
+    assert_eq!(cache.get_or_measure("Tahoma",16,1,||Some(19)),Some(19));
+    assert_eq!(cache.rows.len(),64);
+}
+
+/// VCL TCanvas.TextHeight of a font (GetTextExtentPoint32 height = TEXTMETRIC tmHeight) for 'face' at 'pixels' em height.
+/// Cached per font; None when GDI cannot create the font.
+pub fn gdi_text_height(face:&str,pixels:i32,style:u8)->Option<i32>{
+    use std::sync::Mutex;
     use windows_sys::Win32::Graphics::Gdi::{
         CreateFontW, DeleteObject, GetDC, GetTextMetricsW, ReleaseDC, SelectObject, DEFAULT_CHARSET, TEXTMETRICW,
     };
-    static CACHE: Mutex<Option<HashMap<(String, i32, u8), Option<i32>>>> = Mutex::new(None);
-    let key = (face.to_owned(), pixels, style & 3);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(known) = cache.get_or_insert_with(HashMap::new).get(&key) {
-        return *known;
-    }
+    static CACHE:Mutex<GdiHeightCache>=Mutex::new(GdiHeightCache{rows:std::collections::VecDeque::new()});
+    let mut cache=CACHE.lock().unwrap_or_else(|e|e.into_inner());
+    cache.get_or_measure(face,pixels,style,||{
     let name = wide(face);
-    let height = (!face.contains('\0') && pixels > 0).then(|| {
+    (!face.contains('\0') && pixels > 0).then(|| {
         // SAFETY: NUL-terminated face name; every GDI object and the screen DC are released before returning.
         unsafe {
             let font = CreateFontW(-pixels, 0, 0, 0, if style & 1 != 0 { 700 } else { 400 }, (style & 2 != 0) as u32, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 0, 0, name.as_ptr());
@@ -273,9 +309,8 @@ pub fn gdi_text_height(face: &str, pixels: i32, style: u8) -> Option<i32> {
             DeleteObject(font);
             (ok && metrics.tmHeight > 0).then_some(metrics.tmHeight)
         }
-    }).flatten();
-    cache.get_or_insert_with(HashMap::new).insert(key, height);
-    height
+    }).flatten()
+    })
 }
 
 /// VCL TCanvas.TextWidth (GetTextExtentPoint32W, with the font's system font links for Korean and other scripts) of each text, for the font `face`
