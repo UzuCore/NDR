@@ -100,6 +100,72 @@ enum WslWatchSample{
     Complete{rows:usize,sum:u64,xor:u64,stamp:u64},
     Bounded{stamp:u64},
 }
+/// Manual-reset cancellation wakes sleeping watchers without periodic polling.
+#[derive(Debug)]
+pub struct FolderWatchStop {
+    flag: std::sync::atomic::AtomicBool,
+    event: usize,
+}
+impl FolderWatchStop {
+    pub fn new() -> Self {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let event=unsafe{CreateEventW(ptr::null(),1,0,ptr::null())};
+        Self{flag:std::sync::atomic::AtomicBool::new(false),event:event as usize}
+    }
+    pub fn cancel(&self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        self.flag.store(true,std::sync::atomic::Ordering::Release);
+        if self.event!=0 {unsafe{SetEvent(self.event as HANDLE);}}
+    }
+    fn cancelled(&self)->bool{self.flag.load(std::sync::atomic::Ordering::Acquire)}
+    fn wait(&self,duration:std::time::Duration){
+        use std::time::{Duration,Instant};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        if self.cancelled(){return;}
+        if self.event!=0 {
+            let millis=duration.as_millis().min((u32::MAX-1) as u128) as u32;
+            if unsafe{WaitForSingleObject(self.event as HANDLE,millis)}!=WAIT_FAILED{return;}
+        }
+        let due=Instant::now()+duration;
+        while !self.cancelled()&&Instant::now()<due{
+            std::thread::sleep(due.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
+        }
+    }
+}
+impl Drop for FolderWatchStop {
+    fn drop(&mut self){if self.event!=0{unsafe{CloseHandle(self.event as HANDLE);}}}
+}
+#[test]
+fn batch6481_folder_watch_cancel_is_level_triggered(){
+    use std::time::Duration;
+    let stop=std::sync::Arc::new(FolderWatchStop::new());
+    assert!(!stop.cancelled());
+    let (tx,rx)=std::sync::mpsc::channel();
+    let worker=stop.clone();
+    let join=std::thread::spawn(move||{worker.wait(Duration::from_secs(30));tx.send(worker.cancelled()).unwrap();});
+    stop.cancel();
+    assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    join.join().unwrap();
+    stop.wait(Duration::from_secs(30));
+    assert!(stop.cancelled());
+}
+#[test]
+fn batch6482_native_folder_watch_notifies_and_releases_on_cancel(){
+    use std::time::{Duration,Instant};
+    let dir=std::env::temp_dir().join(format!("ndr-watch-event-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    let stop=std::sync::Arc::new(FolderWatchStop::new());
+    let (tx,rx)=std::sync::mpsc::channel();
+    spawn_folder_watch(dir.clone(),stop.clone(),move||{let _=tx.send(());});
+    std::fs::write(dir.join("owned-file"),b"notification").unwrap();
+    let received=rx.recv_timeout(Duration::from_secs(3));
+    stop.cancel();
+    let due=Instant::now()+Duration::from_secs(2);
+    while std::sync::Arc::strong_count(&stop)>1&&Instant::now()<due{std::thread::sleep(Duration::from_millis(10));}
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(received.is_ok());
+    assert_eq!(std::sync::Arc::strong_count(&stop),1,"cancelled watcher retained its token");
+}
 fn wsl_watch_sample(path:&Path,stop:&std::sync::atomic::AtomicBool,max_rows:usize,budget:std::time::Duration)->WslWatchSample{
     use std::hash::{Hash,Hasher};
     use std::os::windows::fs::MetadataExt;
@@ -131,8 +197,7 @@ fn wsl_watch_sample(path:&Path,stop:&std::sync::atomic::AtomicBool,max_rows:usiz
     }
     WslWatchSample::Complete{rows,sum,xor,stamp}
 }
-fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<std::sync::atomic::AtomicBool>,on_change:impl Fn()+Send+'static){
-    use std::sync::atomic::Ordering;
+fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<FolderWatchStop>,on_change:impl Fn()+Send+'static){
     use std::time::{Duration,Instant};
     // Only this worker does the UNC I/O. Rapid navigation cancels the
     // old watcher, and each completed scan has a bounded entry/time cost.
@@ -141,10 +206,10 @@ fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<std::sync::atomic::At
         const SCAN_BUDGET:Duration=Duration::from_millis(500);
         let mut previous=None;
         let mut last_full_notice=Instant::now();
-        while !stop.load(Ordering::Relaxed){
+        while !stop.cancelled(){
             let start=Instant::now();
-            let sample=wsl_watch_sample(&path,&stop,MAX_ROWS,SCAN_BUDGET);
-            if stop.load(Ordering::Relaxed){break;}
+            let sample=wsl_watch_sample(&path,&stop.flag,MAX_ROWS,SCAN_BUDGET);
+            if stop.cancelled(){break;}
             let bounded=matches!(sample,WslWatchSample::Bounded{..});
             // The first sample closes the asynchronous arm/list race.
             // Thereafter notify only on a change. Very large or incomplete
@@ -157,10 +222,7 @@ fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<std::sync::atomic::At
             previous=Some(sample);
             let interval=if bounded{Duration::from_secs(10)}
                 else{start.elapsed().saturating_mul(8).clamp(Duration::from_secs(3),Duration::from_secs(10))};
-            let due=Instant::now()+interval;
-            while !stop.load(Ordering::Relaxed)&&Instant::now()<due{
-                std::thread::sleep(due.saturating_duration_since(Instant::now()).min(Duration::from_millis(250)));
-            }
+            stop.wait(interval);
         }
     });
 }
@@ -191,9 +253,8 @@ fn batch6361_wsl_watch_signature_detects_changes_and_bounds_scan(){
 /// Original TNXShellChangeNotify thread (ResetThread 0x7b37b8 → FUN_007b3060): watches a single folder (not subfolders, SetSubFolder default 0)
 /// with filter 0x0B (file name / folder name / size changes, constructor 0x7b3304) and calls `on_change` when something changes. Stops when `stop` is set.
 /// If the watch cannot be started (missing folder, etc.) it does nothing. The handle is created on the calling thread, so changes after it returns are not missed.
-pub fn spawn_folder_watch(path: PathBuf, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, on_change: impl Fn() + Send + 'static) {
-    use std::sync::atomic::Ordering;
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+pub fn spawn_folder_watch(path: PathBuf, stop: std::sync::Arc<FolderWatchStop>, on_change: impl Fn() + Send + 'static) {
+    use windows_sys::Win32::System::Threading::{WaitForSingleObject,WaitForMultipleObjects,INFINITE};
     if crate::wsl_path::is_wsl(&path){return spawn_wsl_folder_watch(path,stop,on_change);}
     let path = wide(path.as_os_str());
     // SAFETY: the path buffer lives through the call; the returned change handle is moved to the watch thread and closed there.
@@ -206,11 +267,13 @@ pub fn spawn_folder_watch(path: PathBuf, stop: std::sync::Arc<std::sync::atomic:
     let raw = handle as usize;
     std::thread::spawn(move || {
         let handle = raw as windows_sys::Win32::Foundation::HANDLE;
-        while !stop.load(Ordering::Relaxed) {
-            // SAFETY: handle is a live change-notification handle.
-            match unsafe { WaitForSingleObject(handle, 250) } {
+        let handles=[handle,stop.event as HANDLE];
+        while !stop.cancelled() {
+            // Both handles remain live until this worker releases its Arc.
+            let result=unsafe{if stop.event!=0{WaitForMultipleObjects(2,handles.as_ptr(),0,INFINITE)}else{WaitForSingleObject(handle,250)}};
+            match result {
                 WAIT_OBJECT_0 => {
-                    if stop.load(Ordering::Relaxed) {
+                    if stop.cancelled() {
                         break;
                     }
                     on_change();

@@ -326,7 +326,7 @@ struct Pane {
     /// Stable horizontal extent for virtualized rows.
     tree_width: Option<(String, f32)>,
     /// Original TNXShellChangeNotify (+0x374): the local folder being watched and the flag to stop its watcher thread.
-    watch: Option<(PathBuf, Arc<AtomicBool>)>,
+    watch: Option<(PathBuf, Arc<native::FolderWatchStop>)>,
     /// When to re-read after a change notification and how many times it has been deferred meanwhile (original Delay 1500ms, defers again up to 20 times).
     change_due: Option<(Instant, u32)>,
     /// Scroll the cursor into view on the next paint (original SetItemIndex).
@@ -843,7 +843,7 @@ enum AsyncResult {
         directories: Vec<ndr::shell_tree::ShellNode>,
     },
     /// Original TNXShellChangeNotify thread notification (ThreadNotification 0x7b3830): the folder that panel was watching changed.
-    FolderChanged { pane: usize, path: PathBuf, watch: Arc<AtomicBool>, queued: Arc<AtomicBool> },
+    FolderChanged { pane: usize, path: PathBuf, watch: Arc<native::FolderWatchStop>, queued: Arc<AtomicBool> },
     ProtectedItems(file_commands::DeleteRun),
     DeleteRoute { request:file_commands::DeleteRouteRequest, available:bool },
     TreeDeleteChecked{path:PathBuf,gone:bool},
@@ -1679,9 +1679,17 @@ impl App {
         if self.folder_size_prune_at.elapsed() >= Duration::from_secs(30) {
             self.prune_folder_observations();
             self.prune_closed_tree_cache();
-            self.folder_size_prune_at = Instant::now();
+            // Drop expired browse snapshots during idle maintenance without
+            // waiting on a connection performing network I/O.
+            let now=Instant::now();
+            for pane in &self.panes {
+                if let Some(remote)=&pane.remote {
+                    if let Ok(mut fs)=remote.fs.try_lock(){fs.prune_browse_cache(now);}
+                }
+            }
+            self.folder_size_prune_at = now;
         }
-        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty() {
+        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()) {
             ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
         }
         let mut auth_panes = std::mem::take(&mut self.auth_pending);
@@ -1775,11 +1783,11 @@ impl App {
     pub(super) fn arm_folder_watch(&mut self, index: usize, wanted: Option<PathBuf>, ctx: &egui::Context) {
         let pane = &mut self.panes[index];
         if let Some((_, stop)) = pane.watch.take() {
-            stop.store(true, Ordering::Relaxed);
+            stop.cancel();
         }
         pane.change_due = None;
         if let Some(path) = wanted {
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(native::FolderWatchStop::new());
             let (tx, watched, repaint, token) = (self.async_tx.clone(), path.clone(), ctx.clone(), stop.clone());
             let queued = Arc::new(AtomicBool::new(false));
             native::spawn_folder_watch(path.clone(), stop.clone(), move || {
@@ -1795,7 +1803,7 @@ impl App {
 
     /// Keep the original coalescing semantics, but use the shorter bounded delay.
     /// Notifications from a stopped old watch (the one before the new watch opened on re-read) are discarded.
-    pub(super) fn folder_changed(&mut self, index: usize, path: &Path, watch: &Arc<AtomicBool>) {
+    pub(super) fn folder_changed(&mut self, index: usize, path: &Path, watch: &Arc<native::FolderWatchStop>) {
         let Some(pane) = self.panes.get_mut(index) else { return };
         if pane.watch.as_ref().is_none_or(|(watched, current)| watched != path || !Arc::ptr_eq(current, watch)) {
             return;
@@ -3218,6 +3226,7 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         for pane in &mut self.panes {
+            if let Some((_,stop))=pane.watch.take(){stop.cancel();}
             pane.listing_cancel.store(true, Ordering::Relaxed);
             pane.cancel_manual_folder_jobs();
             for cancel in pane.folder_auto_pending.values() {

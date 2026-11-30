@@ -72,3 +72,49 @@ assert (b/'case').stat().st_ino==y.st_ino and (b/'nested'/'alias').stat().st_ino
 assert not any(p.name.startswith('.ndr-wsl-copy-') for p in (p/'dest').iterdir())"#);
     println!("WSL_HARDLINK 3 names, shared destination inode, distinct source inode, 4 files and 3145733 logical bytes");
 }
+
+/// A large protection list must match exact Linux path components, retain
+/// ancestor directories and never delete a protected file or symlink target.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires NDR_WSL_IO_FIXTURE and Ubuntu Python 3"]
+fn wsl_many_protected_paths_contract(){
+    use ndr::fsops::{self,Operation,Event};
+    use std::{fs,path::{Path,PathBuf},process::Command,sync::{Arc,atomic::AtomicBool,mpsc},time::{Instant,SystemTime,UNIX_EPOCH}};
+    let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+    let name=root.file_name().unwrap().to_str().unwrap();
+    assert!(name.starts_with("ndr-wsl-io-qa-")&&name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'));
+    assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+    let id=format!("protected-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let base=root.join(&id);let linux=format!("/tmp/{name}");
+    let python=|script:&str|{
+        let result=Command::new("wsl.exe").args(["--distribution","Ubuntu","--exec","/usr/bin/python3","-I","-S","-c",script,&linux,&id]).output().unwrap();
+        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    };
+    python(r#"import pathlib,os,sys
+r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
+p=r/sys.argv[2];p.mkdir();s=p/'tree';s.mkdir();(p/'outside').write_bytes(b'untouched')
+for i in range(1000):
+ (s/('keep-%04d'%i)).write_bytes(b'keep');(s/('gone-%04d'%i)).write_bytes(b'gone')
+for name in ('Case','case','folder','folder2'):
+ d=s/name;d.mkdir();(d/'payload').write_bytes(name.encode())
+os.symlink(p/'outside',s/'link')"#);
+    let tree=base.join("tree");
+    let mut skipped=(0..1000).map(|i|tree.join(format!("keep-{i:04}"))).collect::<Vec<_>>();
+    skipped.extend([tree.join("folder/payload"),tree.join("folder"),tree.join("Case"),tree.join("Case"),base.join("outside")]);
+    let (tx,rx)=mpsc::channel();let start=Instant::now();
+    fsops::run(Operation::DeleteSkipping{sources:vec![tree],skipped},tx,Arc::new(AtomicBool::new(false)));
+    let events=rx.try_iter().collect::<Vec<_>>();
+    assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})),"{events:?}");
+    assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:1005,..})),"{events:?}");
+    println!("WSL_PROTECTED_DELETE ms={:.3} removed=1005",start.elapsed().as_secs_f64()*1000.0);
+    python(r#"import pathlib,sys,shutil
+r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
+p=r/sys.argv[2];s=p/'tree';expected={'keep-%04d'%i for i in range(1000)}|{'Case','Case/payload','folder','folder/payload'}
+assert {str(x.relative_to(s)) for x in s.rglob('*')}==expected
+assert all((s/('keep-%04d'%i)).read_bytes()==b'keep' for i in range(1000))
+assert (s/'Case/payload').read_bytes()==b'Case' and (s/'folder/payload').read_bytes()==b'folder'
+assert (p/'outside').read_bytes()==b'untouched'
+shutil.rmtree(p)"#);
+}

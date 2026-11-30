@@ -25,6 +25,29 @@ if not valid(parts) or not isinstance(skipped, list) or not all(valid(p) for p i
     raise ValueError('Invalid WSL delete request')
 if not all(hasattr(os, n) for n in ('O_NOFOLLOW', 'O_DIRECTORY')):
     raise RuntimeError('No safe directory-relative delete support')
+# Build an exact, case-sensitive component trie before authorization. An
+# ancestor marker covers its whole subtree; no string-prefix matching or
+# repeated scan of all protected paths during recursive deletion.
+protected_root = {}
+for path in skipped:
+    node = protected_root
+    for component in path:
+        if None in node:
+            break
+        node = node.setdefault(component, {})
+    else:
+        node.clear()
+        node[None] = True
+
+
+def protected_branch(node, components):
+    for component in components:
+        if node is None or None in node:
+            break
+        node = node.get(component)
+    return node
+
+
 # The caller may fall back only before it sends go. Until then this helper
 # cannot modify the filesystem.
 send('ready')
@@ -108,10 +131,10 @@ def mount_id(fd):
     return None
 
 
-def remove(parent, name, absolute, relative, chain, depth, more=False):
+def remove(parent, name, protected, relative, chain, depth, more=False):
     global files, size
     check()
-    if any(absolute[:len(s)] == s for s in skipped):
+    if protected is not None and None in protected:
         return 'skipped'
     if depth > 256:
         return error(relative, OSError('Directory nesting exceeds 256'), more)
@@ -138,7 +161,8 @@ def remove(parent, name, absolute, relative, chain, depth, more=False):
                 entries = os.listdir(child)
                 for index, entry in enumerate(entries):
                     check()
-                    state = remove(child, entry, absolute + [entry], relative + [entry], child_chain, depth + 1, more or index + 1 < len(entries))
+                    branch = protected.get(entry) if protected is not None else None
+                    state = remove(child, entry, branch, relative + [entry], child_chain, depth + 1, more or index + 1 < len(entries))
                     if state != 'deleted' and kept != 'failed':
                         kept = state
                 if kept:
@@ -178,7 +202,7 @@ try:
         chain.append((parent, component, identity(os.fstat(fd))))
         verify(chain)
         parent = fd
-    outcome = remove(parent, parts[-1], parts, [], chain, 0)
+    outcome = remove(parent, parts[-1], protected_branch(protected_root, parts), [], chain, 0)
 except Cancelled:
     outcome = 'cancelled'
 except OSError as exc:

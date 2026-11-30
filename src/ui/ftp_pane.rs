@@ -88,6 +88,7 @@ pub(super) trait PaneFs: Send {
         self.list_browse(path, reuse)
     }
     fn browse_epoch(&self) -> u64 { 0 }
+    fn prune_browse_cache(&mut self, _now: Instant) {}
     // Update logging context without fabricating a protocol exchange.
     fn set_browse_context(&mut self, _path: &str) {}
     fn download(&mut self, remote: &str, local: &Path, cancel: &AtomicBool, resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice, progress: &mut dyn FnMut(TransferProgress)) -> Result<(), String>;
@@ -326,6 +327,7 @@ impl PaneFs for CachedPaneFs {
         if reuse {
             if let Some(rows) = self.hit(path, Instant::now()) {
                 self.inner.set_browse_context(path);
+                if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
                 if self.epoch==self.inner.browse_epoch(){return Ok(rows);}
                 self.clear();
             }
@@ -367,6 +369,7 @@ impl PaneFs for CachedPaneFs {
         // An arbitrary FTP control command may mutate any subtree.
         self.clear(); self.inner.command(command)
     }
+    fn prune_browse_cache(&mut self, now:Instant){self.sync_epoch();self.expire(now);}
     fn browse_epoch(&self)->u64{self.inner.browse_epoch()}
     fn set_browse_context(&mut self,path:&str){self.inner.set_browse_context(path);self.sync_epoch();}
     fn close(&mut self) { self.clear(); self.inner.close(); }
@@ -376,9 +379,10 @@ impl PaneFs for CachedPaneFs {
 #[cfg(test)]
 #[test]
 fn batch452_remote_browse_cache_enforces_age_and_budget() {
-    struct NeverFs(Arc<std::sync::atomic::AtomicU64>);
+    struct NeverFs(Arc<std::sync::atomic::AtomicU64>,Arc<AtomicBool>);
     impl PaneFs for NeverFs {
         fn browse_epoch(&self)->u64{self.0.load(Ordering::Relaxed)}
+        fn set_browse_context(&mut self,_:&str){self.1.store(true,Ordering::Relaxed);}
         fn pwd(&mut self)->Result<String,String>{unreachable!()}
         fn change_directory(&mut self,_:&str,_:&str)->Result<(String,Option<String>),String>{unreachable!()}
         fn list(&mut self,_:&str)->Result<Vec<RemoteEntry>,String>{unreachable!()}
@@ -392,7 +396,8 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
         fn close(&mut self){}
     }
     let epoch=Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut cache=CachedPaneFs::new(Box::new(NeverFs(epoch.clone())));
+    let cancelled=Arc::new(AtomicBool::new(false));
+    let mut cache=CachedPaneFs::new(Box::new(NeverFs(epoch.clone(),cancelled.clone())));
     let now=Instant::now();
     let rows:Arc<[RemoteEntry]>=Arc::from(vec![RemoteEntry{name:"sample".into(),..Default::default()}]);
     for i in 0..BROWSE_COUNT {cache.remember(&format!("/{i}"),rows.clone(),now);}
@@ -400,6 +405,7 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     cache.remember("/new",rows.clone(),now);
     assert_eq!(cache.listings.len(),BROWSE_COUNT);
     assert!(cache.hit("/1",now).is_none());
+    cache.prune_browse_cache(now+BROWSE_TTL);
     assert!(cache.hit("/0",now+BROWSE_TTL).is_none());
     assert_eq!(cache.bytes,0);
     let huge:Arc<[RemoteEntry]>=Arc::from(vec![RemoteEntry{name:"x".repeat(BROWSE_BYTES),..Default::default()}]);
@@ -415,6 +421,9 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     cache.remember("/first",rows.clone(),now);
     assert!(Arc::ptr_eq(&cache.hit("/first",now).unwrap(),&rows));
     assert_eq!(cache.browse_epoch(),1);
+    // The cancellation can arrive while setting the cached log context.
+    assert!(cache.list_browse_cancel("/first",true,&cancelled).is_err());
+    assert!(cancelled.load(Ordering::Relaxed));
 }
 /// One directory's display-only permissions. Store its exact slash
 /// prefix once, not in every key. A stale snapshot can never match a

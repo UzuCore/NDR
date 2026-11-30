@@ -141,10 +141,12 @@ def inspect(parent, name, chain, mount, depth, descriptions):
             except Decline as exc:
                 compat_required = str(exc)
             inside = chain + [(parent, name, ident(info))]
-            for child in os.listdir(fd):
-                if descriptions and child.lower() in ('descript.dat', 'descript.ion'):
-                    compat_required = 'NDR description metadata requires compatibility path'
-                inspect(fd, child, inside, mount, depth + 1, descriptions)
+            with os.scandir(fd) as children:
+                for entry in children:
+                    child = entry.name
+                    if descriptions and child.lower() in ('descript.dat', 'descript.ion'):
+                        compat_required = 'NDR description metadata requires compatibility path'
+                    inspect(fd, child, inside, mount, depth + 1, descriptions)
             if signature(os.fstat(fd)) != signature(info):
                 raise OSError('Source directory changed during preparation')
         finally:
@@ -210,11 +212,13 @@ def copy_entry(parent, name, target, outname, chain, mount, relative, depth, des
             dst = os.open(outname, flags, dir_fd=target)
             try:
                 inside = chain + [(parent, name, ident(info))]
-                for child in os.listdir(fd):
-                    check()
-                    if descriptions and child.lower() in ('descript.dat', 'descript.ion'):
-                        raise OSError('Description metadata appeared during copy')
-                    copy_entry(fd, child, dst, child, inside, mount, relative + [child], depth + 1, descriptions)
+                with os.scandir(fd) as children:
+                    for entry in children:
+                        child = entry.name
+                        check()
+                        if descriptions and child.lower() in ('descript.dat', 'descript.ion'):
+                            raise OSError('Description metadata appeared during copy')
+                        copy_entry(fd, child, dst, child, inside, mount, relative + [child], depth + 1, descriptions)
                 verify(inside)
                 if signature(os.fstat(fd)) != signature(info):
                     raise OSError('Source directory changed during copy')

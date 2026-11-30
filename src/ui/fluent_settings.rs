@@ -223,7 +223,9 @@ fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
     let available=(width.max(560.0)-4.0-2.0*(measured.len()-1) as f32).max(min*measured.len() as f32);
     let desired:Vec<_>=measured.iter().map(|w|(w+22.0).max(min)).collect();
     let total: f32=desired.iter().sum();
-    if total<=available{return desired;}
+    // A compact dialog already scrolls its tabs horizontally. Do not
+    // truncate translated names merely to fit an invisible 560px strip.
+    if width<560.0||total<=available{return desired;}
     // First remove surplus padding, then truncate only when the full
     // translated labels cannot fit. Every label retains its tooltip.
     let compact:Vec<_>=measured.iter().map(|w|(w+14.0).max(min)).collect();
@@ -235,6 +237,24 @@ fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
     let room=(available-min*measured.len() as f32).max(0.0);
     let excess=(compact_total-min*measured.len() as f32).max(1.0);
     compact.iter().map(|w|min+(w-min)*room/excess).collect()
+}
+
+/// Keep the standard footer width when it fits. On narrow screens share
+/// space by the translated caption width rather than wasting equal padding.
+fn footer_widths(measured:[f32;3],width:f32)->[f32;3]{
+    let available=(width-16.0).max(0.0);
+    let desired=measured.map(|w|(w+18.0).max(96.0));
+    if desired.iter().sum::<f32>()<=available{return desired;}
+    let min=24.0_f32.min(available/3.0);
+    let compact=measured.map(|w|(w+14.0).max(min));
+    let total=compact.iter().sum::<f32>();
+    if total<=available{
+        let t=((available-total)/(desired.iter().sum::<f32>()-total).max(1.0)).clamp(0.0,1.0);
+        return std::array::from_fn(|i|compact[i]+(desired[i]-compact[i])*t);
+    }
+    let room=(available-min*3.0).max(0.0);
+    let excess=(total-min*3.0).max(1.0);
+    compact.map(|w|min+(w-min)*room/excess)
 }
 
 /// Preserve full-size Fluent geometry while fitting ordinary narrow windows.
@@ -712,10 +732,13 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     }
     ui.allocate_ui_with_layout(egui::vec2(width,33.0),egui::Layout::right_to_left(egui::Align::Center),|ui|{
         ui.spacing_mut().item_spacing.x=6.0;
-        for (text,act,primary) in [(cancel,SettingsAction::Cancel,false),(ok,SettingsAction::Ok,true),(apply,SettingsAction::Apply,false)]{
-            let w=96.0_f32.min((width-16.0)/3.0).max(24.0);
-            let (r,_)=ui.allocate_exact_size(egui::vec2(w,33.0),egui::Sense::hover());
-            if button(ui,r,&caption(&text),primary).clicked(){action=Some(act);}
+        let captions=[caption(&cancel),caption(&ok),caption(&apply)];
+        let font=egui::TextStyle::Body.resolve(ui.style());
+        let measured=std::array::from_fn(|i|ui.fonts_mut(|f|f.layout_no_wrap(captions[i].clone(),font.clone(),egui::Color32::WHITE).size().x));
+        let widths=footer_widths(measured,width);
+        for (i,(act,primary)) in [(SettingsAction::Cancel,false),(SettingsAction::Ok,true),(SettingsAction::Apply,false)].into_iter().enumerate(){
+            let (r,_)=ui.allocate_exact_size(egui::vec2(widths[i],33.0),egui::Sense::hover());
+            if button(ui,r,&captions[i],primary).clicked(){action=Some(act);}
         }
     });
     if interactive && action.is_none() && !popup_at_start && !egui::Popup::is_any_open(ui.ctx()){
@@ -901,6 +924,12 @@ mod tests { use super::*;
             assert!(tab_widths(&[110.;9],width).iter().sum::<f32>()+16.0<=width);
         }
         assert_eq!(page_scale(300.0),1.0);
+        assert_eq!(tab_widths(&[50.,150.,200.],300.),vec![72.,172.,222.]);
+        assert_eq!(footer_widths([20.,30.,40.],560.),[96.;3]);
+        assert_eq!(footer_widths([20.,30.,150.],560.),[96.,96.,168.]);
+        let compact=footer_widths([20.,30.,150.],250.);
+        assert!(compact[2]>compact[1]&&compact[1]>compact[0]);
+        assert!(compact.iter().sum::<f32>()<=234.01);
         assert!((page_scale(840.)-(840.-22.)/553.).abs()<0.0001);
     }
     #[test]
