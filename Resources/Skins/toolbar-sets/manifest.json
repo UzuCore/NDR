@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "cell": [
     32,
     32
@@ -11,4768 +11,3222 @@
     "documents",
     "pictures",
     "music",
+    "videos",
     "downloads",
     "recyclebin",
     "favorites",
     "addpath"
   ],
-  "sources": [
-    {
-      "sha256": "693e8601c0bb5a8b936babd2a679680031c8d57db680bd90a4c0577d393890b2",
-      "width": 1122,
-      "height": 1402
-    },
-    {
-      "sha256": "c895d642d6bab43e140068789d6d65c023c625ad0a5e774195fba0439c97d0f4",
-      "width": 1055,
-      "height": 1491
-    },
-    {
-      "sha256": "08240c24747a511a68cadf7ece65eaf0e6ad2cee8405f268314edb2a0231357a",
-      "width": 1055,
-      "height": 1491
-    }
-  ],
   "sets": [
     {
       "id": 1,
       "name": "Fluent",
+      "asset": "01.png",
+      "sha256": "db3b934c71287f1a2629302da33bd177498d5f2f92d497bdcb77e7ed308ae846",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
+          "bounds": [
+            8,
+            3,
             24,
-            269,
-            72,
-            323
-          ],
-          "foreground_bounds": [
-            15,
-            13,
-            33,
-            42
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            76,
-            269,
-            123,
-            323
-          ],
-          "foreground_bounds": [
-            15,
-            12,
-            34,
-            41
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            127,
-            269,
-            175,
-            323
-          ],
-          "foreground_bounds": [
-            7,
-            10,
-            44,
-            43
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            179,
-            269,
-            226,
-            323
-          ],
-          "foreground_bounds": [
-            7,
-            10,
-            45,
-            42
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            230,
-            269,
-            278,
-            323
-          ],
-          "foreground_bounds": [
-            7,
-            9,
-            47,
-            44
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            281,
-            269,
-            329,
-            323
-          ],
-          "foreground_bounds": [
-            10,
-            9,
-            42,
-            44
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            333,
-            269,
-            380,
-            323
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            40,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            384,
-            269,
-            432,
-            323
-          ],
-          "foreground_bounds": [
-            9,
-            8,
-            43,
-            44
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            436,
-            269,
-            483,
-            323
-          ],
-          "foreground_bounds": [
-            8,
-            10,
-            42,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            487,
-            269,
-            535,
-            323
-          ],
-          "foreground_bounds": [
-            9,
-            11,
-            40,
-            41
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "b8b94a75484fcb52017c98e2b1472c8b55c95230130309bbcdd4dfac843250be",
-      "light_sha256": "4217dad5859ebd086dae6a5d95f2df9063f73d3c3cb0290c470c1a6edde1059c"
+      ]
     },
     {
       "id": 2,
       "name": "Outline",
+      "asset": "02.png",
+      "sha256": "2b76a4d5f768a46a132e35f69d0c88c07d7347b96a52c722b01ea2a4354a3f1f",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            585,
-            269,
-            633,
-            323
-          ],
-          "foreground_bounds": [
-            16,
-            12,
-            33,
-            40
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            637,
-            269,
-            685,
-            323
-          ],
-          "foreground_bounds": [
-            16,
-            12,
-            34,
-            40
+          "bounds": [
+            9,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            689,
-            269,
-            736,
-            323
-          ],
-          "foreground_bounds": [
-            5,
-            11,
-            43,
-            43
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            740,
-            269,
-            788,
-            323
-          ],
-          "foreground_bounds": [
-            8,
-            12,
-            44,
-            41
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            792,
-            269,
-            840,
-            323
-          ],
-          "foreground_bounds": [
-            7,
-            11,
-            45,
-            40
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            843,
-            269,
-            891,
-            323
-          ],
-          "foreground_bounds": [
-            10,
-            10,
-            41,
-            42
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            895,
-            269,
-            943,
-            323
-          ],
-          "foreground_bounds": [
-            10,
-            9,
-            42,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            947,
-            269,
-            994,
-            323
-          ],
-          "foreground_bounds": [
-            8,
-            8,
-            42,
-            43
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            998,
-            269,
-            1046,
-            323
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            43,
-            41
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            1050,
-            269,
-            1098,
-            323
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            39,
-            41
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "e66bec590182366b1fabd14647830336886589beea1acf2571690553dc3b71cf",
-      "light_sha256": "477a076c57915b85562ed5f31f5cce0404fd9fd6ee98838764cb98c8b255b594"
+      ]
     },
     {
       "id": 3,
       "name": "Filled",
+      "asset": "03.png",
+      "sha256": "b589341cbf4a299140bebbe90e57ce56c14a690d3dc65545298aa617ba819722",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            24,
-            486,
-            72,
-            540
-          ],
-          "foreground_bounds": [
-            14,
-            12,
-            34,
-            43
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            76,
-            486,
-            123,
-            540
-          ],
-          "foreground_bounds": [
-            15,
-            12,
-            35,
-            43
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            127,
-            486,
-            175,
-            540
-          ],
-          "foreground_bounds": [
-            7,
-            10,
-            45,
-            44
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            179,
-            486,
-            226,
-            540
-          ],
-          "foreground_bounds": [
-            6,
-            11,
-            45,
-            43
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            230,
-            486,
-            278,
-            540
-          ],
-          "foreground_bounds": [
-            8,
-            10,
-            47,
-            44
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            281,
-            486,
-            329,
-            540
-          ],
-          "foreground_bounds": [
-            11,
-            9,
-            45,
-            45
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            333,
-            486,
-            380,
-            540
-          ],
-          "foreground_bounds": [
-            10,
-            10,
-            43,
-            46
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            384,
-            486,
-            432,
-            540
-          ],
-          "foreground_bounds": [
-            9,
-            8,
-            45,
-            45
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            436,
-            486,
-            483,
-            540
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            44,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            487,
-            486,
-            535,
-            540
-          ],
-          "foreground_bounds": [
-            9,
-            11,
-            41,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "06ddb7f47585beb6604aa2598f8734879d556db49139560c9abf0891ed9f1350",
-      "light_sha256": "ed5b31041e17d5e20e8d93ec08b288e6fd8645786fb36442f1d3e811e3bc6744"
+      ]
     },
     {
       "id": 4,
       "name": "Rounded",
+      "asset": "04.png",
+      "sha256": "91ff2f4a449b699a2ed2a9c574afcbf15d4bcb4d0d7fa2d46249d8299d6f99d2",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            585,
-            486,
-            633,
-            540
-          ],
-          "foreground_bounds": [
-            16,
-            12,
-            34,
-            42
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            637,
-            486,
-            685,
-            540
-          ],
-          "foreground_bounds": [
-            15,
-            12,
-            34,
-            43
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            689,
-            486,
-            736,
-            540
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            9,
-            43,
-            46
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            740,
-            486,
-            788,
-            540
-          ],
-          "foreground_bounds": [
-            6,
-            8,
-            46,
-            45
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            792,
-            486,
-            840,
-            540
-          ],
-          "foreground_bounds": [
-            6,
-            8,
-            46,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            843,
-            486,
-            891,
-            540
-          ],
-          "foreground_bounds": [
-            7,
-            8,
-            47,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            895,
-            486,
-            943,
-            540
-          ],
-          "foreground_bounds": [
-            7,
-            8,
-            46,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            947,
-            486,
-            994,
-            540
-          ],
-          "foreground_bounds": [
-            9,
-            8,
-            46,
-            46
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            998,
-            486,
-            1046,
-            540
-          ],
-          "foreground_bounds": [
-            7,
-            8,
-            46,
-            45
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            1050,
-            486,
-            1098,
-            540
-          ],
-          "foreground_bounds": [
-            9,
-            11,
-            41,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "669476e79cff1995a4914da33c4a1f5b9184514caf1c5b574d4260fef1e29310",
-      "light_sha256": "fdd70ba979a7f8f8700449a931507cb72654a357ba857ec309f3a72c04d591ca"
+      ]
     },
     {
       "id": 5,
       "name": "Geometric",
+      "asset": "05.png",
+      "sha256": "0e1f227348923b08d3863a26153c5ecace46d77f340f83194b15690bb087dc64",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            24,
-            700,
-            72,
-            754
-          ],
-          "foreground_bounds": [
-            15,
-            13,
-            34,
-            44
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            76,
-            700,
-            123,
-            754
-          ],
-          "foreground_bounds": [
-            15,
-            14,
-            34,
-            44
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            127,
-            700,
-            175,
-            754
-          ],
-          "foreground_bounds": [
-            7,
-            11,
-            45,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            179,
-            700,
-            226,
-            754
-          ],
-          "foreground_bounds": [
-            6,
-            12,
-            45,
-            45
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            230,
-            700,
-            278,
-            754
-          ],
-          "foreground_bounds": [
-            8,
-            10,
-            46,
-            45
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            281,
-            700,
-            329,
-            754
-          ],
-          "foreground_bounds": [
-            11,
-            11,
-            44,
-            46
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            333,
-            700,
-            380,
-            754
-          ],
-          "foreground_bounds": [
-            11,
-            11,
-            42,
-            46
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            384,
-            700,
-            432,
-            754
-          ],
-          "foreground_bounds": [
-            9,
-            9,
-            44,
-            46
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            436,
-            700,
-            483,
-            754
-          ],
-          "foreground_bounds": [
-            9,
-            12,
-            43,
-            45
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            487,
-            700,
-            535,
-            754
-          ],
-          "foreground_bounds": [
-            9,
-            12,
-            41,
-            44
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "3de80142fad7053eafa82710b8a67ecb24a65d8959938577c85a49537e8fe609",
-      "light_sha256": "926796d1ad90eba21c52fad50e66c1778d31db978693808a51adc60abd23bb2c"
+      ]
     },
     {
       "id": 6,
       "name": "Minimal",
+      "asset": "06.png",
+      "sha256": "2c89d8acd6396c4180b98e632f9b3eaf30bc5303f11639d6214e2fefd91bdcaf",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            585,
-            700,
-            633,
-            754
-          ],
-          "foreground_bounds": [
-            16,
-            13,
-            34,
-            41
+          "bounds": [
+            9,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            637,
-            700,
-            685,
-            754
-          ],
-          "foreground_bounds": [
-            16,
-            14,
-            33,
-            42
+          "bounds": [
+            9,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            689,
-            700,
-            736,
-            754
-          ],
-          "foreground_bounds": [
-            6,
-            11,
-            43,
-            44
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            740,
-            700,
-            788,
-            754
-          ],
-          "foreground_bounds": [
-            7,
-            13,
-            44,
-            43
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            792,
-            700,
-            840,
-            754
-          ],
-          "foreground_bounds": [
-            8,
-            11,
-            45,
-            43
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            843,
-            700,
-            891,
-            754
-          ],
-          "foreground_bounds": [
-            10,
-            11,
-            41,
-            44
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            895,
-            700,
-            943,
-            754
-          ],
-          "foreground_bounds": [
-            12,
-            11,
-            41,
-            45
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            947,
-            700,
-            994,
-            754
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            42,
-            45
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            998,
-            700,
-            1046,
-            754
-          ],
-          "foreground_bounds": [
-            10,
-            11,
-            43,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            1050,
-            700,
-            1098,
-            754
-          ],
-          "foreground_bounds": [
-            10,
-            12,
-            40,
-            43
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "7bef89d040966869e69da61d30c94888a3b042906fa8e7dabca22ab3c5a2fe56",
-      "light_sha256": "f4f1bca18429e46a7b8416b14538fc47e83b4abd7c95a98047d8c1cc09e0ae44"
+      ]
     },
     {
       "id": 7,
       "name": "Glossy",
+      "asset": "07.png",
+      "sha256": "a08dd52ef9af73c18e8101813e338bb32a94f5c4eb0c2c7eca7230406add51d5",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
+          "bounds": [
+            8,
+            3,
             24,
-            912,
-            72,
-            966
-          ],
-          "foreground_bounds": [
-            14,
-            13,
-            34,
-            45
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            76,
-            912,
-            123,
-            966
-          ],
-          "foreground_bounds": [
-            15,
-            13,
-            34,
-            44
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            127,
-            912,
-            175,
-            966
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             4,
-            8,
-            46,
-            47
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            179,
-            912,
-            226,
-            966
-          ],
-          "foreground_bounds": [
-            5,
-            9,
-            46,
-            47
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            230,
-            912,
-            278,
-            966
-          ],
-          "foreground_bounds": [
-            6,
-            9,
-            47,
-            47
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            281,
-            912,
-            329,
-            966
-          ],
-          "foreground_bounds": [
-            7,
-            8,
-            46,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            333,
-            912,
-            380,
-            966
-          ],
-          "foreground_bounds": [
-            10,
-            9,
-            42,
-            48
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            384,
-            912,
-            432,
-            966
-          ],
-          "foreground_bounds": [
-            7,
-            8,
-            45,
-            49
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            436,
-            912,
-            483,
-            966
-          ],
-          "foreground_bounds": [
-            7,
-            8,
-            45,
-            47
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            487,
-            912,
-            535,
-            966
-          ],
-          "foreground_bounds": [
-            9,
-            12,
-            40,
-            44
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "0fe17252239962ebb677f44dcfb24d095eda24c4fffa0efbc66c9a94122946ad",
-      "light_sha256": "c2e5022bae7b6d6059260f3396a0bea62c8b19c6b6c6ce8e4ac3eaf6d4461162"
+      ]
     },
     {
       "id": 8,
       "name": "Subtle Gradient",
+      "asset": "08.png",
+      "sha256": "53202683d5184c86dd3f2a2a5562e75fad1e429a46d2ba341d70c97386027ab5",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            585,
-            912,
-            633,
-            966
-          ],
-          "foreground_bounds": [
-            17,
-            13,
-            35,
-            43
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            637,
-            912,
-            685,
-            966
-          ],
-          "foreground_bounds": [
-            17,
-            14,
-            34,
-            43
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            689,
-            912,
-            736,
-            966
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             4,
-            10,
-            46,
-            47
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            740,
-            912,
-            788,
-            966
-          ],
-          "foreground_bounds": [
-            5,
-            10,
-            47,
-            45
+          "bounds": [
+            3,
+            6,
+            29,
+            26
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            792,
-            912,
-            840,
-            966
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             5,
-            10,
-            47,
-            46
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            843,
-            912,
-            891,
-            966
-          ],
-          "foreground_bounds": [
-            8,
-            9,
-            46,
-            46
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            895,
-            912,
-            943,
-            966
-          ],
-          "foreground_bounds": [
-            10,
-            11,
-            43,
-            47
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            947,
-            912,
-            994,
-            966
-          ],
-          "foreground_bounds": [
-            10,
-            9,
-            45,
-            46
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            998,
-            912,
-            1046,
-            966
-          ],
-          "foreground_bounds": [
-            8,
-            10,
-            46,
-            47
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            1050,
-            912,
-            1098,
-            966
-          ],
-          "foreground_bounds": [
-            10,
-            12,
-            40,
-            44
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "f33c568cb9eaa5c5c98a16e3249ed76c73ae1594ebdf600e7d8f1fcb6bdd4434",
-      "light_sha256": "82d2028bbb2fe52a5aa63de5a3f0db5ced1aa87b5bc81691c2a0c9d7b59d2f2d"
+      ]
     },
     {
       "id": 9,
       "name": "Monochrome",
+      "asset": "09.png",
+      "sha256": "42da78be4137e7bd3b410be19b8ae0285e54232b94b43bf4dfeac611ac04ce40",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            24,
-            1119,
-            72,
-            1173
-          ],
-          "foreground_bounds": [
-            17,
-            11,
-            34,
-            40
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            76,
-            1119,
-            123,
-            1173
-          ],
-          "foreground_bounds": [
-            16,
-            11,
-            34,
-            41
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            127,
-            1119,
-            175,
-            1173
-          ],
-          "foreground_bounds": [
-            7,
-            9,
-            45,
-            41
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            179,
-            1119,
-            226,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            46,
-            39
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            230,
-            1119,
-            278,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            9,
-            46,
-            41
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            281,
-            1119,
-            329,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            8,
-            41,
-            43
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            333,
-            1119,
-            380,
-            1173
-          ],
-          "foreground_bounds": [
-            10,
-            9,
-            42,
-            43
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            384,
-            1119,
-            432,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            7,
-            44,
-            44
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            436,
-            1119,
-            483,
-            1173
-          ],
-          "foreground_bounds": [
-            10,
-            10,
-            43,
-            41
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            487,
-            1119,
-            535,
-            1173
-          ],
-          "foreground_bounds": [
-            10,
-            10,
-            40,
-            41
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "9450804291ac9a8cd3361b229c3287111019b819c223831b1c84b78f09ee4a50",
-      "light_sha256": "961568089c417a2520126c9c68b686be34aee04305dbedeee56a988e899040c2"
+      ]
     },
     {
       "id": 10,
       "name": "High Contrast",
+      "asset": "10.png",
+      "sha256": "8fd76fedb40e7ba297ed325ad5ca3e18fe3707ae53eed098edb5a5241f9c78c3",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            585,
-            1119,
-            633,
-            1173
-          ],
-          "foreground_bounds": [
-            16,
-            10,
-            36,
-            42
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            637,
-            1119,
-            685,
-            1173
-          ],
-          "foreground_bounds": [
-            14,
-            11,
-            36,
-            42
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            689,
-            1119,
-            736,
-            1173
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             5,
-            8,
-            46,
-            43
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            740,
-            1119,
-            788,
-            1173
-          ],
-          "foreground_bounds": [
-            6,
-            9,
-            47,
-            42
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            792,
-            1119,
-            840,
-            1173
-          ],
-          "foreground_bounds": [
-            7,
-            9,
-            46,
-            41
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            843,
-            1119,
-            891,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            8,
-            44,
-            44
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            895,
-            1119,
-            943,
-            1173
-          ],
-          "foreground_bounds": [
-            10,
-            8,
-            44,
-            44
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            947,
-            1119,
-            994,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            7,
-            45,
-            46
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            998,
-            1119,
-            1046,
-            1173
-          ],
-          "foreground_bounds": [
-            8,
-            8,
-            45,
-            43
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            1050,
-            1119,
-            1098,
-            1173
-          ],
-          "foreground_bounds": [
-            9,
-            9,
-            41,
-            42
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "bea7bdb7dee5fb6c90aeb531e7dac4cf0ecb761b73a4be8fb2f645c35c216b16",
-      "light_sha256": "620c91aa01f470536d0c625b47fa66ac6181946f5eb1902cee107acf7fb66e4f"
+      ]
     },
     {
       "id": 11,
       "name": "Neon Line",
+      "asset": "11.png",
+      "sha256": "6971bb58d082e28d56553a9ea7bd5416d5627590835c0eaf67e3af649990579a",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            22,
-            268,
-            67,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            1,
-            38,
-            54
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            71,
-            268,
-            116,
-            331
-          ],
-          "foreground_bounds": [
-            6,
-            14,
-            37,
-            53
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            120,
-            268,
-            164,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            43,
-            56
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            169,
-            268,
-            213,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            43,
-            56
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            268,
-            262,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            44,
-            55
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            268,
-            311,
-            331
-          ],
-          "foreground_bounds": [
-            2,
-            11,
-            44,
-            56
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            268,
-            360,
-            331
-          ],
-          "foreground_bounds": [
-            5,
-            12,
-            41,
-            54
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            268,
-            409,
-            331
-          ],
-          "foreground_bounds": [
-            2,
-            10,
-            44,
-            57
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            268,
-            458,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            56
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            268,
-            507,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            13,
-            42,
-            55
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "e5344569120a353538c934f563a44a5e5d381f9e7f2f7ad5ec3100cee39ff653",
-      "light_sha256": "960d432166970ca8366785ed9bb33b4111d520e65f74b205fa4cd732476527d5"
+      ]
     },
     {
       "id": 12,
       "name": "Soft Pastel",
+      "asset": "12.png",
+      "sha256": "0e8280be5ce7eb1dfb2f18f0d4a7fd22f30d08c6df749d7dd942ad08aa21a8bc",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            547,
-            268,
-            592,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            1,
-            34,
-            48
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            596,
-            268,
-            641,
-            331
-          ],
-          "foreground_bounds": [
-            11,
-            19,
-            30,
-            48
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            646,
-            268,
-            690,
-            331
-          ],
-          "foreground_bounds": [
-            1,
-            15,
-            40,
-            52
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            695,
-            268,
-            739,
-            331
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             5,
-            16,
-            40,
-            49
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            744,
-            268,
-            789,
-            331
-          ],
-          "foreground_bounds": [
-            4,
-            17,
-            42,
-            50
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            793,
-            268,
-            838,
-            331
-          ],
-          "foreground_bounds": [
-            5,
-            16,
-            40,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            842,
-            268,
-            887,
-            331
-          ],
-          "foreground_bounds": [
-            7,
-            15,
-            37,
-            50
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            891,
-            268,
-            936,
-            331
-          ],
-          "foreground_bounds": [
-            7,
-            14,
-            41,
-            51
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            268,
-            985,
-            331
-          ],
-          "foreground_bounds": [
-            5,
-            15,
-            42,
-            50
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            268,
-            1034,
-            331
-          ],
-          "foreground_bounds": [
-            6,
-            17,
-            38,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "d5122e1cad205c3aeb874a12709f3928202f6bbf3036389f5f3625a2d2bf736a",
-      "light_sha256": "facf5c046d02f8d8f40c7daa73f048d40a05ac39e1477ed507461991ff858392"
+      ]
     },
     {
       "id": 13,
       "name": "Glassmorphism",
+      "asset": "13.png",
+      "sha256": "eb2b7fe6099bd1703c5b5e1a2fe7228ce98a0f3ebda5a7818a5232a786312829",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            22,
-            484,
-            67,
-            547
-          ],
-          "foreground_bounds": [
-            9,
-            16,
-            36,
-            52
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            71,
-            484,
-            116,
-            547
-          ],
-          "foreground_bounds": [
+          "bounds": [
             8,
-            15,
-            34,
-            51
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            120,
-            484,
-            164,
-            547
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            43,
-            57
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            169,
-            484,
-            213,
-            547
-          ],
-          "foreground_bounds": [
-            1,
-            13,
-            43,
-            56
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            484,
-            262,
-            547
-          ],
-          "foreground_bounds": [
-            2,
-            13,
-            44,
-            56
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            484,
-            311,
-            547
-          ],
-          "foreground_bounds": [
-            2,
-            11,
-            44,
-            57
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            484,
-            360,
-            547
-          ],
-          "foreground_bounds": [
-            5,
-            12,
-            44,
-            56
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            484,
-            409,
-            547
-          ],
-          "foreground_bounds": [
+          "bounds": [
             4,
-            11,
-            43,
-            57
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            484,
-            458,
-            547
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            44,
-            56
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            484,
-            507,
-            547
-          ],
-          "foreground_bounds": [
-            2,
-            13,
-            41,
-            53
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "2009e58f0f7bcbfee8ebb86a529d85684ae5c217d95709d5738c3c0237963264",
-      "light_sha256": "58b85f92d9861d06c9fd25a4b3252858bf3eb3535c34cfe0b4617c522b28e4d4"
+      ]
     },
     {
       "id": 14,
       "name": "Skeuomorphic",
+      "asset": "14.png",
+      "sha256": "9aa9c83f59575935e69c6eb9ba061d94aa78e4bcf6a07dff2cab374b07026979",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            547,
-            484,
-            592,
-            547
-          ],
-          "foreground_bounds": [
-            16,
-            18,
-            34,
-            46
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            596,
-            484,
-            641,
-            547
-          ],
-          "foreground_bounds": [
-            10,
-            18,
-            30,
-            47
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            646,
-            484,
-            690,
-            547
-          ],
-          "foreground_bounds": [
-            1,
-            13,
-            42,
-            52
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            695,
-            484,
-            739,
-            547
-          ],
-          "foreground_bounds": [
-            1,
-            15,
-            43,
-            50
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            744,
-            484,
-            789,
-            547
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            17,
-            43,
-            50
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            793,
-            484,
-            838,
-            547
-          ],
-          "foreground_bounds": [
-            5,
-            13,
-            42,
-            51
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            842,
-            484,
-            887,
-            547
-          ],
-          "foreground_bounds": [
-            6,
-            14,
-            40,
-            50
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            891,
-            484,
-            936,
-            547
-          ],
-          "foreground_bounds": [
+          "bounds": [
             5,
-            13,
-            43,
-            52
+            3,
+            26,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            484,
-            985,
-            547
-          ],
-          "foreground_bounds": [
-            4,
-            14,
-            44,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            484,
-            1034,
-            547
-          ],
-          "foreground_bounds": [
-            5,
-            17,
-            38,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "0c60ef2a02b3f3860537ca3c3c70c3ffcbe31c97331038a13a7c0d8c9fd41610",
-      "light_sha256": "c0e5545b3e9d583a9f7a4f5df5cbbf4f4262fd57555a4840e823bb5d7b58a60c"
+      ]
     },
     {
       "id": 15,
       "name": "Pixel",
+      "asset": "15.png",
+      "sha256": "73674d39290512de231a47927393a7b89564cd48c7e881583365a6e8b5fa927f",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            22,
-            700,
-            67,
-            763
-          ],
-          "foreground_bounds": [
-            15,
-            15,
-            34,
-            46
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            71,
-            700,
-            116,
-            763
-          ],
-          "foreground_bounds": [
-            12,
-            15,
-            30,
-            46
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            120,
-            700,
-            164,
-            763
-          ],
-          "foreground_bounds": [
-            2,
-            11,
-            43,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            169,
-            700,
-            213,
-            763
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             4,
-            13,
-            43,
-            49
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            700,
-            262,
-            763
-          ],
-          "foreground_bounds": [
-            5,
-            11,
-            44,
-            50
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            700,
-            311,
-            763
-          ],
-          "foreground_bounds": [
-            9,
-            12,
-            43,
-            49
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            700,
-            360,
-            763
-          ],
-          "foreground_bounds": [
-            8,
-            13,
-            41,
-            47
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            700,
-            409,
-            763
-          ],
-          "foreground_bounds": [
-            6,
-            9,
-            44,
-            52
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            700,
-            458,
-            763
-          ],
-          "foreground_bounds": [
-            7,
-            13,
-            42,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            700,
-            507,
-            763
-          ],
-          "foreground_bounds": [
-            7,
-            14,
-            39,
-            46
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         }
-      ],
-      "dark_sha256": "0ccadb6bd64a2a25ce1dcc179d994e31f70d1d64d32cbd10033c99ecdc89d3ae",
-      "light_sha256": "5f463897bd0eb3b159a40766d4e52830ef98446e400ee059aaa6b92f0fd116e4"
+      ]
     },
     {
       "id": 16,
       "name": "Duotone",
+      "asset": "16.png",
+      "sha256": "7356a3e18bc125f0015cb36edb17937b19d830f18156d336593ed46292350611",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            547,
-            700,
-            592,
-            763
-          ],
-          "foreground_bounds": [
-            15,
-            15,
-            35,
-            45
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            596,
-            700,
-            641,
-            763
-          ],
-          "foreground_bounds": [
-            11,
-            15,
-            30,
-            45
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            646,
-            700,
-            690,
-            763
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            43,
-            49
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            695,
-            700,
-            739,
-            763
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            43,
-            48
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            744,
-            700,
-            789,
-            763
-          ],
-          "foreground_bounds": [
-            2,
-            12,
-            43,
-            47
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            793,
-            700,
-            838,
-            763
-          ],
-          "foreground_bounds": [
-            5,
-            11,
-            40,
-            49
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            842,
-            700,
-            887,
-            763
-          ],
-          "foreground_bounds": [
-            6,
-            11,
-            40,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            891,
-            700,
-            936,
-            763
-          ],
-          "foreground_bounds": [
-            6,
-            10,
-            43,
-            50
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            700,
-            985,
-            763
-          ],
-          "foreground_bounds": [
-            4,
-            11,
-            43,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            700,
-            1034,
-            763
-          ],
-          "foreground_bounds": [
-            6,
-            14,
-            39,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "1832665617068837e64853222daa907e611b8f791627d0744c5cf69799552e34",
-      "light_sha256": "5754066f9dfde48061d699470370e3006f572bd4cc4e01ff9edeaddb6fab8761"
+      ]
     },
     {
       "id": 17,
       "name": "Metallic",
+      "asset": "17.png",
+      "sha256": "8d1f640af92b636f66cf7ca7991409efb2b4281bbb8a5e03043ef10481e04278",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            22,
-            914,
-            67,
-            977
-          ],
-          "foreground_bounds": [
-            14,
-            15,
-            34,
-            46
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            71,
-            914,
-            116,
-            977
-          ],
-          "foreground_bounds": [
-            12,
-            16,
-            32,
-            46
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            120,
-            914,
-            164,
-            977
-          ],
-          "foreground_bounds": [
-            2,
-            11,
-            43,
-            49
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            169,
-            914,
-            213,
-            977
-          ],
-          "foreground_bounds": [
-            4,
-            15,
-            43,
-            47
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            914,
-            262,
-            977
-          ],
-          "foreground_bounds": [
-            6,
-            15,
-            44,
-            48
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            914,
-            311,
-            977
-          ],
-          "foreground_bounds": [
-            9,
-            13,
-            42,
-            49
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            914,
-            360,
-            977
-          ],
-          "foreground_bounds": [
-            7,
-            14,
-            41,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            914,
-            409,
-            977
-          ],
-          "foreground_bounds": [
-            7,
-            12,
-            43,
-            50
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            914,
-            458,
-            977
-          ],
-          "foreground_bounds": [
-            5,
-            12,
-            44,
-            49
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            914,
-            507,
-            977
-          ],
-          "foreground_bounds": [
-            7,
-            14,
-            38,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "d0f975fa5bf478f082474c4a52db80e256f00fdcd6ef6e76f26ece08e2696783",
-      "light_sha256": "33fc7860294fe5ac13b64b7833aa5d9cc0711df834c153890364768de620edb0"
+      ]
     },
     {
       "id": 18,
       "name": "Ribbon",
+      "asset": "18.png",
+      "sha256": "18e433f090ef2a2e8037cb035c4f159d35946a9afe416a125e78dd5759a33f84",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            547,
-            914,
-            592,
-            977
-          ],
-          "foreground_bounds": [
-            16,
-            15,
-            34,
-            44
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            596,
-            914,
-            641,
-            977
-          ],
-          "foreground_bounds": [
-            12,
-            15,
-            31,
-            45
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            646,
-            914,
-            690,
-            977
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            42,
-            50
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            695,
-            914,
-            739,
-            977
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            42,
-            47
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            744,
-            914,
-            789,
-            977
-          ],
-          "foreground_bounds": [
-            2,
-            14,
-            43,
-            47
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            793,
-            914,
-            838,
-            977
-          ],
-          "foreground_bounds": [
-            4,
-            11,
-            42,
-            49
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            842,
-            914,
-            887,
-            977
-          ],
-          "foreground_bounds": [
-            6,
-            11,
-            41,
-            48
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            891,
-            914,
-            936,
-            977
-          ],
-          "foreground_bounds": [
-            6,
-            10,
-            43,
-            50
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            914,
-            985,
-            977
-          ],
-          "foreground_bounds": [
-            5,
-            12,
-            44,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            914,
-            1034,
-            977
-          ],
-          "foreground_bounds": [
-            7,
-            14,
-            39,
-            46
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "fbe86d5bc331e5d387fd9afccc6bcd1e26b7b727acf669832e413d61eb8d55b5",
-      "light_sha256": "9606d5274d6e9ff4ef9d73094b06429726a8468c2987e77a2b7157537583fe33"
+      ]
     },
     {
       "id": 19,
       "name": "Technical",
+      "asset": "19.png",
+      "sha256": "0ead616d0610261385aeb3a3ef5527694dd96fc8c0f25757530cd331cc199ab5",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            22,
-            1129,
-            67,
-            1192
-          ],
-          "foreground_bounds": [
-            13,
-            14,
-            36,
-            47
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            71,
-            1129,
-            116,
-            1192
-          ],
-          "foreground_bounds": [
-            11,
-            15,
-            32,
-            47
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            120,
-            1129,
-            164,
-            1192
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            43,
-            49
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            169,
-            1129,
-            213,
-            1192
-          ],
-          "foreground_bounds": [
-            2,
-            12,
-            43,
-            49
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            1129,
-            262,
-            1192
-          ],
-          "foreground_bounds": [
-            4,
-            12,
-            44,
-            49
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            1129,
-            311,
-            1192
-          ],
-          "foreground_bounds": [
-            6,
-            10,
-            44,
-            50
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            1129,
-            360,
-            1192
-          ],
-          "foreground_bounds": [
-            7,
-            11,
-            43,
-            50
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            1129,
-            409,
-            1192
-          ],
-          "foreground_bounds": [
-            6,
-            11,
-            43,
-            51
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            1129,
-            458,
-            1192
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            3,
             4,
-            10,
-            44,
-            50
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            1129,
-            507,
-            1192
-          ],
-          "foreground_bounds": [
-            6,
-            14,
-            41,
-            48
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "cb3206365a7b334e4b041b6bcfd4abfdb73bb46e03c79236785d52d56c55e380",
-      "light_sha256": "75572cf227bfe25ee2d2f3368c39dee3ffa0463a9124e04292cae0c15b0008dd"
+      ]
     },
     {
       "id": 20,
       "name": "Accent Block",
+      "asset": "20.png",
+      "sha256": "37652b57fc26f51c34d71cd5fe91c1f8604956f7a5ee356e66044cad8171cba6",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            547,
-            1129,
-            592,
-            1192
-          ],
-          "foreground_bounds": [
-            4,
-            10,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            596,
-            1129,
-            641,
-            1192
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            10,
-            42,
-            51
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            646,
-            1129,
-            690,
-            1192
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            43,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            695,
-            1129,
-            739,
-            1192
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            43,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            744,
-            1129,
-            789,
-            1192
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            793,
-            1129,
-            838,
-            1192
-          ],
-          "foreground_bounds": [
-            2,
-            9,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            842,
-            1129,
-            887,
-            1192
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            9,
-            44,
-            51
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            891,
-            1129,
-            936,
-            1192
-          ],
-          "foreground_bounds": [
-            4,
-            10,
-            44,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            1129,
-            985,
-            1192
-          ],
-          "foreground_bounds": [
-            2,
-            9,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            1129,
-            1034,
-            1192
-          ],
-          "foreground_bounds": [
-            2,
-            10,
-            44,
-            53
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "982013c20de9508a4de72e1aa5eb50ab67dbec30fc0c30ad20acc32674bbcb96",
-      "light_sha256": "cc6ba5a4899b8cd817a1af89c6ba98f4465b996bce8bffc13c0cdec0f3580801"
+      ]
     },
     {
       "id": 21,
       "name": "Claymorphism",
+      "asset": "21.png",
+      "sha256": "797084261ffc759b01d193efb563202edad7d917caa05554e6566ccee939c017",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            21,
-            267,
-            66,
-            330
-          ],
-          "foreground_bounds": [
-            10,
-            14,
-            35,
-            51
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            70,
-            267,
-            115,
-            330
-          ],
-          "foreground_bounds": [
-            11,
-            14,
-            36,
-            51
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            119,
-            267,
-            164,
-            330
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            55
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            168,
-            267,
-            213,
-            330
-          ],
-          "foreground_bounds": [
-            2,
-            11,
-            44,
-            53
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            267,
-            262,
-            330
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            52
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            267,
-            311,
-            330
-          ],
-          "foreground_bounds": [
-            5,
-            11,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            267,
-            360,
-            330
-          ],
-          "foreground_bounds": [
-            5,
-            10,
-            44,
-            55
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            267,
-            409,
-            330
-          ],
-          "foreground_bounds": [
+          "bounds": [
             4,
-            9,
-            42,
-            53
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            267,
-            458,
-            330
-          ],
-          "foreground_bounds": [
-            4,
-            11,
-            43,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            267,
-            507,
-            330
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            11,
-            41,
-            51
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "a6cb74cf0266403748ea725b14c527c50adf48f2236be069cd8c0e230bf719bd",
-      "light_sha256": "227d12b17cda5d4dd06e573ab56ef34c0de762c39027339adeaec9f12d3c1bf5"
+      ]
     },
     {
       "id": 22,
       "name": "Origami",
+      "asset": "22.png",
+      "sha256": "c580a67c351434911070408af3a113e41e21fccef053d4ff39e7cd429ea10dde",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            544,
-            267,
-            589,
-            330
-          ],
-          "foreground_bounds": [
-            14,
-            14,
-            37,
-            50
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            594,
-            267,
-            639,
-            330
-          ],
-          "foreground_bounds": [
-            14,
-            12,
-            38,
-            50
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            643,
-            267,
-            688,
-            330
-          ],
-          "foreground_bounds": [
-            4,
-            13,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            693,
-            267,
-            737,
-            330
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            43,
-            50
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            742,
-            267,
-            787,
-            330
-          ],
-          "foreground_bounds": [
-            1,
-            13,
-            44,
-            50
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            792,
-            267,
-            836,
-            330
-          ],
-          "foreground_bounds": [
-            9,
-            11,
-            43,
-            52
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            841,
-            267,
-            886,
-            330
-          ],
-          "foreground_bounds": [
-            9,
-            11,
-            43,
-            53
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            890,
-            267,
-            935,
-            330
-          ],
-          "foreground_bounds": [
-            6,
-            11,
-            43,
-            52
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            267,
-            985,
-            330
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            11,
-            44,
-            52
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            267,
-            1034,
-            330
-          ],
-          "foreground_bounds": [
-            5,
-            13,
-            40,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "4155e6e3be2212bb678d49a1fddfd5673911c558bbc72211a1ea9d496637831b",
-      "light_sha256": "f8236e4e52ce1fc95ecb0d963ddd941a419a3a241f8f0019c988d65550c035c1"
+      ]
     },
     {
       "id": 23,
       "name": "Holographic",
+      "asset": "23.png",
+      "sha256": "2a6e37bb37b7f74b09b9c662555033b51be929cc6d22af098852d8bcf831d8d3",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            21,
-            480,
-            66,
-            543
-          ],
-          "foreground_bounds": [
+          "bounds": [
             8,
-            9,
-            39,
-            56
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            70,
-            480,
-            115,
-            543
-          ],
-          "foreground_bounds": [
-            9,
-            9,
-            38,
-            56
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            119,
-            480,
-            164,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            9,
-            44,
-            60
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            168,
-            480,
-            213,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            58
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            480,
-            262,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            9,
-            44,
-            57
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            480,
-            311,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            57
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            480,
-            360,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            8,
-            44,
-            58
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            480,
-            409,
-            543
-          ],
-          "foreground_bounds": [
-            1,
+          "bounds": [
             5,
-            44,
-            59
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            480,
-            458,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            57
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            480,
-            507,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            57
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "93fbf1ad5d6f827f84e225c9e01669eff5a12f7bb8c2350df82893e0ae981c0c",
-      "light_sha256": "e77612ca577cc63aeed71f9b166823c66600c0127a924850b5c4f592ade8394a"
+      ]
     },
     {
       "id": 24,
       "name": "Stencil",
+      "asset": "24.png",
+      "sha256": "77c5b28fd710edb2889cfd3f40596c35a5baee3a661a66edd08d5c46f1e8966a",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            544,
-            480,
-            589,
-            543
-          ],
-          "foreground_bounds": [
-            13,
-            14,
-            36,
-            50
+          "bounds": [
+            8,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            594,
-            480,
-            639,
-            543
-          ],
-          "foreground_bounds": [
-            10,
-            13,
-            33,
-            50
+          "bounds": [
+            9,
+            3,
+            23,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            643,
-            480,
-            688,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            13,
-            44,
-            51
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            693,
-            480,
-            737,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            13,
-            43,
-            49
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            742,
-            480,
-            787,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            14,
-            44,
-            49
+          "bounds": [
+            3,
+            5,
+            29,
+            26
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            792,
-            480,
-            836,
-            543
-          ],
-          "foreground_bounds": [
-            6,
-            10,
-            43,
-            51
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            841,
-            480,
-            886,
-            543
-          ],
-          "foreground_bounds": [
-            9,
-            12,
-            42,
-            50
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            890,
-            480,
-            935,
-            543
-          ],
-          "foreground_bounds": [
-            6,
-            10,
-            41,
-            52
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            480,
-            985,
-            543
-          ],
-          "foreground_bounds": [
-            1,
-            9,
-            44,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            480,
-            1034,
-            543
-          ],
-          "foreground_bounds": [
-            5,
-            12,
-            39,
-            48
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         }
-      ],
-      "dark_sha256": "b75c5c7a28bc8007810d0271378a99b8971feb543c000c8800439d15792b3d78",
-      "light_sha256": "32115ec4865d041f4c07bbec3dfb73b0b8fd6febd6448d28c3625d1eb2783a7a"
+      ]
     },
     {
       "id": 25,
       "name": "Isometric",
+      "asset": "25.png",
+      "sha256": "cdb7e83a77b75e18f9f5cf14edc0dab73b9095a4f37951b47c7f7c7e444d1051",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            21,
-            695,
-            66,
-            758
-          ],
-          "foreground_bounds": [
-            9,
-            11,
-            38,
-            54
+          "bounds": [
+            7,
+            3,
+            25,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            70,
-            695,
-            115,
-            758
-          ],
-          "foreground_bounds": [
-            8,
-            11,
-            37,
-            54
+          "bounds": [
+            7,
+            3,
+            25,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            119,
-            695,
-            164,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            5,
-            41,
-            59
+          "bounds": [
+            6,
+            3,
+            26,
+            29
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            168,
-            695,
-            213,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            44,
-            58
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            695,
-            262,
-            758
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            5,
             3,
-            7,
-            44,
-            57
+            26,
+            29
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            695,
-            311,
-            758
-          ],
-          "foreground_bounds": [
-            7,
-            7,
-            44,
-            56
+          "bounds": [
+            5,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            695,
-            360,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            58
+          "bounds": [
+            5,
+            3,
+            26,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            695,
-            409,
-            758
-          ],
-          "foreground_bounds": [
-            5,
-            5,
-            44,
-            57
+          "bounds": [
+            6,
+            3,
+            26,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            695,
-            458,
-            758
-          ],
-          "foreground_bounds": [
-            5,
-            8,
-            44,
-            53
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            695,
-            507,
-            758
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            4,
             3,
-            11,
-            42,
-            54
+            27,
+            29
           ]
         }
-      ],
-      "dark_sha256": "ffebe4e54f7a3d7f918baff593acc5715ef01cdcb4f978e4812a535a249d7e8a",
-      "light_sha256": "b06b2485e13f720c7589646e20c7b0d4dbc3976ea4aa8c7e403af14a6b249d86"
+      ]
     },
     {
       "id": 26,
       "name": "Cut Paper",
+      "asset": "26.png",
+      "sha256": "7ca504a03fd689a33e219fab1fdb08544430cd83c5654991c88b4dd20fcdd6d4",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            544,
-            695,
-            589,
-            758
-          ],
-          "foreground_bounds": [
-            13,
-            13,
-            38,
-            52
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            594,
-            695,
-            639,
-            758
-          ],
-          "foreground_bounds": [
+          "bounds": [
             8,
-            13,
-            34,
-            52
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            643,
-            695,
-            688,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            55
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            693,
-            695,
-            737,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            43,
-            55
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            742,
-            695,
-            787,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            53
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            792,
-            695,
-            836,
-            758
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            8,
-            43,
-            57
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            841,
-            695,
-            886,
-            758
-          ],
-          "foreground_bounds": [
-            7,
-            9,
-            43,
-            56
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            890,
-            695,
-            935,
-            758
-          ],
-          "foreground_bounds": [
+          "bounds": [
+            4,
             3,
-            7,
-            44,
-            57
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            695,
-            985,
-            758
-          ],
-          "foreground_bounds": [
-            1,
-            8,
-            44,
-            54
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            695,
-            1034,
-            758
-          ],
-          "foreground_bounds": [
-            5,
-            12,
-            43,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "9336296311689978d764c55414bf6d48d59078ef91cd68ee31faf391756768e1",
-      "light_sha256": "8d3826b1b0b78259ec359e5cf5bbccf19a5ead4a6b6eec754a1051a6e8a01afa"
+      ]
     },
     {
       "id": 27,
       "name": "Sticker",
+      "asset": "27.png",
+      "sha256": "53b31530d7d8aac4dbd8900cc3ff8c5e4cb2fa2781b79da50c309b88f66a1d17",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            21,
-            911,
-            66,
-            974
-          ],
-          "foreground_bounds": [
+          "bounds": [
             7,
-            11,
-            38,
-            53
+            3,
+            25,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            70,
-            911,
-            115,
-            974
-          ],
-          "foreground_bounds": [
-            6,
-            10,
-            37,
-            54
+          "bounds": [
+            7,
+            3,
+            25,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            119,
-            911,
-            164,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            8,
-            44,
-            58
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            168,
-            911,
-            213,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            53
+          "bounds": [
+            3,
+            5,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            911,
-            262,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            9,
-            44,
-            55
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            911,
-            311,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            55
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            911,
-            360,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            6,
-            44,
-            57
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            911,
-            409,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            58
+          "bounds": [
+            4,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            911,
-            458,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            55
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            911,
-            507,
-            974
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            10,
-            44,
-            52
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "8640bb97542e462c979fc3f5036baf6c0e5a90a46a0cc9d2bafcb7e22aa760d3",
-      "light_sha256": "74d8314d0433ea61c864d7b7da68890659c7b7c2c321c52a32075e7ed8dd7bdf"
+      ]
     },
     {
       "id": 28,
       "name": "Blueprint",
+      "asset": "28.png",
+      "sha256": "7c3bba0a8fc4a83578850af2eff108221927bfca222feea2f12f0da224abf201",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            544,
-            911,
-            589,
-            974
-          ],
-          "foreground_bounds": [
-            10,
-            7,
-            40,
-            49
+          "bounds": [
+            5,
+            3,
+            26,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            594,
-            911,
-            639,
-            974
-          ],
-          "foreground_bounds": [
-            7,
-            7,
-            39,
-            48
+          "bounds": [
+            5,
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            643,
-            911,
-            688,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            1,
-            44,
-            56
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            693,
-            911,
-            737,
-            974
-          ],
-          "foreground_bounds": [
-            2,
-            8,
-            43,
-            54
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            742,
-            911,
-            787,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            792,
-            911,
-            836,
-            974
-          ],
-          "foreground_bounds": [
-            1,
+          "bounds": [
             6,
-            43,
-            58
+            3,
+            26,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            841,
-            911,
-            886,
-            974
-          ],
-          "foreground_bounds": [
-            1,
+          "bounds": [
             5,
-            44,
-            57
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            890,
-            911,
-            935,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            4,
-            44,
-            56
+          "bounds": [
+            5,
+            3,
+            26,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            911,
-            985,
-            974
-          ],
-          "foreground_bounds": [
-            1,
+          "bounds": [
+            4,
             3,
-            44,
-            52
+            27,
+            29
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            911,
-            1034,
-            974
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            51
+          "bounds": [
+            3,
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "f9b0d9e4b0cd80335fb07ff5ca3803fd24be20e58d45d2f131562d4bae130e2e",
-      "light_sha256": "b6a43b8c08fb2c877699ee3441d9e3e45c3639966d09c6308d4f13abf45bdc5c"
+      ]
     },
     {
       "id": 29,
       "name": "Crystal",
+      "asset": "29.png",
+      "sha256": "d4e130443ea0fc300de8648512c9920f76ff1897b1ab75609b51e05f7db13ae8",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            21,
-            1125,
-            66,
-            1188
-          ],
-          "foreground_bounds": [
-            6,
+          "bounds": [
             7,
-            37,
-            56
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            70,
-            1125,
-            115,
-            1188
-          ],
-          "foreground_bounds": [
-            9,
-            6,
-            44,
-            56
+          "bounds": [
+            7,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            119,
-            1125,
-            164,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            9,
-            44,
-            58
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            168,
-            1125,
-            213,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            8,
-            44,
-            57
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            217,
-            1125,
-            262,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            9,
-            44,
-            55
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            266,
-            1125,
-            311,
-            1188
-          ],
-          "foreground_bounds": [
-            5,
-            6,
-            44,
-            56
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            315,
-            1125,
-            360,
-            1188
-          ],
-          "foreground_bounds": [
-            5,
-            5,
-            44,
-            57
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            364,
-            1125,
-            409,
-            1188
-          ],
-          "foreground_bounds": [
-            3,
+          "bounds": [
             4,
-            44,
-            58
+            3,
+            27,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            413,
-            1125,
-            458,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            7,
-            44,
-            56
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            462,
-            1125,
-            507,
-            1188
-          ],
-          "foreground_bounds": [
+          "bounds": [
             3,
-            7,
-            44,
-            55
+            3,
+            29,
+            29
           ]
         }
-      ],
-      "dark_sha256": "c8540e470d9e922d827e0ec4c8cac753f29bec0423f2c271b1a49008164071b9",
-      "light_sha256": "135ce4a3cae7cd6f9c504c1134e3a6cfcc4f33e3ecc8990383b8d9e66bcc6cd8"
+      ]
     },
     {
       "id": 30,
       "name": "Soft Shadow",
+      "asset": "30.png",
+      "sha256": "09a5ce162ed751b68e47f25eabf9b5d85f8129afeaaed5b73b1c13bcb0b8b187",
       "icons": [
         {
           "name": "back",
-          "source_crop": [
-            544,
-            1125,
-            589,
-            1188
-          ],
-          "foreground_bounds": [
-            15,
-            14,
-            38,
-            49
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "forward",
-          "source_crop": [
-            594,
-            1125,
-            639,
-            1188
-          ],
-          "foreground_bounds": [
-            14,
-            13,
-            41,
-            49
+          "bounds": [
+            8,
+            3,
+            24,
+            29
           ]
         },
         {
           "name": "desktop",
-          "source_crop": [
-            643,
-            1125,
-            688,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            52
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "documents",
-          "source_crop": [
-            693,
-            1125,
-            737,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            12,
-            43,
-            53
+          "bounds": [
+            3,
+            4,
+            29,
+            27
           ]
         },
         {
           "name": "pictures",
-          "source_crop": [
-            742,
-            1125,
-            787,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            11,
-            44,
-            51
+          "bounds": [
+            3,
+            4,
+            29,
+            28
           ]
         },
         {
           "name": "music",
-          "source_crop": [
-            792,
-            1125,
-            836,
-            1188
-          ],
-          "foreground_bounds": [
-            4,
-            10,
-            43,
-            52
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "downloads",
-          "source_crop": [
-            841,
-            1125,
-            886,
-            1188
-          ],
-          "foreground_bounds": [
-            11,
-            11,
-            44,
-            53
+          "bounds": [
+            3,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "recyclebin",
-          "source_crop": [
-            890,
-            1125,
-            935,
-            1188
-          ],
-          "foreground_bounds": [
-            9,
-            10,
-            44,
-            54
+          "bounds": [
+            4,
+            3,
+            28,
+            29
           ]
         },
         {
           "name": "favorites",
-          "source_crop": [
-            940,
-            1125,
-            985,
-            1188
-          ],
-          "foreground_bounds": [
-            1,
-            10,
-            44,
-            52
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         },
         {
           "name": "addpath",
-          "source_crop": [
-            989,
-            1125,
-            1034,
-            1188
-          ],
-          "foreground_bounds": [
-            7,
-            13,
-            43,
-            47
+          "bounds": [
+            3,
+            3,
+            29,
+            28
           ]
         }
-      ],
-      "dark_sha256": "d2c14d6f2d271678336730ff9a3303e86056b83268bd8b32b604bf86ec719455",
-      "light_sha256": "37c17bea1e14212a59ecb3bf1f9cde5b9cbcd6a938a2485355ca5a027ebcea27"
+      ]
     }
   ]
 }

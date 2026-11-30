@@ -2519,11 +2519,16 @@ fn concept_toolbar_settings_roundtrip_and_texture_switch(){
         assert_eq!(texture.size(),[32,32]);
         assert_eq!(app.toolbar_icon(&ctx,"TB_BACK.PNG").unwrap().id(),texture.id());
         assert_eq!(app.toolbar_icon(&ctx,"tb_downloads.png").unwrap().size(),[32,32]);
-        assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[20,20]);
+        assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[32,32]);
     }
+    let previous_back=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
+    let previous_video=app.toolbar_icon(&ctx,"tb_videos.png").unwrap();
     app.settings.set_text("Theme","Classic");
     let light=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
+    let video=app.toolbar_icon(&ctx,"tb_videos.png").unwrap();
     assert_eq!(light.size(),[32,32]);
+    assert_eq!(light.id(),previous_back.id());
+    assert_eq!(video.id(),previous_video.id());
     let skin=app.current_skin().unwrap();
     let plus=app.toolbar_icon(&ctx,"tb_addpath.png").unwrap();
     let raw=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,700.0))),..Default::default()};
@@ -2533,6 +2538,9 @@ fn concept_toolbar_settings_roundtrip_and_texture_switch(){
     let meshes=output.shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Mesh(m) if m.texture_id==plus.id()=>Some(m.calc_bounds()),_=>None}).collect::<Vec<_>>();
     assert_eq!(meshes.len(),1);
     assert_eq!(meshes[0].size(),egui::vec2(32.0,32.0));
+    let video_meshes=output.shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Mesh(m) if m.texture_id==video.id()=>Some(m.calc_bounds()),_=>None}).collect::<Vec<_>>();
+    assert_eq!(video_meshes.len(),1,"Videos uses the selected concept artwork in the drawn toolbar");
+    assert_eq!(video_meshes[0].size(),egui::vec2(32.0,32.0));
     app.toolbar_command("addToFavorites",&ctx);
     assert!(!app.original_dialogs.is_empty(),"Plus uses the existing favorite path dialog");
     app.settings.set_text("ToolbarIconSet","default");

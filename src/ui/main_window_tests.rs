@@ -4351,6 +4351,34 @@ fn skin_default_list_colors_switch_and_old_cyan_profile_is_normalized() {
 }
 
 #[test]
+fn regenerated_toolbar_uses_same_eleven_textures_across_themes(){
+    let (root,ctx,mut app)=fixture("shared-toolbar-atlases");
+    let names=["tb_back.png","tb_forward.png","tb_desktop.png","tb_documents.png",
+        "tb_pictures.png","tb_music.png","tb_videos.png","tb_downloads.png",
+        "tb_recyclebin.png","tb_favorites.png","tb_addpath.png"];
+    for id in 1..=30{
+        app.settings.set_text("ToolbarIconSet",&format!("{id:02}"));
+        app.apply_theme("GitHub");
+        let dark:Vec<_>=names.iter().map(|name|app.toolbar_icon(&ctx,name).unwrap()).collect();
+        assert!(dark.iter().all(|texture|texture.size()==[32,32]));
+        let ids:std::collections::HashSet<_>=dark.iter().map(|texture|texture.id()).collect();
+        assert_eq!(ids.len(),11);
+        for theme in ["Classic","Nexus","GitHub"]{
+            app.apply_theme(theme);
+            for (name,texture) in names.iter().zip(&dark){
+                let current=app.toolbar_icon(&ctx,name).unwrap();
+                assert_eq!(current.id(),texture.id(),"{id:02} {theme} {name}");
+                assert_eq!(current.size(),[32,32]);
+            }
+        }
+    }
+    app.settings.set_text("ToolbarIconSet","default");
+    assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[20,20]);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn automatic_folder_display_never_reverts_or_publishes_partial_totals() {
     let (root, ctx, mut app) = fixture("stable-folder-label");
     let path = root.join("left/folder");

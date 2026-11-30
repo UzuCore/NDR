@@ -8,16 +8,17 @@ const TOOLBAR_ICON_NAMES: [&str; 10] = [
     "tb_music.png", "tb_videos.png", "tb_favorites.png", "tb_recyclebin.png", "tb_noimage.png",
 ];
 
-// Concept-board order is different from the legacy theme strip. Downloads
-// and Videos are separate commands; only the ten illustrated icons change.
-const CONCEPT_ICON_NAMES: [&str; 10] = [
+// Regenerated concept atlases include all eleven commands. Every theme
+// uses the same artwork, including the separate Videos and Downloads cells.
+const CONCEPT_ICON_NAMES: [&str; 11] = [
     "tb_back.png", "tb_forward.png", "tb_desktop.png", "tb_documents.png", "tb_pictures.png",
-    "tb_music.png", "tb_downloads.png", "tb_recyclebin.png", "tb_favorites.png", "tb_addpath.png",
+    "tb_music.png", "tb_videos.png", "tb_downloads.png", "tb_recyclebin.png", "tb_favorites.png", "tb_addpath.png",
 ];
+const CONCEPT_CELL: usize = 32;
+const CONCEPT_WIDTH: usize = CONCEPT_CELL * CONCEPT_ICON_NAMES.len();
 
 pub(super) struct ToolbarSetTextures {
     id:u8,
-    light:bool,
     textures:Option<Vec<egui::TextureHandle>>,
 }
 
@@ -28,13 +29,13 @@ fn concept_icon_index(icon:&str)->Option<usize>{
 
 fn decode_concept_atlas(path:&Path)->Result<Vec<Vec<u8>>,String>{
     let (w,h,rgba)=decode_png(path)?;
-    if w!=320||h!=32{return Err("Invalid toolbar concept atlas dimensions".into());}
-    let mut result=Vec::with_capacity(10);
-    for i in 0..10{
-        let mut pixels=Vec::with_capacity(32*32*4);
-        for y in 0..32{
-            let start=(y*320+i*32)*4;
-            pixels.extend_from_slice(&rgba[start..start+32*4]);
+    if w!=CONCEPT_WIDTH||h!=CONCEPT_CELL{return Err("Invalid toolbar concept atlas dimensions".into());}
+    let mut result=Vec::with_capacity(CONCEPT_ICON_NAMES.len());
+    for i in 0..CONCEPT_ICON_NAMES.len(){
+        let mut pixels=Vec::with_capacity(CONCEPT_CELL*CONCEPT_CELL*4);
+        for y in 0..CONCEPT_CELL{
+            let start=(y*CONCEPT_WIDTH+i*CONCEPT_CELL)*4;
+            pixels.extend_from_slice(&rgba[start..start+CONCEPT_CELL*4]);
         }
         if !pixels.chunks_exact(4).any(|p|p[3]>=128){return Err("Empty toolbar concept icon".into());}
         result.push(pixels);
@@ -209,26 +210,24 @@ impl App {
         }
     }
 
-    /// Cache one selected concept set only, releasing its textures when the
-    /// style or background changes. Invalid or missing resources use the
+    /// Cache one selected concept set only, sharing its textures across
+    /// themes and releasing them when the style changes. Invalid resources use the
     /// existing skin without changing the user's saved choice.
     fn ensure_toolbar_set(&mut self,ctx:&egui::Context)->bool{
         let Some(id)=ndr::commands::toolbar_icon_set_id(self.settings.text_ref("ToolbarIconSet","default"))else{
             self.toolbar_set_textures=None;
             return false;
         };
-        let light=ndr::styles::canonical_theme_name(self.settings.text_ref("Theme",ndr::styles::DEFAULT_THEME))=="Classic";
-        if !self.toolbar_set_textures.as_ref().is_some_and(|set|set.id==id&&set.light==light){
-            let variant=if light{"light"}else{"dark"};
-            let path=self.resources.join("Skins").join("toolbar-sets").join(format!("{id:02}-{variant}.png"));
+        if !self.toolbar_set_textures.as_ref().is_some_and(|set|set.id==id){
+            let path=self.resources.join("Skins").join("toolbar-sets").join(format!("{id:02}.png"));
             let textures=decode_concept_atlas(&path).ok().map(|tiles|{
                 tiles.into_iter().enumerate().map(|(i,pixels)|ctx.load_texture(
-                    format!("toolbar-concept:{id:02}:{variant}:{i}"),
-                    egui::ColorImage::from_rgba_unmultiplied([32,32],&pixels),
+                    format!("toolbar-concept:{id:02}:{i}"),
+                    egui::ColorImage::from_rgba_unmultiplied([CONCEPT_CELL,CONCEPT_CELL],&pixels),
                     egui::TextureOptions::LINEAR
                 )).collect()
             });
-            self.toolbar_set_textures=Some(ToolbarSetTextures{id,light,textures});
+            self.toolbar_set_textures=Some(ToolbarSetTextures{id,textures});
         }
         self.toolbar_set_textures.as_ref().is_some_and(|set|set.textures.is_some())
     }
@@ -562,26 +561,49 @@ mod tests {
     fn all_concept_atlases_are_complete_distinct_and_transparent(){
         let dir=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins/toolbar-sets");
         let manifest:serde_json::Value=serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-        assert_eq!(manifest["sets"].as_array().unwrap().len(),30);
+        use sha2::{Digest,Sha256};
+        assert_eq!(manifest["schema"],2);
+        assert_eq!(manifest["cell"],serde_json::json!([32,32]));
+        let order:Vec<_>=CONCEPT_ICON_NAMES.iter().map(|n|n.trim_start_matches("tb_").trim_end_matches(".png")).collect();
+        assert_eq!(manifest["order"],serde_json::json!(order));
+        let sets=manifest["sets"].as_array().unwrap();
+        assert_eq!(sets.len(),30);
         let mut distinct=std::collections::HashSet::new();
         for id in 1..=30{
             assert_eq!(ndr::commands::toolbar_icon_set_id(&format!("{id:02}")),Some(id));
-            for variant in ["dark","light"]{
-                let path=dir.join(format!("{id:02}-{variant}.png"));
-                let tiles=decode_concept_atlas(&path).unwrap();
-                assert_eq!(tiles.len(),10);
-                assert!(tiles.iter().all(|t|t.len()==4096&&t.chunks_exact(4).any(|p|p[3]==0)));
-                assert!(distinct.insert(std::fs::read(path).unwrap()));
+            let record=&sets[usize::from(id)-1];
+            assert_eq!(record["id"],id);
+            assert_eq!(record["asset"],format!("{id:02}.png"));
+            assert!(!dir.join(format!("{id:02}-light.png")).exists());
+            assert!(!dir.join(format!("{id:02}-dark.png")).exists());
+            let path=dir.join(format!("{id:02}.png"));
+            let bytes=std::fs::read(&path).unwrap();
+            assert_eq!(record["sha256"],format!("{:x}",Sha256::digest(&bytes)));
+            assert!(distinct.insert(bytes));
+            let tiles=decode_concept_atlas(&path).unwrap();
+            assert_eq!(tiles.len(),11);
+            for (i,tile) in tiles.iter().enumerate(){
+                assert_eq!(tile.len(),4096);
+                assert_eq!(record["icons"][i]["name"],order[i]);
+                let (mut x0,mut y0,mut x1,mut y1)=(32,32,0,0);
+                for (j,pixel) in tile.chunks_exact(4).enumerate(){
+                    if pixel[3]>0{
+                        let (x,y)=(j%32,j/32);
+                        x0=x0.min(x); y0=y0.min(y); x1=x1.max(x+1); y1=y1.max(y+1);
+                    }
+                }
+                assert!(x0>=3&&y0>=3&&x1<=29&&y1<=29&&x0<x1&&y0<y1);
+                assert_eq!(record["icons"][i]["bounds"],serde_json::json!([x0,y0,x1,y1]));
             }
         }
         for invalid in ["default","0","00","31","../01","1","001","+1","-1"]{
             assert_eq!(ndr::commands::toolbar_icon_set_id(invalid),None);
         }
-        assert_eq!(concept_icon_index("tb_downloads.png"),Some(6));
-        assert_eq!(concept_icon_index("tb_recyclebin.png"),Some(7));
-        assert_eq!(concept_icon_index("tb_favorites.png"),Some(8));
-        assert_eq!(concept_icon_index("tb_addpath.png"),Some(9));
-        assert_eq!(concept_icon_index("tb_videos.png"),None);
+        assert_eq!(concept_icon_index("tb_videos.png"),Some(6));
+        assert_eq!(concept_icon_index("tb_downloads.png"),Some(7));
+        assert_eq!(concept_icon_index("tb_recyclebin.png"),Some(8));
+        assert_eq!(concept_icon_index("tb_favorites.png"),Some(9));
+        assert_eq!(concept_icon_index("tb_addpath.png"),Some(10));
         assert_eq!(concept_icon_index("tb_noimage.png"),None);
         assert_eq!(concept_icon_index("custom/tb_back.png"),None);
     }

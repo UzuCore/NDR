@@ -43,20 +43,26 @@ $required = @(
     'THIRD-PARTY-NOTICES.txt',
     'assets/winfsp-2.1.25156.msi'
 )
-# Verify all 30 styles and their two contrast variants before packaging.
+# Verify exactly one shared eleven-icon atlas per style before packaging.
 $toolbarRoot = Join-Path $project 'Resources/Skins/toolbar-sets'
 $toolbarManifest = Get-Content -LiteralPath (Join-Path $toolbarRoot 'manifest.json') -Raw | ConvertFrom-Json
-if ($toolbarManifest.sets.Count -ne 30 -or $toolbarManifest.cell[0] -ne 32 -or $toolbarManifest.cell[1] -ne 32) {
-    throw 'Invalid toolbar concept manifest'
+$toolbarOrder = 'back,forward,desktop,documents,pictures,music,videos,downloads,recyclebin,favorites,addpath'
+if ($toolbarManifest.schema -ne 2 -or $toolbarManifest.sets.Count -ne 30 -or
+    $toolbarManifest.cell[0] -ne 32 -or $toolbarManifest.cell[1] -ne 32 -or
+    ($toolbarManifest.order -join ',') -cne $toolbarOrder) {
+    throw 'Invalid shared toolbar concept manifest'
 }
-foreach ($style in $toolbarManifest.sets) {
-    foreach ($variant in @('dark','light')) {
-        $name = '{0:D2}-{1}.png' -f [int]$style.id,$variant
-        $asset = Join-Path $toolbarRoot $name
-        $expected = $style.PSObject.Properties[($variant + '_sha256')].Value
-        if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
-            throw "Invalid toolbar atlas: $name"
-        }
+$atlasNames = @(Get-ChildItem -LiteralPath $toolbarRoot -File -Filter '*.png' | Select-Object -ExpandProperty Name)
+if ($atlasNames.Count -ne 30) { throw 'Expected 30 shared toolbar atlases, no theme variants' }
+for ($i = 1; $i -le 30; $i++) {
+    $style = $toolbarManifest.sets[$i-1]
+    $name = '{0:D2}.png' -f $i
+    $asset = Join-Path $toolbarRoot $name
+    if ($style.id -ne $i -or $style.asset -cne $name -or $style.icons.Count -ne 11 -or
+        ($style.icons.name -join ',') -cne $toolbarOrder -or
+        ($atlasNames -cnotcontains $name) -or
+        (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant() -cne $style.sha256) {
+        throw "Invalid shared toolbar atlas: $name"
     }
 }
 foreach ($file in $required) {
@@ -118,12 +124,12 @@ try {
             throw "Missing required file in ZIP: $item"
         }
     }
+    $zipAtlases = @($entries | Where-Object { $_.FullName.Replace('\', '/') -like 'Skins/toolbar-sets/*.png' })
+    if ($zipAtlases.Count -ne 30) { throw 'ZIP must contain exactly 30 shared toolbar atlases' }
     foreach ($style in $toolbarManifest.sets) {
-        foreach ($variant in @('dark','light')) {
-            $name = 'Skins/toolbar-sets/{0:D2}-{1}.png' -f [int]$style.id,$variant
-            if (-not ($entries | Where-Object { $_.FullName.Replace('\', '/') -eq $name })) {
-                throw "Missing toolbar atlas in ZIP: $name"
-            }
+        $name = 'Skins/toolbar-sets/' + $style.asset
+        if (-not ($zipAtlases | Where-Object { $_.FullName.Replace('\', '/') -ceq $name })) {
+            throw "Missing shared toolbar atlas in ZIP: $name"
         }
     }
     if (-not ($entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'Skins/toolbar-sets/manifest.json' })) {
