@@ -1318,6 +1318,78 @@ pub(super) fn put_enabled(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, wi
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)), |ui| ui.add_enabled(enabled, widget)).inner
 }
 
+/// Preserve IME composition across frames of the same focused text field.
+/// Enabled alone is not a composition: require Preedit or Commit. A commit
+/// frame still owns its Enter/Escape, even if the composition just ended.
+pub(super) fn protect_dialog_ime(ctx:&egui::Context,raw:&mut egui::RawInput,active:bool){
+    let state_id=egui::Id::new("ndr-dialog-ime-preedit");
+    let focus=ctx.memory(|m|m.focused()).filter(|id|egui::TextEdit::load_state(ctx,*id).is_some());
+    if !active||!raw.focused||focus.is_none(){
+        ctx.data_mut(|d|d.remove::<egui::Id>(state_id));
+        return;
+    }
+    let was=ctx.data(|d|d.get_temp::<egui::Id>(state_id));
+    let mut composing=focus==was;
+    let mut owned=composing;
+    for e in &raw.events{
+        if let egui::Event::Ime(event)=e{
+            match event{
+                egui::ImeEvent::Preedit(s)=>{owned|=composing||!s.is_empty();composing=!s.is_empty();}
+                egui::ImeEvent::Commit(_)=>{owned=true;composing=false;}
+                egui::ImeEvent::Disabled=>{composing=false;}
+                egui::ImeEvent::Enabled=>{}
+            }
+        }
+    }
+    if owned{
+        // Suppress these before egui processes them (its default Escape
+        // behavior can otherwise surrender the text editor's focus).
+        raw.events.retain(|event|!matches!(event,egui::Event::Key{pressed:true,key:egui::Key::Enter|egui::Key::Escape|egui::Key::ArrowUp|egui::Key::ArrowDown|egui::Key::Tab,..}));
+    }
+    ctx.data_mut(|d|{
+        if let Some(id)=focus.filter(|_|composing){d.insert_temp(state_id,id);}
+        else{d.remove::<egui::Id>(state_id);}
+    });
+}
+
+#[cfg(test)]
+mod dialog_batch_qa{
+    use super::*;
+
+    #[test]
+    fn batch3421_ime_preedit_and_commit_do_not_activate_modal(){
+        let ctx=egui::Context::default();
+        let id=egui::Id::new("ime-dialog-test");
+        let mut text=String::new();
+        let key=|key|egui::Event::Key{key,physical_key:Some(key),pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
+        let mut frame=|events:Vec<egui::Event>|{
+            let mut actions=(false,false,false);
+            let mut raw=egui::RawInput{focused:true,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.0,200.0))),..Default::default()};
+            protect_dialog_ime(&ctx,&mut raw,true);
+            let _=ctx.run(raw,|ctx|{
+                actions=ctx.input(|i|(i.key_pressed(egui::Key::Enter),i.key_pressed(egui::Key::Escape),i.key_pressed(egui::Key::ArrowDown)));
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    ui.add(egui::TextEdit::singleline(&mut text).id(id)).request_focus();
+                });
+            });
+            actions
+        };
+        assert_eq!(frame(vec![]),(false,false,false));
+        assert_eq!(frame(vec![egui::Event::Ime(egui::ImeEvent::Enabled),egui::Event::Ime(egui::ImeEvent::Preedit("abc".into())),key(egui::Key::ArrowDown)]),(false,false,false));
+        assert_eq!(frame(vec![key(egui::Key::Escape)]),(false,false,false));
+        assert_eq!(frame(vec![egui::Event::Ime(egui::ImeEvent::Commit("abc".into())),key(egui::Key::Enter)]),(false,false,false));
+        assert_eq!(frame(vec![key(egui::Key::Escape)]),(false,true,false));
+    }
+
+    #[test]
+    fn batch3442_path_fit_uses_bounded_probe_count(){
+        let value="x".repeat(32768);
+        let mut probes=0;
+        let result=fitted_prefix(&value,"","...",|candidate|{probes+=1;candidate.len()<=100}).unwrap();
+        assert_eq!(result.len(),100);
+        assert!(probes<=17,"measured {probes} candidates");
+    }
+}
 /// VCL CM_DIALOGCHAR: the accelerator character typed this frame. Cleared once a button accepts it.
 const DIALOG_CHAR: &str = "ndr-dialog-char";
 
@@ -1443,9 +1515,8 @@ pub(super) fn access_button(ui: &mut egui::Ui, rect: egui::Rect, caption: &str) 
 
 /// VCL TRadioButton ('&' accelerator character in Caption). true if clicked or the accelerator character is typed.
 pub(super) fn access_radio(ui: &mut egui::Ui, rect: egui::Rect, selected: bool, caption: &str) -> bool {
-    let (job, access) = access_job(ui, caption);
-    let clicked = put_left(ui, rect, egui::RadioButton::new(selected, job)).clicked();
-    clicked || (ui.is_enabled() && take_dialog_char(ui.ctx(), access))
+    let (response,access)=super::form_widgets::mnemonic_option(ui,rect,caption,selected,true);
+    response.clicked() || (ui.is_enabled() && take_dialog_char(ui.ctx(), access))
 }
 
 /// VCL TLabel ('&' accelerator character in Caption, FocusControl): typing the accelerator character gives focus to the `target` field.
@@ -1465,19 +1536,9 @@ pub(super) fn caption_width(ui: &egui::Ui, caption: &str) -> f32 {
 
 /// VCL TCheckBox ('&' accelerator character in Caption): typing the accelerator character toggles the value. true if it changed.
 pub(super) fn access_checkbox(ui: &mut egui::Ui, rect: egui::Rect, value: &mut bool, caption: &str) -> bool {
-    access_checkbox_aligned(ui,rect,value,caption,false)
-}
-pub(super) fn access_checkbox_centered(ui:&mut egui::Ui,rect:egui::Rect,value:&mut bool,caption:&str)->bool{
-    access_checkbox_aligned(ui,rect,value,caption,true)
-}
-fn access_checkbox_aligned(ui:&mut egui::Ui,rect:egui::Rect,value:&mut bool,caption:&str,center:bool)->bool{
-    let (job,access)=access_job(ui,caption);
-    let widget=egui::Checkbox::new(value,job);
-    let mut changed=if center{put_left_centered(ui,rect,widget)}else{put_left(ui,rect,widget)}.changed();
-    if ui.is_enabled() && take_dialog_char(ui.ctx(), access) {
-        *value = !*value;
-        changed = true;
-    }
+    let (response,access)=super::form_widgets::mnemonic_option(ui,rect,caption,*value,false);
+    let changed=response.clicked() || (ui.is_enabled() && take_dialog_char(ui.ctx(),access));
+    if changed{*value=!*value;}
     changed
 }
 
@@ -1490,26 +1551,41 @@ pub(super) fn put_left(ui: &mut egui::Ui, rect: egui::Rect, widget: impl egui::W
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| ui.add(widget)).inner
 }
 
-/// Original TLabel EllipsisPosition = epPathEllipsis (DT_PATH_ELLIPSIS): when it exceeds the width, keep the final "\name" and shorten what precedes it to "...".
-/// If even the final name alone overflows, truncate the end with "...".
-pub(super) fn path_ellipsis(ui: &egui::Ui, text: &str, width: f32, font: &egui::FontId) -> String {
-    let fits = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE).size().x) <= width;
-    if fits(text) {
-        return text.to_owned();
+/// Bound text shaping to logarithmically many candidates instead of trying
+/// every character of a long UNC/WSL path. All cuts are UTF-8 boundaries;
+/// the final candidate is measured, even for non-monotone font shaping.
+fn fitted_prefix(text:&str,leading:&str,trailing:&str,mut fits:impl FnMut(&str)->bool)->Option<String>{
+    let mut cuts:Vec<_>=text.char_indices().map(|(i,_)|i).collect();
+    cuts.push(text.len());
+    let make=|i:usize|format!("{leading}{}{trailing}",&text[..cuts[i]]);
+    if !fits(&make(0)){return None;}
+    let(mut lo,mut hi)=(0,cuts.len());
+    while hi-lo>1{
+        let mid=lo+(hi-lo)/2;
+        if fits(&make(mid)){lo=mid;}else{hi=mid;}
     }
-    let split = text.trim_end_matches('\\').rfind('\\').unwrap_or(0);
-    let (head, tail): (Vec<char>, &str) = (text[..split].chars().collect(), &text[split..]);
-    for keep in (0..head.len()).rev() {
-        let candidate = format!("{}...{tail}", head[..keep].iter().collect::<String>());
-        if fits(&candidate) {
-            return candidate;
-        }
-    }
-    let mut chars: Vec<char> = format!("...{tail}").chars().collect();
-    while chars.len() > 3 && !fits(&format!("{}...", chars.iter().collect::<String>())) {
-        chars.pop();
-    }
-    format!("{}...", chars.iter().collect::<String>())
+    // lo is always a measured fitting candidate. A neighbouring ligature
+    // may have a different width; do not infer that an unmeasured cut fits.
+    Some(make(lo))
+}
+/// Original TLabel epPathEllipsis: keep the final filename when it fits.
+/// Use actual font metrics for local, UNC and slash-separated remote paths.
+pub(super) fn path_ellipsis(ui:&egui::Ui,text:&str,width:f32,font:&egui::FontId)->String{
+    if width<=0.0||!width.is_finite(){return String::new();}
+    let fits=|s:&str|ui.fonts_mut(|f|f.layout_no_wrap(s.to_owned(),font.clone(),egui::Color32::WHITE).size().x)<=width;
+    if fits(text){return text.to_owned();}
+    let split=text.trim_end_matches(['\\','/']).rfind(['\\','/']);
+    if let Some(split)=split{
+        let(head,tail)=text.split_at(split);
+        let suffix=format!("...{tail}");
+        if let Some(value)=fitted_prefix(head,"",&suffix,fits){return value;}
+        if let Some(value)=fitted_prefix(tail,"...","...",fits){return value;}
+        let name=tail.trim_start_matches(['\\','/']);
+        if let Some(value)=fitted_prefix(name,"","...",fits){return value;}
+    }else if let Some(value)=fitted_prefix(text,"","...",fits){return value;}
+    // Tiny columns must not overflow merely because the ellipsis itself
+    // is wider than the available cell.
+    ["...","..",".",""].into_iter().find(|s|fits(s)).unwrap_or("").to_owned()
 }
 
 /// Original TGroupBox: a frame border (starting half a text height down) and the title text at top-left 8.
@@ -1517,7 +1593,7 @@ pub(super) fn group_box(ui: &egui::Ui, rect: egui::Rect, caption: &str) {
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     let frame = egui::Rect::from_min_max(rect.min + egui::vec2(0.0, 7.0), rect.max);
     ui.painter().rect_stroke(frame, 4.0, stroke, egui::StrokeKind::Inside);
-    let galley = ui.painter().layout_no_wrap(caption.to_owned(), egui::FontId::proportional(13.0), ui.visuals().text_color());
+    let galley=egui::WidgetText::from(egui::RichText::new(caption).size(13.0)).into_galley(ui,Some(egui::TextWrapMode::Truncate),(rect.width()-20.0).max(1.0),egui::TextStyle::Body);
     let text_rect = egui::Rect::from_min_size(rect.min + egui::vec2(8.0, 0.0), galley.size() + egui::vec2(4.0, 0.0));
     ui.painter().rect_filled(text_rect, 0.0, ui.visuals().window_fill);
     ui.painter().galley(text_rect.min + egui::vec2(2.0, 0.0), galley, ui.visuals().text_color());

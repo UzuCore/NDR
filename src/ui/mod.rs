@@ -9,6 +9,7 @@ mod compare_dialog;
 mod completion_toast;
 mod date_time_picker;
 mod numeric_stepper;
+mod form_widgets;
 mod destination_dialog;
 mod dialogs;
 mod disk_copy_dialog;
@@ -2729,6 +2730,10 @@ impl eframe::App for App {
         if self.msgboxes.is_empty() && self.original_dialogs.last().is_some_and(|d|matches!(d.kind,original_dialogs::DialogKind::Settings(_))){
             crate::allocation_audit::inject_settings_escape(self.options.profile.as_deref(),raw_input);
         }
+        let dialog_ime=self.msgboxes.is_empty()
+            && !self.job.as_ref().is_some_and(|j|j.modal.is_some())
+            && self.original_dialogs.last().is_some_and(|d|!matches!(d.kind,original_dialogs::DialogKind::EditShortcut(_)));
+        original_dialogs::protect_dialog_ime(ctx,raw_input,dialog_ime);
         if let Some(button) = self.native_drag_reset.take() {
             // Outside every widget, before any new physical input. Never
             // let the synthetic release click a row or repeat the drop.

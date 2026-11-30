@@ -210,28 +210,8 @@ use super::super::original_dialogs::{put_left_centered, take_dialog_char};
 // Settings-only Fluent metrics: draw within the exact legacy slots rather than
 // allowing widget minimum sizes to enlarge or misalign neighbouring controls.
 const FIELD_HEIGHT: f32 = 30.0;
-const OPTION_SIZE: f32 = 16.0;
+use super::super::form_widgets::{mix, ink, accent, outline, panel, muted_ink, contrast_ink, option};
 
-fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
-    super::super::skin_pane::mix_color(b,a,t)
-}
-
-fn ink(ui: &egui::Ui) -> egui::Color32 { ui.visuals().text_color() }
-fn accent(ui: &egui::Ui) -> egui::Color32 { ui.visuals().selection.stroke.color }
-fn outline(ui: &egui::Ui) -> egui::Color32 { ui.visuals().widgets.noninteractive.bg_stroke.color }
-fn panel(ui: &egui::Ui) -> egui::Color32 { ui.visuals().window_fill() }
-fn muted_ink(ui: &egui::Ui) -> egui::Color32 {
-    if ui.is_enabled() { ink(ui) } else { mix(panel(ui),ink(ui),0.48) }
-}
-fn contrast_ink(fill: egui::Color32) -> egui::Color32 {
-    // Choose the more readable of dark ink and white for every skin accent.
-    fn linear(c:u8)->f32 {
-        let x=c as f32/255.0;
-        if x<=0.04045 { x/12.92 } else { ((x+0.055)/1.055).powf(2.4) }
-    }
-    let l=0.2126*linear(fill.r())+0.7152*linear(fill.g())+0.0722*linear(fill.b());
-    if l>0.179 { egui::Color32::from_gray(12) } else { egui::Color32::WHITE }
-}
 fn centered_height(rect:egui::Rect,h:f32)->egui::Rect {
     egui::Rect::from_center_size(rect.center(),egui::vec2(rect.width(),rect.height().min(h)))
 }
@@ -289,36 +269,6 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egu
     text_at(ui,rect.shrink2(egui::vec2(7.0,1.0)),text,fg,egui::Align::Center);
     r.on_hover_text(text)
 }
-/// One centered baseline and a fixed 16px indicator; the entire row is
-/// clickable and still exposes a native egui accessibility check/radio role.
-fn option(ui:&mut egui::Ui,rect:egui::Rect,title:&str,checked:bool,radio:bool,id:egui::Id)->egui::Response {
-    let r=ui.interact(rect,id,egui::Sense::click());
-    let kind=if radio{egui::WidgetType::RadioButton}else{egui::WidgetType::Checkbox};
-    r.widget_info(||egui::WidgetInfo::selected(kind,ui.is_enabled(),checked,title));
-    let a=accent(ui);
-    let fg=muted_ink(ui);
-    let enabled=ui.is_enabled();
-    if enabled&&r.hovered(){ui.painter().rect_filled(rect,3,mix(panel(ui),a,0.07));}
-    if enabled&&r.has_focus(){ui.painter().rect_stroke(rect,3,egui::Stroke::new(1.0_f32,a),egui::StrokeKind::Inside);}
-    let icon=egui::Rect::from_center_size(egui::pos2(rect.left()+9.0,rect.center().y),egui::Vec2::splat(OPTION_SIZE));
-    let border=if checked&&enabled{a}else{outline(ui)};
-    let border=if enabled{border}else{mix(panel(ui),border,0.55)};
-    if radio {
-        ui.painter().circle_stroke(icon.center(),7.5,egui::Stroke::new(1.0_f32,border));
-        if checked{ui.painter().circle_filled(icon.center(),4.0,if enabled{a}else{fg});}
-    }else{
-        let fill=if checked{if enabled{a}else{mix(panel(ui),a,0.4)}}else{panel(ui)};
-        ui.painter().rect(icon,3,fill,egui::Stroke::new(1.0_f32,border),egui::StrokeKind::Inside);
-        if checked{
-            let c=icon.center();
-            ui.painter().add(egui::Shape::line(vec![c+egui::vec2(-4.0,0.0),c+egui::vec2(-1.0,3.2),c+egui::vec2(4.5,-4.2)],egui::Stroke::new(1.6_f32,contrast_ink(fill))));
-        }
-    }
-    text_at(ui,egui::Rect::from_min_max(rect.min+egui::vec2(24.0,0.0),rect.max),title,fg,egui::Align::Min);
-    if r.gained_focus(){r.scroll_to_me(None);}
-    r.on_hover_text(title)
-}
-
 /// Keep keyboard navigation in the opened menu and commit only on selection.
 /// Editing an arbitrary custom format remains supported.
 fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, mnemonic: bool) -> egui::Response {
@@ -421,6 +371,7 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
                 let resp = ui.interact(r,id,egui::Sense::click());
                 resp.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name));
                 if resp.gained_focus(){resp.scroll_to_me(None);}
+                if ui.is_rect_visible(r) {
                 if selected || resp.hovered() || resp.has_focus() {
                     let fill = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.bg_fill };
                     ui.painter().rect_filled(r,3,fill);
@@ -442,6 +393,7 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
                     }
                 } else {
                     label(ui,egui::Rect::from_min_max(egui::pos2(left,r.top()),r.max),name);
+                }
                 }
                 if resp.clicked() {
                     resp.request_focus();
@@ -619,7 +571,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     else if next {form.tab=(form.tab+1)%count;}
     let screen=ui.ctx().content_rect();
     let width=(screen.width()-36.0).clamp(120.0,840.0);
-    let height=(screen.height()-145.0).clamp(64.0,570.0);
+    let height=(screen.height()-145.0).clamp(64.0,590.0);
     let style=ui.style_mut();
     for font in style.text_styles.values_mut(){font.size=12.0;}
     style.wrap_mode=Some(egui::TextWrapMode::Truncate);
@@ -673,7 +625,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
                 let text=caption(title);
                 let (rect,_)=ui.allocate_exact_size(egui::vec2(widths[i],30.0),egui::Sense::hover());
                 let r=ui.push_id(("tab",i),|ui|button(ui,rect,&text,i==form.tab)).inner;
-                if reveal&&i==selected{r.scroll_to_me(Some(egui::Align::Center));}
+                if (reveal&&i==selected)||r.gained_focus(){r.scroll_to_me(Some(egui::Align::Center));}
                 if r.clicked(){form.tab=i;}
             }
         });
@@ -681,11 +633,11 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     let page=form.tab;
     let mut items=project_page(form,page,&form.tabs[page]);
     let before=items.iter().map(|item|(item.value.clone(),item.checked,item.selected,item.amount)).collect::<Vec<_>>();
-    let xs=1.50_f32.max((width-8.0)/553.0);
+    let xs=if width>=830.0 {(width-22.0)/553.0}else{1.50};
     let content_height=items.iter().map(|i|i.geometry[1]+i.geometry[3]+4.0).fold(437.0,f32::max)*1.30;
     let frame=egui::Frame::new().fill(ui.visuals().window_fill()).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(3).inner_margin(2);
     frame.show(ui,|ui|{
-        egui::ScrollArea::both().id_salt(("fluent-page",page)).max_width((width-6.0).max(1.0)).max_height(height).auto_shrink([false,false]).show(ui,|ui|{
+        egui::ScrollArea::both().id_salt(("fluent-page",page)).max_width((width-6.0).max(1.0)).max_height(height.min(content_height+12.0)).auto_shrink([false,false]).show(ui,|ui|{
             let (area,_)=ui.allocate_exact_size(egui::vec2(553.0*xs,content_height),egui::Sense::hover());
             for (i,item) in items.iter_mut().enumerate(){
                 let [x,y,w,h,_]=item.geometry;

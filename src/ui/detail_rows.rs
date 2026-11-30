@@ -1,4 +1,4 @@
-﻿//! Visible detail-row indexing. An ordinary list is an identity range;
+//! Visible detail-row indexing. An ordinary list is an identity range;
 //! grouped lists store only headers, not a duplicate index for every item.
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ struct GroupHeader {
     // The item index is line minus the header's index in this vector.
     // Storing it again costs eight bytes for every group.
     line: usize,
-    label: String,
+    label: Box<str>,
 }
 impl GroupedRows {
     fn len(&self) -> usize { self.items + self.headers.len() }
@@ -84,7 +84,7 @@ impl DetailRows {
                 rows.items += 1;
             }
             DetailRow::Header(label) => rows.headers.push(GroupHeader {
-                line: rows.len(), label,
+                line: rows.len(), label:label.into_boxed_str(),
             }),
         }
     }
@@ -98,7 +98,7 @@ impl DetailRows {
         let Self::Explicit(rows)=self else{unreachable!("group header requires explicit rows")};
         let rows=Arc::make_mut(rows);
         debug_assert!(before<rows.items&&rows.headers.last().is_none_or(|h|h.line-(rows.headers.len()-1)<=before));
-        rows.headers.push(GroupHeader{line:before+rows.headers.len(),label});
+        rows.headers.push(GroupHeader{line:before+rows.headers.len(),label:label.into_boxed_str()});
     }
     pub(crate) fn len(&self) -> usize {
         match self { Self::Identity(n) => *n, Self::Explicit(rows) => rows.len() }
@@ -183,7 +183,11 @@ impl DetailRows {
     pub(crate) fn for_each_header_mut(&mut self, mut f: impl FnMut(&mut String)) {
         if let Self::Explicit(rows) = self {
             for header in &mut Arc::make_mut(rows).headers {
-                f(&mut header.label);
+                // Recover the owned buffer without copying. Vault teardown
+                // still zeroizes the exact label allocation before release.
+                let mut label=String::from(std::mem::take(&mut header.label));
+                f(&mut label);
+                header.label=label.into_boxed_str();
             }
         }
     }
@@ -198,7 +202,7 @@ impl DetailRows {
     #[cfg(test)]
     pub(crate) fn headers(&self) -> impl Iterator<Item=&str> {
         let headers: &[GroupHeader] = match self { Self::Identity(_) => &[], Self::Explicit(rows) => &rows.headers };
-        headers.iter().map(|h| h.label.as_str())
+        headers.iter().map(|h| h.label.as_ref())
     }
 }
 #[cfg(test)]
@@ -212,7 +216,7 @@ mod tests {
 
     #[test]
     fn batch2740_compact_group_index_matches_explicit_rows(){
-        assert_eq!(std::mem::size_of::<GroupHeader>(),std::mem::size_of::<String>()+std::mem::size_of::<usize>());
+        assert_eq!(std::mem::size_of::<GroupHeader>(),std::mem::size_of::<Box<str>>()+std::mem::size_of::<usize>());
         let mut rows=DetailRows::default();rows.reset_headers(10000,true);
         let mut reference=Vec::new();let mut item_lines=Vec::new();
         for i in 0..10000{
@@ -414,6 +418,25 @@ mod tests {
                 println!("B631 stride={stride} old_us={} new_us={} checksum={new}",before.as_micros(),after.as_micros());
             }
         }
+    }
+
+    #[test]
+    fn batch3443_compact_headers_store_no_string_capacity() {
+        assert_eq!(std::mem::size_of::<GroupHeader>(),std::mem::size_of::<usize>()+std::mem::size_of::<Box<str>>());
+        assert!(std::mem::size_of::<GroupHeader>()<std::mem::size_of::<usize>()+std::mem::size_of::<String>());
+        let mut rows=DetailRows::default();
+        rows.reset_headers(10000,true);
+        for i in (0..10000).step_by(2){
+            let mut label=String::with_capacity(256);
+            label.push_str("test");
+            rows.push_header_at(i,label);
+        }
+        assert_eq!(rows.headers().count(),5000);
+        assert!(rows.headers().all(|h|h=="test"));
+        let mut clone=rows.clone();
+        clone.for_each_header_mut(|s|s.clear());
+        assert!(clone.headers().all(str::is_empty));
+        assert!(rows.headers().all(|h|h=="test"));
     }
 
     #[test]

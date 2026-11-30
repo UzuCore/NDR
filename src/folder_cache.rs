@@ -277,15 +277,15 @@ impl ScanEngine {
             // Verify the known aliases once more before publishing. An
             // overflow is still a valid complete scan, but is not reusable.
             if !summary.link_overflow && !root_watch.reusable(path){work.root_stable=false;}
-            if work.root_stable{for (p, checkpoint) in staged { self.insert(&p, checkpoint); }}
+            if work.root_stable{for (p, checkpoint) in staged { self.insert(p, checkpoint); }}
         }
         Some((summary, work))
     }
-    fn insert(&mut self, path: &Path, checkpoint: Checkpoint) {
-        if self.checkpoints.len() >= CHECKPOINT_LIMIT && !self.checkpoints.contains_key(path) {
+    fn insert(&mut self, path: PathBuf, checkpoint: Checkpoint) {
+        if self.checkpoints.len() >= CHECKPOINT_LIMIT && !self.checkpoints.contains_key(&path) {
             if let Some(old) = self.checkpoints.iter().min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone()) { self.checkpoints.remove(&old); }
         }
-        self.checkpoints.insert(path.to_path_buf(), checkpoint);
+        self.checkpoints.insert(path, checkpoint);
     }
     fn branch(&mut self, path: &Path, depth: usize, known_directory: bool, staged: &mut Vec<(PathBuf, Checkpoint)>, cancel: &AtomicBool, force_full: bool, work:&mut ScanWork,policy:ScanPolicy,verify:bool,oldest:&mut Instant) -> Option<FolderSizeSummary> {
         if cancel.load(Ordering::Relaxed) { return None; }
@@ -658,7 +658,7 @@ mod tests {
         let mut engine = ScanEngine::default();
         for i in 0..CHECKPOINT_LIMIT + 25 {
             let watch = FolderSizeWatch::open(&root).unwrap();
-            engine.insert(&root.join(i.to_string()), Checkpoint { watch, summary: FolderSizeSummary::default(), measured: Instant::now(), used: Instant::now() });
+            engine.insert(root.join(i.to_string()), Checkpoint { watch, summary: FolderSizeSummary::default(), measured: Instant::now(), used: Instant::now() });
         }
         assert_eq!(engine.checkpoints.len(), CHECKPOINT_LIMIT);
         drop(engine);

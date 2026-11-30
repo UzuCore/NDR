@@ -396,6 +396,27 @@ fn path_ellipsis_keeps_the_last_name_like_the_original() {
     assert!(shown[1].starts_with("C:") && shown[1].ends_with("...\\document.txt"), "{}", shown[1]);
 }
 
+#[test]
+fn batch3441_path_ellipsis_unicode_unc_and_remote_widths() {
+    let ctx=egui::Context::default();
+    let _=ctx.run(egui::RawInput::default(),|ctx|{
+        egui::CentralPanel::default().show(ctx,|ui|{
+            let font=egui::FontId::proportional(13.0);
+            let long= format!(r"\\server\share\{}\document.txt","日本語한글".repeat(600));
+            let remote=format!("/home/user/{}/document.txt","long".repeat(1000));
+            for path in [long.as_str(),remote.as_str(),"single-long-filename.txt"]{
+                for width in [0.0,2.0,8.0,30.0,160.0,300.0]{
+                    let shown=super::original_dialogs::path_ellipsis(ui,path,width,&font);
+                    let measured=ui.fonts_mut(|f|f.layout_no_wrap(shown.clone(),font.clone(),egui::Color32::WHITE).size().x);
+                    assert!(measured<=width+0.01,"{shown:?} {measured}>{width}");
+                    if width>=160.0&&path.ends_with("/document.txt"){assert!(shown.ends_with("/document.txt"));}
+                    if width>=160.0&&path.ends_with(r"\document.txt"){assert!(shown.ends_with(r"\document.txt"));}
+                }
+            }
+        });
+    });
+}
+
 /// Original FUN_00422068/FUN_00422314: "<b>1,234,567</b> bytes ( long date, time )", the newer side in <c0000FF> (red).
 #[test]
 fn conflict_file_info_follows_the_original_tffileexists() {
