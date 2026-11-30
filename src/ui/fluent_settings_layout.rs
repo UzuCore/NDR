@@ -47,11 +47,11 @@ pub(super) fn arrange(form: &SettingsForm, tab: usize, mut items: Vec<Item>) -> 
             checks(&mut items, 20., 188., &[(274.,"UseDateAge"),(355.,"UseThousandsSeparator"),(390.,"AttachExtensionToName")]);
             checks(&mut items, 235., 301., &[(27.,"ShowIcons"),(47.,"ShowDriveList"),(67.,"ShowColumnLines"),(87.,"ShowRowLines"),(107.,"UseLogicalSort")]);
             row(&mut items, "ListLineSpace", 235., 127., 145., 29., 62.);
-            row(&mut items, "ThumbnailSize", 386., 127., 150., 29., 65.);
+            row(&mut items, "ThumbnailSize", 391., 127., 145., 29., 62.);
             decorations.push(item_text(9, "", 234., 161., 302., 0.8));
             decorations.push(item_text(9, "", 384., 168., 0.7, 246.));
-            for (side, n, x) in [("Left","1",234.),("Right","2",391.)] {
-                decorations.push(item_text(10, &cap(if n == "1" {"Caption.lListView1"} else {"Caption.lListView2"}, if n == "1" {"Left Pane"} else {"Right Pane"}), x, 165., 146., 20.));
+            for (side, n, x) in [("Left","1",235.),("Right","2",391.)] {
+                decorations.push(item_text(10, &cap(if n == "1" {"Caption.lListView1"} else {"Caption.lListView2"}, if n == "1" {"Left Pane"} else {"Right Pane"}), x, 165., 145., 20.));
                 row(&mut items, &format!("{side}ViewStyle"), x, 185., 145., 40., 0.);
                 row(&mut items, &format!("{side}AlwaysShowFolderSize"), x, 228., 145., 19., 0.);
                 row(&mut items, &format!("{side}AutoFolderSize"), x, 249., 145., 19., 0.);
@@ -69,7 +69,7 @@ pub(super) fn arrange(form: &SettingsForm, tab: usize, mut items: Vec<Item>) -> 
             row(&mut items,"FolderTreeFontSize",44.,191.,236.,18.,85.);
             row(&mut items,"FolderTreeFont",44.,211.,236.,18.,85.);
             for i in &mut items { if matches!(i.key.as_str(),"FolderTreeFont" | "FolderTreeFontSize") { i.presentation=4; } }
-            action(&mut items, SettingsAction::ChooseFont(true), 80., 237., 150., 25.);
+            action(&mut items, SettingsAction::ChooseFont(true), 87., 237., 150., 25.);
         }
         2 => {
             if let Some(i) = items.iter_mut().find(|i| i.kind == 8) { place(i,12.,15.,172.,369.,0.); }

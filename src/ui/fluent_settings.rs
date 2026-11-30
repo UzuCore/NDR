@@ -207,22 +207,122 @@ fn apply_answer(form: &mut SettingsForm, answer: &Answer) -> Result<(), String> 
 
 use super::super::original_dialogs::{put_left_centered, take_dialog_char};
 
+// Settings-only Fluent metrics: draw within the exact legacy slots rather than
+// allowing widget minimum sizes to enlarge or misalign neighbouring controls.
+const FIELD_HEIGHT: f32 = 30.0;
+const OPTION_SIZE: f32 = 16.0;
+
+fn mix(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    super::super::skin_pane::mix_color(b,a,t)
+}
+
+fn ink(ui: &egui::Ui) -> egui::Color32 { ui.visuals().text_color() }
+fn accent(ui: &egui::Ui) -> egui::Color32 { ui.visuals().selection.stroke.color }
+fn outline(ui: &egui::Ui) -> egui::Color32 { ui.visuals().widgets.noninteractive.bg_stroke.color }
+fn panel(ui: &egui::Ui) -> egui::Color32 { ui.visuals().window_fill() }
+fn muted_ink(ui: &egui::Ui) -> egui::Color32 {
+    if ui.is_enabled() { ink(ui) } else { mix(panel(ui),ink(ui),0.48) }
+}
+fn contrast_ink(fill: egui::Color32) -> egui::Color32 {
+    // Choose the more readable of dark ink and white for every skin accent.
+    fn linear(c:u8)->f32 {
+        let x=c as f32/255.0;
+        if x<=0.04045 { x/12.92 } else { ((x+0.055)/1.055).powf(2.4) }
+    }
+    let l=0.2126*linear(fill.r())+0.7152*linear(fill.g())+0.0722*linear(fill.b());
+    if l>0.179 { egui::Color32::from_gray(12) } else { egui::Color32::WHITE }
+}
+fn centered_height(rect:egui::Rect,h:f32)->egui::Rect {
+    egui::Rect::from_center_size(rect.center(),egui::vec2(rect.width(),rect.height().min(h)))
+}
+/// Keep the full tab strip within normal-size dialogs. Long translations
+/// share available space proportionally; compact screens still scroll.
+fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
+    if measured.is_empty(){return Vec::new();}
+    let min=42.0_f32;
+    let available=(width.max(700.0)-4.0-2.0*(measured.len()-1) as f32).max(min*measured.len() as f32);
+    let desired:Vec<_>=measured.iter().map(|w|(w+22.0).max(min)).collect();
+    let total: f32=desired.iter().sum();
+    if total<=available{return desired;}
+    // First remove surplus padding, then truncate only when the full
+    // translated labels cannot fit. Every label retains its tooltip.
+    let compact:Vec<_>=measured.iter().map(|w|(w+14.0).max(min)).collect();
+    let compact_total:f32=compact.iter().sum();
+    if compact_total<=available {
+        let t=((available-compact_total)/(total-compact_total).max(1.0)).clamp(0.0,1.0);
+        return compact.iter().zip(desired).map(|(c,d)|c+(d-c)*t).collect();
+    }
+    let room=(available-min*measured.len() as f32).max(0.0);
+    let excess=(compact_total-min*measured.len() as f32).max(1.0);
+    compact.iter().map(|w|min+(w-min)*room/excess).collect()
+}
+
+fn chevron(ui:&egui::Ui,center:egui::Pos2,color:egui::Color32) {
+    let stroke=egui::Stroke::new(1.4_f32,color);
+    ui.painter().add(egui::Shape::line(vec![
+        center+egui::vec2(-5.0,-2.5),center+egui::vec2(0.0,2.5),center+egui::vec2(5.0,-2.5)
+    ],stroke));
+}
+fn text_at(ui:&egui::Ui,rect:egui::Rect,text:&str,color:egui::Color32,align:egui::Align) {
+    let galley=egui::WidgetText::from(egui::RichText::new(text).color(color)).into_galley(ui,Some(egui::TextWrapMode::Truncate),rect.width().max(1.0),egui::TextStyle::Body);
+    let x=match align {egui::Align::Min=>rect.left(),egui::Align::Center=>rect.center().x-galley.size().x*0.5,egui::Align::Max=>rect.right()-galley.size().x};
+    ui.painter_at(rect).galley(egui::pos2(x,rect.center().y-galley.size().y*0.5),galley,color);
+}
 fn label(ui: &mut egui::Ui, rect: egui::Rect, text: &str) -> egui::Response {
     put_left_centered(ui, rect, egui::Label::new(text).truncate()).on_hover_text(text)
 }
-
+fn centered_label(ui:&mut egui::Ui,rect:egui::Rect,text:egui::RichText,wrap:bool)->egui::Response {
+    let widget=egui::Label::new(text).halign(egui::Align::Center);
+    ui.put(rect,if wrap{widget.wrap()}else{widget.truncate()})
+}
 fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egui::Response {
-    let mut widget = egui::Button::new(text).min_size(rect.size()).corner_radius(4).truncate();
-    if primary {
-        widget = widget.fill(ui.visuals().selection.bg_fill).stroke(ui.visuals().selection.stroke);
+    let r=ui.interact(rect,ui.make_persistent_id(("settings-button",text)),egui::Sense::click());
+    r.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),text));
+    let enabled=ui.is_enabled();
+    let a=accent(ui);
+    let base=if primary&&enabled {a}else{ui.visuals().widgets.inactive.bg_fill};
+    let fill=if enabled&&r.is_pointer_button_down_on(){mix(base,ink(ui),0.15)}
+        else if enabled&&r.hovered(){mix(base,ink(ui),0.08)}else{base};
+    let border=if enabled&&(r.has_focus()||primary){a}else{outline(ui)};
+    ui.painter().rect(rect,4,fill,egui::Stroke::new(1.0_f32,border),egui::StrokeKind::Inside);
+    let fg=if primary&&enabled{contrast_ink(fill)}else{muted_ink(ui)};
+    text_at(ui,rect.shrink2(egui::vec2(7.0,1.0)),text,fg,egui::Align::Center);
+    r.on_hover_text(text)
+}
+/// One centered baseline and a fixed 16px indicator; the entire row is
+/// clickable and still exposes a native egui accessibility check/radio role.
+fn option(ui:&mut egui::Ui,rect:egui::Rect,title:&str,checked:bool,radio:bool,id:egui::Id)->egui::Response {
+    let r=ui.interact(rect,id,egui::Sense::click());
+    let kind=if radio{egui::WidgetType::RadioButton}else{egui::WidgetType::Checkbox};
+    r.widget_info(||egui::WidgetInfo::selected(kind,ui.is_enabled(),checked,title));
+    let a=accent(ui);
+    let fg=muted_ink(ui);
+    let enabled=ui.is_enabled();
+    if enabled&&r.hovered(){ui.painter().rect_filled(rect,3,mix(panel(ui),a,0.07));}
+    if enabled&&r.has_focus(){ui.painter().rect_stroke(rect,3,egui::Stroke::new(1.0_f32,a),egui::StrokeKind::Inside);}
+    let icon=egui::Rect::from_center_size(egui::pos2(rect.left()+9.0,rect.center().y),egui::Vec2::splat(OPTION_SIZE));
+    let border=if checked&&enabled{a}else{outline(ui)};
+    let border=if enabled{border}else{mix(panel(ui),border,0.55)};
+    if radio {
+        ui.painter().circle_stroke(icon.center(),7.5,egui::Stroke::new(1.0_f32,border));
+        if checked{ui.painter().circle_filled(icon.center(),4.0,if enabled{a}else{fg});}
+    }else{
+        let fill=if checked{if enabled{a}else{mix(panel(ui),a,0.4)}}else{panel(ui)};
+        ui.painter().rect(icon,3,fill,egui::Stroke::new(1.0_f32,border),egui::StrokeKind::Inside);
+        if checked{
+            let c=icon.center();
+            ui.painter().add(egui::Shape::line(vec![c+egui::vec2(-4.0,0.0),c+egui::vec2(-1.0,3.2),c+egui::vec2(4.5,-4.2)],egui::Stroke::new(1.6_f32,contrast_ink(fill))));
+        }
     }
-    ui.put(rect, widget).on_hover_text(text)
+    text_at(ui,egui::Rect::from_min_max(rect.min+egui::vec2(24.0,0.0),rect.max),title,fg,egui::Align::Min);
+    if r.gained_focus(){r.scroll_to_me(None);}
+    r.on_hover_text(title)
 }
 
 /// Keep keyboard navigation in the opened menu and commit only on selection.
 /// Editing an arbitrary custom format remains supported.
 fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, mnemonic: bool) -> egui::Response {
-    let arrow = rect.height().min(rect.width() * 0.30);
+    let arrow = 30.0_f32.min(rect.width() * 0.30);
     let field = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right()-arrow,rect.bottom()));
     let trigger = egui::Rect::from_min_max(egui::pos2(field.right(),rect.top()),rect.max);
     let id = ui.make_persistent_id("format-value");
@@ -249,26 +349,32 @@ fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, mnemonic:
             ui.memory_mut(|m|m.request_focus(id));
         }
     }
-    let open = ui.is_enabled() && !was_open && edit_focused && n>0 && ui.input_mut(|i|
+    let trigger_focused=ui.memory(|m|m.has_focus(id.with("trigger")));
+    let open = ui.is_enabled() && !was_open && (edit_focused||trigger_focused) && n>0 && ui.input_mut(|i|
         i.consume_key(egui::Modifiers::NONE,egui::Key::ArrowDown)
         || i.consume_key(egui::Modifiers::ALT,egui::Key::ArrowDown)
         || i.consume_key(egui::Modifiers::NONE,egui::Key::F4));
     if let Some(i)=accepted{item.value=item.choices[i].clone();}
-    let edit = super::settings_edit(ui, field, egui::TextEdit::singleline(&mut item.value).id(id).char_limit(item.max));
+    // One shared outer frame and a single straight divider, like the old
+    // Fluent picker. The text edit and trigger remain separate focus targets.
+    let a=accent(ui);
+    ui.painter().rect_filled(rect,4,ui.visuals().extreme_bg_color);
+    let response=ui.interact(trigger,id.with("trigger"),egui::Sense::click());
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(), &item.label));
+    let trigger_fill=if response.hovered()||response.has_focus(){mix(panel(ui),a,0.13)}else{ui.visuals().widgets.inactive.bg_fill};
+    ui.painter().rect_filled(trigger.shrink2(egui::vec2(1.0,1.0)),egui::CornerRadius{nw:0,sw:0,ne:3,se:3},trigger_fill);
+    ui.painter().line_segment([egui::pos2(trigger.left(),trigger.top()+5.0),egui::pos2(trigger.left(),trigger.bottom()-5.0)],egui::Stroke::new(1.0_f32,outline(ui)));
+    chevron(ui,trigger.center(),muted_ink(ui));
+    let edit = super::settings_edit(ui, field.shrink(1.0), egui::TextEdit::singleline(&mut item.value).id(id).char_limit(item.max).frame(false));
     if mnemonic {edit.request_focus();}
     if edit.gained_focus(){edit.scroll_to_me(None);}
-    let response = ui.put(trigger, egui::Button::new("").min_size(trigger.size()).corner_radius(4));
-    let c=response.rect.center();
-    let stroke=egui::Stroke::new(1.4_f32,ui.style().interact(&response).fg_stroke.color);
-    ui.painter().line_segment([c+egui::vec2(-4.0,-2.0),c+egui::vec2(0.0,2.0)],stroke);
-    ui.painter().line_segment([c+egui::vec2(0.0,2.0),c+egui::vec2(4.0,-2.0)],stroke);
-    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(), &item.label));
+    ui.painter().rect_stroke(rect,4,egui::Stroke::new(1.0_f32,if edit.has_focus()||response.has_focus()||was_open{a}else{outline(ui)}),egui::StrokeKind::Inside);
     if open || (!was_open && response.clicked()) {
         cursor=item.choices.iter().position(|v|v==&item.value).unwrap_or(0);
     }
     if open {egui::Popup::open_id(ui.ctx(),popup_id);}
     if ui.is_enabled() {
-        egui::Popup::menu(&response).id(popup_id).show(|ui| {
+        egui::Popup::menu(&response).id(popup_id).anchor(rect).width(rect.width().max(190.0)).gap(3.0).show(|ui| {
             ui.set_min_width(rect.width().max(190.0));
             for (i,choice) in item.choices.iter().enumerate() {
                 let r=ui.selectable_label(cursor==i,choice);
@@ -286,11 +392,12 @@ fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, mnemonic:
 }
 
 fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Option<SettingsAction>) {
-    let header = if item.presentation == 3 { 24.0 } else { 23.0 };
+    let header = if item.presentation == 3 { 27.0 } else { 23.0 };
+    let row_width=(rect.width()-4.0-if item.choices.len() as f32*23.0>rect.height()-header-4.0{12.0}else{0.0}).max(12.0);
     if item.presentation == 3 {
-        let mut x = rect.left();
+        let mut x = rect.left()+2.0;
         for (i, title) in item.headers.iter().enumerate().take(3) {
-            let w = rect.width() * [0.16,0.28,0.56][i];
+            let w = row_width * [0.16,0.28,0.56][i];
             let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()),egui::vec2(w,header));
             ui.painter().rect(r, 0, ui.visuals().widgets.inactive.bg_fill, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
             label(ui, r.shrink2(egui::vec2(5.0,0.0)), title);
@@ -300,7 +407,7 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
         label(ui, egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),header)), &item.label);
     }
     let body = egui::Rect::from_min_max(rect.min+egui::vec2(0.0,header),rect.max);
-    ui.painter().rect(body, 3, ui.visuals().extreme_bg_color,ui.visuals().widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
+    ui.painter().rect(body, 3, panel(ui),ui.visuals().widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
     let inner = body.shrink(2.0);
     let mut activate = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -309,7 +416,7 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
             ui.spacing_mut().item_spacing.y=0.0;
             for (i, name) in item.choices.iter().enumerate() {
                 let selected = item.selected == i as i32 && item.kind != 8;
-                let (r, _) = ui.allocate_exact_size(egui::vec2((inner.width()-12.0).max(12.0),23.0),egui::Sense::hover());
+                let (r, _) = ui.allocate_exact_size(egui::vec2(row_width,23.0),egui::Sense::hover());
                 let id = ui.make_persistent_id(("row",i));
                 let resp = ui.interact(r,id,egui::Sense::click());
                 resp.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name));
@@ -376,7 +483,8 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
     let mut label_id=None;
     if (3..=5).contains(&item.kind) && item.presentation == 0 {
         if split > 0.0 {
-            label_id=Some(label(ui,egui::Rect::from_min_max(rect.min,egui::pos2(rect.left()+split-4.0,rect.bottom())),&title).id);
+            let text_rect=egui::Rect::from_min_max(rect.min,egui::pos2(rect.left()+split-6.0,rect.bottom()));
+            label_id=Some(put_left_centered(ui,text_rect,egui::Label::new(&title).wrap()).on_hover_text(&title).id);
             control.min.x += split;
         } else {
             label_id=Some(label(ui,egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),18.0)),&title).id);
@@ -387,21 +495,23 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
     match item.kind {
         0 | 1 | 10 => {
             let text = if item.kind == 1 { egui::RichText::new(&title) } else { egui::RichText::new(&title).strong() };
-            put_left_centered(ui,rect,egui::Label::new(text).wrap());
+            if item.kind==10 || (item.kind==1 && item.target==Target::None && item.geometry[2]>=175.0){
+                centered_label(ui,rect,text,true).on_hover_text(&title);
+            }else{put_left_centered(ui,rect,egui::Label::new(text).wrap()).on_hover_text(&title);}
         }
         2 => {
             if mnemonic { item.checked = !item.checked; }
-            let r=put_left_centered(ui,rect,egui::Checkbox::new(&mut item.checked,&title)).on_hover_text(&title);
-            if r.gained_focus(){r.scroll_to_me(None);}
+            let r=option(ui,rect,&title,item.checked,false,ui.make_persistent_id("check"));
+            if r.clicked(){item.checked=!item.checked;}
         }
         3 if item.presentation==4 => {
             let unit=super::numeric_unit(&item.key);
-            let text=if unit.is_empty(){format!("{} {}",item.value,title)}else{format!("{} {} - {}",item.value,unit,title)};
-            label(ui,rect,&text);
+            let text=if unit.is_empty(){format!("{} {}",title,item.value)}else{format!("{} {} {}",title,item.value,unit)};
+            centered_label(ui,rect,egui::RichText::new(&text),false).on_hover_text(&text);
         }
         3 => {
             if item.presentation==5 {control=rect;}
-            let mut field=control;
+            let mut field=centered_height(control,FIELD_HEIGHT);
             if !item.auxiliary.is_empty() {
                 let text_width=ui.fonts_mut(|f|f.layout_no_wrap(item.auxiliary.clone(),egui::FontId::proportional(12.0),egui::Color32::WHITE).size().x);
                 let w=(text_width+26.0).max(86.0).min(field.width()*0.38);
@@ -431,9 +541,11 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
         }
         4 if item.presentation==0 => {
             let shown=usize::try_from(item.selected).ok().and_then(|i|item.choices.get(i)).map_or("",String::as_str);
+            let control=centered_height(control,FIELD_HEIGHT);
             ui.scope_builder(egui::UiBuilder::new().max_rect(control).layout(egui::Layout::top_down(egui::Align::Min)),|ui|{
-                ui.spacing_mut().interact_size.y=control.height().max(18.0);
-                let response=egui::ComboBox::from_id_salt("choice").width((control.width()-12.0).max(1.0)).selected_text(shown).truncate().show_opaque(ui,|ui|{
+                ui.spacing_mut().interact_size=egui::vec2(0.0,control.height());
+                ui.spacing_mut().icon_width=16.0;
+                let response=egui::ComboBox::from_id_salt("choice").width(control.width().max(1.0)).selected_text(shown).truncate().icon(|ui,r,v,_|chevron(ui,r.center(),v.fg_stroke.color)).show_opaque(ui,|ui|{
                     for (i,choice) in item.choices.iter().enumerate(){
                         ui.selectable_value(&mut item.selected,i as i32,choice);
                     }
@@ -448,18 +560,39 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
             let h=rect.height()/item.choices.len().max(1) as f32;
             for (i,choice) in item.choices.iter().enumerate(){
                 let r=egui::Rect::from_min_size(rect.min+egui::vec2(0.0,h*i as f32),egui::vec2(rect.width(),h));
-                let response=put_left_centered(ui,r,egui::RadioButton::new(item.selected==i as i32,choice)).on_hover_text(choice);
+                let id=ui.make_persistent_id(("radio",i));
+                let response=option(ui,r,choice,item.selected==i as i32,true,id);
                 if response.clicked(){item.selected=i as i32;}
-                if response.gained_focus(){response.scroll_to_me(None);}
+                if response.has_focus()&&ui.is_enabled(){
+                    let delta=ui.input_mut(|input|if input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowUp)||input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowLeft){-1}else if input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowDown)||input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowRight){1}else{0});
+                    if delta!=0{
+                        let next=(i as i32+delta).rem_euclid(item.choices.len() as i32);
+                        item.selected=next;
+                        ui.memory_mut(|m|m.request_focus(ui.make_persistent_id(("radio",next as usize))));
+                    }
+                }
             }
         }
         5 => {
             let minimum=if item.key=="WindowAlpha"{20.0}else{0.0};
+            let control=centered_height(control,24.0);
+            let a=accent(ui);
             ui.spacing_mut().slider_width=control.width();
-            let r=ui.put(control,egui::Slider::new(&mut item.amount,minimum..=255.0).integer().show_value(false));
+            ui.spacing_mut().interact_size=egui::vec2(0.0,20.0);
+            ui.visuals_mut().selection.bg_fill=a;
+            let p=panel(ui);
+            let ink_for_slider=ink(ui);
+            let v=ui.visuals_mut();
+            v.widgets.inactive.bg_fill=mix(p,ink_for_slider,0.20);
+            v.widgets.inactive.fg_stroke=egui::Stroke::new(2.0_f32,a);
+            v.widgets.hovered.bg_fill=mix(p,a,0.13);
+            v.widgets.hovered.fg_stroke=egui::Stroke::new(2.0_f32,a);
+            v.widgets.active.bg_fill=mix(p,a,0.25);
+            v.widgets.active.fg_stroke=egui::Stroke::new(2.0_f32,a);
+            let r=ui.put(control,egui::Slider::new(&mut item.amount,minimum..=255.0).integer().show_value(false).trailing_fill(true));
             if let Some(id)=label_id{r.labelled_by(id);}
         }
-        6 => { if button(ui,rect,&title,false).clicked() || mnemonic {*action=item.action;} }
+        6 => { if button(ui,centered_height(rect,32.0),&title,false).clicked() || mnemonic {*action=item.action;} }
         7 => {
             let outline=egui::Rect::from_min_max(rect.min+egui::vec2(0.0,7.0),rect.max);
             ui.painter().rect_stroke(outline,3,ui.visuals().widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
@@ -486,7 +619,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     else if next {form.tab=(form.tab+1)%count;}
     let screen=ui.ctx().content_rect();
     let width=(screen.width()-36.0).clamp(120.0,840.0);
-    let height=(screen.height()-145.0).clamp(64.0,568.0);
+    let height=(screen.height()-145.0).clamp(64.0,570.0);
     let style=ui.style_mut();
     for font in style.text_styles.values_mut(){font.size=12.0;}
     style.wrap_mode=Some(egui::TextWrapMode::Truncate);
@@ -497,10 +630,23 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     style.spacing.icon_spacing=7.0;
     style.spacing.slider_rail_height=4.0;
     style.spacing.item_spacing=egui::vec2(5.0,5.0);
-    for w in [&mut style.visuals.widgets.inactive,&mut style.visuals.widgets.hovered,&mut style.visuals.widgets.active] {
+    let colors=&mut style.visuals;
+    let ink=colors.text_color();
+    let panel=colors.window_fill();
+    let accent=colors.selection.stroke.color;
+    let border=colors.widgets.noninteractive.bg_stroke.color;
+    let button_fill=mix(panel,ink,if colors.dark_mode{0.055}else{0.025});
+    for (w,fill,stroke) in [
+        (&mut colors.widgets.inactive,button_fill,border),
+        (&mut colors.widgets.hovered,mix(button_fill,accent,0.08),border),
+        (&mut colors.widgets.active,mix(button_fill,accent,0.15),accent),
+        (&mut colors.widgets.open,mix(button_fill,accent,0.10),accent),
+    ] {
         w.corner_radius=egui::CornerRadius::same(4);
         w.expansion=0.0;
-        w.bg_stroke.width=1.0;
+        w.bg_fill=fill;
+        w.weak_bg_fill=fill;
+        w.bg_stroke=egui::Stroke::new(1.0_f32,stroke);
     }
     ui.set_width(width);
     ui.set_max_width(width);
@@ -518,12 +664,15 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
         d.insert_temp(reveal_id,selected);
         old!=Some(selected)
     });
+    let measured:Vec<_>=form.tab_titles.iter().map(|title|ui.fonts_mut(|f|f.layout_no_wrap(caption(title),egui::FontId::proportional(12.0),egui::Color32::WHITE).size().x)).collect();
+    let widths=tab_widths(&measured,width);
     egui::ScrollArea::horizontal().id_salt("fluent-tabs").max_width(width).max_height(34.0).auto_shrink([false,true]).animated(false).show(ui,|ui|{
         ui.horizontal(|ui|{
             ui.spacing_mut().item_spacing.x=2.0;
             for (i,title) in form.tab_titles.iter().enumerate(){
-                let b=egui::Button::new(caption(title)).min_size(egui::vec2(0.0,30.0)).corner_radius(4).selected(i==form.tab);
-                let r=ui.add(b).on_hover_text(caption(title));
+                let text=caption(title);
+                let (rect,_)=ui.allocate_exact_size(egui::vec2(widths[i],30.0),egui::Sense::hover());
+                let r=ui.push_id(("tab",i),|ui|button(ui,rect,&text,i==form.tab)).inner;
                 if reveal&&i==selected{r.scroll_to_me(Some(egui::Align::Center));}
                 if r.clicked(){form.tab=i;}
             }
@@ -688,6 +837,60 @@ mod tests { use super::*;
                 assert!(tree.nodes.iter().any(|(_,n)|n.role()==Role::TextInput),"text edit role missing");
             }
         }
+    }
+
+    #[test]
+    fn settings_control_geometry_is_balanced() {
+        let form=form("en");
+        let items=project_page(&form,0,&form.tabs[0]);
+        let geometry=|key:&str|items.iter().find(|i|i.key==key).unwrap().geometry;
+        let left=geometry("ListLineSpace");
+        let right=geometry("ThumbnailSize");
+        assert_eq!(&left[1..],&right[1..],"paired numeric controls must share the same height, span and label width");
+        for key in ["ViewStyle","AlwaysShowFolderSize","AutoFolderSize","ScrollStep","SortMode","SortDescending","ShowHiddenFiles","ColumnCount"] {
+            let l=geometry(&format!("Left{key}"));
+            let r=geometry(&format!("Right{key}"));
+            assert_eq!(&l[1..],&r[1..],"paired pane rows: {key}");
+        }
+        let row=egui::Rect::from_min_size(egui::pos2(8.0,12.0),egui::vec2(130.0,40.0));
+        let control=centered_height(row,FIELD_HEIGHT);
+        assert_eq!(control.center(),row.center());
+        assert_eq!(control.width(),row.width());
+        assert_eq!(control.height(),FIELD_HEIGHT);
+        assert!(row.contains_rect(control));
+        assert_eq!(contrast_ink(egui::Color32::from_rgb(0x58,0xa6,0xff)),egui::Color32::from_gray(12));
+        assert_eq!(contrast_ink(egui::Color32::from_rgb(0x24,0x5f,0xad)),egui::Color32::WHITE);
+        let widths=tab_widths(&[100.0,118.0,150.0,85.0,85.0,100.0,85.0,80.0,105.0],840.0);
+        assert_eq!(widths.len(),9);
+        assert!(widths.iter().all(|w|*w>=42.0));
+        assert!(widths.iter().sum::<f32>()+16.0<=840.0);
+
+    }
+
+    #[test]
+    fn settings_option_click_and_disabled_state() {
+        let ctx=egui::Context::default();
+        let id=egui::Id::new("polish-check-test");
+        let pos=egui::pos2(48.0,40.0);
+        let rect=egui::Rect::from_min_size(egui::pos2(10.0,25.0),egui::vec2(220.0,30.0));
+        let mut checked=false;
+        let mut frame=|events:Vec<egui::Event>,enabled:bool| {
+            let _=ctx.run(egui::RawInput{focused:true,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.0,200.0))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    ui.add_enabled_ui(enabled,|ui|{
+                        if option(ui,rect,"Show icons",checked,false,id).clicked(){checked=!checked;}
+                    });
+                });
+            });
+            checked
+        };
+        let press=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        assert!(!frame(vec![],true));
+        assert!(!frame(vec![egui::Event::PointerMoved(pos),press(true)],true));
+        assert!(frame(vec![press(false)],true));
+        assert!(frame(vec![],false));
+        assert!(frame(vec![egui::Event::PointerMoved(pos),press(true)],false));
+        assert!(frame(vec![press(false)],false));
     }
 
     #[test]

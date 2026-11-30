@@ -958,7 +958,7 @@ pub(super) fn delete_button_rule(rows: &mut [Row]) {
 // A 21-unit legacy edit is 24 logical pixels. Scale the entire form so
 // larger controls cannot collide with their neighbours or group boundaries.
 fn settings_edit(ui:&mut egui::Ui,rect:egui::Rect,edit:egui::TextEdit<'_>)->egui::Response{
-    ui.put(rect,edit.margin(egui::Margin::symmetric(5,2)).min_size(rect.size()).desired_width((rect.width()-10.0).max(1.0)))
+    ui.put(rect,edit.margin(egui::Margin::symmetric(8,2)).min_size(rect.size()).desired_width((rect.width()-16.0).max(1.0)).vertical_align(egui::Align::Center))
 }
 /// Display units separately from the persisted numeric text in both renderers.
 fn numeric_unit(key: &str) -> &'static str {
@@ -1006,16 +1006,21 @@ fn put_numeric_capsule(ui: &mut egui::Ui, key: &str, value: &mut String, whole: 
         let painter = ui.painter_at(parts.field);
         let suffix = painter.layout_no_wrap(unit.to_owned(), font.clone(), color);
         let digits = painter.layout_no_wrap(value.clone(), font, color).size().x;
-        let digit_width = (digits+4.0).max(28.0).min((parts.field.width()-suffix.size().x-6.0).max(1.0));
-        let group_width = digit_width + suffix.size().x + 3.0;
-        field.min.x = parts.field.center().x - group_width/2.0;
-        field.max.x = field.min.x + digit_width;
-        painter.galley(egui::pos2(field.right()+3.0, field.center().y-suffix.size().y/2.0),suffix,color);
+        // Center the visible number + unit, not the minimum-width editor.
+        // With a one-digit value the old 28px editor shifted the unit to
+        // the right. Keep the caret area to its left and the glyphs centered.
+        let gap=3.0;
+        let suffix_width=suffix.size().x;
+        let digits_visible=digits.min((parts.field.width()-suffix_width-gap-4.0).max(1.0));
+        let text_right=parts.field.center().x+(digits_visible-suffix_width-gap)*0.5;
+        field.max.x=(text_right+1.0).min(parts.field.right()-suffix_width-gap);
+        field.min.x=(field.max.x-(digits_visible+4.0).max(28.0)).max(parts.field.left()+2.0);
+        painter.galley(egui::pos2(field.right()+gap-1.0,field.center().y-suffix.size().y/2.0),suffix,color);
         egui::Align::Max
     };
     let response=ui.put(field, egui::TextEdit::singleline(value).id(id).frame(false)
         .margin(egui::Margin::symmetric(1,2)).min_size(field.size())
-        .desired_width((field.width()-2.0).max(1.0)).horizontal_align(align));
+        .desired_width((field.width()-2.0).max(1.0)).horizontal_align(align).vertical_align(egui::Align::Center));
     let current = value.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.round() as i64);
     for step in [-1i64, 1] {
         let enabled = current.is_none_or(|n| if step > 0 { n < max } else { n > min });

@@ -515,7 +515,9 @@ fn font_settings_rendered_summary_shows_points_not_pixels() {
         });
         let mut texts=Vec::new();
         for c in output.shapes { collect(&c.shape,&mut texts); }
-        assert!(texts.iter().any(|t|t.starts_with(size)),"{size}: {texts:?}");
+        // The centered Fluent summary restores the original label-first layout.
+        // Check the exact displayed point value independently of label order.
+        assert!(texts.iter().any(|t|t.ends_with(&format!(" {size}"))),"{size}: {texts:?}");
     }
     drop(app);fs::remove_dir_all(root).unwrap();
 }
