@@ -2954,3 +2954,27 @@ fn batch5582_network_fallback_has_both_buttons_and_never_recycles(){
     assert!(path.exists());
     drop(app);fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn batch6211_late_delete_route_cannot_delete_old_selection_or_override_new_request(){
+    let (root,_ctx,mut app)=fixture("stale-delete-route","en");
+    app.settings.set_flag("ConfirmDelete",false);
+    app.active=0;
+    app.panes[0].cursor=row(&app,0,"alpha.txt");
+    let path=root.join("left/alpha.txt");
+    let req=app.begin_delete_route(vec![path.clone()],None).unwrap();
+    app.panes[0].cursor=row(&app,0,"beta.txt");
+    app.apply_delete_route(req,true);
+    assert!(path.exists()&&app.job.is_none()&&app.original_dialogs.is_empty());
+    app.panes[0].cursor=row(&app,0,"alpha.txt");
+    let req=app.begin_delete_route(vec![path.clone()],None).unwrap();
+    assert!(app.cancel_pending_delete_route());
+    let newer=app.begin_delete_route(vec![path.clone()],None).unwrap();
+    app.apply_delete_route(req,false);
+    assert!(app.delete_route_pending.is_some()&&app.original_dialogs.is_empty());
+    app.apply_delete_route(newer,false);
+    assert!(app.delete_route_pending.is_none());
+    assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{show_delete:true,..}));
+    assert!(path.exists());
+    drop(app);fs::remove_dir_all(root).unwrap();
+}

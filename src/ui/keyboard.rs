@@ -235,6 +235,12 @@ impl App {
         // inactive, but an Escape aimed at the active window must not
         // reach EscapeKeyAction, even if egui released its text focus.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.cancel_pending_delete_route(){
+                self.consume_shortcut_input(ctx);
+                self.pending_numpad.clear();
+                self.pending_list_command=None;
+                return;
+            }
             if self.skin_crumb_menu.is_some() || self.update_progress.is_some() {
                 self.pending_numpad.clear();
                 self.pending_list_command=None;

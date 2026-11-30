@@ -65,6 +65,19 @@ pub(super) fn operation_format(language: &compat::Language, key: &str, fallback:
     out
 }
 
+/// A read-only network capability check must never execute an old
+/// selection after navigation, cancellation or a different tree dialog.
+enum DeleteRouteOrigin{
+    Pane{index:usize,path:PathBuf,tab:usize,generation:u64},
+    Tree{serial:u64},
+}
+pub(super) struct DeleteRouteRequest{
+    paths:Vec<PathBuf>,
+    tree_target:Option<PathBuf>,
+    origin:DeleteRouteOrigin,
+    cancel:Arc<AtomicBool>,
+}
+
 impl App {
     pub(super) fn notice_operation(&mut self, text: &str) {
         self.system_box("", text, MB_OK, |_, _, _| {});
@@ -397,23 +410,72 @@ impl App {
     /// Keep the same confirmation and default buttons across providers.
     /// Capability discovery for WSL is read-only and runs off the UI thread.
     pub(super) fn request_delete_paths(&mut self,paths:Vec<PathBuf>,recycle:bool,tree_target:Option<PathBuf>){
-        if paths.is_empty()||self.delete_route_pending{return;}
+        // Suppress repeated Delete keypresses while a probe is active.
+        // Escape explicitly cancels it, and stale scopes never execute.
+        if paths.is_empty()||self.delete_route_pending.is_some(){return;}
         let network=paths.iter().any(|p|fsops::is_network_delete_path(p));
         if recycle&&network&&paths.iter().any(|p|fsops::is_wsl_unc(p)){
-            self.delete_route_pending=true;
+            let Some(request)=self.begin_delete_route(paths,tree_target)else{return;};
             let tx=self.async_tx.clone();
             let repaint=self.egui_ctx.clone();
             let spawned=thread::Builder::new().name("ndr-delete-route".into()).spawn(move||{
-                let available=fsops::recycle_available(&paths);
-                if tx.send(AsyncResult::DeleteRoute{paths,tree_target,available}).is_ok(){repaint.request_repaint();}
+                let available=fsops::recycle_available_cancellable(&request.paths,&request.cancel);
+                if tx.send(AsyncResult::DeleteRoute{request,available}).is_ok(){repaint.request_repaint();}
             });
             if spawned.is_err(){
-                self.delete_route_pending=false;
+                self.delete_route_pending=None;
                 self.status=self.language_pack.text("NDR.OP_TRANSFER_OPERATION_FAILED","Operation failed");
             }
             return;
         }
         self.finish_delete_route(paths,tree_target,recycle,!network,network);
+    }
+
+    pub(super) fn begin_delete_route(&mut self,paths:Vec<PathBuf>,tree_target:Option<PathBuf>)->Option<DeleteRouteRequest>{
+        if paths.is_empty(){return None;}
+        let origin=if tree_target.is_some(){
+            let dialog=self.original_dialogs.last()?;
+            if !matches!(&dialog.kind,DialogKind::FolderTree(_)){return None;}
+            DeleteRouteOrigin::Tree{serial:dialog.serial}
+        }else{
+            let index=self.active;
+            let pane=&self.panes[index];
+            DeleteRouteOrigin::Pane{index,path:pane.path.clone(),tab:pane.tab,generation:pane.generation}
+        };
+        let cancel=Arc::new(AtomicBool::new(false));
+        self.delete_route_pending=Some(cancel.clone());
+        Some(DeleteRouteRequest{paths,tree_target,origin,cancel})
+    }
+
+    pub(super) fn cancel_pending_delete_route(&mut self)->bool{
+        if let Some(cancel)=self.delete_route_pending.take(){
+            cancel.store(true,Ordering::Relaxed);
+            true
+        }else{false}
+    }
+
+    pub(super) fn apply_delete_route(&mut self,request:DeleteRouteRequest,available:bool){
+        // A stale result must not clear a newer outstanding request.
+        if !self.delete_route_pending.as_ref().is_some_and(|p|Arc::ptr_eq(p,&request.cancel)){return;}
+        self.delete_route_pending=None;
+        if request.cancel.load(Ordering::Relaxed){return;}
+        let current=match &request.origin{
+            DeleteRouteOrigin::Pane{index,path,tab,generation}=>{
+                let pane=&self.panes[*index];
+                self.active==*index&&pane.path==*path&&pane.tab==*tab&&pane.generation==*generation
+                    &&pane.archive.is_none()&&pane.remote.is_none()&&pane.vault.is_none()
+                    &&self.original_dialogs.is_empty()&&self.msgboxes.is_empty()
+                    &&pane.targets()==request.paths
+            }
+            DeleteRouteOrigin::Tree{serial}=>{
+                self.original_dialogs.last().is_some_and(|dialog|{
+                    if dialog.serial!=*serial{return false;}
+                    let DialogKind::FolderTree(form)=&dialog.kind else{return false;};
+                    form.focused.is_some_and(|item|request.tree_target.as_deref()==Some(Path::new(&form.tree.full_path(item))))
+                })
+            }
+        };
+        if current{self.finish_delete_route(request.paths,request.tree_target,true,available,true);}
     }
 
     pub(super) fn finish_delete_route(&mut self,paths:Vec<PathBuf>,tree_target:Option<PathBuf>,recycle:bool,available:bool,network:bool){

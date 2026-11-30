@@ -3146,14 +3146,19 @@ pub fn is_network_delete_path(path:&Path)->bool{
 /// the distro's optional GIO provider only if it advertises can-trash.
 /// Other remote providers cannot promise recoverability.
 pub fn recycle_available(paths:&[PathBuf])->bool{
+    recycle_available_cancellable(paths,&AtomicBool::new(false))
+}
+pub fn recycle_available_cancellable(paths:&[PathBuf],cancel:&AtomicBool)->bool{
+    if cancel.load(Ordering::Relaxed){return false;}
     #[cfg(windows)]
     {
         let mut wsl=Vec::new();
         for path in paths{
+            if cancel.load(Ordering::Relaxed){return false;}
             if is_wsl_unc(path){wsl.push(path.clone());}
             else if is_network_delete_path(path){return false;}
         }
-        wsl.is_empty()||crate::wsl_trash::can_trash(&wsl)
+        wsl.is_empty()||crate::wsl_trash::can_trash(&wsl,cancel)
     }
     #[cfg(not(windows))]
     {let _=paths;false}

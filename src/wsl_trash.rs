@@ -5,6 +5,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path,PathBuf};
 use std::process::{Child,ChildStdin,Command,Stdio};
 use std::sync::mpsc::{self,Receiver};
+use std::sync::atomic::{AtomicBool,Ordering};
 use std::time::{Duration,Instant};
 
 #[derive(serde::Deserialize)]
@@ -69,21 +70,24 @@ impl Drop for Session{
         let _=self.child.kill();let _=self.child.wait();
     }
 }
-pub(crate) fn can_trash(paths:&[PathBuf])->bool{
-    if paths.is_empty(){return false;}
+pub(crate) fn can_trash(paths:&[PathBuf],cancel:&AtomicBool)->bool{
+    if paths.is_empty()||cancel.load(Ordering::Relaxed){return false;}
     let mut groups=std::collections::HashMap::<String,Vec<Vec<String>>>::new();
     for path in paths{
+        if cancel.load(Ordering::Relaxed){return false;}
         let Some(p)=crate::wsl_path::parse(path)else{return false};
         if p.components.is_empty(){return false;}
         groups.entry(p.distro).or_default().push(p.components);
     }
     // Bound each request, not the selection. An ordinary large selection
     // must not be presented as unsupported just because of its count.
-    groups.into_iter().all(|(distro,items)|Session::start(&distro,None)
-        .is_ok_and(|mut session|probe_all(&mut session,&items)))
+    groups.into_iter().all(|(distro,items)|!cancel.load(Ordering::Relaxed)&&Session::start(&distro,None)
+        .is_ok_and(|mut session|probe_all(&mut session,&items,cancel)))
+        &&!cancel.load(Ordering::Relaxed)
 }
-fn probe_all(session:&mut Session,items:&[Vec<String>])->bool{
-    items.chunks(128).all(|batch|session.request("probe",batch).is_ok_and(|r|r.ok))
+fn probe_all(session:&mut Session,items:&[Vec<String>],cancel:&AtomicBool)->bool{
+    items.chunks(128).all(|batch|!cancel.load(Ordering::Relaxed)&&session.request("probe",batch).is_ok_and(|r|r.ok))
+        &&!cancel.load(Ordering::Relaxed)
 }
 pub(crate) fn trash(path:&Path,slot:&mut Option<Session>)->Result<(),String>{
     let p=crate::wsl_path::parse(path).ok_or("Invalid WSL Trash path")?;
@@ -125,7 +129,8 @@ mod tests{
         // Use the existing owned size fixture for a selection larger than
         // the old single-message cap; these files are read-only probes.
         for i in 0..260{probes.push(parts(&root.join("size-large").join((i/2).to_string()).join(format!("f{}",i%2))));}
-        assert!(probe_all(&mut session,&probes));
+        assert!(probe_all(&mut session,&probes,&AtomicBool::new(false)));
+        assert!(!probe_all(&mut session,&probes,&AtomicBool::new(true)));
         assert_eq!(session.child.id(),pid);
         for path in [&a,&b,&folder]{
             assert!(session.request("trash",&[parts(path)]).unwrap().ok);

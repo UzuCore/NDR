@@ -2064,7 +2064,7 @@ impl Client {
     }
 
     pub fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, String> {
-        let result = self.list_checked(path);
+        let result = self.list_checked(path,None);
         if result.as_ref().is_err_and(|e| e.retry) {
             self.invalidate();
             self.browse_epoch = self.browse_epoch.wrapping_add(1);
@@ -2080,8 +2080,8 @@ impl Client {
     // CA without changing the system trust store or production TLS policy.
     fn list_for_browse_with_connect(&mut self,path:&str,cancel:&AtomicBool,connect:impl FnOnce(&Config)->Result<Self,String>)->Result<Vec<RemoteEntry>,String>{
         check_cancel(cancel)?;
-        let first = match self.list_checked(path) {
-            Ok(rows) => return Ok(rows),
+        let first = match self.list_checked(path,Some(cancel)) {
+            Ok(rows) => {check_cancel(cancel)?;return Ok(rows);},
             Err(e) => e,
         };
         // Do not replay a relative path or a failed server-side operation.
@@ -2105,20 +2105,32 @@ impl Client {
             }
         }
         check_cancel(cancel)?;
-        let rows = fresh.list_checked(path).map_err(|e| e.message)?;
+        let rows = fresh.list_checked(path,Some(cancel)).map_err(|e| e.message)?;
         check_cancel(cancel)?;
         self.backend = fresh.backend.take();
         Ok(rows)
     }
 
-    fn list_checked(&mut self, path: &str) -> Result<Vec<RemoteEntry>, BrowseFailure> {
+    fn list_checked(&mut self,path:&str,cancel:Option<&AtomicBool>)->Result<Vec<RemoteEntry>,BrowseFailure>{
+        let check=||{if let Some(cancel)=cancel{check_cancel(cancel)?;}Ok::<(),String>(())};
+        check()?;
         validate_text(path)?;
         match self.backend.as_mut().ok_or_else(|| BrowseFailure::disconnected("Connection is closed; reconnect before continuing"))? {
-            Backend::Ftp(ftp) => ftp.list(path),
+            Backend::Ftp(ftp) => {
+                // Drain the existing LIST/MLSD exchange rather than leave
+                // an unread final control reply on a healthy connection.
+                let rows=ftp.list(path)?;
+                check()?;
+                Ok(rows)
+            }
             Backend::Sftp { sftp, .. } => {
                 let mut directory = sftp.opendir(sftp_path(path)?).map_err(BrowseFailure::ssh)?;
                 let mut entries = Vec::new();
                 loop {
+                    if let Err(message)=check(){
+                        directory.close().map_err(BrowseFailure::ssh)?;
+                        return Err(message.into());
+                    }
                     match directory.readdir() {
                         Ok((name, stat)) => {
                             let name = name
@@ -2144,6 +2156,7 @@ impl Client {
                     }
                 }
                 directory.close().map_err(BrowseFailure::ssh)?;
+                check()?;
                 Ok(entries)
             }
         }
@@ -3245,6 +3258,14 @@ if protocol in ('ftp', 'ftps', 'ftp-euc-kr', 'ftps-euc-kr'):
                 self.close_when_done()
                 return
             return super().ftp_PWD(line)
+        def ftp_MLSD(self,p):
+            gate=os.path.join(root,'pause-next-list')
+            if os.path.exists(gate):
+                open(os.path.join(root,'list-entered'),'wb').close()
+                end=time.monotonic()+5
+                while os.path.exists(gate) and time.monotonic()<end:
+                    time.sleep(0.01)
+            return super().ftp_MLSD(p)
         def ftp_MFMT(self,p,timeval):
             if os.path.exists(os.path.join(root,'reject-metadata')):
                 self.respond('502 Timestamp updates are unsupported.'); return
@@ -4026,6 +4047,40 @@ else:
             }
             let _ = client.close();
         }
+    }
+
+    #[test]
+    #[ignore = "requires an owned localhost FTP server"]
+    fn batch6301_cancelled_ftp_listing_is_drained_but_not_published(){
+        let fixture=Fixture::start("ftp");
+        let mut client=Client::connect_for_browse(&fixture.config("ftp")).unwrap();
+        let home=client.pwd().unwrap();
+        fs::write(fixture.root.join("note.txt"),b"owned").unwrap();
+        let gate=fixture.root.join("pause-next-list");
+        let entered=fixture.root.join("list-entered");
+        fs::write(&gate,b"owned pause").unwrap();
+        let cancel=std::sync::Arc::new(AtomicBool::new(false));
+        let signal=cancel.clone();
+        let worker=std::thread::spawn(move||{
+            let until=std::time::Instant::now()+std::time::Duration::from_secs(8);
+            while !entered.exists()&&std::time::Instant::now()<until{
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let saw=entered.exists();
+            signal.store(true,Ordering::Relaxed);
+            fs::remove_file(gate).unwrap();
+            saw
+        });
+        let epoch=client.browse_epoch();
+        let result=client.list_for_browse(&home,&cancel);
+        assert!(worker.join().unwrap(),"fixture did not enter MLSD");
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(client.browse_epoch(),epoch);
+        assert!(client.backend.is_some());
+        cancel.store(false,Ordering::Relaxed);
+        let rows=client.list_for_browse(&home,&cancel).unwrap();
+        assert!(rows.iter().any(|r|r.name=="note.txt"));
+        println!("FTP_LIST_CANCEL_PASS same connection, next listing valid");
     }
 
     #[test]
