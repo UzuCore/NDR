@@ -17,6 +17,7 @@ $Exe=$copy
 @{Language='en';Theme='GitHub';ShowIcons=$true;UseSingleInstance=$false;CheckForUpdatesOnStartup=$false}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding UTF8
 $env:NDR_RESOURCE_DIR=Join-Path $root 'Resources'
 $env:NDR_ALLOCATION_AUDIT='1'
+$env:NDR_ALLOCATION_AUDIT_ACK='1'
 if($GlFinish -and -not $RendererProbe){throw 'GlFinish requires RendererProbe'}
 if($MinimalRenderer -and (-not $RedrawOnly -or -not $RendererProbe -or $IdleOnly)){throw 'MinimalRenderer requires RedrawOnly and RendererProbe'}
 if($MinimalRenderer){$env:NDR_ALLOCATION_AUDIT_MINIMAL='1'}else{Remove-Item Env:NDR_ALLOCATION_AUDIT_MINIMAL -ErrorAction SilentlyContinue}
@@ -172,9 +173,12 @@ try{
             if($round -eq $warmup){$regionStart=$snap}
             if($round -eq $Cycles){$regionEnd=$snap}
         }
+        # Allow the next cycle only after observing the preceding result.
+        [IO.File]::WriteAllText((Join-Path $profile 'allocation-audit-ack'),[string]$round)
         if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}else{'Direct native open/close'};Write-Host "$mode PASS: $round/$Cycles"}
     }
     $rows=if($IdleOnly){@($idleRows)}else{@(Get-Content -LiteralPath $audit|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.phase -eq 'after-close'})}
+    if(-not $IdleOnly -and (Get-Content -LiteralPath (Join-Path $profile 'allocation-audit-ack') -Raw) -ne [string]$Cycles){throw 'Missing cycle acknowledgment'}
     if($rows.Count -ne $Cycles -or @($rows|Where-Object {-not $_.memory_valid}).Count){throw 'Incomplete allocation samples'}
     $a=$rows[$warmup-1];$b=$rows[-1]
     $remaining=@(Owned-Children).Count

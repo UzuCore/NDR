@@ -1302,6 +1302,7 @@ impl LocalListingPlan {
         }
         if let Some(parent) = local_parent_item(path) {
             entries.retain(|e| !e.is_parent());
+            entries.reserve_exact(1);
             entries.insert(0, parent);
         }
         let palette=(self.options.file_mode=="Color"||self.options.folder_mode=="Color").then(||ndr::listing::ColorSortPlan::new(self.view.extension_colors.as_deref(),self.nexus_colors.as_deref(),&self.theme));
@@ -1576,6 +1577,7 @@ impl App {
                     cache_revision=read.revision;
                     partial_read=read.partial;hardlinks=read.hardlinks;removed=read.removed;structural=read.structural;
                     let mut entries=read.entries;
+                    entries.reserve_exact(appended.len().saturating_add(1));
                     // The drive item name is "%s:" (letter + ':'), like the original DrawListItem.
                     entries.extend(appended.iter().map(|root| Entry {
                         name: root.to_string_lossy().trim_end_matches('\\').to_owned(),
@@ -1615,10 +1617,19 @@ impl App {
             };
             if listing_cancel.load(Ordering::Relaxed) { return; }
             let [sort_us,view_us,field_us,summary_us]=prepared.as_ref().map(|p|p.stage_us).unwrap_or([0,preparing.elapsed().as_micros() as u64,0,0]);
+            if let Ok(entries)=result.as_mut(){
+                ndr::fsops::compact_listing_storage(entries);
+            }
+            // Volume classification belongs to the provider worker,
+            // never to a visible-row paint on a disconnected drive.
+            let folder_auto_volume=(local&&!drives_view&&result.is_ok())
+                .then(||native::folder_size_local_volume(&path));
+            if listing_cancel.load(Ordering::Relaxed){return;}
             let _ = tx.send(Listing {
                 pane: index,
                 generation,
                 result,
+                folder_auto_volume,
                 prepared,
                 cache_revision,
                 hardlinks,

@@ -193,6 +193,7 @@ impl PaneEntries{
             a.path.as_os_str()==b.path.as_os_str()&&a.name==b.name&&a.size==b.size&&a.modified==b.modified
             &&a.is_dir==b.is_dir&&a.hidden==b.hidden&&a.attributes==b.attributes&&a.drive==b.drive))
     }
+    #[cfg(test)]
     fn share_if_exact(&mut self,other:&Self)->bool{
         if !self.exact_eq(other){return false;}
         self.0=other.0.clone();true
@@ -697,6 +698,7 @@ struct Listing {
     pane: usize,
     generation: u64,
     result: Result<Vec<Entry>, String>,
+    folder_auto_volume:Option<bool>,
     prepared: Option<panes::PreparedLocalListing>,
     cache_revision: Option<u64>,
     hardlinks: bool,
@@ -843,7 +845,7 @@ enum AsyncResult {
     AttributesApplied(pane_commands::AttributeRun),
     SplitDone { source: PathBuf, outcome: Result<ndr::split::SplitResult, String>, cancelled: bool },
     JoinDone { count: usize, outcome: Result<(), String>, cancelled: bool },
-    SearchInPane { pane: usize, root: PathBuf, outcome: Result<Vec<Entry>, String>, cancelled: bool },
+    SearchInPane { pane: usize, root: PathBuf, outcome: Result<Vec<Entry>, String>, cancelled: bool, folder_auto_volume:bool },
     CompareDone(compare_dialog::CompareRun, Result<(Vec<ndr::folder_compare::Difference>, Vec<String>), String>, bool),
     SyncDone(Result<ndr::folder_compare::SyncResult, String>, bool),
     /// Warning box in C# RunSafely style (MessageBox(text, "NDR", warning)).
@@ -1797,6 +1799,20 @@ impl App {
         pane.change_due = folder_change_due(now,pane.change_due);
     }
     /// Puts one result of the listing thread into the pane (shared by poll and the waiting refresh, like the original).
+    fn retire_ordinary_listing(&mut self,old:Arc<Vec<Entry>>){
+        if old.len()<4096||Arc::strong_count(&old)!=1{return;}
+        if self.entry_retire.is_none(){
+            let (tx,rx)=mpsc::sync_channel::<Arc<Vec<Entry>>>(1);
+            if thread::Builder::new().name("ndr-entry-retire".into()).spawn(move||{
+                for entries in rx{drop(entries);}
+            }).is_err(){return;}
+            self.entry_retire=Some(tx);
+        }
+        if let Err(error)=self.entry_retire.as_ref().unwrap().try_send(old){
+            if matches!(error,mpsc::TrySendError::Disconnected(_)){self.entry_retire=None;}
+            drop(error);
+        }
+    }
     fn share_verified_local_entries(&mut self,index:usize){
         let (left,right)=self.panes.split_at_mut(1);
         let (pane,other)=if index==0{(&mut left[0],&right[0])}else{(&mut right[0],&left[0])};
@@ -1842,6 +1858,7 @@ impl App {
             self.panes[index].link_recheck=interval.map(|seconds|Instant::now()+Duration::from_secs(seconds));
         }else{self.panes[index].link_recheck=None;}
         if listing.partial.is_some(){
+            if let Some(local)=listing.folder_auto_volume{self.panes[index].folder_auto_volume=Some(local);}
             // Any ambiguity initiates a full enumeration inside this helper.
             if self.try_apply_partial_listing(listing){
                 self.record_listing_timing(index,timing,applying);
@@ -1885,6 +1902,7 @@ impl App {
                 return;
             }
             pane.loading = false;
+            let retire_old=pane.entry_share_revision==Some(pane.thumb_content_revision)&&pane.vault.is_none();
             pane.entry_share_revision=None;
             self.crumb_cache.clear();
             let pane = &mut self.panes[listing.pane];
@@ -1964,7 +1982,8 @@ impl App {
                             }
                         }
                     }
-                    pane.entries = entries.into();
+                    let retired=std::mem::replace(&mut pane.entries,entries.into());
+                    pane.folder_auto_volume=listing.folder_auto_volume;
                     pane.first_column = 0;
                     pane.shift_anchor = None;
                     pane.descriptions = listing.descriptions;
@@ -1973,6 +1992,7 @@ impl App {
                     pane.selected.clear();
                     pane.error = None;
                     pane.auth_prompted = false;
+                    if retire_old{self.retire_ordinary_listing(retired.0);}
                 }
                 Err(e) => {
                     pane.error = Some(e);
@@ -2169,7 +2189,7 @@ impl App {
                 AsyncResult::AttributesApplied(run) => self.attribute_step(run),
                 AsyncResult::SplitDone { source, outcome, cancelled } => self.split_done(source, outcome, cancelled),
                 AsyncResult::JoinDone { count, outcome, cancelled } => self.join_done(count, outcome, cancelled),
-                AsyncResult::SearchInPane { pane, root, outcome, cancelled } => self.search_done(pane, root, outcome, cancelled),
+                AsyncResult::SearchInPane { pane, root, outcome, cancelled,folder_auto_volume } => self.search_done(pane, root, outcome, cancelled,folder_auto_volume),
                 AsyncResult::CompareDone(run, outcome, cancelled) => self.compare_done(run, outcome, cancelled),
                 AsyncResult::SyncDone(outcome, cancelled) => self.sync_done(outcome, cancelled),
                 AsyncResult::Warning(text) => self.system_box("NDR", &text, ndr::msgbox::MB_OK | ndr::msgbox::MB_ICONEXCLAMATION, |_, _, _| {}),

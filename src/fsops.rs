@@ -36,6 +36,29 @@ impl Entry {
         Self { path, name: "..".into(), is_dir: true, size: 0, modified, hidden: false, attributes: 0x10, drive: false }
     }
 }
+/// Trim excess row capacity once on the listing worker. Keep modest
+/// spare capacity for tiny delta edits; never shrink each file string.
+pub fn compact_listing_storage(entries:&mut Vec<Entry>){
+    let excess=entries.capacity().saturating_sub(entries.len());
+    if excess>4096.max(entries.len()/8){
+        entries.shrink_to_fit();
+    }
+}
+#[test]
+fn batch2720_listing_compaction_preserves_native_rows(){
+    let mut entries=Vec::with_capacity(65536);
+    for i in 0..17000{
+        let name=format!("file-{i}.txt");
+        entries.push(Entry{path:PathBuf::from(r"D:\Case").join(&name),name,
+            is_dir:false,size:i,modified:None,hidden:false,attributes:32,drive:false});
+    }
+    let before=entries.capacity();
+    compact_listing_storage(&mut entries);
+    assert_eq!(entries.len(),17000);assert!(entries.capacity()<before);
+    for (i,e) in entries.iter().enumerate(){assert_eq!(e.size,i as u64);assert_eq!(e.path,PathBuf::from(r"D:\Case").join(&e.name));}
+    let mut small=Vec::with_capacity(64);small.extend(entries.drain(..32));let cap=small.capacity();
+    compact_listing_storage(&mut small);assert_eq!(small.capacity(),cap);
+}
 /// Preserve Path::join semantics, but reserve the complete native path once.
 /// Directory enumerators supply a single native file name (possibly WTF-8).
 pub(crate) fn listing_child_path(parent: &Path, name: &std::ffi::OsStr) -> PathBuf {

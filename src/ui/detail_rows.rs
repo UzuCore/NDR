@@ -26,12 +26,23 @@ pub(crate) struct GroupedRows {
 }
 #[derive(Clone)]
 struct GroupHeader {
+    // The item index is line minus the header's index in this vector.
+    // Storing it again costs eight bytes for every group.
     line: usize,
-    before: usize,
     label: String,
 }
 impl GroupedRows {
     fn len(&self) -> usize { self.items + self.headers.len() }
+    fn headers_before_item(&self,item:usize)->usize{
+        // The derived item index is monotone, including consecutive
+        // headers before the same item. Search without a duplicate field.
+        let(mut lo,mut hi)=(0,self.headers.len());
+        while lo<hi{
+            let mid=lo+(hi-lo)/2;
+            if self.headers[mid].line-mid<=item{lo=mid+1;}else{hi=mid;}
+        }
+        lo
+    }
     fn get(&self, line: usize) -> Option<DetailRowRef<'_>> {
         if line >= self.len() { return None; }
         let i = self.headers.partition_point(|h| h.line < line);
@@ -73,7 +84,7 @@ impl DetailRows {
                 rows.items += 1;
             }
             DetailRow::Header(label) => rows.headers.push(GroupHeader {
-                line: rows.len(), before: rows.items, label,
+                line: rows.len(), label,
             }),
         }
     }
@@ -86,8 +97,8 @@ impl DetailRows {
     pub(crate) fn push_header_at(&mut self,before:usize,label:String){
         let Self::Explicit(rows)=self else{unreachable!("group header requires explicit rows")};
         let rows=Arc::make_mut(rows);
-        debug_assert!(before<rows.items&&rows.headers.last().is_none_or(|h|h.before<=before));
-        rows.headers.push(GroupHeader{line:before+rows.headers.len(),before,label});
+        debug_assert!(before<rows.items&&rows.headers.last().is_none_or(|h|h.line-(rows.headers.len()-1)<=before));
+        rows.headers.push(GroupHeader{line:before+rows.headers.len(),label});
     }
     pub(crate) fn len(&self) -> usize {
         match self { Self::Identity(n) => *n, Self::Explicit(rows) => rows.len() }
@@ -98,7 +109,7 @@ impl DetailRows {
         if prefix > old || prefix > new { return false; }
         match self {
             Self::Identity(n) if *n == old => { *n = new; true }
-            Self::Explicit(rows) if rows.items == old && rows.headers.last().is_none_or(|h| h.before < prefix) => {
+            Self::Explicit(rows) if rows.items == old && rows.headers.last().is_none_or(|h| h.line-(rows.headers.len()-1) < prefix) => {
                 Arc::make_mut(rows).items = new;
                 true
             }
@@ -137,19 +148,17 @@ impl DetailRows {
         match self {
             Self::Identity(n) => (item < *n).then_some(item),
             Self::Explicit(rows) => (item < rows.items).then(||
-                item + rows.headers.partition_point(|h| h.before <= item)),
+                item + rows.headers_before_item(item)),
         }
     }
     pub(crate) fn first_item_from(&self, line: usize) -> Option<usize> {
         match self {
             Self::Identity(n) => (line < *n).then_some(line),
-            Self::Explicit(rows) => match rows.get(line)? {
-                DetailRowRef::Item(i) => Some(i),
-                DetailRowRef::Header(_) => {
-                    let i = rows.headers.partition_point(|h| h.line < line);
-                    let item = rows.headers[i].before;
-                    (item < rows.items).then_some(item)
-                }
+            Self::Explicit(rows) => {
+                if line>=rows.len(){return None;}
+                let i=rows.headers.partition_point(|h|h.line<line);
+                let item=line-i;
+                (item<rows.items).then_some(item)
             },
         }
     }
@@ -158,13 +167,10 @@ impl DetailRows {
             Self::Identity(n) => n.checked_sub(1).map(|last| last.min(line)),
             Self::Explicit(rows) => {
                 let line = line.min(rows.len().checked_sub(1)?);
-                match rows.get(line)? {
-                    DetailRowRef::Item(i) => Some(i),
-                    DetailRowRef::Header(_) => {
-                        let i = rows.headers.partition_point(|h| h.line < line);
-                        rows.headers[i].before.checked_sub(1)
-                    }
-                }
+                let i=rows.headers.partition_point(|h|h.line<line);
+                let item=line-i;
+                if rows.headers.get(i).is_some_and(|h|h.line==line){item.checked_sub(1)}
+                else{Some(item)}
             },
         }
     }
@@ -203,6 +209,30 @@ fn item_index(row: &DetailRow) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch2740_compact_group_index_matches_explicit_rows(){
+        assert_eq!(std::mem::size_of::<GroupHeader>(),std::mem::size_of::<String>()+std::mem::size_of::<usize>());
+        let mut rows=DetailRows::default();rows.reset_headers(10000,true);
+        let mut reference=Vec::new();let mut item_lines=Vec::new();
+        for i in 0..10000{
+            for _ in 0..if i%11==0{3}else if i%3==0{1}else{0}{
+                rows.push_header_at(i,"header".into());reference.push(DetailRowRef::Header("header"));
+            }
+            item_lines.push(reference.len());reference.push(DetailRowRef::Item(i));
+        }
+        for (i,line) in item_lines.into_iter().enumerate(){assert_eq!(rows.line_for_item(i),Some(line));}
+        let mut prior=None;let mut upcoming=0;
+        for (line,&row) in reference.iter().enumerate(){
+            if let DetailRowRef::Item(i)=row{prior=Some(i);upcoming=i;}
+            assert_eq!(rows.get(line),Some(row));
+            assert_eq!(rows.first_item_from(line),Some(upcoming));
+            assert_eq!(rows.last_item_through(line),prior);
+            if matches!(row,DetailRowRef::Item(_)){upcoming+=1;}
+        }
+        assert!(rows.replace_headerless_suffix(10000,10000,10003));
+        assert_eq!(rows.get(rows.len()-1),Some(DetailRowRef::Item(10002)));
+    }
 
     #[test]
     fn million_identity_rows_allocate_no_vector_and_index_in_constant_time() {

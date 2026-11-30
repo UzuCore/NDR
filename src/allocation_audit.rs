@@ -167,7 +167,7 @@ pub(crate) fn minimal_renderer_requested(profile:Option<&Path>)->bool{
 /// The external harness closes only its own renderer with WM_CLOSE.
 pub(crate) fn direct_open(profile: Option<&Path>, idle: bool, ctx: &eframe::egui::Context) -> bool {
     use std::{sync::{Mutex, OnceLock}, time::{Duration, Instant}};
-    struct Cycle { remaining: usize, next: Instant, redraw_only: bool, period: Duration }
+    struct Cycle { remaining: usize, issued:usize, next: Instant, redraw_only: bool, period: Duration, ack:bool }
     static CYCLE: OnceLock<Mutex<Cycle>> = OnceLock::new();
     if profile.is_none() { return false; }
     let state = CYCLE.get_or_init(|| {
@@ -175,14 +175,24 @@ pub(crate) fn direct_open(profile: Option<&Path>, idle: bool, ctx: &eframe::egui
         let remaining = if enabled { std::env::var("NDR_ALLOCATION_AUDIT_CYCLES").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(1000) } else { 0 };
         let redraw_only = std::env::var_os("NDR_ALLOCATION_AUDIT_REDRAW_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
         let period=Duration::from_millis(std::env::var("NDR_ALLOCATION_AUDIT_PERIOD_MS").ok().and_then(|v|v.parse::<u64>().ok()).unwrap_or(750).clamp(250,10_000));
-        Mutex::new(Cycle { remaining, next: Instant::now()+Duration::from_secs(3), redraw_only, period })
+        let ack=std::env::var_os("NDR_ALLOCATION_AUDIT_ACK").as_deref()==Some(std::ffi::OsStr::new("1"));
+        Mutex::new(Cycle { remaining, issued:0,next: Instant::now()+Duration::from_secs(3), redraw_only, period,ack })
     });
     let Ok(mut state) = state.lock() else { return false };
     if state.remaining == 0 { return false; }
     ctx.request_repaint_after(Duration::from_millis(250));
     if !idle { return false; }
     if Instant::now() < state.next { return false; }
+    // In the isolated audit, do not start the next child until the
+    // harness has observed the prior child's exit and exact sample.
+    // Otherwise a short zero-child interval can be missed by CIM.
+    if state.ack&&state.issued!=0{
+        let acknowledged=profile.and_then(|p|std::fs::read_to_string(p.join("allocation-audit-ack")).ok())
+            .and_then(|s|s.trim().parse::<usize>().ok()).unwrap_or(0);
+        if acknowledged<state.issued{return false;}
+    }
     state.remaining -= 1;
+    state.issued+=1;
     state.next = Instant::now()+state.period;
     if state.redraw_only {
         // Control: exercise the real main-window render path and sampling

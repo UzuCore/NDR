@@ -426,7 +426,7 @@ struct ColumnRange<'a>{
     columns:&'a [Column;7],
     rows:Range<usize>,
     front:[usize;7],
-    back:[usize;7],
+    back:Option<[usize;7]>,
 }
 impl<'a> ColumnRange<'a>{
     fn new(columns:&'a [Column;7],rows:Range<usize>)->Self{
@@ -435,8 +435,9 @@ impl<'a> ColumnRange<'a>{
             Column::Runs(runs)=>runs.partition_point(|r|r.end<=row),
         });
         let front=cursor(rows.start);
-        let back=cursor(rows.end.saturating_sub(1));
-        Self{columns,rows,front,back}
+        // Most consumers (visible rows, field widths, equality) are
+        // forward-only. Do not binary-search every run column twice.
+        Self{columns,rows,front,back:None}
     }
     fn next(&mut self)->Option<CellRowRef<'a>>{
         let row=self.rows.next()?;
@@ -456,11 +457,15 @@ impl<'a> ColumnRange<'a>{
     fn next_back(&mut self)->Option<CellRowRef<'a>>{
         let row=self.rows.next_back()?;
         let columns=self.columns;
+        let back=self.back.get_or_insert_with(||std::array::from_fn(|i|match &columns[i]{
+            Column::Dense(_)|Column::Indexed(_)=>0,
+            Column::Runs(runs)=>runs.partition_point(|r|r.end<=row),
+        }));
         Some(std::array::from_fn(|i|match &columns[i]{
             Column::Dense(dense)=>&dense[row],
             Column::Indexed(index)=>index.get(row),
             Column::Runs(runs)=>{
-                let cursor=&mut self.back[i];
+                let cursor=&mut back[i];
                 if *cursor>0 && runs[*cursor-1].end>row{*cursor-=1;}
                 &runs[*cursor].text
             }

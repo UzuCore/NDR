@@ -1971,7 +1971,11 @@ fn volume_root(path: &Path) -> Option<(PathBuf, Option<char>)> {
             let letter = (letter as char).to_ascii_uppercase();
             Some((PathBuf::from(format!("{letter}:\\")), Some(letter)))
         }
-        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => Some((PathBuf::from(format!("\\\\{}\\{}\\", server.to_string_lossy(), share.to_string_lossy())), None)),
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let mut root=std::ffi::OsString::from(r"\\");
+            root.push(server);root.push(r"\");root.push(share);root.push(r"\");
+            Some((PathBuf::from(root),None))
+        },
         _ => None,
     }
 }
@@ -3338,6 +3342,13 @@ mod tests {
         assert_eq!(volume_root(Path::new(r"c:\Data\x")), Some((PathBuf::from(r"C:\"), Some('C'))));
         assert_eq!(volume_root(Path::new(r"\\server\share\dir")), Some((PathBuf::from(r"\\server\share\"), None)));
         assert_eq!(volume_root(Path::new("relative")), None);
+        use std::os::windows::ffi::{OsStrExt,OsStringExt};
+        let mut units:Vec<u16>=r"\\server\share".encode_utf16().collect();
+        units.push(0xd800);units.push(92);
+        let root=std::ffi::OsString::from_wide(&units);
+        let mut path=units.clone();path.extend("folder".encode_utf16());
+        let got=volume_root(Path::new(&std::ffi::OsString::from_wide(&path))).unwrap().0;
+        assert_eq!(got.as_os_str().encode_wide().collect::<Vec<_>>(),root.encode_wide().collect::<Vec<_>>());
     }
 
     #[test]

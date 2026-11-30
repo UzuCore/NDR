@@ -533,7 +533,8 @@ impl App {
                 let outcome = ndr::tools::search_advanced_with_progress(&criteria, &cancel, &mut |scanned, matches, path| {
                     let _ = events.send(Event::Progress { path: path.to_path_buf(), bytes: matches as u64, files: scanned as u64 });
                 });
-                let _ = tx.send(AsyncResult::SearchInPane { pane: i, root, outcome, cancelled: cancel.load(Ordering::Relaxed) });
+                let folder_auto_volume=outcome.is_ok()&&!cancel.load(Ordering::Relaxed)&&native::folder_size_local_volume(&root);
+                let _ = tx.send(AsyncResult::SearchInPane { pane: i, root, outcome, cancelled: cancel.load(Ordering::Relaxed),folder_auto_volume });
                 Ok(())
             });
         });
@@ -651,7 +652,7 @@ impl App {
     }
 
     /// Puts the results in the active pane list (clearing the filter; for a different location, switch to that folder first, then insert the results).
-    pub(super) fn search_done(&mut self, pane: usize, root: PathBuf, outcome: Result<Vec<Entry>, String>, cancelled: bool) {
+    pub(super) fn search_done(&mut self, pane: usize, root: PathBuf, outcome: Result<Vec<Entry>, String>, cancelled: bool,folder_auto_volume:bool) {
         let results = match outcome {
             Err(_) if cancelled => {
                 self.status = search_text(&self.language_pack, "Status.Cancelled", "Search canceled.", "검색을 취소했습니다.");
@@ -678,6 +679,7 @@ impl App {
         p.entries = results.into();
         p.local_snapshot=None;
         p.entry_share_revision=None;
+        p.folder_auto_volume=Some(folder_auto_volume);
         p.selected.clear();
         p.cursor = 0;
         p.error = None;

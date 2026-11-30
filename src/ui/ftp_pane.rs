@@ -472,7 +472,7 @@ pub(super) struct PaneRemote {
     /// Permission bits from the last listing (remote path → mode). Original item +0x74 (the value passed to TfFTPAttributes).
     pub modes: Arc<Mutex<Arc<RemoteMetadata<u32>>>>,
     /// Permission texts from the last FTP listing (remote path → MLSD "perm" fact or LIST mode column), shown in the attribute cell.
-    pub permissions: Arc<Mutex<Arc<RemoteMetadata<String>>>>,
+    pub permissions: Arc<Mutex<Arc<RemoteMetadata<Arc<str>>>>>,
     /// The lines of the original pane +0x358 FTP log pane (FUN_0048d7ac). Absent on the first connection to an SFTP site.
     /// The adapter's client setup FUN_0045adac attaches an IO handler whose sent (FUN_0045afd0, direction 1) and received
     /// (FUN_0045b0b4, direction 0) callbacks forward each control line to the adapter's OnLog event (+0x48), which fills this pane.
@@ -905,6 +905,25 @@ fn to_entry(remote: &PaneRemote, item: &RemoteEntry) -> Entry {
 
 /// Read the remote listing (the FTP side of refresh). "." and ".." are dropped. Like the original FUN_0045bb0c, when hidden view is off, names starting with '.' are also dropped.
 /// Fix: previously dot files were always shown regardless of Alt+Z.
+fn intern_permission<'a>(values:&mut HashMap<&'a str,Arc<str>>,permission:&'a str)->Arc<str>{
+    if let Some(value)=values.get(permission){return value.clone();}
+    let value:Arc<str>=Arc::from(permission);
+    if values.len()<64&&permission.len()<=64{values.insert(permission,value.clone());}
+    value
+}
+#[cfg(test)]
+#[test]
+fn batch2820_permission_pool_is_exact_and_bounded(){
+    let raw:Vec<_>=(0..1000).map(|i|format!("permission-{i}")).collect();
+    let mut pool=HashMap::new();
+    let first=intern_permission(&mut pool,"-rw-r--r--");
+    assert!(Arc::ptr_eq(&first,&intern_permission(&mut pool,"-rw-r--r--")));
+    for text in &raw{assert_eq!(intern_permission(&mut pool,text).as_ref(),text);}
+    assert_eq!(pool.len(),64);
+    let long="x".repeat(1000);
+    assert_eq!(intern_permission(&mut pool,&long).as_ref(),long);
+    assert_eq!(pool.len(),64);
+}
 pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, cancel: &AtomicBool) -> Result<Vec<Entry>, String> {
     let cancelled = || cancel.load(Ordering::Relaxed);
     if cancelled() { return Err("Transfer cancelled".into()); }
@@ -918,12 +937,16 @@ pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, c
     let mut entries = Vec::with_capacity(items.len());
     let mut modes=RemoteMetadata::new(&remote.path);
     let mut permissions=RemoteMetadata::new(&remote.path);
+    let mut permission_values:HashMap<&str,Arc<str>>=HashMap::new();
     for item in items.iter() {
         if cancelled() { return Err("Transfer cancelled".into()); }
         if item.name == "." || item.name == ".." || (!show_hidden && item.name.starts_with('.')) { continue; }
         if let Some(mode) = item.mode { modes.insert(&item.name,mode); }
         entries.push(to_entry(remote, item));
-        if let Some(permission) = &item.permission { permissions.insert(&item.name,permission.clone()); }
+        if let Some(permission) = &item.permission {
+            let value=intern_permission(&mut permission_values,permission);
+            permissions.insert(&item.name,value);
+        }
     }
     if cancelled() { return Err("Transfer cancelled".into()); }
     if let Ok(mut current) = remote.modes.lock() { *current = Arc::new(modes); }

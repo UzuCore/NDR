@@ -47,8 +47,13 @@ impl ThumbnailKey {
 pub(super) struct ThumbnailCredit(Arc<std::sync::atomic::AtomicUsize>);
 impl ThumbnailCredit{
     fn reserve(count:&Arc<std::sync::atomic::AtomicUsize>)->Option<Self>{
-        count.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
-            (n<THUMBNAIL_PENDING_LIMIT).then_some(n+1)).ok()?;
+        let mut n=count.load(Ordering::Acquire);
+        loop{
+            if n>=THUMBNAIL_PENDING_LIMIT{return None;}
+            match count.compare_exchange_weak(n,n+1,Ordering::AcqRel,Ordering::Acquire){
+                Ok(_)=>break,Err(actual)=>n=actual,
+            }
+        }
         Some(Self(count.clone()))
     }
 }

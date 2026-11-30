@@ -50,6 +50,60 @@ fn batch2621_large_exact_rows_share_without_cache_revision(){
     drop(app);drop(ctx);fs::remove_dir_all(root).unwrap();
 }
 #[test]
+#[ignore="real Windows shell PNG thumbnail decoding and scrolling; isolated temporary fixture"]
+fn batch2880_real_thumbnail_decode_and_scroll(){
+    use std::os::windows::fs::MetadataExt;
+    let (root,ctx,mut app)=fixture("real-thumbnail-scroll");
+    let images=root.join("images");fs::create_dir(&images).unwrap();
+    let mut entries=Vec::new();
+    for i in 0..192usize{
+        let name=format!("qa-image-{i:03}.png");let path=images.join(&name);
+        let (w,h)=match i%3{0=>(256,256),1=>(512,192),_=>(192,512)};
+        {
+            let mut encoder=png::Encoder::new(std::io::BufWriter::new(fs::File::create(&path).unwrap()),w,h);
+            encoder.set_color(png::ColorType::Rgba);encoder.set_depth(png::BitDepth::Eight);
+            let mut writer=encoder.write_header().unwrap();
+            let mut bytes=vec![0u8;(w*h*4) as usize];
+            for (j,px) in bytes.chunks_exact_mut(4).enumerate(){
+                let stripe=((j/w as usize)/24)%2;
+                px.copy_from_slice(&[(i*13%256) as u8,if stripe==0{45}else{220},(i*31%256) as u8,255]);
+            }
+            writer.write_image_data(&bytes).unwrap();
+        }
+        let metadata=fs::metadata(&path).unwrap();
+        entries.push(Entry{path,name,is_dir:false,size:metadata.len(),modified:metadata.modified().ok(),hidden:false,attributes:metadata.file_attributes(),drive:false});
+    }
+    let started=Instant::now();let mut completed=0;let mut peak=0;let mut peak_bytes=0;
+    // Rapidly replace the first few viewports to exercise cancellation.
+    for batch in entries.chunks(16).take(3){
+        app.thumbnail_visible.clear();
+        for e in batch{let _=app.thumbnail_for(&ctx,e,256);}
+        app.retire_offscreen_thumbnails();
+    }
+    for batch in entries.chunks(16){
+        let deadline=Instant::now()+Duration::from_secs(30);
+        loop{
+            app.poll(&ctx);app.thumbnail_visible.clear();
+            let mut ready=0;
+            for e in batch{if app.thumbnail_for(&ctx,e,256).is_some(){ready+=1;}}
+            app.retire_offscreen_thumbnails();
+            let outstanding=app.thumbnail_outstanding.load(Ordering::Acquire);
+            peak=peak.max(outstanding);peak_bytes=peak_bytes.max(app.image_bytes);
+            assert!(outstanding<=16);assert!(app.image_bytes<=32*1024*1024);
+            let _=ctx.run(egui::RawInput::default(),|_|{});
+            if ready==batch.len(){completed+=ready;break;}
+            assert!(Instant::now()<deadline,"real thumbnail decode stalled at {completed}, ready={ready}, outstanding={outstanding}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    app.poll(&ctx);
+    assert_eq!(completed,192);
+    assert!(app.images.len()<=192);assert_eq!(app.image_requests.len(),0);
+    assert_eq!(app.thumbnail_outstanding.load(Ordering::Acquire),0);
+    println!("REAL_THUMBNAILS decoded={completed} outstanding_peak={peak} texture_peak_bytes={peak_bytes} elapsed_ms={}",started.elapsed().as_millis());
+    drop(app);drop(ctx);fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn batch2641_thumbnail_cache_bound_and_stale_generation(){
     let (root,ctx,mut app)=fixture("thumbnail-budget");
     // 256x256 images: the 32MiB cache can retain at most 128 of them.
@@ -4344,7 +4398,7 @@ fn automatic_folder_display_never_reverts_or_publishes_partial_totals() {
     // A temporary read failure leaves the original listing visible.
     // Previously this path cleared the old folder_sizes map entirely.
     let generation = app.panes[0].generation;
-    app.apply_listing(Listing {pane:0,generation,result:Err("temporary listing failure".into()),
+    app.apply_listing(Listing {pane:0,generation,folder_auto_volume:None,result:Err("temporary listing failure".into()),
         prepared:None,cache_revision:None,hardlinks:false,partial:None,timing_us:[0;6],skipped_device_names:0,descriptions:HashMap::new(),drive_infos:HashMap::new()},&mut Vec::new());
     assert_display(&app, Some("3.00 KB"));
     app.panes[0].folder_auto_visible.insert(path.clone());
@@ -4576,7 +4630,7 @@ fn metadata_partial_matches_full_layout_and_preserves_marks(){
     let drive_infos=app.panes[0].drive_infos.clone();
     let partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
     let generation=app.panes[0].generation;
-    let listing=Listing{pane:0,generation,result:Ok(changed),prepared:None,cache_revision:Some(2),hardlinks:false,
+    let listing=Listing{pane:0,generation,folder_auto_volume:None,result:Ok(changed),prepared:None,cache_revision:Some(2),hardlinks:false,
         partial:Some(partial),timing_us:[0;6],skipped_device_names:0,descriptions,drive_infos};
     assert!(app.apply_partial_listing_inner(listing));
     assert_eq!(app.panes[0].entries.as_ptr(),entries_ptr);
@@ -4626,7 +4680,7 @@ fn structural_partial_insert_rename_remove_matches_full_view_and_selection(){
         let mut partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),revision).unwrap();
         partial.structural=true;partial.removed=removed.into_iter().map(std::ffi::OsString::from).collect();
         revision+=1;
-        let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(changed),prepared:None,
+        let listing=Listing{pane:0,generation:app.panes[0].generation,folder_auto_volume:None,result:Ok(changed),prepared:None,
             cache_revision:Some(revision),hardlinks:false,partial:Some(partial),timing_us:[0;6],
             skipped_device_names:0,descriptions,drive_infos};
         assert!(app.apply_partial_listing_inner(listing),"structural edit {new:?}/{removed:?}");
@@ -4696,7 +4750,7 @@ fn batch801_grouped_structural_patch_matches_full_order_cells_headers_and_marks(
                 let mut partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
                 partial.structural=true;
                 partial.removed=removed.into_iter().map(std::ffi::OsString::from).collect();
-                let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(changed),prepared:None,
+                let listing=Listing{pane:0,generation:app.panes[0].generation,folder_auto_volume:None,result:Ok(changed),prepared:None,
                     cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],
                     skipped_device_names:0,descriptions,drive_infos};
                 assert!(app.apply_partial_listing_inner(listing),"{mode}/{desc}/{new:?}/{removed:?}");
@@ -4746,7 +4800,7 @@ fn batch1000_structural_patch_remeasures_a_disappearing_unique_maximum(){
     let drive_infos=app.panes[0].drive_infos.clone();
     let mut partial=plan.prepare_partial(&left,&[],&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
     partial.structural=true;partial.removed=vec![widest.into()];
-    let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(vec![]),prepared:None,
+    let listing=Listing{pane:0,generation:app.panes[0].generation,folder_auto_volume:None,result:Ok(vec![]),prepared:None,
         cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],
         skipped_device_names:0,descriptions,drive_infos};
     assert!(app.apply_partial_listing_inner(listing),"unique maximum must not force a full directory read");
@@ -4806,7 +4860,7 @@ fn batch961_size_and_month_groups_move_edited_rows_like_full_sort(){
                 let descriptions=app.panes[0].descriptions.clone();
                 let drive_infos=app.panes[0].drive_infos.clone();
                 let partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
-                let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(changed),prepared:None,
+                let listing=Listing{pane:0,generation:app.panes[0].generation,folder_auto_volume:None,result:Ok(changed),prepared:None,
                     cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],skipped_device_names:0,descriptions,drive_infos};
                 assert!(app.apply_partial_listing_inner(listing),"{group}/{sort}/{desc}");
                 let pane=&app.panes[0];
@@ -4867,7 +4921,7 @@ fn sorted_partial_edits_match_full_order_in_extension_size_modified_and_attribut
             let descriptions=app.panes[0].descriptions.clone();let drive_infos=app.panes[0].drive_infos.clone();
             let mut partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
             partial.structural=changed_path==new;
-            let listing=Listing{pane:0,generation:app.panes[0].generation,result:Ok(changed),prepared:None,
+            let listing=Listing{pane:0,generation:app.panes[0].generation,folder_auto_volume:None,result:Ok(changed),prepared:None,
                 cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],skipped_device_names:0,descriptions,drive_infos};
             assert!(app.apply_partial_listing_inner(listing),"{mode}/{desc}");
             let pane=&app.panes[0];let row=pane.entries.iter().position(|e|e.path==keep).unwrap();

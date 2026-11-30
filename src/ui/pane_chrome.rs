@@ -792,8 +792,9 @@ impl App {
         let path=&entry.path;
         pane.folder_auto_visible.insert(path.clone());
         if pane.loading||pane.error.is_some(){return false}
-        let local=*pane.folder_auto_volume.get_or_insert_with(||native::folder_size_local_volume(&pane.path));
+        let local=*pane.folder_auto_volume.get_or_insert_with(||cfg!(test)&&native::folder_size_local_volume(&pane.path));
         if !local{return false}
+        if path.parent()!=Some(pane.path.as_path())&&native::disk_capacity_root(path)!=native::disk_capacity_root(&pane.path){return false;}
         // Always restore a known display before checking cooldown, busy
         // state or pending tokens. This is also the very first paint after
         // navigation. No filesystem access or recursive scan is required.
@@ -999,7 +1000,9 @@ impl App {
             pane.folder_bytes.remove(&path);
             pane.folder_hint_bytes.remove(&path);
         }
-        pane.folder_auto_volume = None;
+        // Toggling the presentation option does not change the volume.
+        // Preserve the worker-provided classification until navigation.
+        if pane.vault.is_some(){pane.folder_auto_volume=None;}
         if self.folder_size_workers {
             let (queue, _, _) = &*self.folder_size_queue;
             queue.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| !j.cancel.load(Ordering::Relaxed));
@@ -1153,7 +1156,7 @@ impl App {
             if pane.vault.is_some() || entry.attributes & 0x400 != 0 {
                 return;
             }
-            let local = *pane.folder_auto_volume.get_or_insert_with(|| native::folder_size_local_volume(&pane.path));
+            let local=*pane.folder_auto_volume.get_or_insert_with(||cfg!(test)&&native::folder_size_local_volume(&pane.path));
             if !local {
                 return;
             }
@@ -1224,7 +1227,9 @@ impl App {
             cancel,
             automatic,
             track:automatic||pane.vault.is_none()&&pane.remote.is_none()&&pane.archive.is_none()
-                &&entry.attributes&0x400==0&&native::folder_size_local_volume(&entry.path)
+                &&entry.attributes&0x400==0
+                &&pane.folder_auto_volume.unwrap_or_else(||cfg!(test)&&native::folder_size_local_volume(&pane.path))
+                &&native::disk_capacity_root(&entry.path)==native::disk_capacity_root(&pane.path)
                 &&self.settings.flag(if index==0{"LeftAutoFolderSize"}else{"RightAutoFolderSize"},false),
             prior,
         };
