@@ -1025,8 +1025,8 @@ fn remote_conflicts_merge_folders_and_describe_the_remote_file() {
         let info = ndr::remote::ConflictInfo { remote: &file, local_dir: false, remote_is_source: true, can_resume: true, new_name: Default::default() };
         super::ftp_pane::ask_remote_conflict(&events, &cancel, "/pub/big.bin", &local_text, &info)
     });
-    let Ok(Event::Conflict { source, destination, allow_resume, reply }) = received.recv_timeout(Duration::from_secs(5)) else { panic!("conflict dialog expected") };
-    let form = super::file_operation::ConflictForm::read(&source, &destination, allow_resume);
+    let Ok(Event::Conflict { source, destination, allow_resume, snapshot, reply }) = received.recv_timeout(Duration::from_secs(5)) else { panic!("conflict dialog expected") };
+    let form = super::file_operation::ConflictForm::from_snapshot(&source,&destination,allow_resume,snapshot);
     assert_eq!((form.source_size, form.destination_size), (Some(1000), Some(10)));
     assert_eq!(form.source_modified, Some(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
     assert!(form.can_resume(), "a smaller local file can be resumed");

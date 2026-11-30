@@ -77,55 +77,16 @@ impl TransferReservation {
     }
 }
 
-/// Info about a conflict target that is not a real file (archive or remote item): (shown path, is folder, size, modified time, remote).
-/// The job thread sets it before asking and removes it after the answer.
-type VirtualEntry = (PathBuf, bool, Option<u64>, Option<SystemTime>, bool);
-static VIRTUAL_ENTRIES: std::sync::Mutex<Vec<VirtualEntry>> = std::sync::Mutex::new(Vec::new());
-
-fn put_virtual_entry(path: &Path, info: Option<(bool, Option<u64>, Option<SystemTime>)>, remote: bool) {
-    let mut entries = VIRTUAL_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
-    entries.retain(|(p, ..)| p != path);
-    if let Some((directory, size, modified)) = info {
-        entries.push((path.to_path_buf(), directory, size, modified, remote));
-    }
-}
-
-/// Archive item shown in the conflict window.
-pub(super) fn set_virtual_entry(path: &Path, info: Option<(bool, Option<u64>, Option<SystemTime>)>) {
-    put_virtual_entry(path, info, false);
-}
-
-/// Remote (FTP/SFTP) item shown in the conflict window; the window then uses the original FTP button set (FUN_00467764).
-pub(super) fn set_remote_entry(path: &Path, info: Option<(bool, Option<u64>, Option<SystemTime>)>) {
-    put_virtual_entry(path, info, true);
-}
-
-fn is_remote_entry(path: &Path) -> bool {
-    VIRTUAL_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(p, .., remote)| *remote && p == path)
-}
-
-fn describe(path: &Path) -> (bool, Option<u64>, Option<SystemTime>) {
-    // For archive and remote items, the info set by the job thread wins (so "/dir/a" is not resolved to a real file on the current drive).
-    if let Some((_, directory, size, modified, _)) = VIRTUAL_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, ..)| p == path) {
-        return (*directory, *size, *modified);
-    }
-    match fs::symlink_metadata(path) {
-        Ok(m) => {
-            let attributes = m.file_attributes();
-            let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-            let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-            (directory, (!directory && !reparse).then(|| m.len()), m.modified().ok())
-        }
-        Err(_) => (false, None, None),
-    }
-}
-
 impl ConflictForm {
+    /// Isolated sample dialogs/tests can still construct a local form.
     pub(super) fn read(source: &Path, destination: &Path, allow_resume: bool) -> Self {
-        let (source_dir, source_size, source_modified) = describe(source);
-        let (destination_dir, destination_size, destination_modified) = describe(destination);
-        let remote = is_remote_entry(source) || is_remote_entry(destination);
-        Self { source: source.into(), destination: destination.into(), source_dir, destination_dir, source_size, destination_size, source_modified, destination_modified, allow_resume, remote, apply_all: false, icons: [None, None], textures: [None, None] }
+        Self::from_snapshot(source,destination,allow_resume,fsops::ConflictSnapshot::read(source,destination))
+    }
+    pub(super) fn from_snapshot(source:&Path,destination:&Path,allow_resume:bool,snapshot:fsops::ConflictSnapshot)->Self{
+        Self{source:source.into(),destination:destination.into(),source_dir:snapshot.source.directory,
+            destination_dir:snapshot.destination.directory,source_size:snapshot.source.size,destination_size:snapshot.destination.size,
+            source_modified:snapshot.source.modified,destination_modified:snapshot.destination.modified,allow_resume,
+            remote:snapshot.remote,apply_all:false,icons:[None,None],textures:[None,None]}
     }
     /// C# CanResume.
     pub(super) fn can_resume(&self) -> bool {
@@ -456,7 +417,7 @@ pub(super) enum JobReport {
     /// Status line summary, plus an error text window when there are errors (archive, split, join, folder size and so on).
     Generic,
     /// C# ReportFileOperationResult(verb). requested = number of chosen items.
-    Transfer { verb: (&'static str, &'static str), requested: usize, clear_clipboard: bool },
+    Transfer { verb: (&'static str, &'static str), requested: usize, clipboard_sequence:Option<u32> },
     /// End of C# DeleteSelectedAsync: skipped = protected items chosen to keep.
     Delete { recycle: bool, skipped: usize },
     /// End of C# ShredAsync.
@@ -717,10 +678,18 @@ impl App {
         if matches!(kind, TransferKind::OtherPane | TransferKind::Folder) {
             self.original_take_marks(&sources);
         }
-        if self.try_external_copy(&sources, &destination, moving, kind) {
-            return;
-        }
         self.remember_destination(&destination);
+        let program=self.settings.flag("UseCopyHandler",false)
+            .then(||compat::expand_setting(&self.settings.text("CopyHandlerPath","")))
+            .filter(|p|!p.trim().is_empty());
+        if let Some(program)=program{
+            self.start_external_copy(program,sources,destination,moving,kind);
+        }else{
+            let sequence=(moving&&kind==TransferKind::Paste).then_some(self.clipboard_sequence).flatten();
+            self.local_transfer_native(sources,destination,moving,kind,sequence);
+        }
+    }
+    pub(super) fn local_transfer_native(&mut self,sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:TransferKind,clipboard_sequence:Option<u32>){
         let (title, verb) = match (moving, kind) {
             (true, _) => (transfer_title(&self.language_pack, "NDR.OP_TRANSFER_MOVE_ITEMS", "RES.FUNC_MOVETO", "Move items"), ("이동", "move")),
             (false, TransferKind::Paste) => (transfer_title(&self.language_pack, "NDR.OP_TRANSFER_PASTE_ITEMS", "RES.FUNC_EDITPASTE", "Paste items"), ("붙여넣기", "paste")),
@@ -737,13 +706,18 @@ impl App {
             prefer_bytes: !moving,
             caption: None,
         };
-        let report = JobReport::Transfer { verb, requested: sources.len(), clear_clipboard: moving && kind == TransferKind::Paste };
+        let report=JobReport::Transfer{verb,requested:sources.len(),clipboard_sequence};
         self.start_job(title, Operation::Copy { sources, destination, move_files: moving }, report, Some(progress));
     }
 
     /// Conflict question: answers at once when an apply-to-all answer fits, otherwise FileConflictWindow.
-    pub(super) fn ask_file_conflict(&mut self, source: PathBuf, destination: PathBuf, allow_resume: bool, reply: Sender<ConflictChoice>) {
-        let mut form = ConflictForm::read(&source, &destination, allow_resume);
+    #[cfg(test)]
+    pub(super) fn ask_file_conflict(&mut self,source:PathBuf,destination:PathBuf,allow_resume:bool,reply:Sender<ConflictChoice>){
+        let snapshot=fsops::ConflictSnapshot::read(&source,&destination);
+        self.ask_file_conflict_snapshot(source,destination,allow_resume,snapshot,reply)
+    }
+    pub(super) fn ask_file_conflict_snapshot(&mut self,source:PathBuf,destination:PathBuf,allow_resume:bool,snapshot:fsops::ConflictSnapshot,reply:Sender<ConflictChoice>){
+        let mut form=ConflictForm::from_snapshot(&source,&destination,allow_resume,snapshot);
         let owner = self.job.as_ref().map(|job| job.serial);
         let policy = self.job.as_ref().and_then(|job| job.conflict_policy)
             .or_else(|| owner.is_none().then_some(self.conflict_all).flatten());
@@ -752,7 +726,14 @@ impl App {
             return;
         }
         // Original FUN_00422314: imgOrg = the existing item, imgNew = the shell icon of the item being copied (SHGetFileInfoW SHGFI_ICON).
-        form.icons = [(self.system.large_icon)(&destination), (self.system.large_icon)(&source)];
+        // Avoid shell namespace/provider I/O on the UI for redirected and
+        // virtual items. Keep the ordinary local file's exact shell icon.
+        let icon=|path:&Path,side:fsops::ConflictSide|{
+            if side.virtual_item||!native::direct_disk_hint(path){
+                native::shell_large_type_icon(path,side.directory)
+            }else{(self.system.large_icon)(path)}
+        };
+        form.icons=[icon(&destination,snapshot.destination),icon(&source,snapshot.source)];
         let title = self.language_pack.text("formFileExists.Form.Caption", "Confirm File/Folder Replace");
         self.push_original_dialog(title, DialogKind::FileConflict(Box::new(form)), move |app, result, _| {
             let choice = match result {
@@ -1102,7 +1083,7 @@ impl App {
                     self.show_error_text(&title, &errors);
                 }
             }
-            JobReport::Transfer { verb, requested, clear_clipboard } => {
+            JobReport::Transfer { verb, requested, clipboard_sequence } => {
                 let v = match verb.1 {
                     "move" | "moving" => self.language_pack.text("NDR.OP_TRANSFER_VERB_MOVE", "move"),
                     "paste" => self.language_pack.text("NDR.OP_TRANSFER_VERB_PASTE", "paste"),
@@ -1138,9 +1119,9 @@ impl App {
                     self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_SKIPPED_SUMMARY", "{0} finished: skipped {1} item(s).", &[&initial_v, &n0(skipped)]);
                     return;
                 }
-                if clear_clipboard {
-                    self.clipboard = None;
-                    self.clipboard_sequence = None;
+                if clipboard_sequence.is_some()&&clipboard_sequence==self.clipboard_sequence{
+                    self.clipboard=None;
+                    self.clipboard_sequence=None;
                 }
                 self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_DONE_SUMMARY", "Finished: {0} {1} requested item(s).", &[&v, &n0(requested)]);
                 self.play_operation_completion_sound();
@@ -1197,63 +1178,53 @@ impl App {
     /// C# TryExternalCopyAsync: with UseCopyHandler and an existing CopyHandlerPath file (environment variables expanded), hands over to that program and returns true.
     /// KillCopy (GUI) and kc (console) take an ANSI list file, TeraCopy 4+ uses SendTo for multi-item copies, the rest get "Copy|Move source|*list destination /Close".
     /// When the program ends both panes refresh and a status text is written like C#. Failures show a warning box (C# RunSafely).
-    fn try_external_copy(&mut self, sources: &[PathBuf], destination: &Path, moving: bool, kind: TransferKind) -> bool {
-        if !self.settings.flag("UseCopyHandler", false) {
-            return false;
-        }
-        let program = compat::expand_setting(&self.settings.text("CopyHandlerPath", ""));
-        if program.trim().is_empty() || !Path::new(&program).is_file() {
-            return false;
-        }
-        let mut paths: Vec<String> = Vec::new();
-        for source in sources.iter().filter(|p| p.exists()) {
-            let full = std::path::absolute(source).unwrap_or_else(|_| source.clone()).to_string_lossy().into_owned();
-            if !paths.iter().any(|p| p.eq_ignore_ascii_case(&full)) {
-                paths.push(full);
+    fn start_external_copy(&mut self,program:String,mut sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:TransferKind){
+        // Capture relative paths before the user navigates another pane.
+        for source in &mut sources{if let Ok(full)=std::path::absolute(&*source){*source=full;}}
+        let destination=std::path::absolute(&destination).unwrap_or(destination);
+        let program=std::path::absolute(&program).map(|p|p.to_string_lossy().into_owned()).unwrap_or(program);
+        self.status=super::file_commands::operation_format(&self.language_pack,"NDR.OP_TRANSFER_EXTERNAL_PROCESSING","External copy handler is processing {0} item(s).",&[&n0(sources.len())]);
+        let clipboard_sequence=(moving&&kind==TransferKind::Paste).then_some(self.clipboard_sequence).flatten();
+        let runner=self.program_runner;
+        let tx=self.async_tx.clone();
+        let language=self.language_pack.clone();
+        thread::spawn(move||{
+            // The handler itself and its source metadata may be on an
+            // unavailable redirector. No provider probes on the UI.
+            let paths=if Path::new(&program).is_file(){external_source_paths(&sources)}else{Vec::new()};
+            if paths.is_empty(){
+                let _=tx.send(AsyncResult::ExternalCopyFallback{sources,destination,moving,kind,clipboard_sequence});
+                return;
             }
-        }
-        if paths.is_empty() {
-            return false;
-        }
-        let target = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
-        self.remember_destination(&target);
-        let target = target.to_string_lossy().into_owned();
-        let name = Path::new(&program).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let kill_gui = name.contains("killcopy");
-        let kill_console = name == "kc";
-        let count = paths.len();
-        self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_EXTERNAL_PROCESSING", "External copy handler is processing {0} item(s).", &[&n0(count)]);
-        let done = match (kind, moving) {
-            (TransferKind::OtherPane, false) => Some(super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_EXTERNAL_COPIED", "Copied {0} item(s).", &[&n0(count)])),
-            (TransferKind::OtherPane, true) => Some(super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_EXTERNAL_MOVED", "Moved {0} item(s).", &[&n0(count)])),
-            (TransferKind::Drag, false) => Some(super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_EXTERNAL_DRAG_COPIED", "Copied {0} dragged item(s).", &[&n0(count)])),
-            (TransferKind::Drag, true) => Some(super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_EXTERNAL_DRAG_MOVED", "Moved {0} dragged item(s).", &[&n0(count)])),
-            _ => None,
-        };
-        let clear_clipboard = moving && kind == TransferKind::Paste;
-        let runner = self.program_runner;
-        let tx = self.async_tx.clone();
-        let teracopy = !moving && paths.len() >= 2 && name.contains("teracopy") && native::file_major_version(Path::new(&program)).is_some_and(|v| v >= 4) && {
-            // C#: estimated command line length (with quotes) below 30,000.
-            let estimate = program.len() * 2 + target.len() * 2 + 256 + paths.iter().map(|p| p.len() * 2 + 8).sum::<usize>();
-            estimate < 30_000
-        };
-        let language = self.language_pack.clone();
-        thread::spawn(move || {
-            let result = run_external_copy(&language, runner, &program, &paths, &target, moving, kill_gui, kill_console, teracopy);
-            let _ = tx.send(AsyncResult::ExternalCopy { result, status: done, clear_clipboard });
+            let target=destination.to_string_lossy().into_owned();
+            let name=Path::new(&program).file_stem().map(|s|s.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let kill_gui=name.contains("killcopy");
+            let kill_console=name=="kc";
+            let count=paths.len();
+            let done=match(kind,moving){
+                (TransferKind::OtherPane,false)=>Some(super::file_commands::operation_format(&language,"NDR.OP_TRANSFER_EXTERNAL_COPIED","Copied {0} item(s).",&[&n0(count)])),
+                (TransferKind::OtherPane,true)=>Some(super::file_commands::operation_format(&language,"NDR.OP_TRANSFER_EXTERNAL_MOVED","Moved {0} item(s).",&[&n0(count)])),
+                (TransferKind::Drag,false)=>Some(super::file_commands::operation_format(&language,"NDR.OP_TRANSFER_EXTERNAL_DRAG_COPIED","Copied {0} dragged item(s).",&[&n0(count)])),
+                (TransferKind::Drag,true)=>Some(super::file_commands::operation_format(&language,"NDR.OP_TRANSFER_EXTERNAL_DRAG_MOVED","Moved {0} dragged item(s).",&[&n0(count)])),
+                _=>None,
+            };
+            let teracopy=!moving&&paths.len()>=2&&name.contains("teracopy")&&native::file_major_version(Path::new(&program)).is_some_and(|v|v>=4)&&{
+                let estimate=program.len()*2+target.len()*2+256+paths.iter().map(|p|p.len()*2+8).sum::<usize>();
+                estimate<30_000
+            };
+            let result=run_external_copy(&language,runner,&program,&paths,&target,moving,kill_gui,kill_console,teracopy);
+            let _=tx.send(AsyncResult::ExternalCopy{result,status:done,clipboard_sequence});
         });
-        true
     }
 
-    pub(super) fn external_copy_done(&mut self, result: Result<(), String>, status: Option<String>, clear_clipboard: bool) {
+    pub(super) fn external_copy_done(&mut self,result:Result<(),String>,status:Option<String>,clipboard_sequence:Option<u32>){
         self.refresh(0);
         self.refresh(1);
         match result {
             Ok(()) => {
-                if clear_clipboard {
-                    self.clipboard = None;
-                    self.clipboard_sequence = None;
+                if clipboard_sequence.is_some()&&clipboard_sequence==self.clipboard_sequence{
+                    self.clipboard=None;
+                    self.clipboard_sequence=None;
                 }
                 if let Some(status) = status {
                     self.status = status;
@@ -1274,11 +1245,53 @@ fn capitalize(text: &str) -> String {
     chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
 }
 
-/// Temporary list file name (C# ndr-copy-{Guid:N}).
-fn list_path(extension: &str) -> PathBuf {
-    let mut bytes = [0u8; 16];
-    let _ = native::random_bytes(&mut bytes);
-    std::env::temp_dir().join(format!("ndr-copy-{}.{extension}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+/// Linear deduplication, retaining original order and exact Linux names.
+fn external_source_paths(sources:&[PathBuf])->Vec<String>{
+    let mut seen=std::collections::HashSet::with_capacity(sources.len());
+    let mut paths=Vec::with_capacity(sources.len());
+    for source in sources{
+        let full=source.to_string_lossy().into_owned();
+        let key=if fsops::is_wsl_unc(source){fsops::operation_path_key(source)}else{full.to_ascii_lowercase()};
+        if !seen.contains(&key)&&source.exists(){seen.insert(key);paths.push(full);}
+    }
+    paths
+}
+/// Temporary list file name (C# ndr-copy-{Guid:N}). Never truncate a
+/// pre-existing file and never fall back to a predictable random name.
+fn list_path(extension:&str)->Result<PathBuf,String>{
+    let mut bytes=[0u8;16];
+    native::random_bytes(&mut bytes)?;
+    Ok(std::env::temp_dir().join(format!("ndr-copy-{}.{extension}",bytes.iter().map(|b|format!("{b:02x}")).collect::<String>())))
+}
+fn write_external_list(file:&Path,paths:&[String],ansi:bool,cleanup:&mut Option<PathBuf>)->Result<(),String>{
+    use std::io::Write;
+    let opened=fs::OpenOptions::new().write(true).create_new(true).open(file).map_err(|e|e.to_string())?;
+    *cleanup=Some(file.to_owned());
+    let mut writer=std::io::BufWriter::new(opened);
+    if !ansi{writer.write_all(b"\xef\xbb\xbf").map_err(|e|e.to_string())?;}
+    for path in paths{
+        if path.contains(['\r','\n','\0']){return Err("External copy list cannot represent a path containing a newline or NUL.".into());}
+        if ansi{
+            let bytes=ndr::split::ansi_bytes(path).ok_or("KillCopy reads file lists using the current Windows ANSI code page, which cannot represent one or more selected paths. Use a Unicode-capable handler such as TeraCopy for these paths.")?;
+            writer.write_all(&bytes).map_err(|e|e.to_string())?;
+        }else{writer.write_all(path.as_bytes()).map_err(|e|e.to_string())?;}
+        writer.write_all(b"\r\n").map_err(|e|e.to_string())?;
+    }
+    writer.flush().map_err(|e|e.to_string())
+}
+#[test]
+fn batch7741_external_list_uses_exclusive_creation_and_keeps_bom_and_order(){
+    let file=list_path("txt").unwrap();
+    let paths=vec!["a".into(),"b".into()];
+    let mut cleanup=None;
+    write_external_list(&file,&paths,false,&mut cleanup).unwrap();
+    assert_eq!(fs::read(&file).unwrap(),b"\xef\xbb\xbfa\r\nb\r\n");
+    let mut other=None;
+    assert!(write_external_list(&file,&["replace".into()],false,&mut other).is_err());
+    assert!(other.is_none());assert_eq!(fs::read(&file).unwrap(),b"\xef\xbb\xbfa\r\nb\r\n");
+    fs::remove_file(&file).unwrap();
+    assert!(write_external_list(&file,&["bad\nname".into()],false,&mut cleanup).is_err());
+    assert_eq!(cleanup.as_ref(),Some(&file));fs::remove_file(file).unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1289,15 +1302,9 @@ fn run_external_copy(language: &compat::Language, runner: fn(&Path, &[String], &
         let mut args = Vec::new();
         if kill_gui || kill_console {
             // KillCopy reads the list in the current ANSI code page.
-            let mut bytes = Vec::new();
-            for path in paths {
-                bytes.extend(ndr::split::ansi_bytes(path).ok_or("KillCopy reads file lists using the current Windows ANSI code page, which cannot represent one or more selected paths. Use a Unicode-capable handler such as TeraCopy for these paths.")?);
-                bytes.extend(b"\r\n");
-            }
-            let file = list_path("lst");
-            fs::write(&file, bytes).map_err(|e| e.to_string())?;
-            let shown = file.to_string_lossy().into_owned();
-            list = Some(file);
+            let file=list_path("lst")?;
+            write_external_list(&file,paths,true,&mut list)?;
+            let shown=file.to_string_lossy().into_owned();
             if kill_gui {
                 args.push(format!("/{shown}/{target}/{}", if moving { " -m" } else { "" }));
             } else {
@@ -1321,15 +1328,9 @@ fn run_external_copy(language: &compat::Language, runner: fn(&Path, &[String], &
             if paths.len() == 1 {
                 args.push(paths[0].clone());
             } else {
-                let file = list_path("txt");
-                let mut text = String::from("\u{feff}");
-                for path in paths {
-                    text += path;
-                    text += "\r\n";
-                }
-                fs::write(&file, text).map_err(|e| e.to_string())?;
-                args.push(format!("*{}", file.display()));
-                list = Some(file);
+                let file=list_path("txt")?;
+                write_external_list(&file,paths,false,&mut list)?;
+                args.push(format!("*{}",file.display()));
             }
             args.push(target.to_owned());
             args.push("/Close".into());

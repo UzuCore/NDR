@@ -1618,6 +1618,21 @@ pub fn shell_large_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
+/// Attribute-only icon for a virtual or redirected conflict side. Pass a
+/// basename, never a real UNC/pseudo-archive path, to the shell.
+pub fn shell_large_type_icon(path:&Path,directory:bool)->Option<(usize,usize,Vec<u8>)>{
+    let candidate=if directory{std::ffi::OsStr::new("folder")}else{path.file_name().unwrap_or(std::ffi::OsStr::new("."))};
+    let name=wide(candidate);
+    let attributes=if directory{FILE_ATTRIBUTE_DIRECTORY}else{FILE_ATTRIBUTE_NORMAL};
+    let mut info:SHFILEINFOW=unsafe{std::mem::zeroed()};
+    // SAFETY: the basename is NUL-terminated, the returned HICON is owned.
+    unsafe{
+        let result=SHGetFileInfoW(name.as_ptr(),attributes,&mut info,size_of::<SHFILEINFOW>() as u32,SHGFI_ICON|SHGFI_USEFILEATTRIBUTES);
+        if result==0||info.hIcon.is_null(){return None}
+        let pixels=icon_rgba(info.hIcon,32).ok();DestroyIcon(info.hIcon);pixels
+    }
+}
+
 /// Whether this is "X:\" (a drive root).
 fn is_drive_root(path: &Path) -> bool {
     let text = path.to_string_lossy();

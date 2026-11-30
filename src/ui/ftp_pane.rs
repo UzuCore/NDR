@@ -36,11 +36,14 @@ pub(super) fn ask_remote_conflict(events: &Sender<Event>, cancel: &AtomicBool, s
     if info.remote.is_dir && info.local_dir {
         return ConflictChoice::Overwrite;
     }
-    let remote = Path::new(if info.remote_is_source { source } else { destination });
-    let modified = info.remote.modified.and_then(|s| u64::try_from(s).ok()).map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s));
-    super::file_operation::set_remote_entry(remote, Some((info.remote.is_dir, (!info.remote.is_dir).then_some(info.remote.size), modified)));
-    let choice = loop {
-        let choice = super::commands::ask_conflict_resumable(events, cancel, Path::new(source), Path::new(destination), info.can_resume);
+    let modified=info.remote.modified.and_then(|s|u64::try_from(s).ok()).and_then(|s|std::time::UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+    let remote=fsops::ConflictSide::virtual_item(info.remote.is_dir,Some(info.remote.size),modified);
+    let choice=loop{
+        if cancel.load(Ordering::Relaxed){break ConflictChoice::Cancel}
+        let local=fsops::ConflictSide::read(Path::new(if info.remote_is_source{destination}else{source}));
+        let snapshot=if info.remote_is_source{fsops::ConflictSnapshot{source:remote,destination:local,remote:true}}
+            else{fsops::ConflictSnapshot{source:local,destination:remote,remote:true}};
+        let choice=super::commands::ask_conflict_snapshot(events,cancel,Path::new(source),Path::new(destination),info.can_resume,snapshot);
         if choice != ConflictChoice::Rename {
             break choice;
         }
@@ -69,7 +72,6 @@ pub(super) fn ask_remote_conflict(events: &Sender<Event>, cancel: &AtomicBool, s
             Ok(_) => continue,
         }
     };
-    super::file_operation::set_remote_entry(remote, None);
     choice
 }
 

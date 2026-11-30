@@ -255,11 +255,14 @@ impl ScanEngine {
         Some((previous.summary.clone(),previous.measured))
     }
     pub fn prune_idle(&mut self) {
-        self.checkpoints.retain(|_, c| c.used.elapsed() < CHECKPOINT_IDLE && c.measured.elapsed() < FULL_AUDIT_AGE && c.watch.unchanged());
+        let now=Instant::now();
+        self.checkpoints.retain(|_,c|now.saturating_duration_since(c.used)<CHECKPOINT_IDLE
+            &&now.saturating_duration_since(c.measured)<FULL_AUDIT_AGE&&c.watch.unchanged());
     }
     pub fn scan_for_media(&mut self, path: &Path, cancel: &AtomicBool, force_full: bool, root_watch: &FolderSizeWatch, media: native::FolderSizeMedia) -> Option<(FolderSizeSummary, ScanWork)> {
-        let policy = ScanPolicy::for_media(media);
-        if force_full {
+        if cancel.load(Ordering::Relaxed){return None;}
+        let policy=ScanPolicy::for_media(media);
+        if force_full{
             // A full audit must also retire descendant observations it
             // may not revisit separately because of the checkpoint limit.
             self.checkpoints.retain(|p, _| !p.starts_with(path));
@@ -277,19 +280,22 @@ impl ScanEngine {
             // Verify the known aliases once more before publishing. An
             // overflow is still a valid complete scan, but is not reusable.
             if !summary.link_overflow && !root_watch.reusable(path){work.root_stable=false;}
-            if work.root_stable{for (p, checkpoint) in staged { self.insert(p, checkpoint); }}
+            if work.root_stable{self.insert_batch(staged);}
         }
         Some((summary, work))
     }
-    fn insert(&mut self, path: PathBuf, checkpoint: Checkpoint) {
-        if let Some(existing)=self.checkpoints.get_mut(&path){
-            *existing=checkpoint;
-            return;
-        }
-        if self.checkpoints.len() >= CHECKPOINT_LIMIT {
-            if let Some(old) = self.checkpoints.iter().min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone()) { self.checkpoints.remove(&old); }
-        }
-        self.checkpoints.insert(path, checkpoint);
+    #[cfg(test)]
+    fn insert(&mut self,path:PathBuf,checkpoint:Checkpoint){self.insert_batch([(path,checkpoint)]);}
+    /// One partition for an entire scan instead of a full-map minimum
+    /// search for each new watch. Only evicted path keys are cloned.
+    fn insert_batch(&mut self,staged:impl IntoIterator<Item=(PathBuf,Checkpoint)>){
+        self.checkpoints.extend(staged);
+        let excess=self.checkpoints.len().saturating_sub(CHECKPOINT_LIMIT);
+        if excess==0{return}
+        let mut order:Vec<_>=self.checkpoints.iter().map(|(path,c)|(c.used,path)).collect();
+        order.select_nth_unstable(excess);
+        let evicted:Vec<_>=order.into_iter().take(excess).map(|(_,p)|p.clone()).collect();
+        for p in evicted{self.checkpoints.remove(&p);}
     }
     fn branch(&mut self, path: &Path, depth: usize, known_directory: bool, staged: &mut Vec<(PathBuf, Checkpoint)>, cancel: &AtomicBool, force_full: bool, work:&mut ScanWork,policy:ScanPolicy,verify:bool,oldest:&mut Instant) -> Option<FolderSizeSummary> {
         if cancel.load(Ordering::Relaxed) { return None; }
@@ -655,6 +661,23 @@ mod tests {
         assert!(engine.scan(&root, &cancel, false, &FolderSizeWatch::open(&root).unwrap()).is_none());
         drop(engine);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn batch7861_checkpoint_batch_keeps_newest_watches_and_cancel_preserves_cache(){
+        let root=fixture("batch-eviction");
+        let now=Instant::now();
+        let mut engine=ScanEngine::default();
+        let staged=(0..CHECKPOINT_LIMIT+32).map(|i|{
+            (root.join(format!("{i:04}")),Checkpoint{watch:FolderSizeWatch::open(&root).unwrap(),
+                summary:FolderSizeSummary::default(),measured:now,used:now-Duration::from_millis((CHECKPOINT_LIMIT+32-i) as u64)})
+        }).collect::<Vec<_>>();
+        engine.insert_batch(staged);
+        assert_eq!(engine.checkpoints.len(),CHECKPOINT_LIMIT);
+        for i in 0..CHECKPOINT_LIMIT+32{assert_eq!(engine.checkpoints.contains_key(&root.join(format!("{i:04}"))),i>=32);}
+        let stop=AtomicBool::new(true);
+        assert!(engine.scan(&root,&stop,true,&FolderSizeWatch::open(&root).unwrap()).is_none());
+        assert_eq!(engine.checkpoints.len(),CHECKPOINT_LIMIT);
+        drop(engine);fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn checkpoint_count_stays_bounded() {

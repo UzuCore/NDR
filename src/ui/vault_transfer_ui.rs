@@ -443,19 +443,18 @@ impl App {
         };
         if let Some(item) = occupied.filter(|_| !job.replace) {
             let (source, target) = Self::vault_task_paths(&job, &target_name);
-            if job.kind != VaultTransferKind::Import {
-                if let Some((folder, size)) = self.vault_task_source_info(&job) {
-                    super::file_operation::set_virtual_entry(&source, Some((folder, (!folder).then_some(size), None)));
-                }
-            }
-            if job.kind != VaultTransferKind::Export {
-                super::file_operation::set_virtual_entry(&target,
-                    Some((item.folder, (!item.folder).then_some(item.size.max(0) as u64), None)));
-            }
-            let (sender, receiver) = mpsc::channel();
-            self.ask_file_conflict(source.clone(), target.clone(), false, sender);
-            super::file_operation::set_virtual_entry(&source, None);
-            super::file_operation::set_virtual_entry(&target, None);
+            let source_side=if job.kind==VaultTransferKind::Import{
+                fsops::ConflictSide::read(&source)
+            }else{
+                let (folder,size)=self.vault_task_source_info(&job).map(|(folder,size)|(folder,Some(size))).unwrap_or((false,None));
+                fsops::ConflictSide::virtual_item(folder,size,None)
+            };
+            let destination_side=if job.kind==VaultTransferKind::Export{
+                fsops::ConflictSide::read(&target)
+            }else{fsops::ConflictSide::virtual_item(item.folder,Some(item.size.max(0) as u64),None)};
+            let snapshot=fsops::ConflictSnapshot{source:source_side,destination:destination_side,remote:false};
+            let (sender,receiver)=mpsc::channel();
+            self.ask_file_conflict_snapshot(source,target,false,snapshot,sender);
             job.waiting_conflict = Some(receiver);
             self.vault_transfer = Some(job);
             ctx.request_repaint();

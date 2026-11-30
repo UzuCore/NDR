@@ -145,6 +145,22 @@ fn apply_to_all_skip_reports_every_conflict_to_the_ui() {
 }
 
 #[test]
+fn batch7681_conflict_snapshot_remains_private_and_does_not_reopen_paths(){
+    let (root,_ctx,_app)=fixture("conflict-snapshot");
+    let local=root.join("left/a.txt");
+    fs::write(&local,b"abc").unwrap();
+    let a=fsops::ConflictSnapshot{source:fsops::ConflictSide::virtual_item(false,Some(100),None),destination:fsops::ConflictSide::read(&local),remote:true};
+    let b=fsops::ConflictSnapshot{source:fsops::ConflictSide::virtual_item(true,None,None),destination:fsops::ConflictSide::read(&local),remote:false};
+    fs::remove_file(&local).unwrap();
+    let shown=Path::new("/same/name");
+    let first=super::file_operation::ConflictForm::from_snapshot(shown,&local,true,a);
+    let second=super::file_operation::ConflictForm::from_snapshot(shown,&local,true,b);
+    assert_eq!((first.source_size,first.destination_size,first.can_resume(),first.remote),(Some(100),Some(3),true,true));
+    assert!(second.source_dir&&!second.can_resume()&&!second.remote);
+    drop(_app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn apply_to_all_choice_is_private_to_each_concurrent_copy() {
     let (root, _ctx, mut app) = fixture("isolated-conflicts");
     let (_sender_one, receiver_one) = mpsc::channel();
@@ -619,6 +635,35 @@ fn conflict_window_progress_window_and_reports_follow_csharp() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn batch7742_missing_external_handler_falls_back_to_native_and_keeps_newer_history(){
+    let (root,ctx,mut app)=fixture("external-fallback");
+    app.settings.set_text("CopyHandlerPath",root.join("missing.exe").to_string_lossy());
+    app.settings.values.insert("UseCopyHandler".into(),serde_json::json!(true));
+    let source=root.join("left/fallback-owned.txt");let destination=root.join("right");
+    fs::write(&source,b"owned fallback content").unwrap();
+    app.local_transfer(vec![source.clone()],destination.clone(),false,super::file_operation::TransferKind::Paste);
+    assert!(app.job.is_none(),"preflight is asynchronous");
+    wait(&mut app,&ctx,|a|a.job.is_some()&&finished(a));
+    assert_eq!(fs::read(destination.join("fallback-owned.txt")).unwrap(),fs::read(source).unwrap());
+    let older=app.destination_history_serial+1;let newer=older+1;
+    app.destination_history_serial=newer;
+    app.apply_destination_history(newer,"newer".into(),"2026-11-30T20:00:01.0000000Z".into());
+    app.apply_destination_history(older,"older".into(),"2026-11-30T20:00:00.0000000Z".into());
+    assert_eq!(app.settings.text("LastDestination",""),"newer");
+    app.destination_history_floor=newer;
+    app.settings.values.insert("MostUsedDestinations".into(),serde_json::json!([]));
+    app.apply_destination_history(older,"older".into(),"2026-11-30T20:00:00.0000000Z".into());
+    assert!(app.settings.values["MostUsedDestinations"].as_array().unwrap().is_empty());
+    // An earlier handler completion must not clear a later clipboard.
+    let latest=root.join("left/b.txt");
+    app.clipboard=Some((vec![latest.clone()],true));app.clipboard_sequence=Some(101);
+    app.external_copy_done(Ok(()),None,Some(100));
+    assert_eq!(app.clipboard,Some((vec![latest.clone()],true)));
+    app.external_copy_done(Ok(()),None,Some(101));
+    assert!(app.clipboard.is_none()&&app.clipboard_sequence.is_none());
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn external_copy_handler_follows_csharp() {
     let (root, ctx, mut app) = fixture("external");

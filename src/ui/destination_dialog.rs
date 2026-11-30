@@ -637,6 +637,9 @@ impl App {
                     if answer != IDYES {
                         return;
                     }
+                    // An older in-flight network probe cannot resurrect a
+                    // destination that the user explicitly removed.
+                    app.destination_history_floor=app.destination_history_serial;
                     if let Some(items) = app.settings.values.get_mut("MostUsedDestinations").and_then(|v| v.as_array_mut()) {
                         let before = items.len();
                         items.retain(|item| !item.get("Path").and_then(|p| p.as_str()).is_some_and(|p| ndr::names::equals_ignore_case(p, &path)));
@@ -661,6 +664,7 @@ impl App {
                     if answer != IDYES {
                         return;
                     }
+                    app.destination_history_floor=app.destination_history_serial;
                     app.settings.values.insert("MostUsedDestinations".into(), serde_json::json!([]));
                     app.save();
                     if let Some(form) = app.destination_form() {
@@ -675,15 +679,29 @@ impl App {
     /// Original FUN_0046e6ec: ignores an empty path, drops a trailing '\' except at a root, then raises the count and sets the date of the
     /// entry with the same path (case-insensitive) or adds one with count 1. Folders that no longer exist are dropped when saving (FUN_0046e4dc).
     pub(super) fn remember_destination(&mut self, destination: &Path) {
-        if !destination.is_dir() {
-            return;
-        }
-        let full = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf()).to_string_lossy().into_owned();
-        let full = if full.len() > 3 { full.trim_end_matches(['\\', '/']).to_owned() } else { full };
-        self.settings.set_text("LastDestination", &full);
+        self.destination_history_serial=self.destination_history_serial.saturating_add(1);
+        let serial=self.destination_history_serial;
+        let destination=std::path::absolute(destination).unwrap_or_else(|_|destination.to_path_buf());
+        let full=destination.to_string_lossy().into_owned();
+        let full=if full.len()>3{full.trim_end_matches(['\\','/']).to_owned()}else{full};
         // System.Text.Json DateTime (UTC): 7 fractional digits.
-        let utc = chrono::Utc::now();
-        let now = format!("{}.{:07}Z", utc.format("%Y-%m-%dT%H:%M:%S"), chrono::Timelike::nanosecond(&utc) / 100);
+        let utc=chrono::Utc::now();
+        let now=format!("{}.{:07}Z",utc.format("%Y-%m-%dT%H:%M:%S"),chrono::Timelike::nanosecond(&utc)/100);
+        if native::direct_disk_hint(&destination){
+            if destination.is_dir(){self.apply_destination_history(serial,full,now);}
+        }else{
+            let tx=self.async_tx.clone();
+            thread::spawn(move||{
+                if destination.is_dir(){let _=tx.send(AsyncResult::DestinationRemembered{serial,full,utc:now});}
+            });
+        }
+    }
+    pub(super) fn apply_destination_history(&mut self,serial:u64,full:String,now:String){
+        if serial<=self.destination_history_floor{return}
+        if serial>=self.destination_history_applied{
+            self.destination_history_applied=serial;
+            self.settings.set_text("LastDestination",&full);
+        }
         let list = self.settings.values.entry("MostUsedDestinations").or_insert_with(|| serde_json::json!([]));
         if !list.is_array() {
             *list = serde_json::json!([]);
@@ -698,7 +716,9 @@ impl App {
         };
         let count = items[index].get("UseCount").and_then(|c| c.as_i64()).unwrap_or(0);
         items[index]["UseCount"] = serde_json::json!(if count < i32::MAX as i64 { count + 1 } else { count });
-        items[index]["LastUsedUtc"] = serde_json::json!(now);
+        if items[index].get("LastUsedUtc").and_then(|v|v.as_str()).is_none_or(|old|old<=now.as_str()){
+            items[index]["LastUsedUtc"]=serde_json::json!(now);
+        }
         self.save();
     }
 

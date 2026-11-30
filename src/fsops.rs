@@ -150,6 +150,40 @@ impl Default for OperationOptions {
 pub fn run(operation: Operation, events: Sender<Event>, cancel: Arc<AtomicBool>) {
     run_with_options(operation, events, cancel, OperationOptions::default())
 }
+/// Advisory metadata captured on the worker that encountered a conflict.
+/// It is not used to authorize an overwrite: mutation code must still
+/// perform its normal path and identity checks after the user's answer.
+#[derive(Clone,Copy,Debug,Default)]
+pub struct ConflictSide {
+    pub directory:bool,
+    pub size:Option<u64>,
+    pub modified:Option<SystemTime>,
+    pub virtual_item:bool,
+}
+impl ConflictSide{
+    pub fn read(path:&Path)->Self{
+        let Ok(m)=fs::symlink_metadata(path)else{return Self::default()};
+        #[cfg(windows)]
+        let directory={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x10!=0};
+        #[cfg(not(windows))]
+        let directory=m.is_dir();
+        Self{directory,size:(!directory&&!is_reparse(&m)).then_some(m.len()),modified:m.modified().ok(),virtual_item:false}
+    }
+    pub fn virtual_item(directory:bool,size:Option<u64>,modified:Option<SystemTime>)->Self{
+        Self{directory,size:if directory{None}else{size},modified,virtual_item:true}
+    }
+}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct ConflictSnapshot{
+    pub source:ConflictSide,
+    pub destination:ConflictSide,
+    pub remote:bool,
+}
+impl ConflictSnapshot{
+    pub fn read(source:&Path,destination:&Path)->Self{
+        Self{source:ConflictSide::read(source),destination:ConflictSide::read(destination),remote:false}
+    }
+}
 #[derive(Debug)]
 pub enum Event {
     Progress {
@@ -167,6 +201,7 @@ pub enum Event {
         destination: PathBuf,
         /// C# FileConflictInfo.AllowResume (false for extraction and remote).
         allow_resume: bool,
+        snapshot:ConflictSnapshot,
         reply: Sender<ConflictChoice>,
     },
     /// An error that stopped the whole job (C# FatalError). Not sent when stopped by cancel.
@@ -2367,6 +2402,7 @@ impl Job {
                 // Original local copy (FUN_004116dc) keeps btnResume hidden (DFM Visible = False); only remote transfers offer resume.
                 // Previously the C# rule showed it for every plain file pair.
                 allow_resume: false,
+                snapshot:ConflictSnapshot::read(s,d),
                 reply: tx,
             })
             .map_err(|_| "UI disconnected".to_string())?;

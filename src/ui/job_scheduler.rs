@@ -139,8 +139,9 @@ impl App {
                     source,
                     destination,
                     allow_resume,
+                    snapshot,
                     reply,
-                } => self.ask_file_conflict(source, destination, allow_resume, reply),
+                } => self.ask_file_conflict_snapshot(source,destination,allow_resume,snapshot,reply),
                 Event::Target {
                     source,
                     destination,

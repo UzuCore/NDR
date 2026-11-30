@@ -2452,13 +2452,27 @@ pub fn extract_whole_with_program_with_passwords(
 /// Progress is (items done, items chosen, key).
 /// Remove the selected archive folder prefix case-insensitively, without
 /// indexing UTF-8 using case-folded byte lengths (which are not stable).
-fn selected_owner<'a>(folded: &'a str, wanted: &HashSet<String>) -> Option<&'a str> {
-    let mut prefix = folded;
-    loop {
-        if wanted.contains(prefix) { return Some(prefix); }
-        let (parent, _) = prefix.rsplit_once('/')?;
-        prefix = parent;
+fn selected_owner<'a>(folded:&str,wanted:&HashSet<&'a str>)->Option<&'a str>{
+    let mut prefix=folded;
+    loop{
+        if let Some(&owner)=wanted.get(prefix){return Some(owner);}
+        let (parent,_)=prefix.rsplit_once('/')?;
+        prefix=parent;
     }
+}
+fn member_slashes(key:&str)->std::borrow::Cow<'_,str>{
+    if key.contains('\\'){std::borrow::Cow::Owned(key.replace('\\',"/"))}
+    else{std::borrow::Cow::Borrowed(key)}
+}
+/// Component indices are independent of Unicode folding byte lengths.
+/// Slice the original spelling without collecting or joining components.
+fn member_suffix(relative:&str,depth:usize)->&str{
+    if depth==0{return relative}
+    relative.match_indices('/').nth(depth-1).map_or("",|(i,_)|&relative[i+1..])
+}
+fn member_prefix(relative:&str,depth:usize)->&str{
+    if depth==0{return ""}
+    relative.match_indices('/').nth(depth-1).map_or(relative,|(i,_)|&relative[..i])
 }
 
 fn select_extraction_entries(
@@ -2466,16 +2480,17 @@ fn select_extraction_entries(
     language: Option<&crate::compat::Language>,
 ) -> Result<(Vec<ArchiveEntry>, Vec<String>, Vec<String>), String> {
     let wanted: Vec<String> = keys.iter().map(|k| k.replace('\\', "/").trim_end_matches('/').to_lowercase()).collect();
-    let mut set = HashSet::with_capacity(wanted.len());
-    for key in &wanted {
+    let mut set=HashSet::with_capacity(wanted.len());
+    for key in &wanted{
         check_cancel(cancel)?;
-        if key.is_empty() { return Err(Diag::ArchiveEmptySelection.render(language)); }
+        if key.is_empty(){return Err(Diag::ArchiveEmptySelection.render(language));}
         validate_key(key)?;
-        if !set.insert(key.clone()) {
+        if !set.insert(key.as_str()){
             return Err(Diag::ArchiveOverlapSelection(key).render(language));
         }
     }
     for key in &wanted {
+        check_cancel(cancel)?;
         if key.rsplit_once('/').is_some_and(|(parent, _)| selected_owner(parent, &set).is_some()) {
             return Err(Diag::ArchiveOverlapSelection(key).render(language));
         }
@@ -2486,24 +2501,25 @@ fn select_extraction_entries(
     let mut projected = HashSet::new();
     for entry in entries {
         check_cancel(cancel)?;
-        let relative = entry.key.replace('\\', "/");
-        let folded = relative.to_lowercase();
-        let placed = if wanted.is_empty() {
-            relative
-        } else if let Some(owner) = selected_owner(&folded, &set) {
-            matched.insert(owner.to_owned());
-            let depth = owner.bytes().filter(|&c| c == b'/').count();
-            // Use component counts, not folded UTF-8 byte offsets.
-            relative.split('/').skip(depth).collect::<Vec<_>>().join("/")
-        } else { continue; };
-        if !projected.insert(placed.to_lowercase()) {
+        let relative=member_slashes(&entry.key);
+        let folded=relative.to_lowercase();
+        let (placed,projection_key)=if wanted.is_empty(){
+            (relative.into_owned(),folded)
+        }else if let Some(owner)=selected_owner(&folded,&set){
+            matched.insert(owner);
+            let depth=owner.bytes().filter(|&c|c==b'/').count();
+            let placed=member_suffix(&relative,depth).to_owned();
+            let projection_key=if depth==0{folded}else{placed.to_lowercase()};
+            (placed,projection_key)
+        }else{continue};
+        if !projected.insert(projection_key){
             return Err(Diag::ArchiveDestinationCollision(&placed).render(language));
         }
         selected.push(entry);
         placements.push(placed);
     }
     for key in &wanted {
-        if !matched.contains(key) { return Err(Diag::ArchiveMissingSelection(key).render(language)); }
+        if !matched.contains(key.as_str()) { return Err(Diag::ArchiveMissingSelection(key).render(language)); }
     }
     Ok((selected, wanted, placements))
 }
@@ -2526,10 +2542,11 @@ pub fn extract_entries_with_program(
 
 /// Exact output manifest, including implicit directories in ZIP/TAR listings.
 /// Case-folded keys match Windows semantics; a file cannot be an ancestor.
-fn extraction_manifest(entries: &[ArchiveEntry]) -> Result<HashMap<String, (bool, Option<u64>)>, String> {
-    let mut expected: HashMap<String, (bool, Option<u64>)> = HashMap::with_capacity(entries.len());
-    for entry in entries {
-        let name = normalized_member_key(&entry.key);
+fn extraction_manifest(entries:&[ArchiveEntry],cancel:&AtomicBool)->Result<HashMap<String,(bool,Option<u64>)>,String>{
+    let mut expected:HashMap<String,(bool,Option<u64>)>=HashMap::with_capacity(entries.len());
+    for entry in entries{
+        check_cancel(cancel)?;
+        let name=normalized_member_key(&entry.key);
         let mut parent = name.as_str();
         while let Some((ancestor, _)) = parent.rsplit_once('/') {
             match expected.get(ancestor) {
@@ -2542,9 +2559,12 @@ fn extraction_manifest(entries: &[ArchiveEntry]) -> Result<HashMap<String, (bool
             parent = ancestor;
         }
         let value = (entry.is_dir, (!entry.is_dir && entry.size_known).then_some(entry.size));
-        if let Some(old) = expected.insert(name.clone(), value) {
-            if old.0 != value.0 || !value.0 {
-                return Err(format!("Archive file/directory collision: {name}"));
+        match expected.entry(name){
+            std::collections::hash_map::Entry::Vacant(slot)=>{slot.insert(value);}
+            std::collections::hash_map::Entry::Occupied(slot)=>{
+                if slot.get().0!=value.0||!value.0{
+                    return Err(format!("Archive file/directory collision: {}",slot.key()));
+                }
             }
         }
     }
@@ -2587,30 +2607,26 @@ fn verify_extracted_manifest(
 
 /// Project the selected roots, not every individual file. This preserves
 /// the original archive capitalization and moves directory trees once.
-fn selected_root_moves(entries: &[ArchiveEntry], wanted: &[String]) -> Result<Vec<(String, String)>, String> {
-    if wanted.is_empty() { return Ok(Vec::new()); }
-    let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
-    let mut roots = HashMap::with_capacity(wanted.len());
-    let mut destinations = HashSet::with_capacity(wanted.len());
-    for entry in entries {
-        let actual = entry.key.replace('\\', "/");
-        let folded = actual.to_lowercase();
-        let mut prefix = folded.as_str();
-        loop {
-            if wanted.contains(prefix) {
-                if !roots.contains_key(prefix) {
-                    let depth = prefix.bytes().filter(|&b| b == b'/').count() + 1;
-                    let root = actual.split('/').take(depth).collect::<Vec<_>>().join("/");
-                    let name = root.rsplit('/').next().unwrap().to_owned();
-                    if !destinations.insert(name.to_lowercase()) {
-                        return Err(format!("Selected archive destinations collide: {name}"));
-                    }
-                    roots.insert(prefix.to_owned(), (root, name));
+fn selected_root_moves(entries:&[ArchiveEntry],wanted:&[String],cancel:&AtomicBool)->Result<Vec<(String,String)>,String>{
+    check_cancel(cancel)?;
+    if wanted.is_empty(){return Ok(Vec::new())}
+    let wanted:HashSet<&str>=wanted.iter().map(String::as_str).collect();
+    let mut roots=HashMap::with_capacity(wanted.len());
+    let mut destinations=HashSet::with_capacity(wanted.len());
+    for entry in entries{
+        check_cancel(cancel)?;
+        let actual=member_slashes(&entry.key);
+        let folded=actual.to_lowercase();
+        if let Some(owner)=selected_owner(&folded,&wanted){
+            if let std::collections::hash_map::Entry::Vacant(slot)=roots.entry(owner){
+                let depth=owner.bytes().filter(|&b|b==b'/').count()+1;
+                let root=member_prefix(&actual,depth).to_owned();
+                let name=root.rsplit('/').next().unwrap().to_owned();
+                if !destinations.insert(name.to_lowercase()){
+                    return Err(format!("Selected archive destinations collide: {name}"));
                 }
-                break;
+                slot.insert((root,name));
             }
-            let Some((parent, _)) = prefix.rsplit_once('/') else { break; };
-            prefix = parent;
         }
     }
     if roots.len() != wanted.len() { return Err("Missing archive selection".into()); }
@@ -2645,8 +2661,8 @@ fn extract_batch(
     progress: &mut dyn FnMut(usize, usize, &str),
     engine_progress: &mut dyn FnMut(u8, Option<u64>, &str),
 ) -> Result<BatchExtraction, String> {
-    let expected = extraction_manifest(entries)?;
-    let moves = selected_root_moves(entries, wanted)?;
+    let expected=extraction_manifest(entries,cancel)?;
+    let moves=selected_root_moves(entries,wanted,cancel)?;
     let total = entries.len();
     let unpacked_bytes = entries.iter().try_fold(0u64, |sum, entry| {
         if entry.is_dir { Some(sum) }
@@ -3649,7 +3665,41 @@ mod tests {
         let (entries,wanted,placed)=select_extraction_entries(entries,&["a/first.txt".into(),"a/b/second.txt".into()],
             &AtomicBool::new(false),None).unwrap();
         assert_eq!(placed,["first.txt","second.txt"]);
-        assert_eq!(selected_root_moves(&entries,&wanted).unwrap(),[("A/B/second.txt".into(),"second.txt".into()),("A/first.txt".into(),"first.txt".into())]);
+        assert_eq!(selected_root_moves(&entries,&wanted,&AtomicBool::new(false)).unwrap(),[("A/B/second.txt".into(),"second.txt".into()),("A/first.txt".into(),"first.txt".into())]);
+    }
+
+    #[test]
+    fn batch7801_archive_projection_matches_reference_unicode_components_and_cancellation(){
+        let entries=vec![
+            ArchiveEntry{key:"\u{0130}/\u{039f}\u{03a3}/One.txt".into(),is_dir:false,size:1,size_known:true,modified:None},
+            ArchiveEntry{key:"\u{0130}\\\u{039f}\u{03a3}\\Sub/Two.txt".into(),is_dir:false,size:2,size_known:true,modified:None},
+        ];
+        let cancel=AtomicBool::new(false);
+        let (entries,wanted,placed)=select_extraction_entries(entries,&["\u{0130}/\u{039f}\u{03a3}".into()],&cancel,None).unwrap();
+        let expected:Vec<_>=entries.iter().map(|e|e.key.replace('\\',"/").split('/').skip(1).collect::<Vec<_>>().join("/")).collect();
+        assert_eq!(placed,expected);
+        assert_eq!(selected_root_moves(&entries,&wanted,&cancel).unwrap()[0].0,"\u{0130}/\u{039f}\u{03a3}");
+        cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(extraction_manifest(&entries,&cancel).is_err());
+        assert!(selected_root_moves(&entries,&wanted,&cancel).is_err());
+    }
+    #[test]
+    #[ignore="explicit selection projection benchmark"]
+    fn batch7801_archive_projection_benchmark(){
+        let names:Vec<_>=(0..100_000).map(|i|format!("root/subfolder/selected/nested/\u{0130}/File-{i:07}.TXT")).collect();
+        for trial in 0..4{
+            let reference=||names.iter().map(|p|p.split('/').skip(2).collect::<Vec<_>>().join("/")).collect::<Vec<_>>();
+            let candidate=||names.iter().map(|p|member_suffix(p,2).to_owned()).collect::<Vec<_>>();
+            let (old,new,before,after)=if trial%2==0{
+                let t=std::time::Instant::now();let old=reference();let before=t.elapsed();
+                let t=std::time::Instant::now();let new=candidate();let after=t.elapsed();(old,new,before,after)
+            }else{
+                let t=std::time::Instant::now();let new=candidate();let after=t.elapsed();
+                let t=std::time::Instant::now();let old=reference();let before=t.elapsed();(old,new,before,after)
+            };
+            assert_eq!(old,new);
+            println!("B7801 trial={} names={} old_us={} new_us={}",trial,names.len(),before.as_micros(),after.as_micros());
+        }
     }
 
     #[test]
@@ -3676,16 +3726,16 @@ mod tests {
         let cancel=AtomicBool::new(false);
         fs::create_dir(root.join("sub")).unwrap();
         fs::write(root.join("sub/file"),b"abc").unwrap();
-        verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry)).unwrap(),&cancel).unwrap();
+        verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry),&cancel).unwrap(),&cancel).unwrap();
         fs::write(root.join("extra"),b"unexpected").unwrap();
-        assert!(verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry)).unwrap(),&cancel).is_err());
+        assert!(verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry),&cancel).unwrap(),&cancel).is_err());
         fs::remove_file(root.join("extra")).unwrap();
         fs::write(root.join("sub/file"),b"short!").unwrap();
-        assert!(verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry)).unwrap(),&cancel).is_err());
+        assert!(verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry),&cancel).unwrap(),&cancel).is_err());
         fs::remove_file(root.join("sub/file")).unwrap();
-        assert!(verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry)).unwrap(),&cancel).is_err());
+        assert!(verify_extracted_manifest(&root,extraction_manifest(std::slice::from_ref(&entry),&cancel).unwrap(),&cancel).is_err());
         let mut collision=entry.clone();collision.key="sub".into();
-        assert!(extraction_manifest(&[entry,collision]).is_err());
+        assert!(extraction_manifest(&[entry,collision],&cancel).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

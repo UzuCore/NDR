@@ -389,9 +389,9 @@ impl App {
 fn ask_add_conflict(events: &Sender<Event>, cancel: &AtomicBool, archive: &Path, source: &Path, entry: &ndr::archive::ArchiveEntry) -> ndr::archive::AddConflict {
     use ndr::archive::AddConflict;
     let shown = archive.join(entry.key.replace('/', "\\"));
-    super::file_operation::set_virtual_entry(&shown, Some((entry.is_dir, (!entry.is_dir).then_some(entry.size), entry.modified)));
-    let choice = super::commands::ask_conflict(events, cancel, source, &shown);
-    super::file_operation::set_virtual_entry(&shown, None);
+    let snapshot=fsops::ConflictSnapshot{source:fsops::ConflictSide::read(source),
+        destination:fsops::ConflictSide::virtual_item(entry.is_dir,entry.size_known.then_some(entry.size),entry.modified),remote:false};
+    let choice=super::commands::ask_conflict_snapshot(events,cancel,source,&shown,false,snapshot);
     match choice {
         ConflictChoice::Overwrite | ConflictChoice::Resume => AddConflict::Merge,
         ConflictChoice::ReplaceFolder => AddConflict::Replace,

@@ -245,7 +245,10 @@ impl App {
                     let cy = header.center().y;
                     painter.galley(egui::pos2(header.left() + 7.0, cy - command_heading.size().y * 0.5), command_heading, header_color);
                     painter.galley(egui::pos2(divider_x + 7.0, cy - key_heading.size().y * 0.5), key_heading, header_color);
-                    let body_height = (ui.available_height() - 2.0).max(row_height);
+                    // At the initial scroll offset show complete rows
+                    // instead of a clipped baseline at the bottom edge.
+                    let available=(ui.available_height()-2.0).max(row_height);
+                    let body_height=if screen.height()<600.0{(available/row_height).floor().max(1.0)*row_height}else{available};
                     let mut scroll = egui::ScrollArea::vertical().id_salt("shortcut-rows")
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                         .auto_shrink([false, false]).max_width(table_width).max_height(body_height);
@@ -349,7 +352,7 @@ impl App {
 
 /// Draws the assignment window. Some(0) OK, Some(1) cancel.
 pub(super) fn edit_shortcut_ui(ui: &mut egui::Ui, form: &mut EditShortcutForm, language: &compat::Language, lines: &[String]) -> Option<usize> {
-    let raw = |key: &str| language.raw(&format!("formMain.{key}"));
+    let raw=App::main_form_raw(language);
     let resource = |key: &str, fallback: &str| language.text(&format!("RES.{key}"), fallback);
     let validation = editor::validate(&form.text, &form.original, lines, &editor::Texts { main_form_raw: &raw, resource: &resource });
     let text = |key: &str, fallback: &str| language.text(&format!("formEditShortCut.{key}"), fallback);
@@ -371,16 +374,16 @@ pub(super) fn edit_shortcut_ui(ui: &mut egui::Ui, form: &mut EditShortcutForm, l
             ui.fonts_mut(|fonts| fonts.layout(label.to_string(), font.clone(), Color32::PLACEHOLDER, (button_width - 2.0 * ui.spacing().button_padding.x).max(1.0)).size().y)
         }).fold(25.0_f32, |h, text_height| h.max(text_height + 8.0));
         let body_height = (screen.height() - button_height - 72.0).max(48.0);
-        egui::ScrollArea::vertical().id_salt("compact-shortcut-editor").max_width(width).max_height(body_height).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("compact-shortcut-editor").max_width(width).max_height(body_height).auto_shrink([false,false]).show(ui,|ui|{
             ui.add(egui::Label::new(RichText::new(&form.caption).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()))).wrap());
             ui.add(egui::TextEdit::singleline(&mut form.text.clone()).desired_width(ui.available_width()).interactive(false));
             if !validation.tip.is_empty() { ui.add(egui::Label::new(RichText::new(&validation.tip).color(Color32::RED)).wrap()); }
             if !validation.tip2.is_empty() { ui.add(egui::Label::new(&validation.tip2).wrap()); }
             ui.add(egui::Label::new(text("Caption.lAvailableKeys", "Available Keys")).wrap());
-            for (index, item) in form.available.iter().enumerate() {
-                if ui.selectable_label(form.chosen == Some(index), item).clicked() {
-                    form.chosen = Some(index);
-                    form.text = editor::replace_key_part(&form.text, item);
+            for (index,item) in form.available.iter().enumerate(){
+                if ui.selectable_label(form.chosen==Some(index),item).clicked(){
+                    form.chosen=Some(index);
+                    form.text=editor::replace_key_part(&form.text,item);
                 }
             }
         });

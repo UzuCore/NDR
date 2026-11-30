@@ -1141,7 +1141,14 @@ pub(super) fn ask_conflict(events:&Sender<Event>,cancel:&AtomicBool,source:&Path
 }
 /// `allow_resume`: shows the resume button in the conflict window (remote transfers, original btnResume).
 pub(super) fn ask_conflict_resumable(events:&Sender<Event>,cancel:&AtomicBool,source:&Path,destination:&Path,allow_resume:bool)->ConflictChoice{
-    let(tx,rx)=mpsc::channel();if events.send(Event::Conflict{source:source.to_path_buf(),destination:destination.to_path_buf(),allow_resume,reply:tx}).is_err(){return ConflictChoice::Cancel;}
+    if cancel.load(Ordering::Relaxed){return ConflictChoice::Cancel;}
+    ask_conflict_snapshot(events,cancel,source,destination,allow_resume,fsops::ConflictSnapshot::read(source,destination))
+}
+/// Every conflict carries its own snapshot; pseudo-paths must never be
+/// looked up on the current Windows drive or shared in a global registry.
+pub(super) fn ask_conflict_snapshot(events:&Sender<Event>,cancel:&AtomicBool,source:&Path,destination:&Path,allow_resume:bool,snapshot:fsops::ConflictSnapshot)->ConflictChoice{
+    if cancel.load(Ordering::Relaxed){return ConflictChoice::Cancel;}
+    let(tx,rx)=mpsc::channel();if events.send(Event::Conflict{source:source.to_path_buf(),destination:destination.to_path_buf(),allow_resume,snapshot,reply:tx}).is_err(){return ConflictChoice::Cancel;}
     loop{if cancel.load(Ordering::Relaxed){return ConflictChoice::Cancel;}match rx.recv_timeout(Duration::from_millis(100)){Ok(choice)=>return choice,Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>return ConflictChoice::Cancel}}
 }
 /// Original ARC_CHANGEVOL: true when the user inserts the next volume and confirms (retry). False on cancel or job cancel.

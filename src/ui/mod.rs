@@ -889,7 +889,9 @@ enum AsyncResult {
     FtpEdited { pane: usize, focus: Option<String>, error: Option<String> },
     FtpReply { result: Result<String, String> },
     /// An external copy program finished (result, status text afterward, clear the clipboard if this was a paste move).
-    ExternalCopy { result: Result<(), String>, status: Option<String>, clear_clipboard: bool },
+    ExternalCopy { result: Result<(), String>, status: Option<String>, clipboard_sequence:Option<u32> },
+    ExternalCopyFallback{sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:file_operation::TransferKind,clipboard_sequence:Option<u32>},
+    DestinationRemembered{serial:u64,full:String,utc:String},
     /// Archive entries were temporarily extracted (panel, archive file, password used, extracted paths, failures "name: error", whether to navigate into it if it is an archive).
     ArchiveEntriesOpened { pane: usize, archive: PathBuf, password: Option<String>, opened: Vec<PathBuf>, failures: Vec<String>, navigate_archives: bool },
     /// An archive extraction running without a job window asks for a password (reply via reply; None if cancelled).
@@ -957,6 +959,9 @@ pub struct App {
     /// Independent local file jobs; the primary job keeps legacy operations compatible.
     background_jobs: Vec<Job>,
     next_job_serial: u64,
+    destination_history_serial:u64,
+    destination_history_applied:u64,
+    destination_history_floor:u64,
     password_request: Option<PasswordRequest>,
     conflict_all: Option<ConflictChoice>,
     text: Option<TextDocument>,
@@ -1368,6 +1373,9 @@ impl App {
             job: None,
             background_jobs: Vec::new(),
             next_job_serial: 0,
+            destination_history_serial:0,
+            destination_history_applied:0,
+            destination_history_floor:0,
             password_request: None,
             conflict_all: None,
             text: None,
@@ -2236,7 +2244,9 @@ impl App {
                 AsyncResult::MergeDone(count, outcome) => self.merge_done(count, outcome),
                 AsyncResult::ArchiveStatus(text) => self.status = self.archive_error_text(&text),
                 AsyncResult::RemoteCommand { site, command, host, result } => self.remote_command_done(site, command, host, result),
-                AsyncResult::ExternalCopy { result, status, clear_clipboard } => self.external_copy_done(result, status, clear_clipboard),
+                AsyncResult::ExternalCopy{result,status,clipboard_sequence}=>self.external_copy_done(result,status,clipboard_sequence),
+                AsyncResult::ExternalCopyFallback{sources,destination,moving,kind,clipboard_sequence}=>self.local_transfer_native(sources,destination,moving,kind,clipboard_sequence),
+                AsyncResult::DestinationRemembered{serial,full,utc}=>self.apply_destination_history(serial,full,utc),
                 AsyncResult::ArchiveEntriesOpened { pane, archive, password, opened, failures, navigate_archives } => self.archive_entries_opened(pane, archive, password, opened, failures, navigate_archives),
                 AsyncResult::ArchivePassword { archive, reply } => self.password_request = Some(PasswordRequest { archive, reply }),
                 AsyncResult::TextSource { path, edit } => self.text_source_ready(path, edit),

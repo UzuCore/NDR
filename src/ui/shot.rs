@@ -183,7 +183,7 @@ impl App {
                 job.report = match kind {
                     "progress-delete" | "progress-recycle" => JobReport::Delete { recycle: kind == "progress-recycle", skipped: 0 },
                     "progress-archive" => JobReport::Generic,
-                    _ => JobReport::Transfer { verb: if kind == "progress-move" { ("이동", "move") } else { ("복사", "copy") }, requested: 57, clear_clipboard: false },
+                    _ => JobReport::Transfer { verb: if kind == "progress-move" { ("이동", "move") } else { ("복사", "copy") }, requested: 57, clipboard_sequence:None },
                 };
                 if matches!(kind, "progress-copy" | "progress-move" | "progress-active") {
                     job.reservation = TransferReservation::from_operation(&Operation::Copy { sources: vec![source.clone()], destination, move_files: kind == "progress-move" });
