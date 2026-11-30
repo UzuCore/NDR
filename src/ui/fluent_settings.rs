@@ -559,6 +559,34 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
     }
 }
 
+/// The canonical draft is unchanged while the controls are drawn.
+    /// Compare directly with it instead of cloning all strings a second time
+    /// merely to detect whether any widget was edited this frame.
+fn collect_edits(form:&SettingsForm,page:usize,items:&[Item])->Vec<Edit>{
+    let mut edits=Vec::new();
+    for item in items{
+        if item.target==Target::None||!item.enabled||item.read_only{continue;}
+        let change=match item.target{
+            Target::Row(i)=>match form.tabs[page].get(i){
+                Some(Row::Check{value,..}) if item.checked!=*value=>Some(EditValue::Check(item.checked)),
+                Some(Row::Text{value,..}|Row::Folder{value,..}|Row::Program{value,..}) if &item.value!=value=>
+                    Some(EditValue::Text(if item.upper{item.value.to_uppercase()}else{item.value.clone()}.chars().take(item.max).collect())),
+                Some(Row::Combo{selected,..}) if item.selected!=selected_index(*selected)=>Some(EditValue::Choice(item.selected)),
+                Some(Row::Slider{value,..}) if item.amount!=*value=>
+                    Some(EditValue::Amount(item.amount.round().clamp(if item.key=="WindowAlpha"{20.0}else{0.0},255.0))),
+                _=>None,
+            },
+            Target::ColorSelection if item.selected!=selected_index(form.color_selected.filter(|i|*i<item.choices.len()))=>
+                Some(EditValue::Choice(item.selected)),
+            Target::FunctionSelection if item.selected!=selected_index(form.function_keys.selected())=>
+                Some(EditValue::Choice(item.selected)),
+            _=>None,
+        };
+        if let Some(value)=change{edits.push(Edit{page,target:item.target,value});}
+    }
+    edits
+}
+
 pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, delete: bool) -> Option<SettingsAction> {
     let mut action=None;
     let interactive=ui.is_enabled();
@@ -609,12 +637,13 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     for (i,title) in form.tab_titles.iter().enumerate(){
         if interactive&&!popup_at_start&&take_dialog_char(ui.ctx(),Item::label(6,title).mnemonic){form.tab=i;}
     }
-    let reveal_id=ui.id().with("settings-selected-tab");
+    let reveal_id=ui.id().with("settings-selected-tab-v2");
     let selected=form.tab;
     let reveal=ui.ctx().data_mut(|d|{
-        let old=d.get_temp::<usize>(reveal_id);
-        d.insert_temp(reveal_id,selected);
-        old!=Some(selected)
+        let current=(selected,width.to_bits());
+        let old=d.get_temp::<(usize,u32)>(reveal_id);
+        d.insert_temp(reveal_id,current);
+        old!=Some(current)
     });
     let measured:Vec<_>=form.tab_titles.iter().map(|title|ui.fonts_mut(|f|f.layout_no_wrap(caption(title),egui::FontId::proportional(12.0),egui::Color32::WHITE).size().x)).collect();
     let widths=tab_widths(&measured,width);
@@ -632,12 +661,18 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     });
     let page=form.tab;
     let mut items=project_page(form,page,&form.tabs[page]);
-    let before=items.iter().map(|item|(item.value.clone(),item.checked,item.selected,item.amount)).collect::<Vec<_>>();
     let xs=if width>=830.0 {(width-22.0)/553.0}else{1.50};
     let content_height=items.iter().map(|i|i.geometry[1]+i.geometry[3]+4.0).fold(437.0,f32::max)*1.30;
     let frame=egui::Frame::new().fill(ui.visuals().window_fill()).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(3).inner_margin(2);
     frame.show(ui,|ui|{
-        egui::ScrollArea::both().id_salt(("fluent-page",page)).max_width((width-6.0).max(1.0)).max_height(height.min(content_height+12.0)).auto_shrink([false,false]).show(ui,|ui|{
+        // Area uses the preceding frame's size as its maximum rect.
+        // Explicitly reserve the body: switching from a shorter tab or
+        // resizing from a compact screen must not trap the next page in
+        // that older scroll viewport or move the confirmation buttons.
+        let body_size=egui::vec2((width-6.0).max(1.0),height);
+        ui.set_min_size(body_size);
+        ui.set_max_size(body_size);
+        egui::ScrollArea::both().id_salt(("fluent-page",page)).max_width(body_size.x).max_height(body_size.y).auto_shrink([false,false]).show(ui,|ui|{
             let (area,_)=ui.allocate_exact_size(egui::vec2(553.0*xs,content_height),egui::Sense::hover());
             for (i,item) in items.iter_mut().enumerate(){
                 let [x,y,w,h,_]=item.geometry;
@@ -650,24 +685,13 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
             }
         });
     });
-    let mut edits=Vec::new();
-    for (item,(value,checked,selected,amount)) in items.iter().zip(before){
-        if item.target==Target::None || !item.enabled || item.read_only {continue;}
-        let change=match item.kind {
-            2 if item.checked!=checked=>Some(EditValue::Check(item.checked)),
-            3 if item.value!=value=>Some(EditValue::Text(if item.upper{item.value.to_uppercase()}else{item.value.clone()}.chars().take(item.max).collect())),
-            4 if item.selected!=selected=>Some(EditValue::Choice(item.selected)),
-            5 if item.amount!=amount=>Some(EditValue::Amount(item.amount.round().clamp(if item.key=="WindowAlpha"{20.0}else{0.0},255.0))),
-            _=>None,
-        };
-        if let Some(value)=change{edits.push(Edit{page,target:item.target,value});}
-    }
+    let edits=collect_edits(form,page,&items);
     if popup_at_start && action==Some(SettingsAction::Ok){action=None;}
     if !edits.is_empty() {
         let answer=Answer{page,edits,action};
         if let Err(e)=apply_answer(form,&answer){log::error!("Invalid preferences edit: {e}");}
     }
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+    ui.allocate_ui_with_layout(egui::vec2(width,33.0),egui::Layout::right_to_left(egui::Align::Center),|ui|{
         ui.spacing_mut().item_spacing.x=6.0;
         for (text,act,primary) in [(cancel,SettingsAction::Cancel,false),(ok,SettingsAction::Ok,true),(apply,SettingsAction::Apply,false)]{
             let w=96.0_f32.min((width-16.0)/3.0).max(24.0);
@@ -789,6 +813,64 @@ mod tests { use super::*;
                 assert!(tree.nodes.iter().any(|(_,n)|n.role()==Role::TextInput),"text edit role missing");
             }
         }
+    }
+
+    #[test]
+    fn batch3491_settings_edit_detection_preserves_unchanged_draft(){
+        let mut form=form("en");
+        for page in 0..form.tabs.len(){
+            let items=project_page(&form,page,&form.tabs[page]);
+            assert!(collect_edits(&form,page,&items).is_empty(),"page {page}");
+        }
+        let (page,row)=locate(&form,"ShowIcons");
+        let mut items=project_page(&form,page,&form.tabs[page]);
+        let check=items.iter_mut().find(|item|item.target==Target::Row(row)).unwrap();
+        check.checked=!check.checked;
+        let expected=check.checked;
+        let edits=collect_edits(&form,page,&items);
+        assert_eq!(edits.len(),1);
+        apply_answer(&mut form,&Answer{page,edits,action:None}).unwrap();
+        assert!(matches!(&form.tabs[page][row],Row::Check{value,..} if *value==expected));
+        assert!(collect_edits(&form,page,&items).is_empty());
+        let (page,row)=locate(&form,"DateFormat");
+        let mut items=project_page(&form,page,&form.tabs[page]);
+        let field=items.iter_mut().find(|item|item.target==Target::Row(row)).unwrap();
+        field.value="yyyy.MM.dd".into();
+        let edits=collect_edits(&form,page,&items);
+        assert_eq!(edits.len(),1);
+        apply_answer(&mut form,&Answer{page,edits,action:None}).unwrap();
+        assert!(matches!(&form.tabs[page][row],Row::Text{value,..} if value=="yyyy.MM.dd"));
+    }
+
+    #[test]
+    fn batch3492_settings_modal_size_stable_across_pages_and_resize(){
+        let ctx=egui::Context::default();
+        let id=egui::Id::new("settings-size-regression");
+        let mut form=form("en");
+        let frame=|form:&mut SettingsForm,screen:egui::Vec2|{
+            let mut rect=egui::Rect::NOTHING;
+            let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,screen)),..Default::default()},|ctx|{
+                rect=egui::Modal::new(id).show(ctx,|ui|{
+                    render(ui,form,false,false);
+                }).response.rect;
+            });
+            rect
+        };
+        let mut heights=Vec::new();
+        for page in [1,0,8,2,6,7,0]{
+            form.tab=page;
+            frame(&mut form,egui::vec2(1400.,850.));
+            let rect=frame(&mut form,egui::vec2(1400.,850.));
+            heights.push(rect.height());
+        }
+        assert!(heights.iter().all(|h|(*h-heights[0]).abs()<=2.0),"{heights:?}");
+        assert!(heights[0]>610.0,"{heights:?}");
+        frame(&mut form,egui::vec2(640.,480.));
+        let small=frame(&mut form,egui::vec2(640.,480.));
+        assert!(small.height()<=480.0,"{small:?}");
+        frame(&mut form,egui::vec2(1400.,850.));
+        let grown=frame(&mut form,egui::vec2(1400.,850.));
+        assert!((grown.height()-heights[0]).abs()<=2.0,"{grown:?}, {heights:?}");
     }
 
     #[test]

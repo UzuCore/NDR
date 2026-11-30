@@ -282,7 +282,11 @@ impl ScanEngine {
         Some((summary, work))
     }
     fn insert(&mut self, path: PathBuf, checkpoint: Checkpoint) {
-        if self.checkpoints.len() >= CHECKPOINT_LIMIT && !self.checkpoints.contains_key(&path) {
+        if let Some(existing)=self.checkpoints.get_mut(&path){
+            *existing=checkpoint;
+            return;
+        }
+        if self.checkpoints.len() >= CHECKPOINT_LIMIT {
             if let Some(old) = self.checkpoints.iter().min_by_key(|(_, c)| c.used).map(|(p, _)| p.clone()) { self.checkpoints.remove(&old); }
         }
         self.checkpoints.insert(path, checkpoint);

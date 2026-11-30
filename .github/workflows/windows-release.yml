@@ -6,7 +6,7 @@ on:
       publish_release:
         description: 'Publish a public GitHub Release after validation'
         required: false
-        default: false
+        default: true
         type: boolean
       archive_benchmark:
         description: 'Run the isolated archive decoder A/B benchmark'
@@ -146,12 +146,23 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = "build-$env:GITHUB_RUN_NUMBER"
           $out = 'target/ci-release'
+          $manifest = Get-Content "$out/build-manifest.json" -Raw | ConvertFrom-Json
+          $zipHash = (Get-FileHash "$out/NDR-windows-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($manifest.commit -cne $env:GITHUB_SHA -or $manifest.zip.sha256 -cne $zipHash) {
+            throw 'Package manifest does not match this workflow commit or ZIP'
+          }
           $assets = @(
-            "$out/NDR-windows-x64.zip"
+            "$out/NDR-windows-x64.zip",
+            "$out/SHA256SUMS.txt",
+            "$out/build-manifest.json"
           )
           $tags = @(gh release list --repo $env:GITHUB_REPOSITORY --json tagName --limit 100 --jq '.[].tagName')
           if ($LASTEXITCODE -ne 0) { throw 'GitHub release listing failed' }
           if ($tags -contains $tag) {
+            $existingSha = gh api "repos/$env:GITHUB_REPOSITORY/commits/$tag" --jq .sha
+            if ($LASTEXITCODE -ne 0 -or $existingSha -cne $env:GITHUB_SHA) {
+              throw "Existing release tag $tag does not identify this workflow commit"
+            }
             gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { throw "Failed to update existing release $tag" }
           } else {
@@ -163,5 +174,17 @@ jobs:
               --latest
             if ($LASTEXITCODE -ne 0) { throw "Failed to publish release $tag" }
           }
+          $publishedSha = gh api "repos/$env:GITHUB_REPOSITORY/commits/$tag" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $publishedSha -cne $env:GITHUB_SHA) { throw 'Published tag commit mismatch' }
+          $verify = Join-Path $out 'verify-published'
+          New-Item -ItemType Directory -Path $verify -Force | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern 'NDR-windows-x64.zip' --pattern 'SHA256SUMS.txt' --pattern 'build-manifest.json' --dir $verify --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Published release download failed' }
+          foreach ($file in @('NDR-windows-x64.zip','SHA256SUMS.txt','build-manifest.json')) {
+            if ((Get-FileHash (Join-Path $verify $file)).Hash -cne (Get-FileHash (Join-Path $out $file)).Hash) {
+              throw "Published asset hash mismatch: $file"
+            }
+          }
           gh release view $tag --repo $env:GITHUB_REPOSITORY --json url --jq .url
           if ($LASTEXITCODE -ne 0) { throw 'Published release could not be verified' }
+          Write-Host "RELEASE_VERIFIED $tag $publishedSha $zipHash"

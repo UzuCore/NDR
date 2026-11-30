@@ -561,6 +561,21 @@ impl ViewPlan {
     }
 }
 
+fn lower_text(value:&str)->std::borrow::Cow<'_,str>{
+    if value.is_ascii()&&!value.bytes().any(|c|c.is_ascii_uppercase()){
+        std::borrow::Cow::Borrowed(value)
+    }else{std::borrow::Cow::Owned(value.to_lowercase())}
+}
+
+#[test]
+fn batch3581_lowercase_borrows_only_safe_strings(){
+    use std::borrow::Cow;
+    assert!(matches!(lower_text("a.txt"),Cow::Borrowed("a.txt")));
+    for value in ["A.TXT","\u{0130}.TXT","\u{212a}.txt","한글.txt","\u{03a3}","\u{00df}",""]{
+        assert_eq!(lower_text(value),value.to_lowercase());
+    }
+}
+
 pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &HashMap<String, String>,
     drive_infos: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
     sftp_modes: Option<(String, Arc<super::ftp_pane::RemoteMetadata<u32>>)>, ftp_permissions: Option<(String, Arc<super::ftp_pane::RemoteMetadata<Arc<str>>>)>,
@@ -633,7 +648,7 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
         }
         let extension = if entry.is_dir { "" } else { ndr::parity::list_extension(&entry.name) };
         let stem = if attach { &entry.name } else { &entry.name[..entry.name.len() - extension.len()] };
-        let description=if descriptions.is_empty(){None}else{descriptions.get(&entry.name.to_lowercase()).filter(|d|!d.is_empty())};
+        let description=if descriptions.is_empty(){None}else{descriptions.get(lower_text(&entry.name).as_ref()).filter(|d|!d.is_empty())};
         // Vault rows never share an Arc, even for identical cells. Do not
         // cache decrypted names, extensions, sizes or dates in this branch.
         let vault_item=detect_vault && entry.is_dir
@@ -641,7 +656,7 @@ pub(super) fn build_view(plan: &ViewPlan, entries: &[Entry], descriptions: &Hash
             && entry.path.is_file();
         let ext_display=|| {
             let ext=case_cell(extension.trim_start_matches('.'));
-            let kind=if !local{owned(&empty)}else{cell(native::shell_type_name(&extension.to_lowercase(),false))};
+            let kind=if !local{owned(&empty)}else{cell(native::shell_type_name(lower_text(extension).as_ref(),false))};
             let color=ndr::listing::original_item_color(entry,extension_colors.as_deref(),basic);
             (ext,kind,color)
         };

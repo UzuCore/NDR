@@ -772,73 +772,51 @@ pub fn group_key(entry: &Entry, mode: &str, folder_category_mode: &str) -> Strin
     group_key_cow(entry, mode, folder_category_mode).into_owned()
 }
 
-/// Consecutive exact input keys (common in a grouped list) do not need
-/// another allocation or local-time conversion. This does not assume
-/// that entries are sorted or that distinct strings compare equal.
+/// Consecutive group keys (common in a grouped list) do not need another
+/// allocation or local-time conversion. Static categories and size buckets
+/// share exact keys even when underlying filenames or sizes differ.
 pub struct GroupKeyStream<'a> {
     mode: &'a str,
     category: &'a str,
     previous: Option<GroupInput<'a>>,
-    key: Cow<'static, str>,
+    key: Cow<'static,str>,
 }
-#[derive(PartialEq)]
-enum GroupInput<'a> {
-    Folder,
+enum GroupInput<'a>{
+    Static(&'static str),
     Extension(&'a str),
-    Size(u64),
     Time(Option<std::time::SystemTime>),
-    Other,
 }
-impl<'a> GroupKeyStream<'a> {
-    pub fn new(mode: &'a str, category: &'a str) -> Self {
-        Self { mode, category, previous: None, key: Cow::Borrowed("") }
-    }
-    /// Return the exact current key and whether its caption changed.
-    pub fn advance(&mut self, entry: &'a Entry) -> (&str, bool) {
-        let input = if entry.is_dir { GroupInput::Folder } else {
-            match self.mode {
-                "Extension" | "Category" => GroupInput::Extension(list_extension(&entry.name)),
-                "Size" => GroupInput::Size(entry.size),
-                "Time" => GroupInput::Time(entry.modified),
-                _ => GroupInput::Other,
-            }
-        };
-        if self.previous.as_ref() == Some(&input) {
-            return (&self.key, false);
+impl GroupInput<'_>{
+    fn same_key(&self,other:&Self)->bool{
+        match (self,other){
+            (Self::Static(a),Self::Static(b))=>a==b,
+            // Non-ASCII bytes must be identical. ASCII case folding is
+            // sufficient here; all other Unicode cases use full lowercase.
+            (Self::Extension(a),Self::Extension(b))=>a.eq_ignore_ascii_case(b),
+            (Self::Time(a),Self::Time(b))=>a==b,
+            _=>false,
         }
-        let next = group_key_cow(entry, self.mode, self.category);
-        let changed = self.previous.is_none() || next != self.key;
-        self.key = next;
-        self.previous = Some(input);
-        (&self.key, changed)
+    }
+    fn key(&self)->Cow<'static,str>{
+        match self{
+            Self::Static(s)=>Cow::Borrowed(s),
+            Self::Extension(s)=>format!("10|{}",s.to_lowercase()).into(),
+            Self::Time(Some(time))=>format!("10|{}",chrono::DateTime::<chrono::Local>::from(*time).format("%Y-%m")).into(),
+            Self::Time(None)=>Cow::Borrowed("10|Unknown date"),
+        }
     }
 }
-
-/// Borrow fixed captions instead of allocating the same key for every row.
-pub fn group_key_cow(entry: &Entry, mode: &str, folder_category_mode: &str) -> Cow<'static, str> {
-    if entry.is_dir {
-        return if mode != "Category" || folder_category_mode == "Auto" { "01|Folders".into() } else { "05|Folders".into() };
-    }
-    match mode {
-        "Extension" => {
-            let extension = list_extension(&entry.name);
-            if extension.is_empty() { "10|No extension".into() } else { format!("10|{}", extension.to_lowercase()).into() }
-        }
-        "Size" => match entry.size {
-            0 => "10|Empty",
+fn size_group_key(size:u64)->&'static str{
+    match size {0 => "10|Empty",
             s if s < 1024 => "11|Under 1 KB",
             s if s < 1024 * 1024 => "12|1 KB–1 MB",
             s if s < 100 * 1024 * 1024 => "13|1–100 MB",
             s if s < 1024 * 1024 * 1024 => "14|100 MB–1 GB",
             _ => "15|1 GB and larger",
         }
-        .into(),
-        "Time" => match entry.modified {
-            None => "10|Unknown date".into(),
-            Some(time) => format!("10|{}", chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m")).into(),
-        },
-        "Category" => {
-            let order = match group_category(list_extension(&entry.name)) {
+}
+fn category_group_key(extension:&str)->&'static str{
+    match group_category(extension){
                 "Archives" => "10|Archives",
                 "Documents" => "20|Documents",
                 "Spreadsheets" => "30|Spreadsheets",
@@ -849,11 +827,37 @@ pub fn group_key_cow(entry: &Entry, mode: &str, folder_category_mode: &str) -> C
                 "Programs" => "80|Programs",
                 "Code" => "90|Code",
                 _ => "99|Other",
-            };
-            order.into()
-        }
-        _ => "00|".into(),
+            }
+}
+fn group_input<'a>(entry:&'a Entry,mode:&str,folder_category_mode:&str)->GroupInput<'a>{
+    if entry.is_dir{
+        return GroupInput::Static(if mode!="Category"||folder_category_mode=="Auto"{"01|Folders"}else{"05|Folders"});
     }
+    match mode{
+        "Extension"=>{let ext=list_extension(&entry.name);if ext.is_empty(){GroupInput::Static("10|No extension")}else{GroupInput::Extension(ext)}}
+        "Size"=>GroupInput::Static(size_group_key(entry.size)),
+        "Time"=>GroupInput::Time(entry.modified),
+        "Category"=>GroupInput::Static(category_group_key(list_extension(&entry.name))),
+        _=>GroupInput::Static("00|"),
+    }
+}
+impl<'a> GroupKeyStream<'a>{
+    pub fn new(mode:&'a str,category:&'a str)->Self{
+        Self{mode,category,previous:None,key:Cow::Borrowed("")}
+    }
+    pub fn advance(&mut self,entry:&'a Entry)->(&str,bool){
+        let input=group_input(entry,self.mode,self.category);
+        if self.previous.as_ref().is_some_and(|old|old.same_key(&input)){return (&self.key,false);}
+        let next=input.key();
+        let changed=self.previous.is_none()||next!=self.key;
+        self.key=next;
+        self.previous=Some(input);
+        (&self.key,changed)
+    }
+}
+/// Borrow fixed captions instead of allocating the same key for every row.
+pub fn group_key_cow(entry:&Entry,mode:&str,folder_category_mode:&str)->Cow<'static,str>{
+    group_input(entry,mode,folder_category_mode).key()
 }
 
 fn group_rank(key: &str) -> u8 {
@@ -1696,6 +1700,35 @@ mod tests {
             eprintln!("Group sort 20k {mode}: previous={old:?}, optimized={new:?}, speedup={:.2}x",
                 old.as_secs_f64() / new.as_secs_f64());
         }
+    }
+
+    #[test]
+    fn batch3571_group_keys_preserve_size_boundaries_and_case(){
+        let samples=[(0,"10|Empty"),(1,"11|Under 1 KB"),(1023,"11|Under 1 KB"),
+            (1024,"12|1 KB\u{2013}1 MB"),(1024*1024-1,"12|1 KB\u{2013}1 MB"),
+            (1024*1024,"13|1\u{2013}100 MB"),(100*1024*1024,"14|100 MB\u{2013}1 GB"),
+            (1024*1024*1024,"15|1 GB and larger"),(u64::MAX,"15|1 GB and larger")];
+        let rows:Vec<_>=samples.iter().map(|(size,_)|entry("file.txt",false,*size,0)).collect();
+        let mut stream=GroupKeyStream::new("Size","Auto");
+        let mut last="";
+        for (e,(_,expected)) in rows.iter().zip(samples){
+            let (actual,changed)=stream.advance(e);
+            assert_eq!(actual,expected);
+            assert_eq!(changed,last!=expected);
+            last=expected;
+        }
+        let variants:Vec<_>=["x.txt","x.TXT","x.\u{0130}","x.i","x.\u{0130}"].iter().map(|name|entry(name,false,1,0)).collect();
+        let mut stream=GroupKeyStream::new("Extension","Auto");
+        let mut previous=String::new();
+        for e in &variants{
+            let expected=group_key_cow(e,"Extension","Auto");
+            let (actual,changed)=stream.advance(e);
+            assert_eq!(actual,expected);
+            assert_eq!(changed,previous!=expected);
+            previous=expected.into_owned();
+        }
+        assert_eq!(category_group_key(".TXT"),"20|Documents");
+        assert_eq!(category_group_key(".zip"),"10|Archives");
     }
 
     #[test]
