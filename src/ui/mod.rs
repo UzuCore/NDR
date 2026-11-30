@@ -2725,6 +2725,10 @@ impl eframe::App for App {
     /// and drops paste when the clipboard has no text. When no text field has focus they are turned back into key events so the original shortcuts
     /// (miEditCopy, miEditCut, miEditPaste) receive them.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(feature="allocation-audit")]
+        if self.msgboxes.is_empty() && self.original_dialogs.last().is_some_and(|d|matches!(d.kind,original_dialogs::DialogKind::Settings(_))){
+            crate::allocation_audit::inject_settings_escape(self.options.profile.as_deref(),raw_input);
+        }
         if let Some(button) = self.native_drag_reset.take() {
             // Outside every widget, before any new physical input. Never
             // let the synthetic release click a row or repeat the drop.

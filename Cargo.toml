@@ -54,3 +54,6 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[patch.crates-io]
+# Existing Glow renderer, bounded mesh uploads; no additional UI framework.
+egui_glow = { path = "vendor/egui_glow" }

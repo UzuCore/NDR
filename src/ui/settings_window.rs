@@ -994,7 +994,7 @@ fn numeric_caption(key: &str, caption: &str) -> String {
     text.to_owned()
 }
 
-fn put_numeric_capsule(ui: &mut egui::Ui, key: &str, value: &mut String, whole: egui::Rect, min: i64, max: i64) {
+fn put_numeric_capsule(ui: &mut egui::Ui, key: &str, value: &mut String, whole: egui::Rect, min: i64, max: i64) -> egui::Response {
     let parts = super::numeric_stepper::CapsuleParts::new(whole);
     let id = ui.make_persistent_id(("settings-capsule",key));
     parts.paint(ui,ui.memory(|m| m.has_focus(id)));
@@ -1013,7 +1013,7 @@ fn put_numeric_capsule(ui: &mut egui::Ui, key: &str, value: &mut String, whole: 
         painter.galley(egui::pos2(field.right()+3.0, field.center().y-suffix.size().y/2.0),suffix,color);
         egui::Align::Max
     };
-    ui.put(field, egui::TextEdit::singleline(value).id(id).frame(false)
+    let response=ui.put(field, egui::TextEdit::singleline(value).id(id).frame(false)
         .margin(egui::Margin::symmetric(1,2)).min_size(field.size())
         .desired_width((field.width()-2.0).max(1.0)).horizontal_align(align));
     let current = value.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.round() as i64);
@@ -1024,6 +1024,7 @@ fn put_numeric_capsule(ui: &mut egui::Ui, key: &str, value: &mut String, whole: 
             *value = current.map_or(min, |v| v.saturating_add(step)).clamp(min, max).to_string();
         }
     }
+    response
 }
 
 /// Sole in-process renderer, shared with the real popup and layout tests.

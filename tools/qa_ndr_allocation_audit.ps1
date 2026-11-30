@@ -1,6 +1,7 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish,[switch]$MinimalRenderer,[switch]$LegacyChild,[switch]$KeyboardCancel)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish,[switch]$MinimalRenderer,[switch]$LegacyChild,[switch]$KeyboardCancel,[switch]$InjectedEscape)
 $ErrorActionPreference='Stop'
+if($InjectedEscape -and ($KeyboardCancel -or $LegacyChild -or $IdleOnly -or $RedrawOnly)){throw "InjectedEscape is only for in-process settings cycles"}
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
 if(-not $Exe.StartsWith((Join-Path $root 'target')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Use a feature build in the source target directory'}
@@ -73,6 +74,7 @@ public static class NdrAllocationQa {
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h,uint command);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
  public static IntPtr VisibleWindow(uint pid) {
@@ -169,6 +171,8 @@ try{
                 if($ownerPid -ne $app.Id){throw 'Owner identity changed'}
                 if(-not [NdrAllocationQa]::PostMessage($owner,0x100,[IntPtr]0x1b,[IntPtr]0x00010001)){throw 'Cannot post owned Escape down'}
                 if(-not [NdrAllocationQa]::PostMessage($owner,0x101,[IntPtr]0x1b,[IntPtr](-1073676287))){throw 'Cannot post owned Escape up'}
+            }elseif($InjectedEscape){
+                [IO.File]::WriteAllText((Join-Path $profile 'allocation-settings-escape'),[string]$round)
             }else{
                 [IO.File]::WriteAllText((Join-Path $profile 'allocation-settings-cancel'),[string]$round)
             }
@@ -187,6 +191,8 @@ try{
             if($round -eq $warmup){$regionStart=$snap}
             if($round -eq $Cycles){$regionEnd=$snap}
         }
+        $app.Refresh()
+        if($app.HasExited -or [NdrAllocationQa]::IsIconic($owner)){throw "Owner closed/minimized at round $round"}
         # Allow the next cycle only after observing the preceding result.
         [IO.File]::WriteAllText((Join-Path $profile 'allocation-audit-ack'),[string]$round)
         if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}elseif($LegacyChild){'Direct native open/close'}else{'In-process paint/cancel'};Write-Host "$mode PASS: $round/$Cycles"}
@@ -195,6 +201,7 @@ try{
     if(-not $IdleOnly -and (Get-Content -LiteralPath (Join-Path $profile 'allocation-audit-ack') -Raw) -ne [string]$Cycles){throw 'Missing cycle acknowledgment'}
     if($rows.Count -ne $Cycles -or @($rows|Where-Object {-not $_.memory_valid}).Count){throw 'Incomplete allocation samples'}
     $a=$rows[$warmup-1];$b=$rows[-1]
+    if($InjectedEscape -and $b.injectedEscapes -ne $Cycles){throw "Wrong injected Escape count"}
     $remaining=@(Owned-Children).Count
     if($remaining -ne 0){throw 'Owned renderer remained after final sample'}
     $retirementAvailable=$null -ne $b.PSObject.Properties['graceful']
@@ -238,7 +245,7 @@ try{
         if($paintRows.Count -ne $Cycles){throw 'Wrong paint count'}
         for($i=0;$i -lt $Cycles;$i++){if($paintRows[$i].cycle -ne ($i+1) -or $paintRows[$i].paintMs -lt 0){throw 'Invalid paint row'}}
         $sorted=@($paintRows|Select-Object -ExpandProperty paintMs|Sort-Object)
-        $paintSummary=[ordered]@{firstMs=$paintRows[0].paintMs;medianMs=$sorted[[int][Math]::Floor(($Cycles-1)*0.5)];p95Ms=$sorted[[int][Math]::Max(0,[Math]::Ceiling($Cycles*0.95)-1)];maxMs=$sorted[-1];method='first visible Glow callback, not DWM present';closeMethod=if($KeyboardCancel){'targeted WM_KEYDOWN/WM_KEYUP Escape'}else{'isolated Cancel control, not keyboard'}}
+        $paintSummary=[ordered]@{firstMs=$paintRows[0].paintMs;medianMs=$sorted[[int][Math]::Floor(($Cycles-1)*0.5)];p95Ms=$sorted[[int][Math]::Max(0,[Math]::Ceiling($Cycles*0.95)-1)];maxMs=$sorted[-1];method='first visible Glow callback, not DWM present';closeMethod=if($KeyboardCancel){'targeted WM_KEYDOWN/WM_KEYUP Escape'}elseif($InjectedEscape){'isolated RawInput Escape injection, not physical keyboard'}else{'isolated Cancel control, not keyboard'}}
     }
     $report=[ordered]@{legacyChild=$LegacyChild.IsPresent;settingsPaint=$paintSummary;minimalRenderer=$MinimalRenderer.IsPresent;renderer=$renderer;paintedFramesDelta=$paintedDelta;glFinishedDelta=$finishDelta;status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
     $report|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8

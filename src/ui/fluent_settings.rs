@@ -219,33 +219,70 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egu
     ui.put(rect, widget).on_hover_text(text)
 }
 
-fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item) {
+/// Keep keyboard navigation in the opened menu and commit only on selection.
+/// Editing an arbitrary custom format remains supported.
+fn format_picker(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, mnemonic: bool) -> egui::Response {
     let arrow = rect.height().min(rect.width() * 0.30);
     let field = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right()-arrow,rect.bottom()));
     let trigger = egui::Rect::from_min_max(egui::pos2(field.right(),rect.top()),rect.max);
     let id = ui.make_persistent_id("format-value");
-    let edit = super::settings_edit(ui, field, egui::TextEdit::singleline(&mut item.value).id(id));
+    let popup_id = id.with("suggestions");
+    let cursor_id = id.with("suggestion-cursor");
+    let was_open = egui::Popup::is_id_open(ui.ctx(),popup_id);
+    let edit_focused=ui.memory(|m|m.has_focus(id));
+    let mut cursor=ui.ctx().data(|d|d.get_temp::<usize>(cursor_id)).unwrap_or(0);
+    let n=item.choices.len();
+    let mut accepted=None;
+    if ui.is_enabled() && n>0 && was_open {
+        cursor=cursor.min(n-1);
+        let (down,up,enter,escape)=ui.input_mut(|i|(
+            i.consume_key(egui::Modifiers::NONE,egui::Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE,egui::Key::ArrowUp),
+            i.consume_key(egui::Modifiers::NONE,egui::Key::Enter),
+            i.consume_key(egui::Modifiers::NONE,egui::Key::Escape)
+        ));
+        if down {cursor=(cursor+1)%n;}
+        if up {cursor=(cursor+n-1)%n;}
+        if enter {accepted=Some(cursor);}
+        if escape || enter {
+            egui::Popup::close_id(ui.ctx(),popup_id);
+            ui.memory_mut(|m|m.request_focus(id));
+        }
+    }
+    let open = ui.is_enabled() && !was_open && edit_focused && n>0 && ui.input_mut(|i|
+        i.consume_key(egui::Modifiers::NONE,egui::Key::ArrowDown)
+        || i.consume_key(egui::Modifiers::ALT,egui::Key::ArrowDown)
+        || i.consume_key(egui::Modifiers::NONE,egui::Key::F4));
+    if let Some(i)=accepted{item.value=item.choices[i].clone();}
+    let edit = super::settings_edit(ui, field, egui::TextEdit::singleline(&mut item.value).id(id).char_limit(item.max));
+    if mnemonic {edit.request_focus();}
+    if edit.gained_focus(){edit.scroll_to_me(None);}
     let response = ui.put(trigger, egui::Button::new("").min_size(trigger.size()).corner_radius(4));
     let c=response.rect.center();
     let stroke=egui::Stroke::new(1.4_f32,ui.style().interact(&response).fg_stroke.color);
     ui.painter().line_segment([c+egui::vec2(-4.0,-2.0),c+egui::vec2(0.0,2.0)],stroke);
     ui.painter().line_segment([c+egui::vec2(0.0,2.0),c+egui::vec2(4.0,-2.0)],stroke);
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(), &item.label));
-    let popup = egui::Popup::menu(&response);
-    let open = edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) || i.consume_key(egui::Modifiers::NONE, egui::Key::F4));
-    if open { egui::Popup::open_id(ui.ctx(), popup.get_id()); }
-    let popup_id=popup.get_id();
-    popup.show(|ui| {
-        ui.set_min_width(rect.width().max(190.0));
-        for choice in &item.choices {
-            if ui.selectable_label(item.value == *choice, choice).clicked() {
-                item.value = choice.clone();
-                edit.request_focus();
-                ui.close();
+    if open || (!was_open && response.clicked()) {
+        cursor=item.choices.iter().position(|v|v==&item.value).unwrap_or(0);
+    }
+    if open {egui::Popup::open_id(ui.ctx(),popup_id);}
+    if ui.is_enabled() {
+        egui::Popup::menu(&response).id(popup_id).show(|ui| {
+            ui.set_min_width(rect.width().max(190.0));
+            for (i,choice) in item.choices.iter().enumerate() {
+                let r=ui.selectable_label(cursor==i,choice);
+                if r.clicked() {
+                    item.value = choice.clone();
+                    edit.request_focus();
+                    ui.close();
+                }
             }
-        }
-    });
-    super::super::keep_opaque(ui.ctx(),popup_id);
+        });
+        super::super::keep_opaque(ui.ctx(),popup_id);
+        ui.ctx().data_mut(|d|d.insert_temp(cursor_id,cursor));
+    }
+    edit
 }
 
 fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Option<SettingsAction>) {
@@ -276,6 +313,7 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
                 let id = ui.make_persistent_id(("row",i));
                 let resp = ui.interact(r,id,egui::Sense::click());
                 resp.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, name));
+                if resp.gained_focus(){resp.scroll_to_me(None);}
                 if selected || resp.hovered() || resp.has_focus() {
                     let fill = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.bg_fill };
                     ui.painter().rect_filled(r,3,fill);
@@ -353,7 +391,8 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
         }
         2 => {
             if mnemonic { item.checked = !item.checked; }
-            super::super::original_dialogs::access_checkbox_centered(ui,rect,&mut item.checked,&title);
+            let r=put_left_centered(ui,rect,egui::Checkbox::new(&mut item.checked,&title)).on_hover_text(&title);
+            if r.gained_focus(){r.scroll_to_me(None);}
         }
         3 if item.presentation==4 => {
             let unit=super::numeric_unit(&item.key);
@@ -373,33 +412,45 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
             if item.step_max>item.step_min {
                 let h=field.height().min(30.0);
                 let field=egui::Rect::from_center_size(field.center(),egui::vec2(field.width(),h));
-                super::put_numeric_capsule(ui,&item.key,&mut item.value,field,item.step_min as i64,item.step_max as i64);
+                let response=super::put_numeric_capsule(ui,&item.key,&mut item.value,field,item.step_min as i64,item.step_max as i64);
+                if mnemonic{response.request_focus();}
+                if response.gained_focus(){response.scroll_to_me(None);}
+                if let Some(id)=label_id{response.clone().labelled_by(id);}
+                if response.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter)){*action=Some(SettingsAction::Ok);}
             } else if !item.choices.is_empty() {
-                format_picker(ui,field,item);
+                let response=format_picker(ui,field,item,mnemonic);
+                if let Some(id)=label_id{response.clone().labelled_by(id);}
+                if response.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter)) && !egui::Popup::is_any_open(ui.ctx()){*action=Some(SettingsAction::Ok);}
             } else {
                 let response=super::settings_edit(ui,field,egui::TextEdit::singleline(&mut item.value).interactive(!item.read_only).char_limit(item.max).id_salt("value"));
                 if let Some(id)=label_id{response.clone().labelled_by(id);}
                 if mnemonic {response.request_focus();}
+                if response.gained_focus(){response.scroll_to_me(None);}
+                if response.lost_focus() && ui.input(|i|i.key_pressed(egui::Key::Enter)){*action=Some(SettingsAction::Ok);}
             }
         }
         4 if item.presentation==0 => {
             let shown=usize::try_from(item.selected).ok().and_then(|i|item.choices.get(i)).map_or("",String::as_str);
             ui.scope_builder(egui::UiBuilder::new().max_rect(control).layout(egui::Layout::top_down(egui::Align::Min)),|ui|{
                 ui.spacing_mut().interact_size.y=control.height().max(18.0);
-                let response=egui::ComboBox::from_id_salt("choice").width((control.width()-12.0).max(1.0)).selected_text(shown).show_opaque(ui,|ui|{
+                let response=egui::ComboBox::from_id_salt("choice").width((control.width()-12.0).max(1.0)).selected_text(shown).truncate().show_opaque(ui,|ui|{
                     for (i,choice) in item.choices.iter().enumerate(){
                         ui.selectable_value(&mut item.selected,i as i32,choice);
                     }
                 }).response;
                 if let Some(id)=label_id{response.clone().labelled_by(id);}
                 if mnemonic{response.request_focus();}
+                if response.gained_focus(){response.scroll_to_me(None);}
+                response.on_hover_text(format!("{}: {}",title,shown));
             });
         }
         4 if item.presentation==1 => {
             let h=rect.height()/item.choices.len().max(1) as f32;
             for (i,choice) in item.choices.iter().enumerate(){
                 let r=egui::Rect::from_min_size(rect.min+egui::vec2(0.0,h*i as f32),egui::vec2(rect.width(),h));
-                if super::super::original_dialogs::access_radio(ui,r,item.selected==i as i32,choice){item.selected=i as i32;}
+                let response=put_left_centered(ui,r,egui::RadioButton::new(item.selected==i as i32,choice)).on_hover_text(choice);
+                if response.clicked(){item.selected=i as i32;}
+                if response.gained_focus(){response.scroll_to_me(None);}
             }
         }
         5 => {
@@ -425,10 +476,12 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
 
 pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, delete: bool) -> Option<SettingsAction> {
     let mut action=None;
+    let interactive=ui.is_enabled();
+    let popup_at_start=egui::Popup::is_any_open(ui.ctx());
     let count=form.tab_titles.len().min(form.tabs.len());
     if count==0{return None;}
     form.tab=form.tab.min(count-1);
-    let (previous,next)=ui.input_mut(|i|(i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,egui::Key::Tab),i.consume_key(egui::Modifiers::CTRL,egui::Key::Tab)));
+    let (previous,next)=if interactive&&!popup_at_start {ui.input_mut(|i|(i.consume_key(egui::Modifiers::CTRL|egui::Modifiers::SHIFT,egui::Key::Tab),i.consume_key(egui::Modifiers::CTRL,egui::Key::Tab)))}else{(false,false)};
     if previous {form.tab=(form.tab+count-1)%count;}
     else if next {form.tab=(form.tab+1)%count;}
     let screen=ui.ctx().content_rect();
@@ -436,7 +489,8 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     let height=(screen.height()-145.0).clamp(64.0,568.0);
     let style=ui.style_mut();
     for font in style.text_styles.values_mut(){font.size=12.0;}
-    style.spacing.interact_size.y=25.0;
+    style.wrap_mode=Some(egui::TextWrapMode::Truncate);
+    style.spacing.interact_size.y=24.0;
     style.spacing.button_padding=egui::vec2(8.0,3.0);
     style.spacing.icon_width=16.0;
     style.spacing.icon_width_inner=10.0;
@@ -452,10 +506,10 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     ui.set_max_width(width);
     let [ok,cancel,apply]=form.button_captions.clone();
     for (text,act) in [(&ok,SettingsAction::Ok),(&cancel,SettingsAction::Cancel),(&apply,SettingsAction::Apply)] {
-        if take_dialog_char(ui.ctx(),Item::label(6,text).mnemonic){action=Some(act);}
+        if interactive&&!popup_at_start&&take_dialog_char(ui.ctx(),Item::label(6,text).mnemonic){action=Some(act);}
     }
     for (i,title) in form.tab_titles.iter().enumerate(){
-        if take_dialog_char(ui.ctx(),Item::label(6,title).mnemonic){form.tab=i;}
+        if interactive&&!popup_at_start&&take_dialog_char(ui.ctx(),Item::label(6,title).mnemonic){form.tab=i;}
     }
     let reveal_id=ui.id().with("settings-selected-tab");
     let selected=form.tab;
@@ -469,7 +523,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
             ui.spacing_mut().item_spacing.x=2.0;
             for (i,title) in form.tab_titles.iter().enumerate(){
                 let b=egui::Button::new(caption(title)).min_size(egui::vec2(0.0,30.0)).corner_radius(4).selected(i==form.tab);
-                let r=ui.add(b);
+                let r=ui.add(b).on_hover_text(caption(title));
                 if reveal&&i==selected{r.scroll_to_me(Some(egui::Align::Center));}
                 if r.clicked(){form.tab=i;}
             }
@@ -490,6 +544,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
                 let mut child=ui.new_child(egui::UiBuilder::new().id_salt(("setting",page,i)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(ui.clip_rect().intersect(r));
                 if !item.enabled{child.disable();}
+                child.spacing_mut().interact_size.y=child.spacing().interact_size.y.min(r.height().max(16.0));
                 draw_item(&mut child,r,xs,item,&mut action);
             }
         });
@@ -506,6 +561,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
         };
         if let Some(value)=change{edits.push(Edit{page,target:item.target,value});}
     }
+    if popup_at_start && action==Some(SettingsAction::Ok){action=None;}
     if !edits.is_empty() {
         let answer=Answer{page,edits,action};
         if let Err(e)=apply_answer(form,&answer){log::error!("Invalid preferences edit: {e}");}
@@ -518,11 +574,11 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
             if button(ui,r,&caption(&text),primary).clicked(){action=Some(act);}
         }
     });
-    if action.is_none() && !egui::Popup::is_any_open(ui.ctx()){
+    if interactive && action.is_none() && !popup_at_start && !egui::Popup::is_any_open(ui.ctx()){
         if delete&&page==6&&!ui.ctx().wants_keyboard_input(){action=Some(SettingsAction::ResetFunctionKey);}
         else if enter&&!ui.ctx().wants_keyboard_input(){action=Some(if page==6{SettingsAction::EditFunctionKey}else{SettingsAction::Ok});}
     }
-    action
+    if interactive {action}else{None}
 }
 
 #[cfg(test)]
@@ -537,6 +593,103 @@ mod tests { use super::*;
             rows.iter().position(|r| row_key(r) == Some(key)).map(|i| (p, i)))
             .expect("existing setting")
     }
+    fn key(key:egui::Key,mods:egui::Modifiers)->Vec<egui::Event>{
+        [true,false].into_iter().map(|pressed|egui::Event::Key{key,physical_key:None,pressed,repeat:false,modifiers:mods}).collect()
+    }
+    fn picker_frame(ctx:&egui::Context,item:&mut Item,events:Vec<egui::Event>,focus:bool)->egui::Id{
+        let mut id=egui::Id::NULL;
+        let _=ctx.run(egui::RawInput{focused:true,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(640.,480.))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let (rect,_)=ui.allocate_exact_size(egui::vec2(240.,28.),egui::Sense::hover());
+                id=format_picker(ui,rect,item,focus).id;
+            });
+        });
+        id
+    }
+    #[test]
+    fn batch3321_format_picker_keyboard_cancel_and_accept() {
+        let ctx=egui::Context::default();
+        let mut item=Item{kind:3,label:"Date format".into(),value:"custom".into(),choices:vec!["yyyy/MM/dd".into(),"yyyy-MM-dd".into(),"dd-MMM-yyyy".into()],..Default::default()};
+        let id=picker_frame(&ctx,&mut item,vec![],true);
+        picker_frame(&ctx,&mut item,vec![],false);
+        let menu=id.with("suggestions");
+        picker_frame(&ctx,&mut item,key(egui::Key::F4,egui::Modifiers::NONE),false);
+        assert!(egui::Popup::is_id_open(&ctx,menu),"F4 opens the format menu");
+        picker_frame(&ctx,&mut item,key(egui::Key::ArrowDown,egui::Modifiers::NONE),false);
+        assert_eq!(item.value,"custom","arrow navigation must not edit text");
+        picker_frame(&ctx,&mut item,key(egui::Key::Escape,egui::Modifiers::NONE),false);
+        assert!(!egui::Popup::is_id_open(&ctx,menu));
+        assert_eq!(item.value,"custom","Escape preserves custom format");
+        picker_frame(&ctx,&mut item,vec![],true);
+        picker_frame(&ctx,&mut item,key(egui::Key::F4,egui::Modifiers::NONE),false);
+        assert!(egui::Popup::is_id_open(&ctx,menu));
+        picker_frame(&ctx,&mut item,key(egui::Key::ArrowDown,egui::Modifiers::NONE),false);
+        picker_frame(&ctx,&mut item,key(egui::Key::Enter,egui::Modifiers::NONE),false);
+        assert!(!egui::Popup::is_id_open(&ctx,menu));
+        assert_eq!(item.value,"yyyy-MM-dd");
+    }
+
+    #[test]
+    fn batch3322_disabled_settings_cannot_change_tab_or_accept() {
+        let ctx=egui::Context::default();
+        let mut form=form("en");
+        let initial=form.commit().unwrap().values;
+        let events=key(egui::Key::Tab,egui::Modifiers::CTRL);
+        let _=ctx.run(egui::RawInput{focused:true,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1100.,800.))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                ui.disable();
+                assert_eq!(render(ui,&mut form,true,true),None);
+            });
+        });
+        assert_eq!(form.tab,0);
+        assert_eq!(form.commit().unwrap().values,initial);
+    }
+
+    #[test]
+    fn batch3323_settings_page_keyboard_cycles_both_directions() {
+        let ctx=egui::Context::default();
+        let mut form=form("en");
+        let original=form.commit().unwrap().values;
+        let mut frame=|events:Vec<egui::Event>|{
+            let _=ctx.run(egui::RawInput{focused:true,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1100.,800.))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{assert_eq!(render(ui,&mut form,false,false),None);});
+            });
+            form.tab
+        };
+        assert_eq!(frame(vec![]),0);
+        assert_eq!(frame(key(egui::Key::Tab,egui::Modifiers::CTRL)),1);
+        assert_eq!(frame(key(egui::Key::Tab,egui::Modifiers::CTRL|egui::Modifiers::SHIFT)),0);
+        assert_eq!(frame(key(egui::Key::Tab,egui::Modifiers::CTRL|egui::Modifiers::SHIFT)),8);
+        assert_eq!(frame(key(egui::Key::Tab,egui::Modifiers::CTRL)),0);
+        assert_eq!(form.commit().unwrap().values,original);
+    }
+
+    #[test]
+    fn batch3324_accesskit_exports_settings_buttons_and_control_roles() {
+        use egui::accesskit::Role;
+        let ctx=egui::Context::default();
+        ctx.enable_accesskit();
+        let mut form=form("en");
+        let cancel=caption(&form.button_captions[1]);
+        for page in 0..form.tabs.len() {
+            form.tab=page;
+            let mut update=None;
+            for _ in 0..3 {
+                let out=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1400.,850.))),..Default::default()},|ctx|{
+                    egui::CentralPanel::default().show(ctx,|ui|{assert_eq!(render(ui,&mut form,false,false),None);});
+                });
+                update=out.platform_output.accesskit_update;
+            }
+            let tree=update.expect("settings must produce an accessibility update");
+            assert!(tree.nodes.iter().any(|(_,n)|n.role()==Role::Button && n.label()==Some(cancel.as_str())),"Cancel missing on page {page}");
+            assert!(tree.nodes.iter().any(|(id,_)|*id==tree.focus),"focus node absent on page {page}");
+            if page==0 {
+                assert!(tree.nodes.iter().any(|(_,n)|n.role()==Role::CheckBox),"checkbox role missing");
+                assert!(tree.nodes.iter().any(|(_,n)|n.role()==Role::TextInput),"text edit role missing");
+            }
+        }
+    }
+
     #[test]
     fn fluent_projection_covers_real_rows_all_languages() {
         let resources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Resources");

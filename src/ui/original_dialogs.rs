@@ -492,8 +492,11 @@ impl App {
             return;
         }
         let mut current = self.original_dialogs.pop().expect("a dialog is open");
-        #[cfg(feature = "allocation-audit")]
         let closed_settings = matches!(current.kind, DialogKind::Settings(_));
+        if closed_settings {
+            egui::Popup::close_all(ctx);
+            ctx.memory_mut(|m|{if let Some(id)=m.focused(){m.surrender_focus(id);}});
+        }
         if let DialogKind::FolderTree(form)=&mut current.kind{
             self.folder_browse_cache=form.finish_tree();
         }
@@ -691,7 +694,7 @@ impl App {
                 ctx.data_mut(|d| d.insert_temp(tab_id, (focused, pass)));
             }
         }
-        set_dialog_char(ctx, !waiting);
+        set_dialog_char(ctx, !waiting && !nested_settings_popup);
         // Preferences are singleton dialogs. Reuse their egui identity so
         // each open does not retain a new set of scroll, edit and area state.
         let settings_dialog = matches!(dialog.kind, DialogKind::Settings(_));
@@ -980,7 +983,7 @@ impl App {
                 DialogKind::Settings(form) => {
                     // Original lvFunctionKey OnKeyDown: Delete = delete (not received during a message box or modal operation).
                     let delete = !waiting && ui.input(|i| i.key_pressed(egui::Key::Delete));
-                    settings_action = super::settings_window::settings_ui(ui, form, enter, delete);
+                    settings_action = ui.add_enabled_ui(!waiting,|ui|super::settings_window::settings_ui(ui, form, enter, delete)).inner;
                     #[cfg(feature = "allocation-audit")]
                     crate::allocation_audit::settings_paint(self.options.profile.as_deref(), ui);
                 }

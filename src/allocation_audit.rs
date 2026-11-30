@@ -48,6 +48,7 @@ pub(crate) fn renderer_probe(profile:Option<&Path>,ctx:&eframe::egui::Context){
 }
 static SETTINGS_START: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static SETTINGS_PAINTED: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_ESCAPE_INJECTED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn settings_begin(profile: Option<&Path>) {
     if profile.is_some() && std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref()==Some(std::ffi::OsStr::new("1")) {
@@ -76,12 +77,25 @@ pub(crate) fn settings_paint(profile: Option<&Path>, ui: &eframe::egui::Ui) {
 /// Isolated audit control only: explicitly request Cancel after the first
 /// visible paint. Does not synthesize input or interfere with live windows.
 pub(crate) fn settings_cancel_requested(profile: Option<&Path>)->bool{
+    take_settings_command(profile,"allocation-settings-cancel")
+}
+fn take_settings_command(profile: Option<&Path>,file:&str)->bool{
     if std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref()!=Some(std::ffi::OsStr::new("1")){return false;}
     let Some(profile)=profile else{return false};
     let seq=SETTINGS_PAINTED.load(Relaxed);
-    let path=profile.join("allocation-settings-cancel");
+    let path=profile.join(file);
     if seq==0 || std::fs::read_to_string(&path).ok().and_then(|s|s.trim().parse::<usize>().ok())!=Some(seq){return false;}
     std::fs::remove_file(path).is_ok()
+}
+/// Test-only input injection into this isolated app's own RawInput. This
+/// exercises the same keyboard and modal route as input delivered by winit,
+/// but is NOT a physical keyboard/Windows message translation test.
+pub(crate) fn inject_settings_escape(profile:Option<&Path>,raw:&mut eframe::egui::RawInput){
+    if !take_settings_command(profile,"allocation-settings-escape"){return;}
+    use eframe::egui::{Event,Key,Modifiers};
+    raw.focused=true;
+    raw.events.extend([true,false].map(|pressed|Event::Key{key:Key::Escape,physical_key:Some(Key::Escape),pressed,repeat:false,modifiers:Modifiers::NONE}));
+    SETTINGS_ESCAPE_INJECTED.fetch_add(1,Relaxed);
 }
 #[global_allocator]
 static ALLOCATOR: Accounting = Accounting;
@@ -172,7 +186,7 @@ pub(crate) fn sample(profile: Option<&Path>, phase: &str) {
     let (live, blocks, calls) = (LIVE.load(Relaxed), BLOCKS.load(Relaxed), CALLS.load(Relaxed));
     let native = if phase == "after-close" && std::env::var_os("NDR_ALLOCATION_AUDIT_NATIVE").as_deref() == Some(std::ffi::OsStr::new("1")) { native_memory() } else { serde_json::Value::Null };
     if let Ok(mut out) = std::fs::OpenOptions::new().create(true).append(true).open(profile.join("allocation-audit.jsonl")) {
-        let _ = writeln!(out, "{{\"phase\":\"{phase}\",\"live\":{live},\"blocks\":{blocks},\"calls\":{calls},\"private\":{},\"working_set\":{},\"memory_valid\":{ok},\"native\":{native},\"graceful\":{},\"forced\":{},\"retireFailed\":{},\"paintedFrames\":{},\"glFinished\":{}}}", memory.PrivateUsage, memory.WorkingSetSize, GRACEFUL.load(Relaxed), FORCED.load(Relaxed), RETIRE_FAILED.load(Relaxed), PAINTED.load(Relaxed), GL_FINISHED.load(Relaxed));
+        let _ = writeln!(out, "{{\"phase\":\"{phase}\",\"live\":{live},\"blocks\":{blocks},\"calls\":{calls},\"private\":{},\"working_set\":{},\"memory_valid\":{ok},\"native\":{native},\"graceful\":{},\"forced\":{},\"retireFailed\":{},\"paintedFrames\":{},\"glFinished\":{},\"injectedEscapes\":{}}}", memory.PrivateUsage, memory.WorkingSetSize, GRACEFUL.load(Relaxed), FORCED.load(Relaxed), RETIRE_FAILED.load(Relaxed), PAINTED.load(Relaxed), GL_FINISHED.load(Relaxed), SETTINGS_ESCAPE_INJECTED.load(Relaxed));
     }
 }
 

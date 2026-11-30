@@ -1,0 +1,5 @@
+Based on egui_glow 0.33.3, upstream egui commit 44cdd653e2317d300fb8a6c9c36b03f23991e803.
+Original MIT and Apache-2.0 licenses are included.
+NDR modification: batch consecutive mesh buffer uploads while preserving draw order, texture, clip rectangle, paint callbacks, and WebGL1/oversize fallback.
+No additional UI framework or runtime dependency. The alternative dynamic-buffer experiment is not included.
+Based on successful 100- and 300-cycle isolated audits and settings image comparisons. Oversized runs fall back without rescanning each mesh.
