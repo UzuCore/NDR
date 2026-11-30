@@ -1,5 +1,5 @@
 //! Shared capsule geometry and painting for the original egui forms.
-//! Slint preferences use the equivalent native CapsuleStepper component.
+//! Preferences and other forms share the same connected geometry.
 use eframe::egui;
 
 pub(super) struct CapsuleParts {

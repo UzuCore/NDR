@@ -1223,8 +1223,9 @@ fn batch2200_escape_preserves_main_action_and_cancels_internal_windows() {
     let (root,ctx,mut app)=fixture("escape-internal","en");
     app.settings.values.insert("EscapeKeyAction".into(),serde_json::json!(0));
     app.open_settings_window();
-    // Fallback egui settings path is exercised separately from the native
-    // Slint child (tested by the native-window QA harness).
+    app.open_settings_window();
+    assert_eq!(app.original_dialogs.len(),1,"settings must be a singleton");
+    // Exercise the same in-process preferences path used by the real application.
     let out=escape_dialog_frame(&mut app,&ctx,true);
     assert!(app.original_dialogs.is_empty());
     assert!(!escape_main_command(&out));

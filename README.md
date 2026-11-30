@@ -3,11 +3,12 @@
 NDR is a dual-pane Windows file manager, developed in Rust. The project builds
 with the stable **x86_64-pc-windows-msvc** Rust toolchain.
 
-[![Made with Slint](docs/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
-
-The native Fluent preferences use Slint 1.19.1 under the
-[Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](docs/SLINT-ROYALTY-FREE-LICENSE.md).
+Preferences use the main application's egui popup system with Fluent-style controls.
 The file-management engine and portable profile format remain unchanged.
+
+Historical releases that used Slint 1.19.1 retain their
+[Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](docs/SLINT-ROYALTY-FREE-LICENSE.md)
+and historical attribution: [![Made with Slint](docs/MadeWithSlint-logo-whitebg.png)](https://slint.dev/).
 
 ## Local development release to both Windows installations
 

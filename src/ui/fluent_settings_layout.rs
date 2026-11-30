@@ -1,5 +1,5 @@
 //! Layout of the established NDR preferences dialog, in original page units.
-//! Positions follow settings_window::original_page. The Slint controls use
+//! The Fluent controls use
 //! slightly larger metrics and scroll on small screens / long translations.
 use super::*;
 

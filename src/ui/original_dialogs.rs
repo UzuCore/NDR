@@ -492,12 +492,16 @@ impl App {
             return;
         }
         let mut current = self.original_dialogs.pop().expect("a dialog is open");
+        #[cfg(feature = "allocation-audit")]
+        let closed_settings = matches!(current.kind, DialogKind::Settings(_));
         if let DialogKind::FolderTree(form)=&mut current.kind{
             self.folder_browse_cache=form.finish_tree();
         }
         if let Some(callback) = current.on_result.take() {
             callback(self, result, ctx);
         }
+        #[cfg(feature = "allocation-audit")]
+        if closed_settings { drop(current); crate::allocation_audit::sample(self.options.profile.as_deref(), "after-close"); }
     }
 
     /// C# AttributeTimeWindow (single item): Apply to All / Skip / OK / Cancel.
@@ -576,9 +580,6 @@ impl App {
     }
 
     pub(super) fn original_dialog_ui(&mut self, ctx: &egui::Context) {
-        if self.fluent_settings_ui(ctx) {
-            return;
-        }
         // If a message box is on top (e.g. a name error), this window is only drawn behind it and does not receive keys, buttons, or focus (like a Windows modal box).
         let covered = !self.msgboxes.is_empty();
         if self.original_dialogs.is_empty() {
@@ -662,6 +663,7 @@ impl App {
             });
         }
         let warning_icon = if matches!(dialog.kind, DialogKind::DeleteWarning { .. } | DialogKind::DeleteConfirm { .. }) { self.msgbox_icon(ctx, 0x7f02) } else { None };
+        let nested_settings_popup = matches!(dialog.kind, DialogKind::Settings(_)) && egui::Popup::is_any_open(ctx);
         let (enter, escape) = if waiting { (false, false) } else { ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape))) };
         // Windows dialog manager: Tab into an edit box selects its whole text, so typing replaces it (TfRename: Tab, "md" turns the extension
         // "txt" into "md"). egui moves the focus a frame later, so remember the focus at the Tab and select all once it has moved to a text box.
@@ -690,9 +692,19 @@ impl App {
             }
         }
         set_dialog_char(ctx, !waiting);
-        let modal_id = egui::Id::new(("ndr-original-dialog", serial));
+        // Preferences are singleton dialogs. Reuse their egui identity so
+        // each open does not retain a new set of scroll, edit and area state.
+        let settings_dialog = matches!(dialog.kind, DialogKind::Settings(_));
+        let modal_id = if settings_dialog { egui::Id::new("ndr-settings-modal") } else { egui::Id::new(("ndr-original-dialog", serial)) };
+        if settings_dialog && first_frame {
+            ctx.data_mut(|d| d.remove::<egui::Vec2>(modal_id.with("ndr-drag-offset")));
+        }
         super::keep_opaque(ctx, modal_id);
-        super::movable_modal(ctx, modal_id).show(ctx, |ui| {
+        let modal = if settings_dialog {
+            let offset=ctx.data(|d|d.get_temp::<egui::Vec2>(modal_id.with("ndr-drag-offset"))).unwrap_or_default();
+            egui::Modal::new(modal_id).area(egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_CENTER,offset).fade_in(false))
+        } else { super::movable_modal(ctx, modal_id) };
+        modal.show(ctx, |ui| {
             let title_row = super::modal_title_start(ui, &title);
             match &mut dialog.kind {
                 DialogKind::DeletePreparing{message,..}=>{
@@ -969,6 +981,8 @@ impl App {
                     // Original lvFunctionKey OnKeyDown: Delete = delete (not received during a message box or modal operation).
                     let delete = !waiting && ui.input(|i| i.key_pressed(egui::Key::Delete));
                     settings_action = super::settings_window::settings_ui(ui, form, enter, delete);
+                    #[cfg(feature = "allocation-audit")]
+                    crate::allocation_audit::settings_paint(self.options.profile.as_deref(), ui);
                 }
                 DialogKind::FunctionKeyEdit(form) => {
                     function_key_edit = super::function_key_editor::function_key_edit_ui(ui, form, &self.language_pack, enter);
@@ -1217,7 +1231,7 @@ impl App {
         }
         // The folder tree window handles Esc itself (cancels scanning if a scan is in progress).
         // Original TfDelConfirm has no button with Cancel = True (DFM btnAll/btnYes/btnNo), so Esc does nothing there.
-        let escape = escape && !self.original_dialogs.last().is_some_and(|d| matches!(d.kind, DialogKind::FolderTree(_) | DialogKind::DeleteConfirm { .. }));
+        let escape = escape && !nested_settings_popup && !self.original_dialogs.last().is_some_and(|d| matches!(d.kind, DialogKind::FolderTree(_) | DialogKind::DeleteConfirm { .. }));
         if escape && matches!(outcome, Outcome::None) {
             // C# AttributeTimeWindow: Esc is Skip.
             outcome = if self.original_dialogs.last().is_some_and(|d| matches!(d.kind, DialogKind::Attributes(_))) { Outcome::Choice(1) } else { Outcome::Cancel };

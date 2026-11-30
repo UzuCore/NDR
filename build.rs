@@ -1,8 +1,4 @@
 fn main(){
-    slint_build::compile_with_config(
-        "src/ui/fluent_settings.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent".into()),
-    ).expect("compile NDR Fluent settings");
     #[cfg(feature = "winfsp-vault")]
     winfsp::build::winfsp_link_delayload();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref()==Ok("msvc"){

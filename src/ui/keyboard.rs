@@ -479,7 +479,6 @@ impl App {
             || !self.original_dialogs.is_empty()
             || self.vault_dialog.is_some()
             || self.vault_transfer.is_some()
-            || self.fluent_settings.is_some()
             || self.password_request.is_some()
     }
 

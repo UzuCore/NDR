@@ -46,10 +46,42 @@ pub(crate) fn renderer_probe(profile:Option<&Path>,ctx:&eframe::egui::Context){
             .add(egui::PaintCallback{rect:ctx.content_rect(),callback:callback.clone()});
     }
 }
-pub(crate) fn record_retirement(graceful: bool, exited: bool) {
-    if graceful { GRACEFUL.fetch_add(1, Relaxed); }
-    else if exited { FORCED.fetch_add(1, Relaxed); }
-    else { RETIRE_FAILED.fetch_add(1, Relaxed); }
+static SETTINGS_START: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static SETTINGS_PAINTED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn settings_begin(profile: Option<&Path>) {
+    if profile.is_some() && std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref()==Some(std::ffi::OsStr::new("1")) {
+        if let Ok(mut start)=SETTINGS_START.lock(){*start=Some(std::time::Instant::now());}
+    }
+}
+
+/// Observe the actual visible settings layer during Glow painting, rather
+/// than counting a layout pass or claiming a DWM presentation measurement.
+pub(crate) fn settings_paint(profile: Option<&Path>, ui: &eframe::egui::Ui) {
+    let Some(profile)=profile else{return};
+    if !ui.is_visible() || !SETTINGS_START.lock().is_ok_and(|s|s.is_some()){return;}
+    let path=profile.join("allocation-settings-paint.jsonl");
+    let callback=eframe::egui_glow::CallbackFn::new(move|_,_|{
+        let Ok(mut start)=SETTINGS_START.lock() else{return};
+        let Some(start)=start.take() else{return};
+        let seq=SETTINGS_PAINTED.fetch_add(1,Relaxed)+1;
+        let elapsed=start.elapsed().as_secs_f64()*1000.0;
+        if let Ok(mut f)=std::fs::OpenOptions::new().create(true).append(true).open(&path){
+            let _=writeln!(f,"{{\"cycle\":{seq},\"paintMs\":{elapsed}}}");
+        }
+    });
+    ui.painter().add(eframe::egui::PaintCallback{rect:ui.clip_rect(),callback:std::sync::Arc::new(callback)});
+}
+
+/// Isolated audit control only: explicitly request Cancel after the first
+/// visible paint. Does not synthesize input or interfere with live windows.
+pub(crate) fn settings_cancel_requested(profile: Option<&Path>)->bool{
+    if std::env::var_os("NDR_ALLOCATION_AUDIT").as_deref()!=Some(std::ffi::OsStr::new("1")){return false;}
+    let Some(profile)=profile else{return false};
+    let seq=SETTINGS_PAINTED.load(Relaxed);
+    let path=profile.join("allocation-settings-cancel");
+    if seq==0 || std::fs::read_to_string(&path).ok().and_then(|s|s.trim().parse::<usize>().ok())!=Some(seq){return false;}
+    std::fs::remove_file(path).is_ok()
 }
 #[global_allocator]
 static ALLOCATOR: Accounting = Accounting;

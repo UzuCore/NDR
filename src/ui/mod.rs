@@ -42,7 +42,6 @@ mod rename_dialog;
 mod search_dialog;
 mod select_dialog;
 mod settings_window;
-pub(crate) use settings_window::fluent::run_child as run_fluent_settings_child;
 mod shot;
 mod shortcut_window;
 mod split_dialogs;
@@ -1046,8 +1045,6 @@ pub struct App {
     msgbox_serial: u64,
     msgbox_icons: HashMap<u16, egui::TextureHandle>,
     original_dialogs: Vec<original_dialogs::OriginalDialog>,
-    fluent_settings: Option<settings_window::fluent::Session>,
-    fluent_settings_failed: Option<u64>,
     vault_dialog: Option<vault_window::VaultDialog>,
     /// Authenticated SQLCipher connections retained in memory between visits.
     vault_sessions: HashMap<PathBuf, ndr::vault::Vault>,
@@ -1426,8 +1423,6 @@ impl App {
             msgbox_serial: 0,
             msgbox_icons: HashMap::new(),
             original_dialogs: Vec::new(),
-            fluent_settings: None,
-            fluent_settings_failed: None,
             vault_dialog: None,
             vault_sessions: HashMap::new(),
             vault_backing_check_at: None,
@@ -3034,8 +3029,12 @@ impl eframe::App for App {
         self.vault_mount_ui(ctx);
         self.vault_transfer_progress_ui(ctx);
         #[cfg(feature = "allocation-audit")]
-        if crate::allocation_audit::direct_open(self.options.profile.as_deref(), self.hwnd != 0 && self.original_dialogs.is_empty() && self.msgboxes.is_empty() && self.fluent_settings.is_none() && self.job.is_none(), ctx) {
+        if crate::allocation_audit::direct_open(self.options.profile.as_deref(), self.hwnd != 0 && self.original_dialogs.is_empty() && self.msgboxes.is_empty() && self.job.is_none(), ctx) {
             self.open_settings_window();
+        }
+        #[cfg(feature = "allocation-audit")]
+        if self.msgboxes.is_empty() && self.original_dialogs.last().is_some_and(|d| matches!(d.kind, original_dialogs::DialogKind::Settings(_))) && crate::allocation_audit::settings_cancel_requested(self.options.profile.as_deref()) {
+            self.answer_dialog(original_dialogs::DialogResult::Settings(None), ctx);
         }
         self.original_dialog_ui(ctx);
         // The modal progress window is drawn above the window under it (for example the custom search of the cleanup options window).
@@ -3194,7 +3193,6 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.fluent_settings = None;
         for pane in &mut self.panes {
             pane.listing_cancel.store(true, Ordering::Relaxed);
             pane.cancel_manual_folder_jobs();

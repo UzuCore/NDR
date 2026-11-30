@@ -605,6 +605,28 @@ fn all_locale_dialog_layout_sweep() {
         app.open_shot_sample("settings0");
         let tabs = app.settings_form().map_or(0, |f| f.tabs.len());
         std::fs::write(dir.join("startup.lookups.json"), serde_json::to_vec(&ndr::compat::end_locale_lookup_audit()).unwrap()).unwrap();
+        // Focused gate for renderer migrations. It exercises all shipped
+        // locales, pages and compact logical sizes with the actual modal.
+        if std::env::var_os("NDR_LAYOUT_QA_SETTINGS_ONLY").is_some() {
+            assert_eq!(tabs,9,"{locale}");
+            for (w,h,scale) in [(1400.,850.,1.0),(768.,576.,1.25),(640.,480.,1.5),(548.,411.,1.75),(480.,360.,2.0)] {
+                for tab in 0..tabs {
+                    app.original_dialogs.clear();
+                    app.open_shot_sample(&format!("settings{tab}"));
+                    for i in 0..4 {
+                        let mut input=raw(w,h);
+                        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                        let _=ctx.run(input,|ctx|{
+                            app.original_dialog_ui(ctx);
+                            if i==3 {audit_shot_text(ctx,&dir.join(format!("settings{tab}-{w}x{h}-{scale}.png")));}
+                        });
+                    }
+                    assert!(app.settings_form().is_some(),"{locale}:{tab}:{w}x{h}");
+                }
+            }
+            println!("settings layout sweep {locale}: {} cases",tabs*5);
+            continue;
+        }
         let cases: Vec<String> = kinds.iter().map(|s| s.to_string()).chain(std::iter::once("dropmenu".to_owned())).chain((0..tabs).map(|i| format!("settings{i}"))).collect();
         for kind in cases {
             ndr::compat::begin_locale_lookup_audit();

@@ -41,12 +41,8 @@ openssl = { version = "0.10", features = ["vendored"] }
 zeroize = "1"
 winfsp = { version = "=0.13.2", default-features = false, features = ["windows-61", "delayload"], optional = true }
 widestring = { version = "1", optional = true }
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2", "unstable-winit-030"] }
-# Same pinned core already used by Slint; override the OS accent only in the preferences child.
-i-slint-core = { version = "=1.19.1", default-features = false }
 
 [build-dependencies]
-slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
 winfsp = { version = "=0.13.2", default-features = false, features = ["delayload"], optional = true }
 
 [target.'cfg(windows)'.build-dependencies]

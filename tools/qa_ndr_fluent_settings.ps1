@@ -1,3 +1,4 @@
+# Historical native-child QA for pre-migration executables only. Use qa_ndr_allocation_audit.ps1 for in-process paint/cancel testing.
 # Exercise the real preferences from a real NDR executable, using an isolated profile.
 # No Viewer, mock application, installed executable, or live user profile is used.
 param([string]$Exe = '', [string]$Language = 'en', [string]$Theme = 'GitHub', [switch]$CheckLayout, [ValidateRange(0,1000)][int]$RepeatOpen = 0, [switch]$CheckLocalizedTabs, [switch]$ReleaseAutomationRefs, [switch]$CheckEscape, [ValidateSet('All','Initial','Checkbox','Text','Dropdown')][string]$EscapeCase='All')
