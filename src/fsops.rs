@@ -2512,8 +2512,10 @@ impl Job {
                 check_cancel(&self.cancel)?;
                 finish_transfer_source(input, s, delete_right)?;
                 if let Some(transfer) = self.transfers.last_mut() {
-                    if transfer.source_directory.join(&transfer.source_name) == s {
-                        transfer.move_entry = true;
+                    if (s.parent()==Some(transfer.source_directory.as_path())
+                        &&s.file_name()==Some(std::ffi::OsStr::new(&transfer.source_name)))
+                        || transfer.source_directory.join(&transfer.source_name)==s {
+                        transfer.move_entry=true;
                     }
                 }
             }
@@ -2935,7 +2937,7 @@ impl Job {
             let (mut a, delete_right) = open_transfer_source(source, metadata.len(), true)?;
             // Hold the committed target against changes while verifying and
             // deleting the exact opened source, not a reopened pathname.
-            let mut b = open_read(target)?;
+            let mut b= open_read_sequential(target,metadata.len())?;
             // Reject a different length immediately while retaining both
             // opened handles, then compare all expected bytes as before.
             if b.metadata().map_err(|e| e.to_string())?.len() != metadata.len() {

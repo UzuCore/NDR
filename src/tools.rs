@@ -277,9 +277,17 @@ pub fn search(
 /// file in a wide directory. The pending stack contains directories only.
 /// Recheck each queued directory immediately before descending, and reject
 /// reparse points exactly as the original inventory did.
-fn visit_inventory(root:&Path,cancel:&AtomicBool,mut visit:impl FnMut(&Path,&fs::Metadata)->Result<(),String>)->Result<(),String>{
+fn visit_inventory(root:&Path,cancel:&AtomicBool,visit:impl FnMut(&Path,bool,u64)->Result<(),String>)->Result<(),String>{
+    visit_inventory_impl(root,cancel,true,visit)
+}
+fn visit_inventory_impl(root:&Path,cancel:&AtomicBool,use_native_probe:bool,mut visit:impl FnMut(&Path,bool,u64)->Result<(),String>)->Result<(),String>{
+    use std::os::windows::fs::MetadataExt;
     ensure_plain_path(root)?;
     let mut pending=vec![root.to_owned()];
+    // The by-name probe is an existing verified ordinary-file metadata
+    // API. Restrict it to local volumes; keep the original handle route
+    // for UNC/WSL, unsupported systems, or failed native probes.
+    let probe_enabled=use_native_probe&&crate::native::folder_size_local_volume(root);
     let metadata=|path:&Path|->Result<fs::Metadata,String>{
         let m=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
         if fsops::is_reparse(&m){return Err(format!("Reparse point cannot be compared: {}",path.display()));}
@@ -289,23 +297,32 @@ fn visit_inventory(root:&Path,cancel:&AtomicBool,mut visit:impl FnMut(&Path,&fs:
         check_cancel(cancel)?;
         let m=metadata(&p)?;
         let key=p.strip_prefix(root).map_err(|e|e.to_string())?;
-        if !key.as_os_str().is_empty()||m.is_file(){visit(key,&m)?;}
+        if !key.as_os_str().is_empty()||m.is_file(){visit(key,m.is_dir(),m.len())?;}
         if m.is_dir(){
+            let mut probe=if probe_enabled{crate::listing_cache::FolderPathProbe::new(&p)}else{None};
             for e in fs::read_dir(&p).map_err(|e|e.to_string())?{
                 check_cancel(cancel)?;
                 let entry=e.map_err(|e|e.to_string())?;
-                let child=entry.path();
-                // A cached directory hint is only a scheduling hint. Every
-                // queued item is verified afresh before it can be traversed.
-                if entry.file_type().map_err(|e|e.to_string())?.is_dir(){
-                    pending.push(child);
-                    continue;
+                let ty=entry.file_type().map_err(|e|e.to_string())?;
+                if ty.is_dir(){pending.push(entry.path());continue;}
+                // ReadDirectory's cached length is not authoritative for
+                // hardlinks. Cached attributes only decide eligibility;
+                // stat() supplies a fresh verified size, or we fall back.
+                if let Some(probe)=probe.as_mut(){
+                    if ty.is_file()&&entry.metadata().is_ok_and(|m|m.file_attributes()&0x400==0){
+                        let name=entry.file_name();
+                        if let Some((_,bytes,_))=probe.stat(&name){
+                            visit(&key.join(name),false,bytes)?;
+                            continue;
+                        }
+                    }
                 }
+                let child=entry.path();
                 let m=metadata(&child)?;
                 if m.is_dir(){pending.push(child);}
                 else{
                     let key=child.strip_prefix(root).map_err(|e|e.to_string())?;
-                    visit(key,&m)?;
+                    visit(key,false,m.len())?;
                 }
             }
         }
@@ -313,9 +330,12 @@ fn visit_inventory(root:&Path,cancel:&AtomicBool,mut visit:impl FnMut(&Path,&fs:
     Ok(())
 }
 fn inventory(root:&Path,cancel:&AtomicBool)->Result<BTreeMap<PathBuf,(bool,u64)>,String>{
+    inventory_with_probe(root,cancel,true)
+}
+fn inventory_with_probe(root:&Path,cancel:&AtomicBool,use_native_probe:bool)->Result<BTreeMap<PathBuf,(bool,u64)>,String>{
     let mut result=BTreeMap::new();
-    visit_inventory(root,cancel,|key,m|{
-        result.insert(key.to_owned(),(m.is_dir(),m.len()));
+    visit_inventory_impl(root,cancel,use_native_probe,|key,dir,bytes|{
+        result.insert(key.to_owned(),(dir,bytes));
         Ok(())
     })?;
     Ok(result)
@@ -335,19 +355,31 @@ struct CompareBuffers {
 }
 
 fn equal_bytes_reusing(a: &Path, b: &Path, cancel: &AtomicBool, buffers: &mut CompareBuffers) -> Result<bool, String> {
-    let mut a = open_read(a)?;
-    let mut b = open_read(b)?;
-    if buffers.left.is_empty() {
-        buffers.left.resize(1024 * 1024, 0);
-        buffers.right.resize(1024 * 1024, 0);
-    }
-    let (x, y) = (&mut buffers.left, &mut buffers.right);
+    equal_bytes_with_hint(a,b,cancel,buffers,None)
+}
+fn equal_bytes_with_hint(a:&Path,b:&Path,cancel:&AtomicBool,buffers:&mut CompareBuffers,bytes:Option<u64>)->Result<bool,String>{
+    check_cancel(cancel)?;
+    let mut a=fsops::open_read_sequential(a,bytes.unwrap_or(0))?;
+    let mut b=fsops::open_read_sequential(b,bytes.unwrap_or(0))?;
+    // The size is a read hint, never an EOF limit. Small-file comparisons
+    // need not allocate two MiB; grow the same buffers for larger pairs.
+    let chunk=bytes.unwrap_or(1024*1024).clamp(4096,1024*1024) as usize;
+    if buffers.left.len()<chunk{buffers.left.resize(chunk,0);}
+    if buffers.right.len()<chunk{buffers.right.resize(chunk,0);}
+    let (x,y)=(&mut buffers.left[..chunk],&mut buffers.right[..chunk]);
     loop {
         check_cancel(cancel)?;
-        let an = a.read(x).map_err(|e| e.to_string())?;
-        let mut bn = 0;
-        while bn < an {
-            let n = b.read(&mut y[bn..an]).map_err(|e| e.to_string())?;
+        let an=match a.read(x){
+            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+            r=>r.map_err(|e|e.to_string())?,
+        };
+        let mut bn=0;
+        while bn<an{
+            check_cancel(cancel)?;
+            let n=match b.read(&mut y[bn..an]){
+                Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+                r=>r.map_err(|e|e.to_string())?,
+            };
             if n == 0 {
                 break;
             }
@@ -392,7 +424,7 @@ pub fn compare(
             None=>Some("left-only"),
             Some((d,_)) if d!=dir=>Some("type"),
             Some((_,s)) if !dir&&s!=size=>Some("size"),
-            Some(_) if !dir&&content&&!equal_bytes_reusing(&left.join(k),&right.join(k),cancel,&mut buffers)?=>Some("content"),
+            Some(_) if !dir&&content&&!equal_bytes_with_hint(&left.join(k),&right.join(k),cancel,&mut buffers,Some(*size))?=>Some("content"),
             _=>None,
         };
         if let Some(reason)=reason{differences.push(format!("{reason}: {}",k.display()));}
@@ -408,8 +440,8 @@ pub fn compare(
 /// A size-only operation does not need to retain an inventory at all.
 pub fn directory_size(path:&Path,cancel:&AtomicBool)->Result<u64,String>{
     let mut total=0u64;
-    visit_inventory(path,cancel,|_,m|{
-        if !m.is_dir(){total=total.checked_add(m.len()).ok_or("Directory size overflow")?;}
+    visit_inventory(path,cancel,|_,dir,bytes|{
+        if !dir{total=total.checked_add(bytes).ok_or("Directory size overflow")?;}
         Ok(())
     })?;
     Ok(total)
@@ -1356,6 +1388,67 @@ mod tests {
         assert_eq!(inventory(&f,&cancel).unwrap(),reference_inventory(&f,&cancel).unwrap());
         assert!(directory_size(&a,&AtomicBool::new(true)).is_err());
         assert!(compare(&a,&b,false,&AtomicBool::new(true)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn batch4381_inventory_native_probe_matches_handles_and_rejects_junction(){
+        let root=fixture();
+        let tree=root.join("tree");let outside=root.join("outside");
+        fs::create_dir(&tree).unwrap();fs::create_dir(&outside).unwrap();
+        let a=tree.join("native-\u{D55C}.txt");let link=tree.join("alias.txt");
+        fs::write(&a,b"before").unwrap();
+        fs::hard_link(&a,&link).unwrap();
+        fs::write(&link,b"updated through hardlink").unwrap();
+        let cancel=AtomicBool::new(false);
+        let old=inventory_with_probe(&tree,&cancel,false).unwrap();
+        assert_eq!(inventory(&tree,&cancel).unwrap(),old);
+        assert_eq!(directory_size(&tree,&cancel).unwrap(),2*24);
+        fs::write(outside.join("protected.txt"),b"untouched").unwrap();
+        let junction=tree.join("junction");
+        let output=std::process::Command::new("cmd").args(["/c","mklink","/J"]).arg(&junction).arg(&outside).output().unwrap();
+        assert!(output.status.success());
+        assert!(inventory(&tree,&cancel).is_err());
+        assert!(inventory_with_probe(&tree,&cancel,false).is_err());
+        assert!(directory_size(&tree,&cancel).is_err());
+        fs::remove_dir(&junction).unwrap();
+        assert_eq!(fs::read(outside.join("protected.txt")).unwrap(),b"untouched");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn batch4382_compare_hint_bounds_buffers_without_trusting_size(){
+        let root=fixture();let a=root.join("a");let b=root.join("b");
+        let cancel=AtomicBool::new(false);let mut buffers=CompareBuffers::default();
+        fs::write(&a,b"short").unwrap();fs::write(&b,b"short").unwrap();
+        assert!(equal_bytes_with_hint(&a,&b,&cancel,&mut buffers,Some(5)).unwrap());
+        assert_eq!((buffers.left.len(),buffers.right.len()),(4096,4096));
+        let mut payload=vec![0x45;1024*1024+7];
+        fs::write(&a,&payload).unwrap();fs::write(&b,&payload).unwrap();
+        assert!(equal_bytes_with_hint(&a,&b,&cancel,&mut buffers,Some(1)).unwrap());
+        payload[1024*1024]=0x46;fs::write(&b,&payload).unwrap();
+        assert!(!equal_bytes_with_hint(&a,&b,&cancel,&mut buffers,Some(1)).unwrap());
+        assert!(!equal_bytes_with_hint(&a,&b,&cancel,&mut buffers,Some(payload.len() as u64)).unwrap());
+        assert_eq!((buffers.left.len(),buffers.right.len()),(1024*1024,1024*1024));
+        assert!(equal_bytes_with_hint(&a,&b,&AtomicBool::new(true),&mut buffers,Some(1)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "explicit same-directory native metadata benchmark"]
+    fn batch4383_native_inventory_benchmark(){
+        let root=fixture();
+        for i in 0..10000{fs::write(root.join(format!("{i:06}.txt")),b"sample").unwrap();}
+        let cancel=AtomicBool::new(false);
+        let mut old=Vec::new();let mut new=Vec::new();
+        for i in 0..6{
+            let timed=|native|{
+                let start=std::time::Instant::now();
+                let map=inventory_with_probe(&root,&cancel,native).unwrap();
+                (start.elapsed().as_secs_f64()*1000.,map)
+            };
+            let (a,b)=if i%2==0{(timed(false),timed(true))}else{let b=timed(true);(timed(false),b)};
+            assert_eq!(a.1,b.1);assert_eq!(a.1.len(),10000);
+            if i>0{old.push(a.0);new.push(b.0);}
+        }
+        eprintln!("BATCH4383 native_probe_available={} handles_ms={old:?} native_ms={new:?}",crate::listing_cache::FolderPathProbe::new(&root).is_some());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
