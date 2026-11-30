@@ -1365,6 +1365,13 @@ impl App {
     fn tree_select(&mut self, index: usize, node: &ndr::shell_tree::ShellNode, ctx: &egui::Context) {
         use ndr::shell_tree::{Special, same_key};
         self.active = index;
+        if matches!(node.special,Special::None) && !ndr::shell_tree::is_virtual(&node.key)
+            &&self.committed_local_pane(index){
+            if let Some(folder)=node.path.clone().filter(|p|!same_key(p,&self.panes[index].path)){
+                self.navigate(index,folder,true);
+                return;
+            }
+        }
         self.panes[index].tree_selected = Some(node.key.clone());
         self.panes[index].tree_scroll_to = true;
         match node.special {

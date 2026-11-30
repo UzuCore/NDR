@@ -578,7 +578,7 @@ impl App {
         };
         let pane = &self.panes[index];
         // DataGrid selection (marked items, otherwise the cursor item).
-        let selected: Vec<usize> = if pane.loading {
+        let selected: Vec<usize> = if pane.loading && pane.pending_local_navigation.is_none() {
             vec![]
         } else if pane.selected.is_empty() {
             pane.entries.get(pane.cursor).map(|_| vec![pane.cursor]).unwrap_or_default()
@@ -586,7 +586,7 @@ impl App {
             pane.selected.iter().copied().filter(|i| *i < pane.entries.len()).collect()
         };
         let modified = |row: usize| pane.view.cells.get(row).map(|c| c[DetailColumn::Modified.index()].to_string()).unwrap_or_default();
-        let original_file = if pane.loading {
+        let original_file = if pane.loading && pane.pending_local_navigation.is_none() {
             None
         } else {
             match self.file_info(index) {
@@ -757,6 +757,10 @@ impl App {
     /// silent = the original quiet check ([+0x54] == 1, at startup): only the result is used, without notice or error boxes.
     pub(super) fn start_update_check(&mut self, silent: bool) {
         if self.update_progress.is_some() { return; }
+        if let Some(pending)=self.update_check_pending.as_mut(){
+            *pending&=silent;
+            return;
+        }
         // Production updates always use the official endpoint. Keep the
         // injectable feed only in unit tests, not as a public preference.
         let configured = if cfg!(test) { self.settings.text("UpdateManifestUrl", "") } else { String::new() };
@@ -773,9 +777,13 @@ impl App {
             return self.system_box("NDR", &message, ndr::msgbox::MB_OK | ndr::msgbox::MB_ICONEXCLAMATION, |_, _, _| {});
         }
         let (get, tx) = (self.http_get, self.async_tx.clone());
-        thread::spawn(move || {
+        self.update_check_pending=Some(silent);
+        if let Err(error)=thread::Builder::new().name("ndr-update-check".into()).spawn(move||{
             let _ = tx.send(AsyncResult::Update(get(&feed, ndr::update::MAX_MANIFEST_BYTES), silent));
-        });
+        }){
+            self.update_check_pending=None;
+            if !silent{self.error_notice_operation(self.language_pack.text("NDR.UPD_TITLE","NDR Update"),error.to_string());}
+        }
     }
 
     /// C# CheckForUpdatesAsync (second part). Errors use an "NDR" warning box like RunSafely, notices an information box.
@@ -939,6 +947,7 @@ impl App {
     }
 
     pub(super) fn update_done(&mut self, result: Result<ndr::update::HttpResponse, ndr::update::HttpError>, silent: bool) {
+        let silent=self.update_check_pending.take().unwrap_or(silent);
         use ndr::msgbox::{IDYES, MB_ICONASTERISK, MB_ICONEXCLAMATION, MB_OK, MB_YESNO};
         use ndr::update::{HttpError, Manifest};
         if let Ok(ref response) = result

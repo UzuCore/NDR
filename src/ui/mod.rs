@@ -229,6 +229,7 @@ struct Pane {
     filter: String,
     show_hidden: bool,
     loading: bool,
+    pending_local_navigation: Option<panes::LocalNavigation>,
     generation: u64,
     listing_cancel: Arc<AtomicBool>,
     error: Option<String>,
@@ -398,6 +399,7 @@ impl Pane {
             filter: String::new(),
             show_hidden,
             loading: false,
+            pending_local_navigation: None,
             generation: 0,
             listing_cancel: Arc::new(AtomicBool::new(false)),
             error: None,
@@ -1179,6 +1181,7 @@ pub struct App {
     clipboard_files_reader: fn() -> Result<(Vec<PathBuf>, bool), String>,
     /// Network share auth requests from listings received inside a pending refresh (handled by the next poll).
     auth_pending: Vec<usize>,
+    navigation_auth_pending: Vec<(usize,u64,panes::LocalNavigation)>,
     /// Numpad keys received by the original shortcut table (original name, Shift). raw_input_hook pushes them and keyboard executes them.
     pending_numpad: Vec<(String, bool)>,
     /// A single keyboard command awaiting a fresh, matching local listing.
@@ -1212,6 +1215,7 @@ pub struct App {
     menu_focus: std::cell::Cell<Option<egui::Id>>,
     /// Download URL of the new version found by the silent update check (while the original tbNewUpdateAvailable is shown).
     update_available: Option<String>,
+    update_check_pending: Option<bool>,
     update_progress: Option<main_window::UpdateProgress>,
     /// Launch the external installer after verification; testable without
     /// modifying or closing a real NDR installation.
@@ -1232,6 +1236,7 @@ pub struct App {
     drive_list: Arc<Mutex<panes::DriveListCache>>,
     listing_cache: Arc<ndr::listing_cache::ListingCache>,
     listing_lanes:[panes::ListingLane;2],
+    network_navigation_lanes:[panes::ListingLane;2],
     entry_retire:Option<mpsc::SyncSender<Arc<Vec<Entry>>>>,
     listing_twin:Arc<panes::TwinPreparation>,
     drive_cache_pending: bool,
@@ -1527,6 +1532,7 @@ impl App {
             file_clipboard: if cfg!(test) { |_, _| Ok(()) } else { native::clipboard_files },
             clipboard_files_reader: if cfg!(test) { || Ok((vec![], false)) } else { native::read_clipboard_files },
             auth_pending: Vec::new(),
+            navigation_auth_pending: Vec::new(),
             pending_numpad: Vec::new(),
             pending_list_command: None,
             shortcut_routing: false,
@@ -1545,6 +1551,7 @@ impl App {
             menu_targets_seen: Vec::new(),
             menu_focus: Default::default(),
             update_available: None,
+            update_check_pending: None,
             update_progress: None,
             update_launcher: ndr::update::launch_update,
             last_command_directory: None,
@@ -1556,6 +1563,7 @@ impl App {
             drive_list: Default::default(),
             listing_cache: if cfg!(test){Default::default()}else{ndr::listing_cache::ListingCache::managed()},
             listing_lanes:Default::default(),
+            network_navigation_lanes:Default::default(),
             entry_retire:None,
             listing_twin:Default::default(),
             drive_cache_pending: false,
@@ -1896,6 +1904,30 @@ impl App {
         let applying=Instant::now();
         let index=listing.pane;
         let timing=listing.timing_us;
+        if let Some(mut request)=self.panes[index].pending_local_navigation.take(){
+            // Never change the committed location until enumeration succeeds.
+            if !request.matches_pane(&self.panes[index]){
+                self.panes[index].loading=false;
+                return;
+            }
+            if let Err(error)=&listing.result{
+                self.panes[index].loading=false;
+                self.panes[index].address=self.panes[index].path.to_string_lossy().into_owned();
+                if request.fallback_for_missing(error){
+                    self.retry_local_navigation(index,request);
+                }else if request.may_prompt_credentials(error){
+                    self.navigation_auth_pending.push((index,listing.generation,request));
+                }else{
+                    self.local_navigation_failed(&request.target,error);
+                }
+                return;
+            }
+            if listing.prepared.as_ref().is_some_and(|prepared|prepared.plan!=panes::LocalListingPlan::capture(self,index)){
+                self.retry_local_navigation(index,request);
+                return;
+            }
+            self.commit_local_navigation(index,request);
+        }
         if let Ok(entries)=listing.result.as_ref(){
             let pane=&self.panes[index];
             let rows=if listing.partial.is_some(){&pane.entries}else{entries};
@@ -2181,6 +2213,14 @@ impl App {
     }
     /// Work after the list is put in (network share authentication etc.). Called by poll.
     fn after_listings(&mut self, auth_panes: Vec<usize>, ctx: &egui::Context) {
+        for (index,generation,mut request) in std::mem::take(&mut self.navigation_auth_pending){
+            if self.panes[index].generation!=generation||!request.matches_pane(&self.panes[index]){continue;}
+            match (self.system.connect_share)(&request.target.to_string_lossy()){
+                0=>{request.allow_auth=false;self.retry_local_navigation(index,request);}
+                1223=>{}
+                code=>self.local_navigation_failed(&request.target,&std::io::Error::from_raw_os_error(code as i32).to_string()),
+            }
+        }
         // C# RefreshPaneAsync(allowNetworkAuthPrompt): when a UNC listing fails on credentials, the connect window -> one more read on success, a "network connection" warning on failure.
         for index in auth_panes {
             let path = self.panes[index].path.clone();

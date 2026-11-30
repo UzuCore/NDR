@@ -1544,6 +1544,8 @@ fn skin_tab_set_follows_the_original_tnxtabset() {
     let after = |output: &egui::FullOutput| output.shapes.iter().find_map(|c| match &c.shape { egui::Shape::Text(t) if t.galley.text() == "after" => Some(t.pos.y), _ => None });
     let single = run(&mut app);
     assert!(after(&single).is_some_and(|y| y < 24.0), "one tab: no tab set (Visible = count > 1)");
+    fs::create_dir(root.join("alpha")).unwrap();
+    fs::create_dir(root.join("beta")).unwrap();
     app.panes[0].tabs = vec![root.join("alpha"), root.join("beta")];
     app.panes[0].tab = 1;
     let output = run(&mut app);
@@ -1569,7 +1571,9 @@ fn skin_tab_set_follows_the_original_tnxtabset() {
     assert_eq!(items, ["1. alpha", "2. beta"]);
     app.menu_letter = Some('1');
     run_events(&mut app, vec![]);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
     assert_eq!(app.panes[0].tab, 0, "the access key picks the first tab");
+    assert_eq!(app.panes[0].path, root.join("alpha"));
     let _ = fs::remove_dir_all(root);
 }
 

@@ -447,7 +447,7 @@ impl App {
     /// Environment variables and "~" are not expanded.
     pub(super) fn open_favorite(&mut self, path: &str) {
         let target = PathBuf::from(path);
-        if target.is_dir() {
+        if self.committed_local_pane(self.active)||target.is_dir() {
             self.navigate(self.active, target, true);
         }
     }

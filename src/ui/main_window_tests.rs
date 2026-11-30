@@ -623,8 +623,11 @@ fn main_window_frame_info_bars_tabs_and_address_follow_csharp() {
     wait(&mut app, &ctx);
     assert_eq!(app.panes[0].path, left.join("folder"));
     app.navigate_address(0, "..\\missing");
-    assert_eq!(app.msgboxes.first().map(|m| m.title.as_str()), Some("폴더 이동"));
-    app.answer_message_box(1, &ctx);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left.join("folder"));
+    assert!(app.panes[0].error.is_none());
+    assert!(app.msgboxes.is_empty());
+    assert_eq!(app.completion_toasts.entries.last().unwrap().kind,super::completion_toast::NoticeKind::Error);
     // Original address field Enter (FUN_0048cb30): http(s):// opens in the default program; ftp:// opens that pane's FTP quick-connect window.
     app.shell_runner = launched;
     app.original_address_enter(0, "  HTTP://example.invalid/a  ");
@@ -2790,8 +2793,9 @@ fn back_wheel_and_dot_files_follow_the_user_requests() {
     // Original history capacity 20: the places to go back to do not exceed 19 (20 including the current folder).
     for i in 0..25 {
         app.navigate(0, left.join(format!("dir{i:03}")), true);
+        wait(&mut app, &ctx);
+        assert_eq!(app.panes[0].path, left.join(format!("dir{i:03}")));
     }
-    wait(&mut app, &ctx);
     assert_eq!(app.history_list(0).len(), 20);
     assert_eq!(app.panes[0].back.first(), Some(&left.join("dir005")), "the oldest entries are dropped");
     let _ = fs::remove_dir_all(root);
@@ -5347,5 +5351,142 @@ fn completion_notice_overlay_is_lifted_compact_and_stacks_without_overlap() {
     assert!((newer.top()-older.bottom()-9.0).abs()<=1.0,"{older:?} {newer:?}");
     assert!(older.height()<69.0 && newer.height()<older.height(),"{older:?} {newer:?}");
     assert_eq!(older.right(),newer.right());
+    drop(app);let _=fs::remove_dir_all(root);
+}
+
+#[test]
+fn batch8881_failed_navigation_preserves_committed_pane_and_history(){
+    let (root,ctx,mut app)=fixture("navigation-failure");
+    let left=app.panes[0].path.clone();
+    let missing=left.join("absent");
+    let row=app.panes[0].entries.iter().position(|e|e.name=="a.txt").unwrap();
+    app.panes[0].cursor=row;
+    app.panes[0].selected.insert(row);
+    app.panes[0].back.push(missing.clone());
+    app.panes[0].forward.push(root.join("right"));
+    let before=app.panes[0].entries.iter().map(|e|e.path.clone()).collect::<Vec<_>>();
+    let back=app.panes[0].back.clone();
+    let forward=app.panes[0].forward.clone();
+    let tabs=app.panes[0].tabs.clone();
+    app.navigate_history_step(0,true);
+    assert_eq!(app.panes[0].path,left);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left);
+    assert_eq!(app.panes[0].address,left.to_string_lossy());
+    assert_eq!(app.panes[0].entries.iter().map(|e|&e.path).collect::<Vec<_>>(),before.iter().collect::<Vec<_>>());
+    assert_eq!(app.panes[0].cursor,row);
+    assert!(app.panes[0].selected.contains(&row));
+    assert_eq!(app.panes[0].back,back);
+    assert_eq!(app.panes[0].forward,forward);
+    assert_eq!(app.panes[0].tabs,tabs);
+    assert!(app.panes[0].error.is_none());
+    assert!(app.msgboxes.is_empty());
+    assert_eq!(app.completion_toasts.entries.last().unwrap().kind,super::completion_toast::NoticeKind::Error);
+    app.navigate(0,left.join("folder"),true);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left.join("folder"));
+    assert_eq!(app.panes[0].back.last(),Some(&left));
+    assert!(app.panes[0].forward.is_empty());
+    app.navigate_history_step(0,true);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left);
+    assert_eq!(app.panes[0].forward.last(),Some(&left.join("folder")));
+    drop(app);let _=fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore="requires Windows ACL support; uses an owned temporary test directory"]
+fn batch8882_actual_denied_directory_does_not_enter(){
+    let (root,ctx,mut app)=fixture("denied-navigation");
+    let left=app.panes[0].path.clone();
+    let denied=left.join("folder");
+    // Deny LIST_DIRECTORY to Everyone only on our own test folder.
+    // Remove the test ACE even if an assertion fails.
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self){
+            let _=std::process::Command::new("icacls.exe").arg(&self.0).args(["/remove:d","*S-1-1-0","/q"]).output();
+        }
+    }
+    let output=std::process::Command::new("icacls.exe").arg(&denied)
+        .args(["/deny","*S-1-1-0:(RD)","/q"]).output().unwrap();
+    assert!(output.status.success(),"could not set test ACL: {:?}",output);
+    let restore=Restore(denied.clone());
+    let error=fs::read_dir(&denied).err().expect("test folder should deny enumeration");
+    assert_eq!(error.raw_os_error(),Some(5));
+    let row=app.panes[0].entries.iter().position(|e|e.name=="folder").unwrap();
+    app.panes[0].cursor=row;
+    let history=app.panes[0].back.clone();
+    app.open_current();
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left);
+    assert_eq!(app.panes[0].cursor,row);
+    assert_eq!(app.panes[0].back,history);
+    assert!(app.panes[0].error.is_none());
+    assert!(app.msgboxes.is_empty());
+    let notice=app.completion_toasts.entries.last().unwrap();
+    assert_eq!(notice.kind,super::completion_toast::NoticeKind::Error);
+    assert_eq!(notice.title,native::win32_message(5));
+    assert!(notice.detail.contains("folder"));
+    app.navigate_address(0,&denied.to_string_lossy());wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left);
+    assert_eq!(app.completion_toasts.entries.len(),1,"duplicate errors coalesce");
+    let tab_count=app.panes[0].tabs.len();
+    app.dispatch("openInNewTab",&ctx);wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].tabs.len(),tab_count,"new denied tab not created");
+    assert_eq!(app.panes[0].path,left);
+    app.panes[0].tabs.push(denied.clone());
+    app.panes[0].tab_history.push(Default::default());
+    let denied_tab=app.panes[0].tabs.len()-1;
+    app.tab_command(0,&format!("tab:{denied_tab}"),&ctx);wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].tab,0);
+    assert_eq!(app.panes[0].path,left);
+    app.tab_command(0,&format!("closeOthers:{denied_tab}"),&ctx);wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].tabs.len(),tab_count+1);
+    assert_eq!(app.panes[0].path,left);
+    app.tab_command(0,"closeTab:0",&ctx);wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].tabs.len(),tab_count+1,"do not close valid tab into a forbidden location");
+    assert_eq!(app.panes[0].path,left);
+    drop(restore);
+    app.open_current();wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,denied);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch9001_missing_saved_tab_falls_back_without_losing_its_history(){
+    let (root,ctx,mut app)=fixture("missing-tab");
+    let left=app.panes[0].path.clone();
+    let right=root.join("right");
+    let count=app.panes[0].tabs.len();
+    app.panes[0].tab_history.resize(count,Default::default());
+    app.panes[0].tabs.push(right.join("absent").join("nested"));
+    app.panes[0].tab_history.push((vec![left.clone()],vec![]));
+    app.tab_command(0,"tab:1",&ctx);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,right);
+    assert_eq!(app.panes[0].tab,1);
+    assert_eq!(app.panes[0].tabs[1],right);
+    assert_eq!(app.panes[0].back,[left.clone()]);
+    app.tab_command(0,"tab:0",&ctx);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].path,left);
+    assert!(app.panes[0].back.is_empty());
+    drop(app);let _=fs::remove_dir_all(root);
+}
+#[test]
+fn batch9121_manual_update_click_joins_existing_quiet_check(){
+    let (root,ctx,mut app)=fixture("update-single-flight");
+    app.update_check_pending=Some(true);
+    app.start_update_check(true);
+    assert_eq!(app.update_check_pending,Some(true));
+    app.start_update_check(false);
+    app.start_update_check(false);
+    assert_eq!(app.update_check_pending,Some(false));
+    app.update_done(latest_feed("",0),true);
+    assert!(app.update_check_pending.is_none());
+    assert!(!app.msgboxes.is_empty(),"manual request sees the quiet worker result");
+    app.answer_message_box(1,&ctx);
     drop(app);let _=fs::remove_dir_all(root);
 }

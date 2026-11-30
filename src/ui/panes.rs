@@ -33,6 +33,51 @@ fn selection_area(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_max(rect.min, egui::pos2((rect.left() + 12.0).min(rect.right()), rect.bottom()))
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum LocalHistory {
+    Remember, Keep, Back, Forward,
+    SelectTab(usize), NewTab, CloseTab(usize), CloseOthers(usize),
+}
+impl LocalHistory{
+    fn tab_change(self)->bool{
+        matches!(self,Self::SelectTab(_)|Self::NewTab|Self::CloseTab(_)|Self::CloseOthers(_))
+    }
+}
+
+#[derive(Clone,Debug)]
+pub(super) struct LocalNavigation{
+    pub(super) target:PathBuf,
+    source:PathBuf,
+    tab:usize,
+    history:LocalHistory,
+    focus:Option<String>,
+    tab_origin:Option<(usize,PathBuf)>,
+    fallback_parent:bool,
+    pub(super) allow_auth:bool,
+}
+impl LocalNavigation{
+    pub(super) fn matches_pane(&self,pane:&Pane)->bool{
+        pane.path==self.source&&pane.tab==self.tab
+            &&pane.vault.is_none()&&pane.remote.is_none()&&pane.archive.is_none()
+            &&self.tab_origin.as_ref().is_none_or(|(index,path)|pane.tabs.get(*index)==Some(path))
+    }
+    pub(super) fn fallback_for_missing(&mut self,error:&str)->bool{
+        if !self.fallback_parent||!matches!(listing_os_error(error),Some(2|3|267)){return false;}
+        let Some(parent)=self.target.parent().filter(|p|!p.as_os_str().is_empty()).map(Path::to_path_buf)else{return false;};
+        self.focus=self.target.file_name().map(|n|n.to_string_lossy().into_owned());
+        self.target=parent;
+        true
+    }
+    pub(super) fn may_prompt_credentials(&self,error:&str)->bool{
+        self.allow_auth&&self.target.to_string_lossy().starts_with("\\\\")
+            &&!fsops::is_wsl_unc(&self.target)
+            &&matches!(listing_os_error(error),Some(5|65|86|1326))
+    }
+}
+fn listing_os_error(error:&str)->Option<u32>{
+    error.rsplit_once(" (os error ").and_then(|(_,tail)|tail.strip_suffix(')')).and_then(|n|n.parse().ok())
+}
+
 /// How far cell text may run into the right padding before it is shortened. Cell widths come from GDI widths (original Canvas.TextWidth) and the
 /// text is drawn by egui, which can be a pixel or two wider; without this slack the widest date, size or extension of a column got "…".
 pub(super) const CELL_TEXT_SLACK: f32 = 4.0;
@@ -1397,42 +1442,45 @@ impl App {
     }
 
     pub(super) fn refresh(&mut self, index: usize) {
-        self.refresh_inner(index, true, false, false);
+        self.refresh_inner(index, true, false, false,None);
     }
 
     pub(super) fn refresh_after_startup(&mut self, index: usize) {
-        self.refresh_inner(index, false, false, false);
+        self.refresh_inner(index, false, false, false,None);
     }
 
     pub(super) fn refresh_after_folder_change(&mut self, index: usize) {
         // Watch-triggered updates may reuse a validated snapshot. Explicit
         // same-folder refresh (F5, operations, option changes) always reads.
-        self.refresh_inner(index, false, true, false);
+        self.refresh_inner(index, false, true, false,None);
     }
 
     /// Only an intentional move between remote folders may use a cached
     /// server listing; F5 and operation refreshes always hit the server.
     pub(super) fn refresh_remote_navigation(&mut self, index: usize) {
-        self.refresh_inner(index, true, false, true);
+        self.refresh_inner(index, true, false, true,None);
     }
 
-    fn refresh_inner(&mut self, index: usize, foreground: bool, from_watch: bool, remote_navigation: bool) {
+    fn refresh_inner(&mut self, index: usize, foreground: bool, from_watch: bool, remote_navigation: bool,navigation:Option<LocalNavigation>) {
         self.panes[index].listing_cancel.store(true, Ordering::Relaxed);
+        self.panes[index].pending_local_navigation=None;
+        let planned_path=navigation.as_ref().map_or(self.panes[index].path.as_path(),|r|r.target.as_path());
         let presentation = (self.panes[index].vault.is_none() && self.panes[index].archive.is_none()
-            && self.panes[index].remote.is_none() && !is_drives(&self.panes[index].path))
+            && self.panes[index].remote.is_none() && !is_drives(planned_path))
             .then(|| LocalListingPlan::capture(self, index));
         // Stop recursive I/O as soon as navigation/refresh starts, not only
         // when the replacement listing has arrived.
-        let same_folder = self.panes[index].listed.as_deref() == Some(location_key(&self.panes[index]).as_str());
+        let same_folder = navigation.is_none() && self.panes[index].listed.as_deref() == Some(location_key(&self.panes[index]).as_str());
         // Explicit refresh and leaving the archive discard browsing-only
         // metadata. Folder-to-folder navigation may reuse a verified index.
-        if same_folder || self.panes[index].archive.is_none() {
+        if navigation.is_none() && (same_folder || self.panes[index].archive.is_none()) {
             if let Ok(mut cache) = self.panes[index].archive_browse.lock() { *cache = None; }
         }
         #[cfg(feature="winfsp-vault")]
         let allow_archive_cache = self.vault_mounts.is_empty() && self.vault_trees.is_empty();
         #[cfg(not(feature="winfsp-vault"))]
         let allow_archive_cache = true;
+        if navigation.is_none(){
         if !same_folder{self.panes[index].link_recheck=None;}
         if same_folder {
             // A normal parent relist does not invalidate a recursive
@@ -1480,16 +1528,17 @@ impl App {
                 self.arm_folder_watch(index,Some(wanted.to_path_buf()),&ctx);
             }
         }
+        }
         // Pane folder tree: also re-read that folder's subfolder list (so newly created or deleted folders appear in the tree).
         // Original TNXCustomShellTreeView.Refresh(node) (0x7ee25c) rebuilds the node from a fresh TNXShellFolder (PopulateNode), keeps the
         // expanded state of children that still exist (FolderExists) and restores the selected and top nodes. NDR drops the cached
         // child list only for closed branches. Keep visible rows until
         // the replacement arrives rather than temporarily collapsing them.
-        let current = self.panes[index].path.clone();
+        let current = navigation.as_ref().map_or_else(||self.panes[index].path.clone(),|request|request.target.clone());
         let twin_eligible=self.panes[1-index].path==current&&self.panes[1-index].vault.is_none()
             &&self.panes[1-index].archive.is_none()&&self.panes[1-index].remote.is_none();
         let twin=self.listing_twin.clone();
-        self.refresh_tree_children(&current);
+        if navigation.is_none(){self.refresh_tree_children(&current);}
         // The original refresh resets the selection to the name (apply_listing), so keep the current selection until the new listing arrives.
         let pane = &mut self.panes[index];
         pane.generation += 1;
@@ -1497,8 +1546,10 @@ impl App {
         pane.listing_cancel = Arc::new(AtomicBool::new(false));
         let listing_cancel = pane.listing_cancel.clone();
         pane.loading = true;
+        let provisional=navigation.is_some();
+        pane.pending_local_navigation=navigation;
         let generation = pane.generation;
-        let path = pane.path.clone();
+        let path = current;
         let foreground_wait = foreground.then(|| foreground_listing_wait(&path));
         let show_hidden = pane.show_hidden;
         let archive = pane.archive.clone();
@@ -1652,6 +1703,7 @@ impl App {
             repaint.request_repaint();
         });
         if coalesce {self.listing_lanes[index].submit(work);}
+        else if provisional&&!cfg!(test){self.network_navigation_lanes[index].submit(work);}
         else{thread::spawn(work);}
         // Do not block the UI for up to 3 seconds on slow directory/archive
         // scans. Fast listings still swap in place; slower scans finish on the
@@ -1675,7 +1727,164 @@ impl App {
             self.auth_pending.extend(auth);
         }
     }
-    pub(super) fn navigate(&mut self, index: usize, path: PathBuf, remember: bool) {
+    pub(super) fn navigate(&mut self,index:usize,path:PathBuf,remember:bool){
+        self.navigate_local_history(index,path,if remember{LocalHistory::Remember}else{LocalHistory::Keep});
+    }
+
+    pub(super) fn navigate_history_step(&mut self,index:usize,back:bool){
+        let pane=&self.panes[index];
+        let target=if back{pane.back.last()}else{pane.forward.last()}.cloned();
+        if let Some(path)=target{
+            self.navigate_local_history(index,path,if back{LocalHistory::Back}else{LocalHistory::Forward});
+        }
+    }
+
+    fn record_local_history(&mut self,index:usize,path:&Path,history:LocalHistory){
+        let pane=&mut self.panes[index];
+        match history{
+            LocalHistory::Remember=>{
+                pane.back.push(pane.path.clone());pane.forward.clear();
+                if pane.back.len()>19{let extra=pane.back.len()-19;pane.back.drain(..extra);}
+            }
+            LocalHistory::Back if pane.back.last().is_some_and(|p|p==path)=>{
+                pane.back.pop();pane.forward.push(pane.path.clone());
+            }
+            LocalHistory::Forward if pane.forward.last().is_some_and(|p|p==path)=>{
+                pane.forward.pop();pane.back.push(pane.path.clone());
+            }
+            LocalHistory::SelectTab(tab)=>{
+                pane.tab_history.resize(pane.tabs.len(),Default::default());
+                pane.tab_history[pane.tab]=(std::mem::take(&mut pane.back),std::mem::take(&mut pane.forward));
+                let (back,forward)=std::mem::take(&mut pane.tab_history[tab]);
+                pane.back=back;pane.forward=forward;pane.tab=tab;
+            }
+            LocalHistory::NewTab=>{
+                pane.tab_history.resize(pane.tabs.len(),Default::default());
+                pane.tab_history[pane.tab]=(std::mem::take(&mut pane.back),std::mem::take(&mut pane.forward));
+                pane.tabs.push(path.to_path_buf());pane.tab_history.push(Default::default());
+                pane.tab=pane.tabs.len()-1;
+            }
+            LocalHistory::CloseTab(next)=>{
+                pane.tab_history.resize(pane.tabs.len(),Default::default());
+                let (back,forward)=std::mem::take(&mut pane.tab_history[next]);
+                let old=pane.tab;
+                pane.tabs.remove(old);pane.tab_history.remove(old);
+                pane.tab=if next>old{next-1}else{next};
+                pane.back=back;pane.forward=forward;
+            }
+            LocalHistory::CloseOthers(keep)=>{
+                pane.tab_history.resize(pane.tabs.len(),Default::default());
+                pane.tab_history[pane.tab]=(std::mem::take(&mut pane.back),std::mem::take(&mut pane.forward));
+                let (back,forward)=std::mem::take(&mut pane.tab_history[keep]);
+                pane.tabs=vec![path.to_path_buf()];pane.tab_history=vec![Default::default()];
+                pane.tab=0;pane.back=back;pane.forward=forward;
+            }
+            _=>{}
+        }
+    }
+
+    pub(super) fn committed_local_pane(&self,index:usize)->bool{
+        let pane=&self.panes[index];
+        pane.archive.is_none()&&pane.remote.is_none()&&pane.vault.is_none()
+            &&pane.listed.as_deref()==Some(location_key(pane).as_str())
+    }
+
+    pub(super) fn start_local_navigation(&mut self,index:usize,request:LocalNavigation){
+        self.refresh_inner(index,true,false,false,Some(request));
+    }
+    pub(super) fn retry_local_navigation(&mut self,index:usize,request:LocalNavigation){
+        // Do not recursively perform foreground waits from apply_listing.
+        self.refresh_inner(index,false,false,false,Some(request));
+    }
+
+    pub(super) fn local_navigation_failed(&mut self,path:&Path,error:&str){
+        let title=if matches!(listing_os_error(error),Some(5)){
+            native::win32_message(5)
+        }else{
+            self.language_pack.text("NDR.UI_PANE_GO_TO_FOLDER","Go to folder")
+        };
+        let detail=if matches!(listing_os_error(error),Some(5)){
+            path.display().to_string()
+        }else if matches!(listing_os_error(error),Some(2|3|267)){
+            super::file_commands::operation_format(&self.language_pack,"NDR.UI_PANE_FOLDER_NOT_FOUND","The folder was not found: {0}",&[&path.display()])
+        }else{format!("{error} - {}",path.display())};
+        if self.settings.flag("ShowCompletionToast",true){
+            // Repeated clicks on the same forbidden path refresh its one
+            // notice rather than obscuring the file pane with duplicates.
+            if let Some(notice)=self.completion_toasts.entries.last_mut().filter(|n|n.kind==super::completion_toast::NoticeKind::Error&&n.title==title&&n.detail==detail){
+                notice.since=Instant::now();
+                self.egui_ctx.request_repaint();
+            }else{
+                self.error_notice_operation(title,detail);
+            }
+        }else{
+            self.status=format!("{title}: {detail}");
+        }
+    }
+
+    pub(super) fn commit_local_navigation(&mut self,index:usize,request:LocalNavigation){
+        let path=request.target;
+        self.record_local_history(index,&path,request.history);
+        if self.pane_message.as_ref().is_some_and(|(_,pane,_)|*pane==index){self.pane_message=None;}
+        let pane=&mut self.panes[index];
+        pane.cancel_automatic_folder_jobs();pane.cancel_manual_folder_jobs();
+        pane.folder_auto_volume=None;pane.link_recheck=None;
+        pane.path=path.clone();pane.address=path.to_string_lossy().into_owned();
+        pane.tabs[pane.tab]=path.clone();
+        pane.change_due=None;
+        self.pending_focus[index]=request.focus;
+        self.typed_search[index]=TypedSearch::default();
+        self.remember_drive_folder(&path);
+        self.refresh_tree_children(&path);
+        let ctx=self.egui_ctx.clone();
+        let wanted=self.watch_wanted(index).map(Path::to_path_buf);
+        self.arm_folder_watch(index,wanted,&ctx);
+    }
+
+    pub(super) fn cancel_local_navigation(&mut self,index:usize){
+        if self.panes[index].pending_local_navigation.is_some()
+            ||self.navigation_auth_pending.iter().any(|(i,_,_)|*i==index){
+            let pane=&mut self.panes[index];
+            pane.listing_cancel.store(true,Ordering::Relaxed);
+            pane.generation=pane.generation.wrapping_add(1);
+            pane.pending_local_navigation=None;pane.loading=false;
+            pane.address=pane.path.to_string_lossy().into_owned();
+            self.navigation_auth_pending.retain(|(i,_,_)|*i!=index);
+        }
+    }
+
+    pub(super) fn request_tab_navigation(&mut self,index:usize,path:PathBuf,history:LocalHistory,tab_origin:Option<(usize,PathBuf)>,focus:Option<String>,fallback_parent:bool)->bool{
+        // The old FTP/archive/vault tab machinery is intentionally preserved.
+        let shown=path.to_string_lossy();
+        if !self.committed_local_pane(index)||shown.starts_with("ftp://")||shown.starts_with("ftps://")||shown.starts_with("sftp://"){return false;}
+        self.ftp_cancel_connect(index);
+        self.active=index;
+        let pane=&self.panes[index];
+        let request=LocalNavigation{target:path,source:pane.path.clone(),tab:pane.tab,history,focus,tab_origin,fallback_parent,allow_auth:true};
+        self.start_local_navigation(index,request);
+        true
+    }
+
+    fn navigate_local_history(&mut self,index:usize,path:PathBuf,history:LocalHistory){
+        if self.committed_local_pane(index){
+            if self.panes[index].path==path&&!history.tab_change(){
+                let was_provisional=self.panes[index].pending_local_navigation.is_some()
+                    ||self.navigation_auth_pending.iter().any(|(i,_,_)|*i==index);
+                self.cancel_local_navigation(index);
+                // Archive-open recovery can restore a local mode while its
+                // failed listing is still marked loading. It needs a fresh
+                // local listing and pending focus, not an early return.
+                if !was_provisional&&self.panes[index].loading{self.refresh(index);}
+                return;
+            }
+            self.ftp_cancel_connect(index);
+            let pane=&self.panes[index];
+            let focus=self.pending_focus[index].take().or_else(||pane.path.strip_prefix(&path).ok()
+                .and_then(|rest|rest.components().next()).map(|c|c.as_os_str().to_string_lossy().into_owned()));
+            let request=LocalNavigation{target:path,source:pane.path.clone(),tab:pane.tab,history,focus,tab_origin:None,fallback_parent:false,allow_auth:true};
+            self.start_local_navigation(index,request);
+            return;
+        }
         self.ftp_cancel_connect(index);
         // Any real filesystem navigation leaves the encrypted virtual folder.
         self.discard_vault(index);
@@ -1707,16 +1916,8 @@ impl App {
         if self.pane_message.as_ref().is_some_and(|(_, pane, _)| *pane == index) {
             self.pane_message = None;
         }
+        self.record_local_history(index,&path,history);
         let pane = &mut self.panes[index];
-        if remember {
-            pane.back.push(pane.path.clone());
-            pane.forward.clear();
-            // Original history list capacity 20 (FUN_00480d58 → FUN_0045806c(…, 0x14)): when full, remove the oldest (FUN_00458348).
-            if pane.back.len() > 19 {
-                let extra = pane.back.len() - 19;
-                pane.back.drain(..extra);
-            }
-        }
         // Fix (user request): when going to the current folder's parent via Back, the address bar, etc., place the cursor on the subfolder you came from (so it's visible).
         // The original FUN_00486694 does this only when going with ".." (1) or "\" (2), and Back (FUN_0048d58c) returned to the first item.
         if pane.archive.is_none() && self.pending_focus[index].is_none() {
@@ -2597,7 +2798,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = saved_spacing;
                 }
                 ui.style_mut().text_styles = saved_text_styles;
-                if self.panes[index].loading && list_rect.width() >= 30.0 && list_rect.height() >= 24.0 {
+                if self.panes[index].loading && self.panes[index].pending_local_navigation.is_none() && list_rect.width() >= 30.0 && list_rect.height() >= 24.0 {
                     // Non-interactive paint only. Keep the native list
                     // geometry, header, scrollbar and cursor positions stable.
                     let indicator = egui::Rect::from_center_size(

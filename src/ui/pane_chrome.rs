@@ -51,6 +51,7 @@ impl App {
         if let Some(t) = number("newTabFrom:") {
             // C# AddTab(side, state): a new tab with that tab's location (empty history).
             let path = self.new_tab_location(index, t);
+            if self.request_tab_navigation(index,path.clone(),super::panes::LocalHistory::NewTab,None,None,true){return;}
             let pane = &mut self.panes[index];
             pane.tab_history.resize(pane.tabs.len(), Default::default());
             pane.tabs.push(path);
@@ -65,10 +66,15 @@ impl App {
             // Fixed: NDR keeps the current tab when an earlier tab closes. Closing the current tab goes to the tab with the same number (or the last) like the original.
             // FUN_0048a3dc (tab removal): with one tab nothing happens; otherwise the tab row stays visible only while more than one tab
             // will remain (Visible = count > 2 before removal), then the tab object is freed and removed.
-            let pane = &mut self.panes[index];
-            if pane.tabs.len() <= 1 || t >= pane.tabs.len() {
-                return;
+            self.cancel_local_navigation(index);
+            let pane=&self.panes[index];
+            if pane.tabs.len()<=1||t>=pane.tabs.len(){return;}
+            if pane.tab==t{
+                let next=if t+1<pane.tabs.len(){t+1}else{t-1};
+                let path=pane.tabs[next].clone();
+                if self.request_tab_navigation(index,path.clone(),super::panes::LocalHistory::CloseTab(next),Some((next,path.clone())),None,true){return;}
             }
+            let pane = &mut self.panes[index];
             pane.tab_history.resize(pane.tabs.len(), Default::default());
             let selected = pane.tab == t;
             if !selected {
@@ -92,10 +98,12 @@ impl App {
         if let Some(t) = number("closeOthers:") {
             // Original pmiCloseAllTabClick (0x4425d8): the tab under the popup point (IndexOfTabAt) is kept with its object, every other tab
             // object is freed, the list is cleared and the kept tab added again (TabIndex 0), and the tab row stays visible only with 2+ tabs.
+            self.cancel_local_navigation(index);
+            let pane=&self.panes[index];
+            if pane.tabs.len()<=1||t>=pane.tabs.len(){return;}
+            let path=pane.tabs[t].clone();
+            if self.request_tab_navigation(index,path.clone(),super::panes::LocalHistory::CloseOthers(t),Some((t,path.clone())),None,true){return;}
             let pane = &mut self.panes[index];
-            if pane.tabs.len() <= 1 || t >= pane.tabs.len() {
-                return;
-            }
             pane.tab_history.resize(pane.tabs.len(), Default::default());
             let current = pane.tab;
             pane.tab_history[current] = (std::mem::take(&mut pane.back), std::mem::take(&mut pane.forward));
@@ -125,6 +133,10 @@ impl App {
         }
         let Some(entry) = pane.entries.get(pane.cursor) else { return };
         let path = if entry.is_parent() { pane.path.parent().map(Path::to_path_buf).unwrap_or_else(|| pane.path.clone()) } else { entry.path.clone() };
+        let (target,focus)=if entry.is_dir{(path.clone(),None)}else{
+            (path.parent().map(Path::to_path_buf).unwrap_or_else(||pane.path.clone()),Some(entry.name.clone()))
+        };
+        if self.request_tab_navigation(index,target,super::panes::LocalHistory::NewTab,None,focus,false){return;}
         let pane = &mut self.panes[index];
         pane.tab_history.resize(pane.tabs.len(), Default::default());
         pane.tabs.push(path);
@@ -143,10 +155,12 @@ impl App {
     }
 
     fn select_tab(&mut self, index: usize, tab: usize) {
+        let pane=&self.panes[index];
+        if tab>=pane.tabs.len(){return;}
+        if pane.tab==tab{self.cancel_local_navigation(index);return;}
+        let path=pane.tabs[tab].clone();
+        if self.request_tab_navigation(index,path.clone(),super::panes::LocalHistory::SelectTab(tab),Some((tab,path.clone())),None,true){return;}
         let pane = &mut self.panes[index];
-        if pane.tab == tab || tab >= pane.tabs.len() {
-            return;
-        }
         pane.tab_history.resize(pane.tabs.len(), Default::default());
         let old = pane.tab.min(pane.tabs.len() - 1);
         pane.tab_history[old] = (std::mem::take(&mut pane.back), std::mem::take(&mut pane.forward));
@@ -545,6 +559,11 @@ impl App {
             }
         }
         let path = resolve(&value);
+        if self.committed_local_pane(index){
+            self.active=index;
+            self.navigate(index,path,true);
+            return;
+        }
         let ko = self.language == "ko";
         // C# NavigateLocalAsync: a UNC share requiring credentials shows the Windows connect window; cancel stops, failure reports an error.
         if !path.is_dir() {
