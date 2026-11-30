@@ -136,7 +136,7 @@ impl App {
             (i.pointer.primary_pressed()&&i.events.iter().any(|e|matches!(e,egui::Event::Key{pressed:true,modifiers:m,..} if m.alt&&!m.ctrl))).then(||i.events.clone())
         });
         let Some(events)=events else{return false};
-        let map=compat::ShortcutMap::parse(self.settings.values.get("OriginalShortcutMapText").and_then(|v|v.as_str()));
+        let map=self.shortcut_map();
         let bound=events.iter().any(|e|match e{
             egui::Event::Key{key,pressed:true,modifiers:m,..} if m.alt&&!m.ctrl=>map.resolve(compat::text_to_shortcut(&original_shortcut_text(*key,*m))).is_some(),
             _=>false,
@@ -447,8 +447,7 @@ impl App {
 
     /// Menu item or internal command chosen by the original shortcut table (shortcut.ini). None passes it on.
     fn original_shortcut(&mut self, key: egui::Key, modifiers: egui::Modifiers, ctx: &egui::Context) -> bool {
-        let custom = self.settings.values.get("OriginalShortcutMapText").and_then(|v| v.as_str());
-        let shortcuts = compat::ShortcutMap::parse(custom);
+        let shortcuts=self.shortcut_map();
         let text = original_shortcut_text(key, modifiers);
         let Some(original) = shortcuts.resolve(compat::text_to_shortcut(&text)) else { return false };
         self.run_original_shortcut(&original, modifiers.shift, ctx)
@@ -466,8 +465,7 @@ impl App {
             _ => return None,
         };
         let text = format!("{}{}{}{name}", if ctrl { "Ctrl+" } else { "" }, if shift { "Shift+" } else { "" }, if alt { "Alt+" } else { "" });
-        let custom = self.settings.values.get("OriginalShortcutMapText").and_then(|v| v.as_str());
-        compat::ShortcutMap::parse(custom).resolve(compat::text_to_shortcut(&text))
+        self.shortcut_map().resolve(compat::text_to_shortcut(&text))
     }
 
     /// Whether the file list would hold the keyboard focus in the original: the window is focused, no text field takes keys, and no dialog,
@@ -520,12 +518,6 @@ impl App {
     /// then original FormShortCut (shortcut table, function key table). True when handled.
     pub(super) fn shortcut_key(&mut self, key: egui::Key, modifiers: egui::Modifiers, ctx: &egui::Context) -> bool {
         let Some(name) = wpf_key(key) else { return false };
-        // NDR-specific encrypted-folder creation. Keep this distinct from
-        // the original Alt+K shortcut for an ordinary New Folder.
-        if key == egui::Key::K && modifiers.ctrl && !modifiers.alt && !modifiers.shift {
-            self.dispatch("newVault", ctx);
-            return true;
-        }
         if key == egui::Key::Escape {
             // Defensive guard for callers other than the normal key pump.
             if self.keyboard_blocked(ctx) || self.skin_crumb_menu.is_some() || self.update_progress.is_some()
@@ -911,19 +903,21 @@ impl App {
         let current = self.settings.values.get(if self.active == 0 { "LeftColumnCount" } else { "RightColumnCount" }).and_then(|v| v.as_i64()).unwrap_or(0);
         let mut chosen = None;
         // Original miColAuto and miCol1-6 are RadioItems: RCHECK on the current value.
-        let radio = |ui: &mut egui::Ui, on: bool, text: String| super::skin_pane::menu_check_button(ui, true, on, true, egui::Button::new(text));
+        let shortcuts=self.shortcut_map();
+        let radio = |ui: &mut egui::Ui, on: bool, text: String,name:&str| super::skin_pane::menu_check_button(ui,true,on,true,egui::Button::new(text).shortcut_text(shortcuts.effective_menu_text(name)));
         let auto = self.raw_menu("miColAuto", "&A. Auto");
-        let response = radio(ui, current == 0, super::favorites_dialog::access_key(&auto).0);
+        let response = radio(ui, current == 0, super::favorites_dialog::access_key(&auto).0,"miColAuto");
         if response.clicked() || self.take_menu_letter(&auto, &response) {
             chosen = Some("column:0".into());
         }
         ui.separator();
-        if (7..=19).contains(&current) && radio(ui, true, format!("{current} {columns_title}")).clicked() {
+        if (7..=19).contains(&current) && radio(ui, true, format!("{current} {columns_title}"),"").clicked() {
             chosen = Some(format!("column:{current}"));
         }
         for count in 1..=6 {
-            let raw = self.raw_menu(&format!("miCol{count}"), &format!("&{count}  Column"));
-            let response = radio(ui, current == count, super::favorites_dialog::access_key(&raw).0);
+            let name=format!("miCol{count}");
+            let raw = self.raw_menu(&name, &format!("&{count}  Column"));
+            let response = radio(ui,current==count,super::favorites_dialog::access_key(&raw).0,&name);
             if response.clicked() || self.take_menu_letter(&raw, &response) {
                 chosen = Some(format!("column:{count}"));
             }
@@ -957,11 +951,13 @@ impl App {
     pub(super) fn work_folder_menus(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let folders = self.settings.strings("WorkingFolders");
         let mut chosen: Option<String> = None;
+        let shortcuts=self.shortcut_map();
         let set_raw = self.raw_menu("miSetWorkFolder", "&W. Set Work Folder");
         self.access_submenu(ui, &set_raw, |app, ui| {
             for index in 0..5 {
-                let raw = app.raw_menu(&format!("miWorkFolder{}", index + 1), &format!("Work Folder &{}", index + 1));
-                let response = ui.button(super::favorites_dialog::access_key(&raw).0);
+                let name=format!("miWorkFolder{}",index+1);
+                let raw = app.raw_menu(&name, &format!("Work Folder &{}", index + 1));
+                let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&raw).0).shortcut_text(shortcuts.effective_menu_text(&name)));
                 if response.clicked() || app.take_menu_letter(&raw, &response) {
                     chosen = Some(format!("workSet:{index}"));
                 }
@@ -971,7 +967,8 @@ impl App {
         self.access_submenu(ui, &go_raw, |app, ui| {
             for index in 0..5 {
                 let path = folders.get(index).cloned().unwrap_or_default();
-                let raw = app.raw_menu(&format!("miGoToWorkFolder{}", index + 1), &format!("Work Folder &{}", index + 1));
+                let name=format!("miGoToWorkFolder{}",index+1);
+                let raw = app.raw_menu(&name, &format!("Work Folder &{}", index + 1));
                 let open = super::favorites_dialog::access_key(&raw).0;
                 let label = if path.trim().is_empty() {
                     let empty = app.language_pack.text("formNDRDestination.Slot.Empty", "Not configured");
@@ -979,7 +976,7 @@ impl App {
                 } else {
                     format!("{open} — {path}")
                 };
-                let response = ui.button(label);
+                let response = ui.add(egui::Button::new(label).shortcut_text(shortcuts.effective_menu_text(&name)));
                 if response.clicked() || app.take_menu_letter(&raw, &response) {
                     chosen = Some(format!("workOpen:{index}"));
                 }

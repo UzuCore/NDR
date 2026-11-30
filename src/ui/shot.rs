@@ -605,6 +605,46 @@ fn all_locale_dialog_layout_sweep() {
         app.open_shot_sample("settings0");
         let tabs = app.settings_form().map_or(0, |f| f.tabs.len());
         std::fs::write(dir.join("startup.lookups.json"), serde_json::to_vec(&ndr::compat::end_locale_lookup_audit()).unwrap()).unwrap();
+        // Focused QA for the live shortcut map and both shortcut dialogs.
+        // Logical screen sizes and simulated native DPI, no physical monitor
+        // changes or live user profiles.
+        if std::env::var_os("NDR_LAYOUT_QA_SHORTCUTS_ONLY").is_some(){
+            app.original_dialogs.clear();
+            let vault=app.shortcut_rows("").into_iter().find(|r|r.name=="miNDRCreateVault").expect("vault shortcut");
+            assert!(app.language_pack.primary_raw("NDRVault.MenuCreate").is_some(),"{locale}: vault catalog");
+            assert_ne!(vault.caption,vault.name,"{locale}: vault caption");
+            assert_eq!(vault.key_text,"Ctrl+K");
+            let sizes=[(944.,681.,1.0),(944.,681.,1.5),(768.,576.,1.25),(640.,480.,1.5),(480.,360.,2.0),(320.,250.,2.0)];
+            app.open_shot_sample("shortcuts");
+            for (w,h,scale) in sizes{
+                for i in 0..4{
+                    let mut input=raw(w,h);
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                    let _=ctx.run(input,|ctx|{
+                        app.shortcut_window_ui(ctx);
+                        if i==3{audit_shot_text(ctx,&dir.join(format!("shortcuts-{w}x{h}-{scale}.png")));}
+                    });
+                }
+                let area=ctx.memory(|m|m.area_rect(egui::Id::new("ndr-shortcut-window"))).expect("shortcut area");
+                assert!(area.left()>=-1.0&&area.top()>=-1.0&&area.right()<=w+1.0&&area.bottom()<=h+1.0,"{locale}:{w}x{h}:{scale}:{area:?}");
+            }
+            app.shortcut_window=None;
+            for (w,h,scale) in sizes{
+                app.original_dialogs.clear();
+                app.open_shot_sample("editshortcut");
+                for i in 0..4{
+                    let mut input=raw(w,h);
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                    let _=ctx.run(input,|ctx|{
+                        app.original_dialog_ui(ctx);
+                        if i==3{audit_shot_text(ctx,&dir.join(format!("editshortcut-{w}x{h}-{scale}.png")));}
+                    });
+                }
+                assert!(!app.original_dialogs.is_empty(),"{locale}:{w}x{h}:{scale}: editor");
+            }
+            println!("shortcut layout sweep {locale}: {} cases",sizes.len()*2);
+            continue;
+        }
         // Focused gate for renderer migrations. It exercises all shipped
         // locales, pages and compact logical sizes with the actual modal.
         if std::env::var_os("NDR_LAYOUT_QA_SETTINGS_ONLY").is_some() {
@@ -728,9 +768,9 @@ fn all_locale_dialog_layout_sweep() {
         app.settings.set_text("OriginalShortcutMapText", "NEXUSFILESHORTCUT1.0\r\nmiViewWorkWnd=Alt+F9\r\nmiSynchronizeFolder=Alt+F10\r\nmiEmail=Alt+F11\r\nmiDropCopy=Ctrl+Shift+1\r\nmiDropMove=Ctrl+Shift+2\r\nmiDropShortcut=Ctrl+Shift+3\r\nmiDropCancel=Ctrl+Shift+4\r\n");
         ndr::compat::begin_locale_lookup_audit();
         let imported = app.shortcut_rows("");
-        assert_eq!(imported.len(), 7, "{locale}: imported rows");
+        assert_eq!(imported.len(), 8, "{locale}: imported rows");
         for row in &imported {
-            let key = format!("formMain.Menu.{}", row.name);
+            let key=if row.name=="miNDRCreateVault"{"NDRVault.MenuCreate".to_owned()}else{format!("formMain.Menu.{}",row.name)};
             assert!(app.language_pack.primary_raw(&key).is_some(), "{locale}: {key}");
             assert!(!row.caption.is_empty() && row.caption != row.name, "{locale}: {row:?}");
         }

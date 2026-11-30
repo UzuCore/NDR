@@ -498,6 +498,7 @@ impl App {
         let font_changed = super::preferred_cjk_font(&self.language) != super::preferred_cjk_font(&language.code);
         self.language = language.code.clone();
         self.language_pack = language;
+        if let Some(window)=self.shortcut_window.as_mut(){window.invalidate_catalog();}
         if font_changed {
             self.preferences_dirty = true;
             self.egui_ctx.request_repaint();

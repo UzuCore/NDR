@@ -485,6 +485,7 @@ pub(super) struct FtpLogSnapshot{
     start:usize,
     rows:Vec<String>,
     selected:Option<usize>,
+    pending_click:Option<usize>,
 }
 impl FtpLogSnapshot{
     fn belongs_to(&self,log:&Arc<Mutex<ndr::remote::ProtocolLog>>)->bool{
@@ -495,10 +496,17 @@ impl FtpLogSnapshot{
     }
     fn update(previous:Option<Self>,owner:&Arc<Mutex<ndr::remote::ProtocolLog>>,log:&ndr::remote::ProtocolLog,range:std::ops::Range<usize>)->Self{
         let end=range.end.min(log.lines.len());let start=range.start.min(end);
-        if let Some(mut p)=previous.filter(|p|p.belongs_to(owner)&&p.revision==log.revision&&p.start==start&&p.rows.len()==end-start){
-            p.selected=log.selected;return p;
+        if previous.as_ref().is_some_and(|p|p.belongs_to(owner)&&p.revision==log.revision&&p.start==start&&p.rows.len()==end-start){
+            let mut p=previous.unwrap();p.selected=p.pending_click.or(log.selected);return p;
         }
-        Self{owner:Arc::downgrade(owner),count:log.lines.len(),revision:log.revision,start,rows:log.lines[start..end].to_vec(),selected:log.selected}
+        let pending_click=previous.as_ref().filter(|p|p.belongs_to(owner)&&p.revision==log.revision).and_then(|p|p.pending_click);
+        Self{owner:Arc::downgrade(owner),count:log.lines.len(),revision:log.revision,start,rows:log.lines[start..end].to_vec(),selected:pending_click.or(log.selected),pending_click}
+    }
+    fn apply_pending(&mut self,log:&mut ndr::remote::ProtocolLog){
+        if let Some(i)=self.pending_click.take(){
+            if self.revision==log.revision&&i<log.lines.len(){log.selected=Some(i);}
+        }
+        self.selected=log.selected;
     }
 }
 #[test]
@@ -513,7 +521,13 @@ fn batch7141_ftp_log_snapshot_preserves_visible_revision_without_session_leak(){
     let ptr=snapshot.rows.as_ptr();log.selected=Some(98);
     let snapshot=FtpLogSnapshot::update(Some(snapshot),&owner,&log,95..100);
     assert_eq!(snapshot.rows.as_ptr(),ptr);assert_eq!(snapshot.selected,Some(98));
-    log.received("next");let snapshot=FtpLogSnapshot::update(Some(snapshot),&owner,&log,96..101);
+    let mut snapshot=snapshot;
+    snapshot.pending_click=Some(97);
+    let mut snapshot=FtpLogSnapshot::update(Some(snapshot),&owner,&log,94..100);
+    snapshot.apply_pending(&mut log);assert_eq!(log.selected,Some(97));
+    snapshot.pending_click=Some(96);
+    log.received("next");let mut snapshot=FtpLogSnapshot::update(Some(snapshot),&owner,&log,96..101);
+    snapshot.apply_pending(&mut log);assert_eq!(log.selected,Some(100));
     assert_eq!(snapshot.line(100),Some("next"));assert_eq!(snapshot.count,101);
 }
 /// An FTP-mode pane's connection and its current remote folder.
@@ -785,21 +799,52 @@ pub(super) enum RowState {
 
 /// Sum the known totals and transferred bytes in one pass. An unknown
 /// folder size is not treated as 100% complete.
-pub(super) fn ftp_totals(rows: &[FtpResultRow]) -> (u64, u64, u64) {
-    let (mut done, mut total, mut unknown) = (0u64, 0u64, false);
+#[derive(Clone,Copy,Default,Debug,PartialEq)]
+struct FtpQueueSummary{
+    done:u64,total:u64,percent:u64,unknown:bool,visible:usize,has_rows:bool,speed:f64,
+}
+pub(super) struct FtpResultSnapshot{
+    summary:FtpQueueSummary,
+    start:usize,
+    visible:Vec<FtpResultRow>,
+}
+fn ftp_queue_summary(rows:&[FtpResultRow],now:Instant)->FtpQueueSummary{
+    let (mut done,mut total,mut unknown,mut visible)=(0u64,0u64,false,0usize);
+    let mut running=false;
+    let mut speed=0.0;
     for r in rows {
-        let size = r.size.unwrap_or(r.done);
-        total = total.saturating_add(size);
-        unknown |= r.size.is_none() && matches!(r.state, RowState::Waiting | RowState::Running);
-        let received = match r.state {
-            RowState::Done => r.size.unwrap_or(r.done),
-            RowState::Running | RowState::Cancelled | RowState::Failed(_) => r.size.map_or(r.done, |s| r.done.min(s)),
-            RowState::Waiting => 0,
+        let size=r.size.filter(|s|*s>=r.done);
+        total=total.saturating_add(size.unwrap_or(r.done));
+        unknown |= size.is_none() && matches!(r.state,RowState::Waiting|RowState::Running);
+        visible+=usize::from(r.state!=RowState::Done);
+        if !running&&r.state==RowState::Running{
+            running=true;
+            speed=r.started.map(|t|now.saturating_duration_since(t).as_secs()).filter(|s|*s>0)
+                .map_or(0.0,|seconds|r.done as f64/1024.0/seconds as f64);
+        }
+        let received=match r.state{
+            RowState::Done=>size.unwrap_or(r.done),
+            RowState::Running|RowState::Cancelled|RowState::Failed(_)=>r.done,
+            RowState::Waiting=>0,
         };
         done = done.saturating_add(received);
     }
     let percent = if unknown { 0 } else if total == 0 { 100 } else { (done.min(total) as u128 * 100 / total as u128) as u64 };
-    (done, total, percent)
+    FtpQueueSummary{done,total,percent,unknown,visible,has_rows:!rows.is_empty(),speed}
+}
+pub(super) fn ftp_totals(rows:&[FtpResultRow])->(u64,u64,u64){
+    let s=ftp_queue_summary(rows,Instant::now());(s.done,s.total,s.percent)
+}
+#[test]
+fn batch7442_ftp_queue_summary_does_not_report_stale_size_as_complete(){
+    let now=Instant::now();
+    let row=FtpResultRow{upload:true,local:"a".into(),remote:"/a".into(),size:Some(4),done:8,state:RowState::Running,started:Some(now-Duration::from_secs(2))};
+    let summary=ftp_queue_summary(&[row.clone()],now);
+    assert_eq!((summary.done,summary.total,summary.percent,summary.unknown,summary.visible),(8,8,0,true,1));
+    assert_eq!(summary.speed,8.0/2048.0);
+    let mut finished=row;finished.state=RowState::Done;
+    let summary=ftp_queue_summary(&[finished],now);
+    assert_eq!((summary.done,summary.total,summary.percent,summary.unknown,summary.visible),(8,8,100,false,0));
 }
 
 /// Original OnWork FUN_00468f0c: speed = bytes of the item in transfer / 1024 / whole seconds (DecodeTime h·m·s) since its OnWorkBegin
@@ -833,14 +878,15 @@ impl FtpResultRow {
     }
 
     fn progress_cells_localized(&self, overall: u64, language: &compat::Language) -> (String, String) {
-        let percent = match self.size.filter(|s| *s > 0) {
+        let size=self.size.filter(|s|*s>=self.done);
+        let percent = match size.filter(|s| *s > 0) {
             Some(size) => (u128::from(self.done.min(size)) * 100 / u128::from(size)) as u64,
             None => overall.min(100),
         };
         let bar = |percent: u64| std::iter::repeat_n(if self.upload { '>' } else { '<' }, (percent / 10) as usize).collect::<String>();
         match &self.state {
             RowState::Waiting => (String::new(), String::new()),
-            RowState::Running if self.size.is_none() => (self.progress_text_localized(language), String::new()),
+            RowState::Running if size.is_none() => (self.progress_text_localized(language), String::new()),
             RowState::Running => (bar(percent), format!("{percent}%")),
             RowState::Done => (bar(100), "100%".into()),
             RowState::Cancelled | RowState::Failed(_) => (self.progress_text_localized(language), String::new()),
@@ -859,7 +905,7 @@ impl FtpResultRow {
     fn progress_text_localized(&self, language: &compat::Language) -> String {
         match &self.state {
             RowState::Waiting => String::new(),
-            RowState::Running => match self.size.filter(|s| *s > 0) {
+            RowState::Running => match self.size.filter(|s| *s > 0 && *s>=self.done) {
                 Some(size) => format!("{}%", u128::from(self.done.min(size)) * 100 / u128::from(size)),
                 None => super::remote_window::net_template(language.text("NDR.NET_FTP_BYTES", "{count} bytes"), &[("count", &self.done.to_string())]),
             },
@@ -870,6 +916,31 @@ impl FtpResultRow {
     }
 }
 
+fn upload_file_size(path:&Path)->Option<u64>{
+    std::fs::metadata(path).ok().filter(|m|m.is_file()).map(|m|m.len())
+}
+fn prepare_upload_sizes(items:&[PathBuf],cancel:&AtomicBool,mut publish:impl FnMut(usize,Option<u64>))->usize{
+    if items.len()>128{return 0;}
+    let deadline=Instant::now()+Duration::from_millis(100);
+    let mut prepared=0;
+    for (i,path) in items.iter().enumerate(){
+        if cancel.load(Ordering::Relaxed)||Instant::now()>=deadline{break;}
+        publish(i,upload_file_size(path));prepared+=1;
+    }
+    prepared
+}
+#[test]
+fn batch7441_upload_size_preflight_is_bounded_and_cancelable(){
+    let cancelled=AtomicBool::new(true);
+    let items=vec![PathBuf::from("unused");129];
+    assert_eq!(prepare_upload_sizes(&items,&AtomicBool::new(false),|_,_|panic!("large queue must not probe")),0);
+    assert_eq!(prepare_upload_sizes(&items[..1],&cancelled,|_,_|panic!("cancelled queue must not probe")),0);
+    let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let expected=std::fs::metadata(&path).unwrap().len();
+    let mut sizes=Vec::new();
+    assert_eq!(prepare_upload_sizes(&[path],&AtomicBool::new(false),|i,size|sizes.push((i,size))),1);
+    assert_eq!(sizes,vec![(0,Some(expected))]);
+}
 fn set_row(rows: &Mutex<Vec<FtpResultRow>>, index: usize, update: impl FnOnce(&mut FtpResultRow)) {
     if let Ok(mut rows) = rows.lock() {
         if let Some(row) = rows.get_mut(index) {
@@ -1393,6 +1464,7 @@ impl App {
         }
         if !self.ftp_transfer_slot_available() { return; }
         let rows = self.ftp_results.clone();
+        self.ftp_result_snapshot=None;
         if let Ok(mut list) = rows.lock() {
             list.clear();
             list.extend(items.iter().map(|(source, name, size, is_dir)| FtpResultRow { upload: false, local: destination.join(name).to_string_lossy().into_owned(), remote: source.clone(), size: (!*is_dir).then_some(*size), done: 0, state: RowState::Waiting, started: None }));
@@ -1490,12 +1562,13 @@ impl App {
         }
         if !self.ftp_transfer_slot_available() { return; }
         let rows = self.ftp_results.clone();
+        self.ftp_result_snapshot=None;
         if let Ok(mut list) = rows.lock() {
             list.clear();
+            // No provider metadata calls while creating the queue on the UI.
             list.extend(items.iter().map(|local| {
                 let name = local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let size = std::fs::metadata(local).ok().filter(|m| m.is_file()).map(|m| m.len());
-                FtpResultRow { upload: true, local: local.to_string_lossy().into_owned(), remote: join_remote(&remote.path, &name), size, done: 0, state: RowState::Waiting, started: None }
+                FtpResultRow { upload: true, local: local.to_string_lossy().into_owned(), remote: join_remote(&remote.path, &name), size:None, done: 0, state: RowState::Waiting, started: None }
             }));
         }
         self.show_results = true;
@@ -1511,14 +1584,18 @@ impl App {
                 let mut fs = remote.fs.lock().map_err(|_| "FTP connection is unavailable".to_owned())?;
                 let mut last_event = None::<std::time::Instant>;
                 let mut skipped_any = false;
-                // Avoid a second full local traversal before upload.
+                // A small flat preflight on the worker gives normal queues
+                // useful totals; large/slow queues start without a full scan.
+                let prepared=prepare_upload_sizes(&items,&cancel,|row,size|set_row(&rows,row,|r|r.size=size));
                 for (row, local) in items.iter().enumerate() {
                     super::commands::wait_while_paused(&pause, &cancel);
                     if cancel.load(Ordering::Relaxed) {
                         set_row(&rows, row, |r| r.state = RowState::Cancelled);
                         continue;
                     }
+                    let size=(row>=prepared).then(||upload_file_size(local));
                     set_row(&rows, row, |r| {
+                        if let Some(size)=size{r.size=size;}
                         r.state = RowState::Running;
                         r.started = Some(std::time::Instant::now());
                     });
@@ -1630,6 +1707,7 @@ impl App {
             return;
         }
         rows.retain(|r| r.state != RowState::Done);
+        self.ftp_result_snapshot=None;
         if rows.is_empty() {
             self.show_results = false;
         }
@@ -1677,6 +1755,7 @@ impl App {
         // because another line arrived between two separate lock calls.
         let mut snapshot=self.panes[index].ftp_log_snapshot.take().filter(|s|s.belongs_to(&log));
         let mut guard=log.try_lock().ok();
+        if let (Some(s),Some(locked))=(snapshot.as_mut(),guard.as_mut()){s.apply_pending(locked);}
         let (count,revision)=guard.as_ref().map(|l|(l.lines.len(),l.revision))
             .or_else(||snapshot.as_ref().map(|s|(s.count,s.revision))).unwrap_or_default();
         if guard.is_none(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
@@ -1716,12 +1795,15 @@ impl App {
             }
         });
         drop(guard);
-        self.panes[index].ftp_log_snapshot=snapshot;
-        if let Some(i)=clicked{
-            if let Ok(mut log)=log.try_lock(){
-                if log.revision==revision&&i<log.lines.len(){log.selected=Some(i);ui.ctx().request_repaint();}
+        if let (Some(i),Some(s))=(clicked,snapshot.as_mut()){
+            if s.revision==revision{
+                s.pending_click=Some(i);
+                s.selected=Some(i);
+                if let Ok(mut locked)=log.try_lock(){s.apply_pending(&mut locked);}
+                ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
         }
+        self.panes[index].ftp_log_snapshot=snapshot;
         if count != 0 && self.panes[index].remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Relaxed)) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -1733,15 +1815,17 @@ impl App {
         let header = |i: usize| headers.get(i).cloned().unwrap_or_default();
         let paused = self.ftp_pause.load(Ordering::Relaxed);
         let mut action = None;
-        let (row_count, (done, total, percent), unknown, has_rows, speed) = self.ftp_results.lock().map(|r| {
-            let summary = ftp_totals(&r);
-            let unknown = r.iter().any(|row| row.size.is_none() && matches!(row.state, RowState::Waiting | RowState::Running));
-            let speed = ftp_speed(&r, std::time::Instant::now());
-            let row_count = if self.results_collapsed { 0 } else {
-                r.iter().filter(|row| row.state != RowState::Done).count()
-            };
-            (row_count, summary, unknown, !r.is_empty(), speed)
-        }).unwrap_or_default();
+        let owner=self.ftp_results.clone();
+        let mut guard=owner.try_lock().ok();
+        let mut snapshot=self.ftp_result_snapshot.take();
+        let summary=guard.as_ref().map(|rows|ftp_queue_summary(rows,Instant::now()))
+            .or_else(||snapshot.as_ref().map(|s|s.summary)).unwrap_or_default();
+        let FtpQueueSummary{done,total,percent,unknown,visible:row_count,has_rows,speed}=summary;
+        if guard.is_none(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
+        if self.results_collapsed||row_count==0{
+            drop(guard.take());
+            snapshot=Some(FtpResultSnapshot{summary,start:0,visible:Vec::new()});
+        }
         let transferring = self.ftp_transferring();
         // Original NXPaintPanel1 (height 21): btnFTPPause (1,0 75x21) btnFTPAbort (78,0 75x21) pbFTPTransfer (159,2 150x16)
         // lFTPTransferred (315,4), at the right end btnFTPShowDetail (">>", right - 46, 19x19) btnFTPCloseProgress ("X", right - 21).
@@ -1782,10 +1866,11 @@ impl App {
         if ui.put(at(right - 46.0, 0.0, 19.0, 19.0), egui::Button::new(">>").frame(false)).clicked() {
             action = Some(2);
         }
-        if ui.put(at(right - 21.0, 0.0, 19.0, 19.0), egui::Button::new("X").frame(false)).clicked() {
+        if super::popup_close_button(ui,Some(at(right - 21.0,0.0,19.0,19.0))).clicked() {
             action = Some(3);
         }
         if self.results_collapsed {
+            self.ftp_result_snapshot=snapshot;
             match action {
                 Some(0) => self.ftp_pause_toggle(),
                 Some(1) => self.ftp_abort(),
@@ -1830,14 +1915,22 @@ impl App {
         let headings = [header(0), header(1), header(2), header(3), header(4)];
         paint_row(ui, headings.each_ref().map(String::as_str), true, false);
         egui::ScrollArea::vertical().id_salt("ftp-results").auto_shrink([false, false]).show_rows(ui, row_height, row_count, |ui, range| {
-            let visible = self.ftp_results.lock().map(|rows| rows.iter().filter(|row| row.state != RowState::Done)
-                .skip(range.start).take(range.len()).cloned().collect::<Vec<_>>()).unwrap_or_default();
-            for (i, row) in range.zip(visible) {
+            if let Some(locked)=guard.take(){
+                let visible=locked.iter().filter(|row|row.state!=RowState::Done).skip(range.start).take(range.len()).cloned().collect();
+                drop(locked);
+                snapshot=Some(FtpResultSnapshot{summary,start:range.start,visible});
+            }
+            for i in range {
+                let Some(row)=snapshot.as_ref().and_then(|s|s.visible.get(i.checked_sub(s.start)?))else{
+                    ui.allocate_exact_size(egui::vec2(width,row_height),egui::Sense::hover());continue;
+                };
                 let (bar, pct) = row.progress_cells_localized(percent, language);
                 paint_row(ui, ["", &row.local, &bar, &pct, &row.remote], false, i % 2 != 0);
             }
         });
         });
+        drop(guard);
+        self.ftp_result_snapshot=snapshot;
         // Original btnFTPShowDetailClick (0x441114): height > 30 becomes 22 (button row only), otherwise 100. btnFTPCloseProgressClick (0x4410f0): hides pBottom and splBottom.
         match action {
             Some(0) => self.ftp_pause_toggle(),

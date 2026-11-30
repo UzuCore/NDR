@@ -40,11 +40,15 @@ pub struct ProtocolLog {
 impl ProtocolLog {
     pub fn sent(&mut self, command: &str) {
         let command = command.trim_end_matches(['\r', '\n']);
-        let masked: String = if command.contains("PASS ") {
-            command.chars().enumerate().map(|(i, c)| if i >= 5 { '*' } else { c }).collect()
-        } else {
-            command.to_owned()
-        };
+        // Mask credential verbs, case-insensitively, without mistaking a
+        // literal PASS substring in an ordinary path for authentication.
+        let masked=if let Some(at)=command.find(char::is_whitespace){
+            let (verb,args)=command.split_at(at);
+            if verb.eq_ignore_ascii_case("PASS")||verb.eq_ignore_ascii_case("ACCT"){
+                let prefix=args.chars().next().map_or(0,char::len_utf8);
+                format!("{verb}{}{}", &args[..prefix], "*".repeat(args[prefix..].chars().count()))
+            }else{command.to_owned()}
+        }else{command.to_owned()};
         let line = format!("{} > {masked}", self.prefix);
         self.push(line);
     }
@@ -83,6 +87,12 @@ fn batch411_protocol_log_retains_bounded_recent_lines() {
     assert_eq!(log.lines.last().map(String::as_str), Some("200 line 8999"));
     log.sent("PASS private-password");
     assert!(!log.lines.last().unwrap().contains("private-password"));
+    log.sent("pass another-secret");
+    assert!(!log.lines.last().unwrap().contains("another-secret"));
+    log.sent("ACCT private-account");
+    assert!(!log.lines.last().unwrap().contains("private-account"));
+    log.sent("CWD folder PASS label");
+    assert!(log.lines.last().unwrap().ends_with("CWD folder PASS label"));
     log.received(&"\u{d55c}".repeat(3000));
     assert!(log.lines.last().unwrap().len() <= 4099);
     assert!(log.lines.last().unwrap().ends_with("..."));

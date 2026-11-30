@@ -275,7 +275,9 @@ pub fn run_with_locale(
                 // count. Let the worker report actual work for WSL transfers.
                 let wsl=is_wsl_unc(&destination)||sources.iter().any(|p|is_wsl_unc(p));
                 j.wsl_single_root_totals=wsl&&sources.len()==1;
-                let totals=if wsl{wsl_flat_progress_totals(&sources,&j.cancel)}else{tree_totals(&sources,&destination,move_files,j.options.use_descriptions,&j.cancel)};
+                let totals=if wsl || !direct_progress_roots(&sources,Some(&destination)){
+                    flat_remote_progress_totals(&sources,&j.cancel)
+                }else{tree_totals(&sources,&destination,move_files,j.options.use_descriptions,&j.cancel)};
                 if let Some((files,bytes))=totals{
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: Some(bytes) });
                 }
@@ -342,12 +344,15 @@ pub fn run_with_locale(
                 // C# DeleteWithResult: deleted item count (files) = the chosen items for the Recycle Bin, every deleted file and folder for permanent delete.
                 // Original GetFileListToWork (FUN_00413ac4, mode 2): the progress window knows the total before the work. NDR counts what it will
                 // report as done (chosen items for the Recycle Bin, every file, folder and link otherwise); the original counts files only.
+                let local_progress=direct_progress_roots(&sources,None);
                 let total = if use_bin {
-                    Some(sources.iter().filter(|p| fs::symlink_metadata(p).is_ok()).count() as u64)
-                }else if sources.iter().any(|p|is_wsl_unc(p)){
-                    // The protected-item preparation has already enumerated
-                    // the tree. Do not scan WSL again just for a progress total.
-                    wsl_flat_progress_totals(&sources,&j.cancel).map(|total|total.0)
+                    // The real recycle loop still validates each source.
+                    // Do not probe thousands of redirected paths twice.
+                    (local_progress && sources.len()<=128).then(||sources.iter().filter(|p|fs::symlink_metadata(p).is_ok()).count() as u64)
+                }else if !local_progress{
+                    // Protected-item preparation may already have traversed
+                    // the tree. Avoid a second provider walk just for totals.
+                    flat_remote_progress_totals(&sources,&j.cancel).map(|total|total.0)
                 }else{
                     delete_totals(&sources,&[],true,&j.cancel).map(|total|total.0)
                 };
@@ -392,7 +397,7 @@ pub fn run_with_locale(
                 }
             }
             Operation::DeleteSkipping { sources, skipped } => {
-                if let Some((files,_))=(!sources.iter().any(|p|is_wsl_unc(p))).then(||delete_totals(&sources,&skipped,true,&j.cancel)).flatten(){
+                if let Some((files,_))=direct_progress_roots(&sources,None).then(||delete_totals(&sources,&skipped,true,&j.cancel)).flatten(){
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: None });
                 }
                 let count = sources.len();
@@ -415,7 +420,9 @@ pub fn run_with_locale(
             }
             Operation::Shred { sources } => {
                 // Original GetFileListToWork mode 2 with flag 0x8: the shred total is the file bytes.
-                if let Some((files, bytes)) = delete_totals(&sources, &[], false, &j.cancel) {
+                let totals=if direct_progress_roots(&sources,None){delete_totals(&sources,&[],false,&j.cancel)}
+                    else{flat_remote_progress_totals(&sources,&j.cancel)};
+                if let Some((files, bytes)) = totals {
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: Some(bytes) });
                 }
                 for p in sources {
@@ -1478,9 +1485,41 @@ use std::{
 const PROGRESS_SCAN_LIMIT: usize = 2048;
 const PROGRESS_SCAN_TIME: Duration = Duration::from_millis(80);
 
+/// Advisory scans may be useful for a direct disk, but never repeat a
+/// potentially expensive traversal of an unknown/redirected provider.
+fn direct_progress_roots(sources:&[PathBuf],destination:Option<&Path>)->bool{
+    if sources.len()>PROGRESS_SCAN_LIMIT{return false;}
+    #[cfg(windows)]
+    {direct_progress_roots_with(sources,destination,crate::native::direct_disk_hint)}
+    #[cfg(not(windows))]
+    {let _=destination;true}
+}
+#[cfg(windows)]
+fn direct_progress_roots_with(sources:&[PathBuf],destination:Option<&Path>,mut direct:impl FnMut(&Path)->bool)->bool{
+    use std::path::{Component,Prefix};
+    let mut checked=[None;26];
+    destination.into_iter().chain(sources.iter().map(PathBuf::as_path)).all(|p|{
+        let Some(Component::Prefix(prefix))=p.components().next()else{return false};
+        let letter=match prefix.kind(){Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>d.to_ascii_uppercase(),_=>return false};
+        if !letter.is_ascii_uppercase(){return false;}
+        let slot=&mut checked[usize::from(letter-b'A')];
+        *slot.get_or_insert_with(||direct(p))
+    })
+}
+#[cfg(windows)]
+#[test]
+fn batch7381_progress_scan_checks_each_direct_drive_once_and_rejects_redirected_roots(){
+    let paths=vec![PathBuf::from(r"C:\data\a"),PathBuf::from(r"C:\data\b"),PathBuf::from(r"D:\data\a")];
+    let mut probes=0;
+    assert!(direct_progress_roots_with(&paths,Some(Path::new(r"D:\out")),|_|{probes+=1;true}));
+    assert_eq!(probes,2);
+    assert!(!direct_progress_roots_with(&paths,Some(Path::new(r"\\server\share\out")),|_|panic!("UNC must not be probed")));
+    assert!(!direct_progress_roots_with(&paths,None,|p|!p.starts_with(r"D:\")));
+    assert!(!direct_progress_roots_with(&[PathBuf::from(r"\\wsl.localhost\Ubuntu\tmp\a")],None,|_|panic!("WSL must not be probed")));
+}
 /// Count only a small, entirely flat selection on the worker. Never repeat
 /// an expensive remote directory traversal merely to fill a progress bar.
-fn wsl_flat_progress_totals(sources:&[PathBuf],cancel:&AtomicBool)->Option<(u64,u64)>{
+fn flat_remote_progress_totals(sources:&[PathBuf],cancel:&AtomicBool)->Option<(u64,u64)>{
     if sources.is_empty()||sources.len()>128{return None;}
     let start=Instant::now();let mut bytes=0u64;
     for source in sources{

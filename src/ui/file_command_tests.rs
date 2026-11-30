@@ -180,7 +180,9 @@ fn legacy_compatibility_catalogs_and_imported_toolbar_captions_are_complete() {
         // label available; the active tab menu uses Close other tabs.
         app.settings.set_text("OriginalShortcutMapText", "NEXUSFILESHORTCUT1.0\r\npmiCloseAllTab=Ctrl+Shift+1\r\n");
         let rows = app.shortcut_rows("");
-        assert_eq!(rows.len(), 1, "{locale}");
+        assert_eq!(rows.len(), 2, "{locale}: legacy row plus migrated vault shortcut");
+        assert_eq!(rows[1].name,"miNDRCreateVault");
+        assert_ne!(rows[1].caption,rows[1].name);
         assert_eq!(rows[0].name, "pmiCloseAllTab");
         assert_ne!(rows[0].caption, "pmiCloseAllTab");
         assert!(!rows[0].caption.is_empty());
@@ -1025,6 +1027,33 @@ fn narrow_shortcut_window_remains_scrollable_after_resize() {
     for _ in 0..8 { scrolled = run(&mut app, 320.0, 250.0, vec![]); }
     assert!(!scrolled.iter().any(|s| s == "QA_TEST_COMMAND_000"), "scroll must advance the virtualized list");
     assert!(scrolled.iter().any(|s| s.starts_with("QA_TEST_COMMAND_")), "the list still renders after scrolling");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch7562_live_shortcut_map_is_shared_by_editor_menus_and_dispatch(){
+    let (root,ctx,mut app)=fixture("live-shortcut-map","en");
+    let before=app.shortcut_map();
+    assert!(Arc::ptr_eq(&before,&app.shortcut_map()));
+    let mut custom=(*before).clone();
+    custom.set_binding("miRename","Ctrl+Shift+K").unwrap();
+    custom.set_binding("miNDRCreateVault","Ctrl+Alt+K").unwrap();
+    app.settings.set_text("OriginalShortcutMapText",custom.to_text());
+    let live=app.shortcut_map();
+    assert!(!Arc::ptr_eq(&before,&live));
+    assert!(Arc::ptr_eq(&live,&app.shortcut_map()));
+    assert_eq!(App::menu_shortcut_text("rename",&live),"Ctrl+Shift+K");
+    assert_eq!(App::list_menu_shortcut("rename",false,&live),"Ctrl+Shift+K");
+    assert_eq!(App::list_menu_shortcut("rename",true,&live),"Ctrl+Shift+K");
+    assert_eq!(App::list_menu_shortcut("deletePermanent",true,&live),live.effective_menu_text("miDelete"));
+    assert!(App::list_menu_shortcut("deletePermanent",false,&live).is_empty());
+    assert_eq!(App::menu_shortcut_text("newVault",&live),"Ctrl+Alt+K");
+    let vault=app.shortcut_rows("").into_iter().find(|r|r.name=="miNDRCreateVault").unwrap();
+    assert_eq!(vault.key_text,"Ctrl+Alt+K");assert_ne!(vault.caption,vault.name);
+    app.edit_shortcut(vault);
+    app.answer_dialog(DialogResult::EditShortcut(Some(String::new())),&ctx);
+    assert!(App::menu_shortcut_text("newVault",&app.shortcut_map()).is_empty());
+    assert_ne!(app.shortcut_map().resolve(compat::text_to_shortcut("Ctrl+Alt+K")).as_deref(),Some("miNDRCreateVault"));
     fs::remove_dir_all(root).unwrap();
 }
 

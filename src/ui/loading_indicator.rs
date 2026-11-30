@@ -19,7 +19,7 @@ pub(super) fn paint(ui: &egui::Ui, rect: egui::Rect) {
         let (sin,cos) = angle.sin_cos();
         rect.center() + radius * egui::vec2(cos as f32,sin as f32)
     }).collect();
-    ui.painter().add(egui::Shape::line(points,egui::Stroke::new(3.0,ui.visuals().strong_text_color())));
+    ui.painter().add(egui::Shape::line(points,egui::Stroke::new(3.0_f32,ui.visuals().strong_text_color())));
 }
 
 pub(super) fn show(ui: &mut egui::Ui) {

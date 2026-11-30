@@ -13,8 +13,15 @@ pub(super) struct ShortcutWindow {
     pub focus_search: bool,
     /// Whether this window is active (the last click was inside it). The original TfShortcut is a separate form, so FormShortCut takes Esc only while it is active.
     pub active: bool,
+    cache_map:Option<Arc<compat::ShortcutMap>>,
+    cache_language:String,
+    cache_filter:String,
+    cached_rows:Vec<editor::Row>,
 }
 
+impl ShortcutWindow{
+    pub(super) fn invalidate_catalog(&mut self){self.cache_map=None;}
+}
 /// fEditShortCut input.
 #[derive(Clone, Debug)]
 pub(super) struct EditShortcutForm {
@@ -81,12 +88,24 @@ pub(super) fn shift_state(modifiers: egui::Modifiers) -> u8 {
 }
 
 impl App {
+    /// The live map is shared by keyboard dispatch, menus and F12.
+    /// Compare the actual stored text, including imported/reset settings,
+    /// rather than relying on each caller to invalidate it manually.
+    pub(super) fn shortcut_map(&self)->Arc<compat::ShortcutMap>{
+        let custom=self.settings.values.get("OriginalShortcutMapText").and_then(|v|v.as_str());
+        let mut cache=self.shortcut_map_cache.borrow_mut();
+        if let Some((text,map))=cache.as_ref(){if text.as_deref()==custom{return map.clone();}}
+        let map=Arc::new(compat::ShortcutMap::parse(custom));
+        *cache=Some((custom.map(str::to_owned),map.clone()));
+        map
+    }
     pub(super) fn shortcut_lines(&self) -> Vec<String> {
-        compat::ShortcutMap::parse(self.settings.values.get("OriginalShortcutMapText").and_then(|v| v.as_str())).lines
+        self.shortcut_map().lines.clone()
     }
 
     fn main_form_raw(language: &compat::Language) -> impl Fn(&str) -> Option<String> + '_ {
-        move |key: &str| language.raw(&format!("formMain.{key}"))
+        move |key: &str| if key=="Menu.miNDRCreateVault"{language.raw("NDRVault.MenuCreate")}
+            else{language.raw(&format!("formMain.{key}"))}
     }
 
     fn resource_text(language: &compat::Language) -> impl Fn(&str, &str) -> String + '_ {
@@ -104,7 +123,7 @@ impl App {
     pub(super) fn shortcut_rows(&self, filter: &str) -> Vec<editor::Row> {
         let raw = Self::main_form_raw(&self.language_pack);
         let resource = Self::resource_text(&self.language_pack);
-        editor::rows(&self.shortcut_lines(), filter, &editor::Texts { main_form_raw: &raw, resource: &resource })
+        editor::rows(&self.shortcut_map().lines, filter, &editor::Texts { main_form_raw: &raw, resource: &resource })
     }
 
     pub(super) fn shortcut_window_ui(&mut self, ctx: &egui::Context) {
@@ -114,8 +133,16 @@ impl App {
         let headers = self.language_pack.text("formShortcut.ListViewCols.lvShortCut", "Command;Shortcut");
         let mut headers = headers.split(';').map(str::to_owned);
         let (command_header, key_header) = (headers.next().unwrap_or_else(|| "Command".into()), headers.next().unwrap_or_else(|| "Shortcut".into()));
-        let total = self.shortcut_lines().len();
-        let rows = self.shortcut_rows(&state.filter);
+        let map=self.shortcut_map();
+        let total=map.lines.len();
+        if state.cache_map.as_ref().is_none_or(|old|!Arc::ptr_eq(old,&map))
+            ||state.cache_language!=self.language||state.cache_filter!=state.filter{
+            state.cached_rows=self.shortcut_rows(&state.filter);
+            state.cache_map=Some(map);
+            state.cache_language=self.language.clone();
+            state.cache_filter=state.filter.clone();
+        }
+        let rows=&state.cached_rows;
         let search_hint = self.language_pack.text("RES.SEARCH", "Search");
         let mut open = true;
         let mut edit = None;
@@ -199,7 +226,11 @@ impl App {
                     let table_width = (width - 4.0).max(1.0);
                     ui.set_width(table_width);
                     let data_width = (table_width - ui.spacing().scroll.allocated_width()).max(1.0);
-                    let key_width = data_width * if compact_rows { 0.40 } else { 0.34 };
+                    // Reserve a stable, translation-aware key column. The
+                    // ordinary row gives more space to long command labels.
+                    let heading_width=ctx.fonts_mut(|f|f.layout_no_wrap(key_header.clone(),bold_font.clone(),Color32::WHITE).size().x)+18.0;
+                    let key_width=if compact_rows{data_width*0.40}
+                        else{(data_width*0.28).max(132.0).max(heading_width).min(data_width*0.42)};
                     let command_width = data_width - key_width;
                     let command_heading = galley(&command_header, &bold_font, command_width - 14.0, 2);
                     let key_heading = galley(&key_header, &bold_font, key_width - 14.0, 2);

@@ -9,6 +9,7 @@ impl App {
         let i = self.active;
         let mut chosen = None;
         let mode = self.settings.text(&App::side_key(i, "SortMode"), "Name");
+        let shortcuts=self.shortcut_map();
         for (value, command, fallback) in [
             ("None", "sortNone", if ko { "정렬 안 함" } else { "No sort" }),
             ("Name", "sortName", if ko { "이름순" } else { "By name" }),
@@ -20,7 +21,7 @@ impl App {
         ] {
             let key = menu_data::ORIGINAL_ACTIONS.iter().find(|(_, action)| *action == command).map(|(name, _)| format!("Menu.{name}"));
             let label = key.map(|key| self.language_pack.text(&key, fallback)).unwrap_or_else(|| fallback.into()).replace('&', "");
-            let response = super::skin_pane::menu_check_button(ui, true, mode == value, true, egui::Button::new(label));
+            let response = super::skin_pane::menu_check_button(ui, true, mode == value, true, egui::Button::new(label).shortcut_text(Self::menu_shortcut_text(command,&shortcuts)));
             if response.clicked() || self.take_item_letter(command, &response) {
                 chosen = Some(format!("sort:{value}"));
                 ui.close();
@@ -29,7 +30,7 @@ impl App {
         ui.separator();
         let descend = self.raw_menu("miSortDescend", if ko { "&D. 내림차순" } else { "&D. Descend" });
         let descending = self.settings.flag(&App::side_key(i, "SortDescending"), false);
-        let response = super::skin_pane::menu_check_button(ui, true, descending, false, egui::Button::new(super::favorites_dialog::access_key(&descend).0));
+        let response = super::skin_pane::menu_check_button(ui, true, descending, false, egui::Button::new(super::favorites_dialog::access_key(&descend).0).shortcut_text(shortcuts.effective_menu_text("miSortDescend")));
         if response.clicked() || self.take_menu_letter(&descend, &response) {
             chosen = Some("sortDescending".into());
             ui.close();
@@ -195,7 +196,7 @@ impl App {
                     // C# UpdateArchiveMenuItems (when the archive menu opens): enable or hide items by the selected archive and the current archive.
                     let mut archive_state = self.archive_menu_state();
                     archive_state.original = true;
-                    let shortcuts = compat::ShortcutMap::parse(self.settings.values.get("OriginalShortcutMapText").and_then(|v| v.as_str()));
+                    let shortcuts=self.shortcut_map();
                     // Separators only when visible items are on both sides (so hidden items leave no doubled or trailing separator).
                     let (mut shown, mut pending) = (false, false);
                     // While a submenu is open, typed letters go to that submenu's items.
@@ -479,17 +480,13 @@ impl App {
 
     /// Shortcut text at the right of an original menu item (TMenuItem.ShortCut, as changed by shortcut.ini, via Delphi ShortCutToText). Empty when none.
     pub(super) fn menu_shortcut_text(id: &str, shortcuts: &compat::ShortcutMap) -> String {
-        if id == "newVault" { return "Ctrl+K".into(); }
-        Self::original_menu_name(id)
-            .and_then(|name| shortcuts.menu_shortcuts.get(name).copied())
-            .filter(|code| *code != 0)
-            .map(compat::shortcut_to_text)
-            .unwrap_or_default()
+        Self::original_menu_name(id).map(|name|shortcuts.effective_menu_text(name)).unwrap_or_default()
     }
 
     /// Submenus of the original menu: checksum (miChecksum), work folders (miSetWorkFolder, miGoToWorkFolder), view style (miListStyle),
     /// columns (miColumn), sort (miSortBy, including the C# folder sort and grouping), filter (miFilter).
     fn original_submenu(&mut self, name: &str, ui: &mut egui::Ui, ctx: &egui::Context, ko: bool) {
+        let shortcuts=self.shortcut_map();
         match name {
             "checksum" => {
                 let raw = self.raw_menu("miChecksum", if ko { "&H. 체크섬" } else { "&H. Checksum" });
@@ -498,7 +495,7 @@ impl App {
                     // Original miCRC, miMD5, miSHA1.
                     for (key, fallback, algorithm) in [("miCRC", "&C. CRC", "Crc32"), ("miMD5", "&M. MD5", "Md5"), ("miSHA1", "&S. SHA1", "Sha1")] {
                         let raw = app.raw_menu(key, fallback);
-                        let response = ui.button(super::favorites_dialog::access_key(&raw).0);
+                        let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&raw).0).shortcut_text(shortcuts.effective_menu_text(key)));
                 if response.clicked() || app.take_menu_letter(&raw, &response) {
                             chosen = Some(algorithm);
                             ui.close();
@@ -550,7 +547,7 @@ impl App {
                             }
                         });
                     ui.separator();
-                    let response = ui.button(super::favorites_dialog::access_key(&more).0);
+                    let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&more).0).shortcut_text(shortcuts.effective_menu_text("miMoreLanguages")));
                     if response.clicked() || app.take_menu_letter(&more, &response) {
                         open_more = true;
                         ui.close();
@@ -578,7 +575,7 @@ impl App {
                     }
                     ui.separator();
                     let manage = app.raw_menu("miFTPManageSites", if ko { "&Z. FTP 사이트 관리..." } else { "&Z. FTP Site Manager..." });
-                    let response = ui.button(super::favorites_dialog::access_key(&manage).0);
+                    let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&manage).0).shortcut_text(shortcuts.effective_menu_text("miFTPManageSites")));
                 if response.clicked() || app.take_menu_letter(&manage, &response) {
                         chosen = Some("sites".to_owned());
                         ui.close();
@@ -596,7 +593,7 @@ impl App {
                 self.access_submenu(ui, &raw, |app, ui| {
                     for (id, ko_label, en_label) in [("viewAuto", "Auto List", "Auto List"), ("viewNames", "이름 목록", "Names"), ("viewDetails", "상세 목록", "Details"), ("viewThumbnails", "미리 보기 목록", "Thumbnails")] {
                         let label = app.menu_label(id, if ko { ko_label } else { en_label });
-                        let response = ui.radio(app.menu_checked(id).unwrap_or(false), label);
+                        let response=super::skin_pane::menu_check_button(ui,true,app.menu_checked(id).unwrap_or(false),true,egui::Button::new(label).shortcut_text(Self::menu_shortcut_text(id,&shortcuts)));
                 if response.clicked() || app.take_item_letter(id, &response) {
                             chosen = Some(id);
                             ui.close();
@@ -611,7 +608,7 @@ impl App {
                 let raw = self.raw_menu("miFilter", if ko { "&F. 필터" } else { "&F. Filter" });
                 let mut chosen = false;
                 self.access_submenu(ui, &raw, |app, ui| {
-                    let response = ui.button(app.menu_label("filter", if ko { "폴더 필터…" } else { "Custom..." }));
+                    let response = ui.add(egui::Button::new(app.menu_label("filter", if ko { "폴더 필터…" } else { "Custom..." })).shortcut_text(Self::menu_shortcut_text("filter",&shortcuts)));
                 if response.clicked() || app.take_item_letter("filter", &response) {
                         chosen = true;
                         ui.close();

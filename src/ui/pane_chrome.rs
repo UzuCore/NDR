@@ -603,7 +603,7 @@ impl App {
     /// C# BuildContextMenu (list right-click menu): menu texts use [formMain] Menu.mip.../mi... keys, enabled and disabled on open by the same conditions as C#.
     pub(super) fn list_context_menu(&self, ui: &mut egui::Ui, index: usize) -> Option<&'static str> {
         let items = self.list_menu_items(index);
-        self.draw_list_menu(ui, items)
+        self.draw_list_menu(ui, items, self.panes[index].remote.is_some())
     }
 
     /// pmMain items (text, command, enabled). None is a separator (leading, trailing and doubled separators removed).
@@ -752,7 +752,14 @@ impl App {
         ]
     }
 
-    fn draw_list_menu(&self, ui: &mut egui::Ui, items: Vec<Option<(String, &'static str, bool)>>) -> Option<&'static str> {
+    /// Context-only actions must not borrow an unrelated keyboard binding.
+    /// For a remote panel both Delete commands use the remote delete route.
+    pub(super) fn list_menu_shortcut(command:&str,remote:bool,shortcuts:&compat::ShortcutMap)->String{
+        if command=="deletePermanent"&&remote{return shortcuts.effective_menu_text("miDelete");}
+        Self::menu_shortcut_text(command,shortcuts)
+    }
+    fn draw_list_menu(&self, ui: &mut egui::Ui, items: Vec<Option<(String, &'static str, bool)>>,remote:bool) -> Option<&'static str> {
+        let shortcuts=self.shortcut_map();
         let mut chosen = None;
         for item in items {
             match item {
@@ -761,7 +768,7 @@ impl App {
                 }
                 Some((label, command, enabled)) => {
                     let (label, access) = super::favorites_dialog::access_key(&label);
-                    let response = ui.add_enabled(enabled, egui::Button::new(label));
+                    let response=ui.add_enabled(enabled,egui::Button::new(label).shortcut_text(Self::list_menu_shortcut(command,remote,&shortcuts)));
                     let letter_hit = enabled && chosen.is_none() && self.note_menu_target(access.map(|c| c.to_ascii_lowercase()), &response);
                     if response.clicked() || letter_hit {
                         chosen = Some(command);

@@ -2430,6 +2430,7 @@ fn shortcut_value(line: &str) -> &str {
 pub struct ShortcutMap {
     pub lines: Vec<String>,
     pub menu_shortcuts: BTreeMap<String, u16>,
+    menu_winners:BTreeMap<u16,&'static str>,
 }
 impl ShortcutMap {
     /// Set one command binding while preserving unrelated lines and duplicate internal bindings.
@@ -2494,8 +2495,10 @@ impl ShortcutMap {
                 }
             })
             .collect();
+        let mut vault_explicit=false;
         if let Some(text) = text {
             let supplied = shortcut_lines(text);
+            vault_explicit=supplied.iter().any(|line|shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault"));
             if supplied
                 .first()
                 .is_some_and(|line| line == "NEXUSFILESHORTCUT1.0")
@@ -2515,6 +2518,15 @@ impl ShortcutMap {
         // A complete imported legacy shortcut file can still mention
         // removed commands; discard them before editor/export/resolve.
         lines.retain(|line|!["miToTemp","miEmptyTemp"].iter().any(|name|shortcut_name(line).eq_ignore_ascii_case(name)));
+        // Migrate older profiles without silently taking Ctrl+K from an
+        // existing custom command. Explicit user removal is preserved.
+        if !vault_explicit{
+            let occupied=lines.iter().any(|line|!shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault")&&text_to_shortcut(shortcut_value(line))==0x404b);
+            let binding=if occupied{""}else{"Ctrl+K"};
+            let line=format!("miNDRCreateVault={binding}");
+            if let Some(slot)=lines.iter_mut().find(|line|shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault")){*slot=line;}
+            else{lines.push(line);}
+        }
         let mut menu_shortcuts: BTreeMap<_, _> = MENU_SHORTCUTS
             .iter()
             .map(|(n, k)| ((*n).to_owned(), *k))
@@ -2527,21 +2539,28 @@ impl ShortcutMap {
                 *code = text_to_shortcut(shortcut_value(line));
             }
         }
-        Self {
-            lines,
-            menu_shortcuts,
+        // Resolve menu precedence once, not for every painted menu row or
+        // keyboard event. Internal commands keep their legacy text matching.
+        let mut menu_winners=BTreeMap::new();
+        for &(name,_) in MENU_SHORTCUTS{
+            if let Some(&code)=menu_shortcuts.get(name).filter(|code|**code!=0){
+                menu_winners.entry(code).or_insert(name);
+            }
         }
+        Self{lines,menu_shortcuts,menu_winners}
+    }
+    /// Text of the binding that actually resolves to this menu action.
+    /// Imported duplicate chords must not advertise a shadowed command.
+    pub fn effective_menu_text(&self,name:&str)->String{
+        self.menu_shortcuts.get(name).copied().filter(|code|self.menu_winners.get(code).copied()==Some(name))
+            .map(shortcut_to_text).unwrap_or_default()
     }
     /// Returns an original miMenuName or internal command name. Menu order takes precedence.
     pub fn resolve(&self, shortcut: u16) -> Option<String> {
         if shortcut == 0 {
             return None;
         }
-        for (name, _) in MENU_SHORTCUTS {
-            if self.menu_shortcuts.get(*name) == Some(&shortcut) {
-                return Some((*name).into());
-            }
-        }
+        if let Some(name)=self.menu_winners.get(&shortcut){return Some((*name).into());}
         let text = shortcut_to_text(shortcut);
         let line = self
             .lines
@@ -2559,6 +2578,22 @@ impl ShortcutMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch7561_vault_binding_migrates_without_stealing_custom_keys(){
+        let mut map=ShortcutMap::parse(None);
+        assert_eq!(map.effective_menu_text("miNDRCreateVault"),"Ctrl+K");
+        assert_eq!(map.resolve(text_to_shortcut("Ctrl+K")).as_deref(),Some("miNDRCreateVault"));
+        map.set_binding("miNDRCreateVault","Ctrl+Shift+K").unwrap();
+        assert_eq!(map.effective_menu_text("miNDRCreateVault"),"Ctrl+Shift+K");
+        assert_ne!(map.resolve(text_to_shortcut("Ctrl+K")).as_deref(),Some("miNDRCreateVault"));
+        let mut imported=ShortcutMap::parse(Some("NEXUSFILESHORTCUT1.0\r\nmiOpen=Ctrl+K\r\n"));
+        assert_eq!(imported.resolve(text_to_shortcut("Ctrl+K")).as_deref(),Some("miOpen"));
+        assert!(imported.effective_menu_text("miNDRCreateVault").is_empty());
+        imported.set_binding("miNDRCreateVault","Ctrl+K").unwrap();
+        assert!(imported.effective_menu_text("miNDRCreateVault").is_empty(),"duplicate chord is shadowed");
+        imported.set_binding("miNDRCreateVault","").unwrap();
+        assert!(ShortcutMap::parse(Some(&imported.to_text())).effective_menu_text("miNDRCreateVault").is_empty());
+    }
     /// Writes the settings imported from the original default/nexusfile.ini to the NDR_DEFAULT_INI_DUMP file (for default comparisons; run by hand only).
     #[test]
     #[ignore]
@@ -2838,7 +2873,8 @@ mod tests {
             "NEXUSFILESHORTCUT1.0\nDelete=Shift+Delete\nDelete=Shift+Alt+D\nmiOpen=F3\nmiOpen=F4\n",
         ));
         assert_eq!(map.menu_shortcuts["miOpen"], 0x73);
-        assert_eq!(map.lines.len(), 4);
+        assert_eq!(map.lines.len(), 5);
+        assert_eq!(map.lines.last().map(String::as_str),Some("miNDRCreateVault=Ctrl+K"));
         assert_eq!(map.resolve(0x202e).as_deref(), Some("Delete"));
         assert_eq!(text_to_shortcut("Ctrl+PageUp"), 0x4021);
         assert_eq!(shortcut_to_text(0x4021), "Ctrl+PageUp");
@@ -3132,6 +3168,7 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miAdvRename", SHIFT | ALT | b'R' as u16),
         ("miChangeAttributes", CTRL | b'Z' as u16),
         ("miCalculateSelectedFolderSize", CTRL | SHIFT | b'R' as u16),
+        ("miCRC",0),("miMD5",0),("miSHA1",0),
         ("miProperties", 0x78),
         ("miDescription", ALT | 0x0d),
         ("miCreateEmptyFile", CTRL | b'N' as u16),
@@ -3140,6 +3177,7 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miFolderTree", 0x79),
         ("miFavorites", 0x7a),
         ("miNewFolder", ALT | b'K' as u16),
+        ("miNDRCreateVault", CTRL | b'K' as u16),
         ("miHistoryBack", ALT | 0x25),
         ("miHistoryForward", ALT | 0x27),
         ("miToParent", 0x08),
@@ -3194,6 +3232,7 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miSortBySize", CTRL | ALT | b'S' as u16),
         ("miSortByTime", CTRL | ALT | b'T' as u16),
         ("miSortByAttr", CTRL | ALT | b'B' as u16),
+        ("miSortByColor", CTRL | ALT | b'C' as u16),
         ("miSortDescend", CTRL | ALT | 0x6d),
         ("miFilterCustom", CTRL | b'I' as u16),
         ("miShowHidden", ALT | b'Z' as u16),
@@ -3470,6 +3509,7 @@ const MENU_SHORTCUTS: &[(&str, u16)] = &[
     ("N13", 0x0000),
     ("miAbout", 0x0000),
     ("miTest", 0x0000),
+    ("miNDRCreateVault",0x0000),
 ];
 const INTERNAL_COMMANDS: &[&str] = &[
     "None",

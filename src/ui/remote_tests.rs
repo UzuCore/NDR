@@ -40,6 +40,39 @@ fn ftp_attributes_end_key_applies_to_all() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn batch7501_ftp_results_retains_visible_snapshot_during_worker_contention(){
+    use super::ftp_pane::{FtpResultRow,RowState};
+    let (root,ctx,mut app)=fixture("queue-snapshot","en");
+    let owner=app.ftp_results.clone();
+    owner.lock().unwrap().push(FtpResultRow{upload:true,local:"visible-local.txt".into(),remote:"/visible-remote.txt".into(),size:Some(10),done:0,state:RowState::Waiting,started:None});
+    let paint=|app:&mut App|{
+        let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(944.0,681.0))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|app.ftp_results_ui(ui));
+        });
+        fn contains(s:&egui::epaint::Shape)->bool{
+            match s{egui::epaint::Shape::Text(t)=>t.galley.job.text=="visible-local.txt",egui::epaint::Shape::Vec(shapes)=>shapes.iter().any(contains),_=>false}
+        }
+        out.shapes.iter().any(|s|contains(&s.shape))
+    };
+    assert!(paint(&mut app));
+    assert!(app.ftp_result_snapshot.is_some());
+    let (held_tx,held_rx)=std::sync::mpsc::channel();
+    let (release_tx,release_rx)=std::sync::mpsc::channel();
+    let worker=std::thread::spawn(move||{
+        let guard=owner.lock().unwrap();held_tx.send(()).unwrap();
+        let released=release_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+        drop(guard);released
+    });
+    held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let visible=paint(&mut app);
+    let released=release_tx.send(()).is_ok();
+    assert!(worker.join().unwrap()&&released,"UI waited for the protocol worker's mutex");
+    assert!(visible,"last coherent visible rows must remain while busy");
+    app.ftp_results.lock().unwrap().clear();app.ftp_queue_done();
+    assert!(!paint(&mut app),"finished rows cannot remain visible");
+    fs::remove_dir_all(root).unwrap();
+}
 fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, App) {
     let root = std::env::temp_dir().join(format!("ndr-remote-{}-{}-{label}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     let (left, right) = (root.join("left"), root.join("right"));

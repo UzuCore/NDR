@@ -944,6 +944,7 @@ pub struct App {
     /// When a transfer started (for lFTPTransferred's KB/s).
     ftp_started: Option<std::time::Instant>,
     ftp_results: Arc<Mutex<Vec<ftp_pane::FtpResultRow>>>,
+    ftp_result_snapshot:Option<ftp_pane::FtpResultSnapshot>,
     ftp_pause: Arc<AtomicBool>,
     dark: bool,
     listing_tx: Sender<Listing>,
@@ -1154,6 +1155,7 @@ pub struct App {
     save_dialog: ndr::file_dialogs::SaveFileFn,
     /// F12 shortcut window (original fShortcut), only one.
     shortcut_window: Option<shortcut_window::ShortcutWindow>,
+    shortcut_map_cache: std::cell::RefCell<Option<(Option<String>,Arc<compat::ShortcutMap>)>>,
     /// Clipboard text writer (replaceable so tests never touch the user's real clipboard; C# `_setClipboardText`).
     clipboard_writer: fn(&str) -> Result<(), String>,
     /// Original miEmptyRecycleBinClick: SHEmptyRecycleBinW(window, NULL, 0) (shell confirmation dialog). Tests use a fake.
@@ -1354,6 +1356,7 @@ impl App {
             drive_watch_stop: Arc::new(AtomicBool::new(false)),
             ftp_started: None,
             ftp_results: Arc::new(Mutex::new(Vec::new())),
+            ftp_result_snapshot:None,
             ftp_pause: Arc::new(AtomicBool::new(false)),
             dark,
             listing_tx,
@@ -1500,6 +1503,7 @@ impl App {
             program_runner: file_operation::run_program,
             save_dialog: ndr::file_dialogs::save_file,
             shortcut_window: None,
+            shortcut_map_cache:Default::default(),
             clipboard_writer: native::clipboard_text,
             shell_recycle_emptier: if cfg!(test) { || Err("not in tests".into()) } else { native::empty_recycle_bin_with_shell_ui },
             file_clipboard: if cfg!(test) { |_, _| Ok(()) } else { native::clipboard_files },
@@ -2495,7 +2499,7 @@ pub(super) fn popup_close_button(ui:&mut egui::Ui,rect:Option<egui::Rect>)->egui
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),"\u{00d7}"));
     if ui.is_rect_visible(response.rect){
         let (a,b,c,d)=popup_close_segments(response.rect);
-        let stroke=egui::Stroke::new(1.3,ui.style().interact(&response).fg_stroke.color);
+        let stroke=egui::Stroke::new(1.3_f32,ui.style().interact(&response).fg_stroke.color);
         ui.painter().line_segment([a,b],stroke);
         ui.painter().line_segment([c,d],stroke);
     }
