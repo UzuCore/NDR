@@ -1883,6 +1883,29 @@ fn reject_edit_if_device_entries(skipped_devices: &[String]) -> Result<(), Strin
     Err(format!("Archive editing is blocked because {} member name(s) are Windows reserved devices (e.g. {}). Copy/extract safe entries instead.", skipped_devices.len(), skipped_devices[0]))
 }
 
+/// Cheap metadata guard for a staged edit. Recheck the live source after
+/// the copy and immediately before commit. This detects ordinary external
+/// edits/replacements without reading a large archive a second time; it is
+/// not an atomic compare-and-swap against arbitrary external processes.
+#[derive(Debug,PartialEq,Eq)]
+struct ArchiveEditRevision {
+    len:u64,
+    modified:Option<std::time::SystemTime>,
+    created:Option<std::time::SystemTime>,
+    readonly:bool,
+}
+fn archive_edit_revision(path:&Path)->Result<ArchiveEditRevision,String>{
+    ensure_plain_path(path)?;
+    let metadata=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+    if !metadata.is_file()||is_reparse(&metadata){return Err("Archive source is not a plain file".into());}
+    Ok(ArchiveEditRevision{len:metadata.len(),modified:metadata.modified().ok(),
+        created:metadata.created().ok(),readonly:metadata.permissions().readonly()})
+}
+fn verify_archive_edit_revision(path:&Path,expected:&ArchiveEditRevision)->Result<(),String>{
+    if archive_edit_revision(path).as_ref()==Ok(expected){Ok(())}
+    else{Err("Archive source changed during staged edit; original not replaced".into())}
+}
+
 /// Copies the archive to a staging folder in the same folder, modifies the copy with 7-Zip, then swaps it with the original when done (on failure or cancel the original stays).
 fn modify_archive(archive: &Path, cancel: &AtomicBool, run: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     check_cancel(cancel)?;
@@ -1890,7 +1913,7 @@ fn modify_archive(archive: &Path, cancel: &AtomicBool, run: impl FnOnce(&Path) -
         return Err("This archive format cannot be changed in place".into());
     }
     let archive = resolve_archive_path(archive).map_err(|e| e.to_string())?;
-    ensure_plain_path(&archive)?;
+    let source_revision=archive_edit_revision(&archive)?;
     let parent = archive.parent().ok_or("Archive has no folder")?.to_path_buf();
     let name = archive.file_name().ok_or("Archive has no name")?.to_owned();
     let stage = unique_path(&parent, "archive-edit");
@@ -1898,11 +1921,14 @@ fn modify_archive(archive: &Path, cancel: &AtomicBool, run: impl FnOnce(&Path) -
     let result = (|| {
         let copy = stage.join(&name);
         copy_existing_archive(&archive, &copy, cancel)?;
+        verify_archive_edit_revision(&archive,&source_revision)?;
         let mut permissions = fs::metadata(&copy).map_err(|e| e.to_string())?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&copy, permissions).map_err(|e| e.to_string())?;
         run(&copy)?;
+        check_cancel(cancel)?;
+        verify_archive_edit_revision(&archive,&source_revision)?;
         check_cancel(cancel)?;
         fs::rename(&copy, &archive).map_err(|e| e.to_string())
     })();
@@ -4170,6 +4196,35 @@ mod safety_tests {
         assert!(!found.iter().any(|e| e.key.contains(".ndr-")));
         fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn batch10001_staged_edit_preserves_external_source_changes_and_deletion(){
+        let root=unique_path(&std::env::temp_dir(),"ndr-archive-edit-race");
+        fs::create_dir(&root).unwrap();
+        let archive=root.join("original.zip");
+        let cancel=AtomicBool::new(false);
+        fs::write(&archive,b"initial bytes").unwrap();
+        let result=modify_archive(&archive,&cancel,|copy|{
+            fs::write(copy,b"staged replacement").unwrap();
+            fs::write(&archive,b"external modification with different length").unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("source changed"));
+        assert_eq!(fs::read(&archive).unwrap(),b"external modification with different length");
+        assert_eq!(fs::read_dir(&root).unwrap().count(),1);
+        let result=modify_archive(&archive,&cancel,|copy|{
+            fs::write(copy,b"staged replacement").unwrap();
+            fs::remove_file(&archive).unwrap();
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("source changed"));
+        assert!(!archive.exists(),"deleted archive must not be resurrected");
+        assert_eq!(fs::read_dir(&root).unwrap().count(),0);
+        fs::write(&archive,b"unchanged").unwrap();
+        modify_archive(&archive,&cancel,|copy|{fs::write(copy,b"edited").map_err(|e|e.to_string())}).unwrap();
+        assert_eq!(fs::read(&archive).unwrap(),b"edited");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn failed_commit_restores_every_existing_file() {
         let p = super::tests::fixture();

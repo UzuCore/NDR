@@ -616,7 +616,12 @@ fn main_window_frame_info_bars_tabs_and_address_follow_csharp() {
     draw(&mut app, &ctx);
     // Tabs: a new tab is at the same location; close all other tabs.
     app.dispatch("newTab", &ctx);
-    assert_eq!(app.panes[0].tabs.len(), 2);
+    // The bounded foreground wait is not a guarantee on a loaded CI runner.
+    wait(&mut app, &ctx);
+    assert_eq!((app.panes[0].tabs.len(), app.panes[0].tab), (2, 1));
+    assert_eq!(app.panes[0].path, left);
+    assert_eq!(app.panes[0].address, left.to_string_lossy());
+    assert!(app.panes[0].back.is_empty() && app.panes[0].forward.is_empty());
     draw(&mut app, &ctx);
     // Address input: a relative path is based on the current folder; a missing folder gives a "folder move" warning.
     app.navigate_address(0, "folder");
@@ -4626,6 +4631,62 @@ fn local_listing_lane_discards_superseded_pending_work() {
     release_tx.send(()).unwrap();
     assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),63);
     assert!(done_rx.recv_timeout(Duration::from_millis(80)).is_err());
+}
+
+#[test]
+fn batch9601_listing_lane_cancels_queued_work_and_remains_reusable(){
+    let mut lane=super::panes::ListingLane::default();
+    let (started_tx,started_rx)=mpsc::channel();
+    let (release_tx,release_rx)=mpsc::channel();
+    let (done_tx,done_rx)=mpsc::channel();
+    lane.submit(Box::new(move||{started_tx.send(()).unwrap();release_rx.recv().unwrap();}));
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let retained=Arc::new(vec![0u8;1024*1024]);
+    let captured=retained.clone();
+    lane.submit(Box::new(move||drop(captured)));
+    assert_eq!(Arc::strong_count(&retained),2);
+    lane.cancel_pending();
+    assert_eq!(Arc::strong_count(&retained),1,"cancel releases queued captures immediately");
+    lane.submit(Box::new(move||done_tx.send(7).unwrap()));
+    release_tx.send(()).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),7);
+}
+
+#[test]
+fn batch9602_deferred_tab_cancellation_and_stale_listing_preserve_current_pane(){
+    let (root,ctx,mut app)=fixture("deferred-tab");
+    let left=app.panes[0].path.clone();
+    let right=root.join("right");
+    let row=app.panes[0].entries.iter().position(|e|e.name=="a.txt").unwrap();
+    app.panes[0].selected.insert(row);
+    app.panes[0].cursor=row;
+    let tabs=app.panes[0].tabs.clone();
+    app.defer_test_new_tab(0,right);
+    let old_generation=app.panes[0].generation;
+    assert!(app.panes[0].loading);
+    assert_eq!(app.panes[0].tabs,tabs);
+    assert_eq!(app.panes[0].path,left);
+    app.cancel_local_navigation(0);
+    assert!(!app.panes[0].loading);
+    assert_eq!(app.panes[0].cursor,row);
+    assert!(app.panes[0].selected.contains(&row));
+    assert_eq!(app.panes[0].tabs,tabs);
+    app.defer_test_new_tab(0,left.join("folder"));
+    let generation=app.panes[0].generation;
+    assert_ne!(generation,old_generation);
+    let stale=Listing{pane:0,generation:old_generation,result:Ok(vec![]),folder_auto_volume:None,
+        prepared:None,cache_revision:None,hardlinks:false,partial:None,timing_us:[0;6],
+        skipped_device_names:0,descriptions:Default::default(),drive_infos:Default::default()};
+    app.apply_listing(stale,&mut Vec::new());
+    assert_eq!(app.panes[0].generation,generation);
+    assert!(app.panes[0].loading);
+    assert_eq!(app.panes[0].path,left);
+    wait(&mut app,&ctx);
+    assert_eq!(app.panes[0].tabs.len(),tabs.len()+1);
+    assert_eq!(app.panes[0].path,left.join("folder"));
+    assert_eq!(app.panes[0].address,left.join("folder").to_string_lossy());
+    assert!(app.panes[0].back.is_empty()&&app.panes[0].forward.is_empty());
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

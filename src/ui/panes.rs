@@ -1103,6 +1103,14 @@ pub(super) struct ListingLane {
     worker:Option<(ListingSlot,mpsc::SyncSender<()>)>,
 }
 impl ListingLane {
+    /// Release superseded queued captures even when an older provider call
+    /// is blocked. Running work remains fenced by its cancellation token.
+    pub(super) fn cancel_pending(&mut self){
+        if let Some((slot,_))=&self.worker{
+            let retired=slot.lock().unwrap_or_else(|e|e.into_inner()).take();
+            drop(retired);
+        }
+    }
     pub(super) fn submit(&mut self,work:ListingWork){
         if self.worker.is_none(){
             let slot:ListingSlot=Arc::new(Mutex::new(None));
@@ -1464,6 +1472,10 @@ impl App {
     fn refresh_inner(&mut self, index: usize, foreground: bool, from_watch: bool, remote_navigation: bool,navigation:Option<LocalNavigation>) {
         self.panes[index].listing_cancel.store(true, Ordering::Relaxed);
         self.panes[index].pending_local_navigation=None;
+        self.listing_lanes[index].cancel_pending();
+        self.network_navigation_lanes[index].cancel_pending();
+        // A superseded credential prompt must not cancel a later refresh.
+        self.navigation_auth_pending.retain(|(pane,_,_)|*pane!=index);
         let planned_path=navigation.as_ref().map_or(self.panes[index].path.as_path(),|r|r.target.as_path());
         let presentation = (self.panes[index].vault.is_none() && self.panes[index].archive.is_none()
             && self.panes[index].remote.is_none() && !is_drives(planned_path))
@@ -1843,14 +1855,24 @@ impl App {
 
     pub(super) fn cancel_local_navigation(&mut self,index:usize){
         if self.panes[index].pending_local_navigation.is_some()
-            ||self.navigation_auth_pending.iter().any(|(i,_,_)|*i==index){
+            ||self.navigation_auth_pending.iter().any(|(i,g,_)|*i==index&&*g==self.panes[index].generation){
             let pane=&mut self.panes[index];
             pane.listing_cancel.store(true,Ordering::Relaxed);
             pane.generation=pane.generation.wrapping_add(1);
             pane.pending_local_navigation=None;pane.loading=false;
             pane.address=pane.path.to_string_lossy().into_owned();
+            self.listing_lanes[index].cancel_pending();
+            self.network_navigation_lanes[index].cancel_pending();
             self.navigation_auth_pending.retain(|(i,_,_)|*i!=index);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn defer_test_new_tab(&mut self,index:usize,target:PathBuf){
+        let pane=&self.panes[index];
+        let request=LocalNavigation{target,source:pane.path.clone(),tab:pane.tab,history:LocalHistory::NewTab,
+            focus:None,tab_origin:None,fallback_parent:false,allow_auth:false};
+        self.retry_local_navigation(index,request);
     }
 
     pub(super) fn request_tab_navigation(&mut self,index:usize,path:PathBuf,history:LocalHistory,tab_origin:Option<(usize,PathBuf)>,focus:Option<String>,fallback_parent:bool)->bool{
