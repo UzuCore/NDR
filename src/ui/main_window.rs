@@ -977,7 +977,7 @@ impl App {
                 Ok(None) => {
                     self.update_available = None;
                     let message = self.catalog("NDR.UPD_NONE", "새 업데이트가 없습니다.", "No newer update is available.");
-                    self.system_box(&title, &format!("{message}\n{installed_line}"), MB_OK, |_, _, _| {});
+                    self.system_box(&title, &format!("{message}\n{installed_line}"), MB_OK | MB_ICONASTERISK, |_, _, _| {});
                 }
                 Err(detail) => {
                     let message = self.catalog("NDR.UPD_RELEASE_FAILURE", "GitHub 릴리스 정보를 확인하지 못했습니다.", "Could not verify the GitHub release.");
@@ -1023,9 +1023,9 @@ impl App {
                 self.system_box(&title, &text, MB_OK | MB_ICONASTERISK, |_, _, _| {});
             }
             Ok(Manifest::UpToDate) => {
-                // Original FUN_00441dd8: when up to date, ShowMessage(UPDATE_NOUPDATE), a program-titled box without an icon.
+                // Keep the same information icon as the GitHub up-to-date dialog.
                 let text = self.language_pack.text("RES.UPDATE_NOUPDATE", "This application is up-to-date.");
-                self.system_box("NDR", &text, MB_OK, |_, _, _| {});
+                self.system_box("NDR", &text, MB_OK | MB_ICONASTERISK, |_, _, _| {});
             }
             Ok(Manifest::Newer(_, url)) => {
                 // Original: MessageBoxW(UPDATE_NEWUPDATE, title UPDATE, 0x44 = yes/no + information); yes opens the download page.

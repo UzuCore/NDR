@@ -772,6 +772,7 @@ fn github_update_dialog_identifies_installed_and_target_builds() {
             assert_eq!(msg.title, title);
             assert!(msg.text.contains(&format!("{current}: {label}")));
             assert!(app.update_available.is_none());
+            assert_eq!(ndr::msgbox::icon_id(msg.flags), 0x7f04);
             app.answer_message_box(1, &ctx);
         }
         app.about_command();
@@ -5489,4 +5490,45 @@ fn batch9121_manual_update_click_joins_existing_quiet_check(){
     assert!(!app.msgboxes.is_empty(),"manual request sees the quiet worker result");
     app.answer_message_box(1,&ctx);
     drop(app);let _=fs::remove_dir_all(root);
+}
+
+#[test]
+fn update_current_dialog_draws_information_icon_in_reserved_space() {
+    use ndr::msgbox::{MB_OK, MB_ICONASTERISK};
+    let (root,ctx,mut app)=fixture("up-to-date-information-icon");
+    let installed=ndr::update::current_build();
+    for (lang, expected_key) in [("ko","RES.UPDATE_NOUPDATE"),("en","RES.UPDATE_NOUPDATE")] {
+        app.apply_language(lang);
+        for theme in ["Classic","GitHub","Nexus"] {
+            app.settings.set_text("Theme",theme);
+            app.update_done(latest_feed("",0),false);
+            assert_eq!(app.msgboxes[0].flags,MB_OK|MB_ICONASTERISK);
+            assert_eq!(app.msgboxes[0].text,app.language_pack.text(expected_key,"?"));
+            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,720.0));
+            for _ in 0..3{
+                let _=ctx.run(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ctx|app.msgbox_ui(ctx));
+            }
+            let layout=app.msgboxes[0].layout.as_ref().unwrap();
+            let icon=layout.icon_rect.expect("the up-to-date dialog must paint an information icon");
+            assert_eq!(icon.size(),egui::vec2(32.0,32.0));
+            assert!(icon.right()+8.0<=layout.origin.x+layout.text_left);
+            assert!(icon.bottom()<=layout.slots[2].unwrap().top());
+            app.answer_message_box(1,&ctx);
+            // Packaged builds take the GitHub branch with a positive build number.
+            if installed>0 {
+                let body=serde_json::json!({"tag_name":format!("build-{installed}"),"draft":false,"prerelease":false,"assets":[]});
+                let response=Ok(ndr::update::HttpResponse{status:200,secure:true,body:serde_json::to_vec(&body).unwrap()});
+                app.update_done(response,false);
+                assert_eq!(app.msgboxes[0].flags,MB_OK|MB_ICONASTERISK);
+                assert!(app.msgboxes[0].text.contains(&app.language_pack.text("NDR.UPD_NONE","?")));
+                for _ in 0..3{
+                    let _=ctx.run(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ctx|app.msgbox_ui(ctx));
+                }
+                let layout=app.msgboxes[0].layout.as_ref().unwrap();
+                assert_eq!(layout.icon_rect.unwrap().size(),egui::vec2(32.0,32.0));
+                app.answer_message_box(1,&ctx);
+            }
+        }
+    }
+    drop(app);fs::remove_dir_all(root).unwrap();
 }

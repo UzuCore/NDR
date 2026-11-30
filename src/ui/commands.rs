@@ -3,27 +3,6 @@ use super::*;
 /// Homepage in the Help menu (user request: the NDR repository).
 pub(super) const HOMEPAGE_URL: &str = "https://github.com/UzuCore/NDR";
 
-/// Theme-aware compact update control, not dependent on icon fonts or textures.
-fn update_menu_button(ui:&mut egui::Ui,available:bool,label:&str)->egui::Response{
-    let (rect,response)=ui.allocate_exact_size(egui::vec2(24.0,ui.spacing().interact_size.y),egui::Sense::click());
-    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),label));
-    let visual=ui.style().interact(&response);
-    if response.hovered()||response.has_focus(){ui.painter().rect_filled(rect,visual.corner_radius,visual.weak_bg_fill);}
-    let ink=visual.fg_stroke.color;
-    let center=rect.center();
-    let stroke=egui::Stroke::new(1.5_f32,ink);
-    let points=(0..=16).map(|i|{
-        let angle=-0.7+i as f32*0.34;
-        center+egui::vec2(angle.cos(),angle.sin())*6.0
-    }).collect::<Vec<_>>();
-    ui.painter().add(egui::Shape::line(points,stroke));
-    let tip=center+egui::vec2(4.59,-3.87);
-    ui.painter().line_segment([tip,tip+egui::vec2(-4.0,-0.4)],stroke);
-    ui.painter().line_segment([tip,tip+egui::vec2(-0.4,4.0)],stroke);
-    if available{ui.painter().circle_filled(center+egui::vec2(7.0,-6.0),2.5,ui.visuals().selection.stroke.color);}
-    response
-}
-
 impl App {
     /// Items of the original miSortBy (miSortByNone ... miSortByColor, separator, miSortDescend), checked by the current sort. Returns the chosen command.
     pub(super) fn sort_items(&mut self, ui: &mut egui::Ui, ko: bool) -> Option<String> {
@@ -375,11 +354,6 @@ impl App {
                 }
             }
             ui.data_mut(|d| d.insert_temp(bar_open_id, any_open));
-            // Keep the compact update control visible even on the latest build.
-            let available=self.update_available.is_some();
-            let check_label=self.menu_label("update","Check Update").trim().to_owned();
-            let icon=update_menu_button(ui,available,&check_label);
-            if icon.on_hover_text(check_label).clicked(){self.start_update_check(false);}
             // Original tbNewUpdateAvailable: only show the additional text for a new version.
             if let Some(url) = self.update_available.clone() {
                 let label = self.language_pack.text("ToolButton.tbNewUpdateAvailable", if ko { "새 업데이트" } else { "New Update Available" }).trim().to_owned();
@@ -1213,20 +1187,4 @@ pub(super) fn ask_change_volume(events: &Sender<Event>, cancel: &AtomicBool, vol
 pub(super) fn ask_password(events:&Sender<Event>,cancel:&AtomicBool,archive:&Path)->Option<String>{
     let(tx,rx)=mpsc::channel();if events.send(Event::Password{archive:archive.to_path_buf(),reply:tx}).is_err(){return None;}
     loop{if cancel.load(Ordering::Relaxed){return None;}match rx.recv_timeout(Duration::from_millis(100)){Ok(password)=>return password,Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>return None}}
-}
-
-#[test]
-fn batch8883_update_menu_icon_has_stable_geometry_in_both_states(){
-    for visuals in [egui::Visuals::dark(),egui::Visuals::light()]{
-        let ctx=egui::Context::default();ctx.set_visuals(visuals);
-        let mut widths=Vec::new();
-        for state in [false,true]{
-            let _=ctx.run(egui::RawInput::default(),|ctx|{
-                egui::CentralPanel::default().show(ctx,|ui|{
-                    widths.push(update_menu_button(ui,state,"Check Update").rect.width());
-                });
-            });
-        }
-        assert_eq!(widths,[24.0,24.0]);
-    }
 }
