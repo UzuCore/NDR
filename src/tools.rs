@@ -273,26 +273,51 @@ pub fn search(
     }
     Ok(found)
 }
-fn inventory(root: &Path, cancel: &AtomicBool) -> Result<BTreeMap<PathBuf, (bool, u64)>, String> {
+/// Walk a comparison inventory without keeping a second queue of every
+/// file in a wide directory. The pending stack contains directories only.
+/// Recheck each queued directory immediately before descending, and reject
+/// reparse points exactly as the original inventory did.
+fn visit_inventory(root:&Path,cancel:&AtomicBool,mut visit:impl FnMut(&Path,&fs::Metadata)->Result<(),String>)->Result<(),String>{
     ensure_plain_path(root)?;
-    let mut result = BTreeMap::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(p) = pending.pop() {
+    let mut pending=vec![root.to_owned()];
+    let metadata=|path:&Path|->Result<fs::Metadata,String>{
+        let m=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+        if fsops::is_reparse(&m){return Err(format!("Reparse point cannot be compared: {}",path.display()));}
+        Ok(m)
+    };
+    while let Some(p)=pending.pop(){
         check_cancel(cancel)?;
-        let m = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
-        if fsops::is_reparse(&m) {
-            return Err(format!("Reparse point cannot be compared: {}", p.display()));
-        }
-        let key = p.strip_prefix(root).map_err(|e| e.to_string())?.to_owned();
-        if !key.as_os_str().is_empty() || m.is_file() {
-            result.insert(key, (m.is_dir(), m.len()));
-        }
-        if m.is_dir() {
-            for e in fs::read_dir(&p).map_err(|e| e.to_string())? {
-                pending.push(e.map_err(|e| e.to_string())?.path());
+        let m=metadata(&p)?;
+        let key=p.strip_prefix(root).map_err(|e|e.to_string())?;
+        if !key.as_os_str().is_empty()||m.is_file(){visit(key,&m)?;}
+        if m.is_dir(){
+            for e in fs::read_dir(&p).map_err(|e|e.to_string())?{
+                check_cancel(cancel)?;
+                let entry=e.map_err(|e|e.to_string())?;
+                let child=entry.path();
+                // A cached directory hint is only a scheduling hint. Every
+                // queued item is verified afresh before it can be traversed.
+                if entry.file_type().map_err(|e|e.to_string())?.is_dir(){
+                    pending.push(child);
+                    continue;
+                }
+                let m=metadata(&child)?;
+                if m.is_dir(){pending.push(child);}
+                else{
+                    let key=child.strip_prefix(root).map_err(|e|e.to_string())?;
+                    visit(key,&m)?;
+                }
             }
         }
     }
+    Ok(())
+}
+fn inventory(root:&Path,cancel:&AtomicBool)->Result<BTreeMap<PathBuf,(bool,u64)>,String>{
+    let mut result=BTreeMap::new();
+    visit_inventory(root,cancel,|key,m|{
+        result.insert(key.to_owned(),(m.is_dir(),m.len()));
+        Ok(())
+    })?;
     Ok(result)
 }
 fn equal_bytes(a: &Path, b: &Path, cancel: &AtomicBool) -> Result<bool, String> {
@@ -345,40 +370,49 @@ pub fn compare(
 ) -> Result<Vec<String>, String> {
     let a = inventory(left, cancel)?;
     let b = inventory(right, cancel)?;
-    let mut differences = Vec::new();
-    let mut buffers = CompareBuffers::default();
-    for (k, (dir, size)) in &a {
+    let mut differences=Vec::new();
+    let mut right_only=Vec::new();
+    let mut buffers=CompareBuffers::default();
+    let mut right_rows=b.iter().peekable();
+    // Both inventories are sorted by exactly the same PathBuf ordering.
+    // Walk them once instead of searching both B-trees for every name.
+    // Preserve the established output ordering: all left differences
+    // first, then right-only names in their original sorted order.
+    for (k,(dir,size)) in &a{
         check_cancel(cancel)?;
-        let reason = match b.get(k) {
-            None => Some("left-only"),
-            Some((d, _)) if d != dir => Some("type"),
-            Some((_, s)) if !dir && s != size => Some("size"),
-            Some(_) if !dir && content && !equal_bytes_reusing(&left.join(k), &right.join(k), cancel, &mut buffers)? => {
-                Some("content")
-            }
-            _ => None,
+        while right_rows.peek().is_some_and(|(other,_)|*other<k){
+            check_cancel(cancel)?;
+            let (other,_)=right_rows.next().unwrap();
+            right_only.push(format!("right-only: {}",other.display()));
+        }
+        let matching=if right_rows.peek().is_some_and(|(other,_)|*other==k){
+            right_rows.next().map(|(_,value)|value)
+        }else{None};
+        let reason=match matching{
+            None=>Some("left-only"),
+            Some((d,_)) if d!=dir=>Some("type"),
+            Some((_,s)) if !dir&&s!=size=>Some("size"),
+            Some(_) if !dir&&content&&!equal_bytes_reusing(&left.join(k),&right.join(k),cancel,&mut buffers)?=>Some("content"),
+            _=>None,
         };
-        if let Some(reason) = reason {
-            differences.push(format!("{reason}: {}", k.display()))
-        }
+        if let Some(reason)=reason{differences.push(format!("{reason}: {}",k.display()));}
     }
-    for k in b.keys() {
-        if !a.contains_key(k) {
-            differences.push(format!("right-only: {}", k.display()))
-        }
+    for (k,_) in right_rows{
+        check_cancel(cancel)?;
+        right_only.push(format!("right-only: {}",k.display()));
     }
+    differences.append(&mut right_only);
     Ok(differences)
 }
 /// Sum ordinary file sizes without following directory links.
-pub fn directory_size(path: &Path, cancel: &AtomicBool) -> Result<u64, String> {
-    inventory(path, cancel)?
-        .values()
-        .filter(|(dir, _)| !*dir)
-        .try_fold(0u64, |total, (_, size)| {
-            total
-                .checked_add(*size)
-                .ok_or("Directory size overflow".into())
-        })
+/// A size-only operation does not need to retain an inventory at all.
+pub fn directory_size(path:&Path,cancel:&AtomicBool)->Result<u64,String>{
+    let mut total=0u64;
+    visit_inventory(path,cancel,|_,m|{
+        if !m.is_dir(){total=total.checked_add(m.len()).ok_or("Directory size overflow")?;}
+        Ok(())
+    })?;
+    Ok(total)
 }
 /// C# FolderSizeSummary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -584,7 +618,7 @@ fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSi
                 continue;
             }
         };
-        let mut children=Vec::new();
+        let child_start=pending.len();
         let mut files=FolderEntryProbe::new(&folder,verify);
         for entry in entries {
             // A single huge directory can contain millions of files.
@@ -614,13 +648,13 @@ fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSi
             if attributes & DIRECTORY != 0 {
                 summary.folders += 1;
                 if budget.as_deref().is_some_and(|b|!b.permits_folders(summary.folders)){return None;}
-                children.push(entry.path());
+                pending.push(entry.path());
             } else {
                 files.add(&entry,metadata.len(),summary);
             }
         }
         // It is a stack, so push in reverse to descend in list order.
-        pending.extend(children.into_iter().rev());
+        pending[child_start..].reverse();
     }
     Some(())
 }
@@ -1256,6 +1290,95 @@ mod tests {
             1
         );
         fs::remove_dir_all(p).unwrap();
+    }
+    // Keep the old implementation as a test-only reference for parity and
+    // an explicit benchmark. It retains every queued file path.
+    fn reference_inventory(root:&Path,cancel:&AtomicBool)->Result<BTreeMap<PathBuf,(bool,u64)>,String>{
+        ensure_plain_path(root)?;
+        let mut result=BTreeMap::new();
+        let mut pending=vec![root.to_owned()];
+        while let Some(p)=pending.pop(){
+            check_cancel(cancel)?;
+            let m=fs::symlink_metadata(&p).map_err(|e|e.to_string())?;
+            if fsops::is_reparse(&m){return Err(format!("Reparse point cannot be compared: {}",p.display()));}
+            let key=p.strip_prefix(root).map_err(|e|e.to_string())?.to_owned();
+            if !key.as_os_str().is_empty()||m.is_file(){result.insert(key,(m.is_dir(),m.len()));}
+            if m.is_dir(){
+                for e in fs::read_dir(&p).map_err(|e|e.to_string())?{
+                    pending.push(e.map_err(|e|e.to_string())?.path());
+                }
+            }
+        }
+        Ok(result)
+    }
+    fn reference_compare(left:&Path,right:&Path,content:bool,cancel:&AtomicBool)->Result<Vec<String>,String>{
+        let a=reference_inventory(left,cancel)?;
+        let b=reference_inventory(right,cancel)?;
+        let mut differences=Vec::new();
+        let mut buffers=CompareBuffers::default();
+        for (k,(dir,size)) in &a{
+            check_cancel(cancel)?;
+            let reason=match b.get(k){
+                None=>Some("left-only"),
+                Some((d,_)) if d!=dir=>Some("type"),
+                Some((_,s)) if !dir&&s!=size=>Some("size"),
+                Some(_) if !dir&&content&&!equal_bytes_reusing(&left.join(k),&right.join(k),cancel,&mut buffers)?=>Some("content"),
+                _=>None,
+            };
+            if let Some(reason)=reason{differences.push(format!("{reason}: {}",k.display()));}
+        }
+        for k in b.keys(){if !a.contains_key(k){differences.push(format!("right-only: {}",k.display()));}}
+        Ok(differences)
+    }
+    #[test]
+    fn batch4111_streaming_inventory_and_merge_preserve_output_order_and_sizes(){
+        let root=fixture();
+        let a=root.join("left");let b=root.join("right");
+        for p in [&a,&b]{fs::create_dir_all(p.join("nested")).unwrap();}
+        fs::create_dir(a.join("type")).unwrap();
+        fs::write(b.join("type"),b"type").unwrap();
+        for i in 0..160{
+            let name=format!("nested/{i:04}-\u{D55C}.txt");
+            if i%5!=0{fs::write(a.join(&name),format!("{i:04}")).unwrap();}
+            if i%7!=0{fs::write(b.join(&name),if i%11==0{"different".into()}else if i%3==0{"0000".into()}else{format!("{i:04}")}).unwrap();}
+        }
+        let cancel=AtomicBool::new(false);
+        for p in [&a,&b]{
+            let old=reference_inventory(p,&cancel).unwrap();
+            assert_eq!(inventory(p,&cancel).unwrap(),old);
+            assert_eq!(directory_size(p,&cancel).unwrap(),old.values().filter(|(dir,_)|!dir).map(|(_,n)|n).sum::<u64>());
+        }
+        for content in [false,true]{
+            assert_eq!(compare(&a,&b,content,&cancel).unwrap(),reference_compare(&a,&b,content,&cancel).unwrap());
+        }
+        let f=root.join("single");fs::write(&f,b"123").unwrap();
+        assert_eq!(directory_size(&f,&cancel).unwrap(),3);
+        assert_eq!(inventory(&f,&cancel).unwrap(),reference_inventory(&f,&cancel).unwrap());
+        assert!(directory_size(&a,&AtomicBool::new(true)).is_err());
+        assert!(compare(&a,&b,false,&AtomicBool::new(true)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "explicit owned wide-directory comparison benchmark"]
+    fn batch4112_wide_inventory_benchmark(){
+        let root=fixture();let a=root.join("left");let b=root.join("right");
+        fs::create_dir_all(&a).unwrap();fs::create_dir_all(&b).unwrap();
+        for i in 0..10000{
+            let name=format!("{i:06}.txt");
+            if i%13!=0{fs::write(a.join(&name),b"a").unwrap();}
+            if i%17!=0{fs::write(b.join(&name),b"a").unwrap();}
+        }
+        let cancel=AtomicBool::new(false);
+        let mut old=Vec::new();let mut new=Vec::new();
+        for i in 0..4{
+            let before=||{let t=std::time::Instant::now();let r=reference_compare(&a,&b,false,&cancel).unwrap();(t.elapsed().as_secs_f64()*1000.,r)};
+            let after=||{let t=std::time::Instant::now();let r=compare(&a,&b,false,&cancel).unwrap();(t.elapsed().as_secs_f64()*1000.,r)};
+            let (x,y)=if i%2==0{(before(),after())}else{let y=after();(before(),y)};
+            assert_eq!(x.1,y.1);
+            if i>0{old.push(x.0);new.push(y.0);}
+        }
+        eprintln!("BATCH4112 compare_wide old_ms={old:?} new_ms={new:?}");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn reused_compare_buffers_preserve_boundary_eof_and_cancellation() {

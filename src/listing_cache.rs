@@ -609,11 +609,19 @@ fn update_modified(path:&Path, entries:&mut [CachedEntry],names:&HashSet<OsStrin
 }
 // For structural edits we must know the exact enumerated long name,
 // rather than accepting case folding or a short-name alias.
-fn exact_present(path:&Path,name:&OsStr)->Result<bool,()>{
+fn exact_present(path:&Path,name:&OsStr,wide:&mut Vec<u16>)->Result<bool,()>{
     let target=path.join(name);
-    let mut wide:Vec<u16>=target.as_os_str().encode_wide().chain(Some(0)).collect();
-    if wide.len()>=260&&!target.as_os_str().to_string_lossy().starts_with(r"\\?\"){
-        let mut prefix:Vec<u16>=r"\\?\".encode_utf16().collect();prefix.append(&mut wide);wide=prefix;
+    wide.clear();
+    wide.extend(target.as_os_str().encode_wide());
+    wide.push(0);
+    // Reuse the same UTF-16 allocation for every name in the bounded
+    // journal and compare the original native units, not a lossy string.
+    const VERBATIM:[u16;4]=[92,92,63,92];
+    if wide.len()>=260&&!wide.starts_with(&VERBATIM){
+        let n=wide.len();
+        wide.resize(n+4,0);
+        wide.copy_within(..n,4);
+        wide[..4].copy_from_slice(&VERBATIM);
     }
     let mut data:WIN32_FIND_DATAW=unsafe{std::mem::zeroed()};
     let h=unsafe{FindFirstFileW(wide.as_ptr(),&mut data)};
@@ -622,7 +630,7 @@ fn exact_present(path:&Path,name:&OsStr)->Result<bool,()>{
     }
     unsafe{FindClose(h);}
     let len=data.cFileName.iter().position(|&u|u==0).ok_or(())?;
-    if OsString::from_wide(&data.cFileName[..len]).as_os_str()!=name{return Err(())}
+    if !name.encode_wide().eq(data.cFileName[..len].iter().copied()){return Err(())}
     if data.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)!=0{return Err(())}
     Ok(true)
 }
@@ -661,7 +669,7 @@ fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
     for (&name,(was,exists)) in &states{
         if cancel.load(Ordering::Relaxed)||old.linked.contains(name)
             ||Path::new(name).extension().is_some_and(|x|x.eq_ignore_ascii_case("ndr")){return Err(())}
-        if exact_present(path,name)?!=*exists{return Err(())}
+        if exact_present(path,name,&mut wide)?!=*exists{return Err(())}
         if *exists{
             let fresh=match probe.as_mut().and_then(|p|p.fresh(name)){
                 Some(m)=>m,None=>fresh_regular(&path.join(name),&mut wide).map_err(|_|())?,
@@ -1199,6 +1207,21 @@ mod tests{
         assert!(cache.begin(key).is_some());
     }
 
+    #[test]
+    fn batch4161_exact_native_name_probe_reuses_buffer_without_accepting_aliases(){
+        let root=std::env::temp_dir().join(format!("ndr-exact-probe-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("Exact-\u{D55C}.txt"),b"owned").unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+        let mut wide=Vec::with_capacity(1024);
+        let ptr=wide.as_ptr();
+        assert_eq!(exact_present(&root,OsStr::new("Exact-\u{D55C}.txt"),&mut wide),Ok(true));
+        assert_ne!(exact_present(&root,OsStr::new("EXACT-\u{D55C}.TXT"),&mut wide),Ok(true));
+        assert_eq!(exact_present(&root,OsStr::new("missing.txt"),&mut wide),Ok(false));
+        assert_eq!(exact_present(&root,OsStr::new("folder"),&mut wide),Err(()));
+        assert_eq!(wide.as_ptr(),ptr);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn revision_delta_expiry_and_structural_patch(){
         let root=std::env::temp_dir().join(format!("ndr-delta-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
