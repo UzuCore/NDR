@@ -27,6 +27,30 @@ fn wait(app: &mut App, ctx: &egui::Context) {
     }
 }
 #[test]
+fn batch7083_wsl_twin_panes_share_watch_and_detach_independently(){
+    let (root,ctx,mut app)=fixture("wsl-shared-watch");
+    app.watch_folders=true;
+    let path=PathBuf::from(r"\\wsl.localhost\NDR-TEST-NEVER-OPENED\tmp\Case");
+    // Inject a token without opening the synthetic provider. The second
+    // pane must subscribe to it, not start any additional filesystem I/O.
+    app.arm_folder_watch(0,None,&ctx);app.arm_folder_watch(1,None,&ctx);
+    app.panes[0].path=path.clone();app.panes[1].path=path.clone();
+    let token=Arc::new(native::FolderWatchStop::new());
+    app.panes[0].watch=Some((path.clone(),token.clone()));
+    app.arm_folder_watch(1,Some(path.clone()),&ctx);
+    assert!(Arc::ptr_eq(&app.panes[1].watch.as_ref().unwrap().1,&token));
+    app.folder_changed(0,&path,&token);
+    assert!(app.panes.iter().all(|p|p.change_due.is_some()));
+    app.arm_folder_watch(0,None,&ctx);
+    app.panes[1].change_due=None;
+    app.folder_changed(0,&path,&token);
+    assert!(app.panes[0].change_due.is_none());assert!(app.panes[1].change_due.is_some());
+    app.arm_folder_watch(1,None,&ctx);
+    app.folder_changed(0,&path,&token);
+    assert!(app.panes.iter().all(|p|p.change_due.is_none()));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn batch2621_large_exact_rows_share_without_cache_revision(){
     let (root,ctx,mut app)=fixture("entry-share");
     let path=root.join("left");

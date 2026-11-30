@@ -242,6 +242,7 @@ struct Pane {
     ftp_connect_pending: bool,
     /// Original FTP log pane height (starts at 60, changed via the upper splitter bar).
     ftp_log_height: f32,
+    ftp_log_snapshot: Option<ftp_pane::FtpLogSnapshot>,
     descriptions: HashMap<String, String>,
     /// Column text/color/grouping rows drawn on screen (rebuilt in sort_pane).
     view: PaneView,
@@ -407,6 +408,7 @@ impl Pane {
             ftp_connect_serial: 0,
             ftp_connect_pending: false,
             ftp_log_height: ftp_pane::FTP_LOG_HEIGHT,
+            ftp_log_snapshot: None,
             descriptions: HashMap::new(),
             view: PaneView::default(),
             prepared_field_max: None,
@@ -1781,12 +1783,22 @@ impl App {
     /// Stop the current watch (original FreeThread) and, if `wanted` exists, open a new watcher thread (original ResetThread -> FindFirstChangeNotificationW).
     /// A new watch only reports changes after it is opened. Pending changes (change_due) are also discarded (original Clear).
     pub(super) fn arm_folder_watch(&mut self, index: usize, wanted: Option<PathBuf>, ctx: &egui::Context) {
-        let pane = &mut self.panes[index];
-        if let Some((_, stop)) = pane.watch.take() {
-            stop.cancel();
+        let other=1-index;
+        if let Some((_,stop))=self.panes[index].watch.take(){
+            // A same-directory WSL watcher can be shared by both panes.
+            // Cancel only after its final subscriber navigates away.
+            if !self.panes[other].watch.as_ref().is_some_and(|(_,current)|Arc::ptr_eq(current,&stop)){
+                stop.cancel();
+            }
         }
-        pane.change_due = None;
-        if let Some(path) = wanted {
+        self.panes[index].change_due=None;
+        if let Some(path)=wanted{
+            if fsops::is_wsl_unc(&path)&&self.watch_wanted(other)==Some(path.as_path()){
+                if let Some((_,stop))=self.panes[other].watch.as_ref().filter(|(p,_)|p==&path){
+                    self.panes[index].watch=Some((path,stop.clone()));
+                    return;
+                }
+            }
             let stop = Arc::new(native::FolderWatchStop::new());
             let (tx, watched, repaint, token) = (self.async_tx.clone(), path.clone(), ctx.clone(), stop.clone());
             let queued = Arc::new(AtomicBool::new(false));
@@ -1797,19 +1809,24 @@ impl App {
                     repaint.request_repaint();
                 }
             });
-            pane.watch = Some((path, stop));
+            self.panes[index].watch=Some((path,stop));
         }
     }
 
     /// Keep the original coalescing semantics, but use the shorter bounded delay.
     /// Notifications from a stopped old watch (the one before the new watch opened on re-read) are discarded.
     pub(super) fn folder_changed(&mut self, index: usize, path: &Path, watch: &Arc<native::FolderWatchStop>) {
-        let Some(pane) = self.panes.get_mut(index) else { return };
-        if pane.watch.as_ref().is_none_or(|(watched, current)| watched != path || !Arc::ptr_eq(current, watch)) {
-            return;
+        if index>=self.panes.len(){return;}
+        let now=Instant::now();
+        // A WSL notification is associated with the shared token, not with
+        // the pane which originally started the worker. Stale tokens cannot
+        // wake a pane that navigated or reopened the directory.
+        let shared=fsops::is_wsl_unc(path);
+        for (i,pane) in self.panes.iter_mut().enumerate(){
+            if (shared||i==index)&&pane.watch.as_ref().is_some_and(|(p,current)|p==path&&Arc::ptr_eq(current,watch)){
+                pane.change_due=folder_change_due(now,pane.change_due);
+            }
         }
-        let now = Instant::now();
-        pane.change_due = folder_change_due(now,pane.change_due);
     }
     /// Puts one result of the listing thread into the pane (shared by poll and the waiting refresh, like the original).
     fn retire_ordinary_listing(&mut self,old:Arc<Vec<Entry>>){
@@ -3244,10 +3261,10 @@ impl eframe::App for App {
         let fast = self.panes.iter().any(|p| p.loading)
             || self.job.as_ref().is_some_and(|j| !j.finished)
             || self.background_jobs.iter().any(|j| !j.finished);
-        // Settled remote panes do not need to repaint twice a second.
-        // Keep the existing 500ms safety cadence while a transfer or a
-        // visible remote protocol log is active; user input still wakes UI.
-        let interactive = self.panes.iter().any(|p| p.remote.as_ref().is_some_and(|r|r.busy.load(Ordering::Relaxed)||r.log.is_some()) || p.vault.is_some())
+        // Protocol logs only change during remote I/O. WakeSender wakes
+        // completion events even if a worker cleared busy immediately before
+        // sending; idle connected panes need no extra periodic UI refresh.
+        let interactive=self.panes.iter().any(|p|p.ftp_connect_pending||p.remote.as_ref().is_some_and(|r|r.busy.load(Ordering::Relaxed))||p.vault.is_some())
             || !self.original_dialogs.is_empty() || self.update_progress.is_some()
             || !self.vault_sessions.is_empty() || self.vault_transfer.is_some()
             || self.disk_copy_active() || self.password_request.is_some()

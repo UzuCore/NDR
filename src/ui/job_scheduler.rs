@@ -214,10 +214,14 @@ impl App {
                         close_modal = true;
                         continue;
                     }
-                    if files > 0 || job.reservation.is_some() {
-                        job.files = files;
+                    // File operations report committed terminal counts, even
+                    // zero after cancellation/rollback. Legacy generic jobs
+                    // may send zero as a sentinel and retain their own status.
+                    let authoritative=job.reservation.is_some()||matches!(&job.report,file_operation::JobReport::Delete{..}|file_operation::JobReport::Shred|file_operation::JobReport::Transfer{..});
+                    if files>0||authoritative{
+                        job.files=files;
                     }
-                    if bytes > 0 || job.reservation.is_some() {
+                    if bytes>0||authoritative{
                         job.bytes = bytes;
                     }
                     finished = Some(cancelled);

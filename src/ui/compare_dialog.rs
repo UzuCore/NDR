@@ -998,9 +998,10 @@ impl App {
             ui.add_space(10.0);
             let bar = match fraction {
                 Some(value) => egui::ProgressBar::new(value),
-                None => egui::ProgressBar::new(0.0).animate(true),
+                None => egui::ProgressBar::new(0.0),
             };
-            ui.add(bar.desired_height(14.0));
+            let response=ui.add(bar.desired_height(14.0));
+            if fraction.is_none(){super::file_operation::paint_indeterminate_progress(ui,&response);}
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 let label = if stopping { modal.stopping.clone().unwrap_or_else(|| modal.stop.clone()) } else { modal.stop.clone() };

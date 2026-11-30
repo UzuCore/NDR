@@ -466,7 +466,8 @@ pub(super) enum JobReport {
 /// An unknown total is not zero percent. Keep the usual progress track
 /// and paint a bounded travelling segment without inventing a percentage.
 fn indeterminate_segment(rect:egui::Rect,time:f64)->egui::Rect{
-    let inner=rect.shrink(2.0);
+    let padding=(rect.width().min(rect.height())*0.2).clamp(0.0,2.0);
+    let inner=rect.shrink(padding);
     let span=(inner.width()*0.24).max(0.0);
     let phase=(time/1.6).rem_euclid(2.0);
     let position=if phase<=1.0{phase}else{2.0-phase} as f32;
@@ -475,7 +476,11 @@ fn indeterminate_segment(rect:egui::Rect,time:f64)->egui::Rect{
 }
 fn operation_progress_bar(ui:&mut egui::Ui,rect:egui::Rect,fraction:Option<f64>){
     let response=ui.put(rect,egui::ProgressBar::new(fraction.unwrap_or(0.0) as f32).desired_height(rect.height()));
-    if fraction.is_none()&&ui.is_rect_visible(response.rect){
+    if fraction.is_none(){paint_indeterminate_progress(ui,&response);}
+}
+/// Keep unknown-total progress visible in every file operation dialog.
+pub(super) fn paint_indeterminate_progress(ui:&egui::Ui,response:&egui::Response){
+    if ui.is_rect_visible(response.rect){
         let time=ui.input(|i|i.time);
         let segment=indeterminate_segment(response.rect,time);
         ui.painter().rect_filled(segment,2.0,ui.visuals().selection.bg_fill);
@@ -500,7 +505,27 @@ pub(super) struct ProgressInfo {
     /// Original progress window caption (COMPRESSING, EXTRACTING, SPLITTING, JOINING). Otherwise chosen by the job kind, or the job title.
     pub caption: Option<String>,
 }
-
+impl ProgressInfo{
+    fn effective_totals(&self,files:u64,bytes:u64)->(Option<u64>,Option<u64>){
+        // Advisory counts can become stale if a source changes after scan.
+        // Do not pin the bar at 100% or display a false zero remaining.
+        (self.total_files.filter(|&n|n>=files),self.total_bytes.filter(|&n|n>=bytes))
+    }
+    fn fraction(&self,files:u64,bytes:u64)->Option<f64>{
+        let (total_files,total_bytes)=self.effective_totals(files,bytes);
+        if self.prefer_bytes{if let Some(n)=total_bytes.filter(|&n|n>0){return Some(bytes as f64/n as f64);}}
+        total_files.filter(|&n|n>0).map(|n|files as f64/n as f64)
+    }
+}
+#[test]
+fn batch7082_stale_progress_totals_never_claim_completion(){
+    let info=ProgressInfo{total_files:Some(2),total_bytes:Some(10),prefer_bytes:true,..Default::default()};
+    assert_eq!(info.fraction(1,5),Some(0.5));
+    assert_eq!(info.fraction(1,12),Some(0.5));
+    assert_eq!(info.fraction(3,12),None);
+    assert_eq!(info.effective_totals(3,12),(None,None));
+    assert_eq!(info.fraction(2,10),Some(1.0));
+}
 /// Original 0x412308 lTo: the folder of the current destination file. If the job reported the destination of the current source file (`current`) (Event::Target), that folder;
 /// otherwise the same relative path below the starting source folder (`from`) appended to the starting destination folder (`to`) (`to` when it cannot be derived).
 pub(super) fn progress_target_line(from: Option<&str>, to: Option<&str>, current: &str, target: Option<&(PathBuf, PathBuf)>) -> Option<String> {
@@ -525,7 +550,9 @@ pub(super) fn progress_target_line(from: Option<&str>, to: Option<&str>, current
 /// C# GetFileOperationSourcePath: a folder itself, or the folder containing a file.
 pub(super) fn source_folder(path: &Path) -> Option<String> {
     let full = std::path::absolute(path).ok()?;
-    if fsops::is_wsl_unc(&full){return Some(full.to_string_lossy().into_owned());}
+    // Unknown/redirected/mapped drives may block for seconds on metadata.
+    // A presentation-only label must not access those providers on the UI.
+    if !native::direct_disk_hint(&full){return Some(full.to_string_lossy().into_owned());}
     let metadata = fs::metadata(&full).ok()?;
     let folder = if metadata.is_dir() { full } else { full.parent()?.to_path_buf() };
     Some(folder.to_string_lossy().into_owned())
@@ -619,9 +646,10 @@ impl App {
                     ui.add_space(6.0);
                     let bar = match fraction {
                         Some(n) => egui::ProgressBar::new(n).show_percentage(),
-                        None => egui::ProgressBar::new(0.0).animate(true),
+                        None => egui::ProgressBar::new(0.0),
                     };
-                    ui.add_sized([ui.available_width(), 15.0], bar);
+                    let response=ui.add_sized([ui.available_width(),15.0],bar);
+                    if fraction.is_none(){paint_indeterminate_progress(ui,&response);}
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&count).weak().small());
@@ -700,7 +728,7 @@ impl App {
         };
         // Large selections get their totals from the worker. A single
         // selection retains the immediately available progress labels.
-        let totals=if sources.len()==1&&!fsops::is_wsl_unc(&sources[0]){flat_totals(&sources)}else{None};
+        let totals=if sources.len()==1&&native::direct_disk_hint(&sources[0]){flat_totals(&sources)}else{None};
         let progress = ProgressInfo {
             from: if sources.len() == 1 { source_folder(&sources[0]) } else { None },
             to: Some(destination.to_string_lossy().into_owned()),
@@ -821,21 +849,16 @@ impl App {
         let current_folder = Some(Path::new(&job.path)).filter(|p| p.is_absolute()).and_then(Path::parent).map(Path::to_path_buf);
         let to_line = progress_target_line(info.from.as_deref(), info.to.as_deref(), &job.path, job.target.as_ref());
         let from = current_folder.map(|f| f.to_string_lossy().into_owned()).or(from);
-        let fraction = if info.prefer_bytes && info.total_bytes.is_some_and(|t| t > 0) {
-            Some((job.bytes as f64 / info.total_bytes.unwrap_or(1) as f64).clamp(0.0, 1.0))
-        } else if info.total_files.is_some_and(|t| t > 0) {
-            Some((job.files as f64 / info.total_files.unwrap_or(1) as f64).clamp(0.0, 1.0))
-        } else {
-            None
-        };
+        let fraction=info.fraction(job.files,job.bytes);
+        let (total_files,total_bytes)=info.effective_totals(job.files,job.bytes);
         // lRemaining: original FUN_00412558 = remaining bytes (StrFormatByteSizeW), only when the byte total is known. Initially (FUN_00411cbc) empty.
-        let remaining = match info.total_bytes.filter(|t| *t > 0) {
+        let remaining = match total_bytes.filter(|t| *t > 0) {
             Some(total) if info.prefer_bytes => localized_byte_size(&self.language_pack, total.saturating_sub(job.bytes)),
             None if info.prefer_bytes && job.bytes > 0 => localized_byte_size(&self.language_pack, job.bytes),
             _ => String::new(),
         };
         // lCount: original "(%d)" = remaining items. When the total is unknown, the done count like the C# version.
-        let count = match info.total_files {
+        let count = match total_files {
             Some(total) => format!("({})", n0(total.saturating_sub(job.files) as usize)),
             None => format!("({})", n0(job.files as usize)),
         };
@@ -917,19 +940,16 @@ impl App {
             let to_line = progress_target_line(
                 info.from.as_deref(), info.to.as_deref(), &job.path, job.target.as_ref()
             );
-            let fraction = if info.prefer_bytes && info.total_bytes.is_some_and(|n| n > 0) {
-                Some((job.bytes as f64 / info.total_bytes.unwrap_or(1) as f64).clamp(0.0, 1.0))
-            } else if info.total_files.is_some_and(|n| n > 0) {
-                Some((job.files as f64 / info.total_files.unwrap_or(1) as f64).clamp(0.0, 1.0))
-            } else { None };
-            let remaining = match info.total_bytes.filter(|n| *n > 0) {
+            let fraction=info.fraction(job.files,job.bytes);
+            let (total_files,total_bytes)=info.effective_totals(job.files,job.bytes);
+            let remaining = match total_bytes.filter(|n| *n > 0) {
                 Some(total) if info.prefer_bytes =>
                     localized_byte_size(&self.language_pack, total.saturating_sub(job.bytes)),
                 None if info.prefer_bytes && job.bytes > 0 =>
                     localized_byte_size(&self.language_pack, job.bytes),
                 _ => String::new(),
             };
-            let count = match info.total_files {
+            let count = match total_files {
                 Some(total) => format!("({})", n0(total.saturating_sub(job.files) as usize)),
                 None => format!("({})", n0(job.files as usize)),
             };

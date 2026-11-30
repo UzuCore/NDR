@@ -750,6 +750,17 @@ fn collision_window_renders_selected_labels_for_every_bundled_locale() {
 }
 
 #[test]
+fn batch7084_terminal_delete_zero_overrides_old_progress(){
+    let (root,_ctx,mut app)=fixture("delete-terminal-zero");
+    let (tx,rx)=mpsc::channel();let mut job=Job::new(rx,Arc::new(AtomicBool::new(false)),"Delete".into());
+    job.report=file_operation::JobReport::Delete{recycle:false,skipped:0};app.job=Some(job);
+    tx.send(Event::Progress{path:root.join("left/a.txt"),files:3,bytes:100}).unwrap();
+    tx.send(Event::Finished{cancelled:true,files:0,bytes:0}).unwrap();
+    app.poll_active_job_events();let job=app.job.as_ref().unwrap();
+    assert!(job.finished);assert_eq!((job.files,job.bytes),(0,0));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn batch5883_delete_result_does_not_turn_comment_warning_into_failure_popup(){
     let (root,_ctx,mut app)=fixture("delete-comment-warning");
     app.settings.set_flag("ShowCompletionToast",false);

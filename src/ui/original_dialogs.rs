@@ -712,8 +712,10 @@ impl App {
             let title_row = super::modal_title_start(ui, &title);
             match &mut dialog.kind {
                 DialogKind::DeletePreparing{message,..}=>{
-                    ui.set_min_width(280.0);
-                    ui.horizontal(|ui|{ui.spinner();ui.label(message.as_str());});
+                    let width=(screen.width()-40.0).clamp(120.0,320.0);
+                    ui.set_width(width);
+                    ui.set_max_width(width);
+                    ui.horizontal(|ui|{ui.spinner();ui.add(egui::Label::new(message.as_str()).wrap());});
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                         if ui.add_sized([90.0,25.0],egui::Button::new(get_text_buttons.1.as_str())).clicked(){outcome=Outcome::Cancel;}

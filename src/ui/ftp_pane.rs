@@ -476,6 +476,46 @@ fn batch2430_remote_metadata_prefix_once_preserves_exact_lookup(){
     }
     assert!(RemoteMetadata::<u32>::default().for_directory("/").is_none());
 }
+/// Retain only the visible rows of the last coherent log revision. The
+/// weak owner prevents accidentally displaying a disconnected session's log.
+pub(super) struct FtpLogSnapshot{
+    owner:std::sync::Weak<Mutex<ndr::remote::ProtocolLog>>,
+    count:usize,
+    revision:u64,
+    start:usize,
+    rows:Vec<String>,
+    selected:Option<usize>,
+}
+impl FtpLogSnapshot{
+    fn belongs_to(&self,log:&Arc<Mutex<ndr::remote::ProtocolLog>>)->bool{
+        self.owner.ptr_eq(&Arc::downgrade(log))
+    }
+    fn line(&self,index:usize)->Option<&str>{
+        self.rows.get(index.checked_sub(self.start)?).map(String::as_str)
+    }
+    fn update(previous:Option<Self>,owner:&Arc<Mutex<ndr::remote::ProtocolLog>>,log:&ndr::remote::ProtocolLog,range:std::ops::Range<usize>)->Self{
+        let end=range.end.min(log.lines.len());let start=range.start.min(end);
+        if let Some(mut p)=previous.filter(|p|p.belongs_to(owner)&&p.revision==log.revision&&p.start==start&&p.rows.len()==end-start){
+            p.selected=log.selected;return p;
+        }
+        Self{owner:Arc::downgrade(owner),count:log.lines.len(),revision:log.revision,start,rows:log.lines[start..end].to_vec(),selected:log.selected}
+    }
+}
+#[test]
+fn batch7141_ftp_log_snapshot_preserves_visible_revision_without_session_leak(){
+    let owner=Arc::new(Mutex::new(ndr::remote::ProtocolLog::default()));
+    let mut log=owner.lock().unwrap();
+    for i in 0..100{log.received(&format!("line {i}"));}
+    let snapshot=FtpLogSnapshot::update(None,&owner,&log,95..100);
+    assert_eq!(snapshot.rows.len(),5);assert_eq!(snapshot.line(99),Some("line 99"));assert_eq!(snapshot.line(94),None);
+    assert!(owner.try_lock().is_err());assert_eq!(snapshot.line(99),Some("line 99"));
+    let other=Arc::new(Mutex::new(ndr::remote::ProtocolLog::default()));assert!(!snapshot.belongs_to(&other));
+    let ptr=snapshot.rows.as_ptr();log.selected=Some(98);
+    let snapshot=FtpLogSnapshot::update(Some(snapshot),&owner,&log,95..100);
+    assert_eq!(snapshot.rows.as_ptr(),ptr);assert_eq!(snapshot.selected,Some(98));
+    log.received("next");let snapshot=FtpLogSnapshot::update(Some(snapshot),&owner,&log,96..101);
+    assert_eq!(snapshot.line(100),Some("next"));assert_eq!(snapshot.count,101);
+}
 /// An FTP-mode pane's connection and its current remote folder.
 #[derive(Clone)]
 pub(super) struct PaneRemote {
@@ -1177,7 +1217,8 @@ impl App {
         let pane = &mut self.panes[index];
         if !same_log {
             // Original FUN_0048d7ac: a new log pane has height 60.
-            pane.ftp_log_height = FTP_LOG_HEIGHT;
+            pane.ftp_log_height=FTP_LOG_HEIGHT;
+            pane.ftp_log_snapshot=None;
         }
         pane.archive = None;
         pane.address = remote.address();
@@ -1200,7 +1241,8 @@ impl App {
         if remote.busy.load(Ordering::Relaxed) {
             return self.ftp_box("FTP_CANNOTDISCONNECT", "Cannot be disconnected while any operation is working.");
         }
-        self.panes[i].remote = None;
+        self.panes[i].remote=None;
+        self.panes[i].ftp_log_snapshot=None;
         close_later(remote);
         let pane = &mut self.panes[i];
         pane.address = pane.path.to_string_lossy().into_owned();
@@ -1630,9 +1672,14 @@ impl App {
         let height = self.panes[index].ftp_log_height;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
         ui.painter().rect_filled(rect, 0.0, back);
-        // Only the visible log rows are copied, rather than cloning every
-        // retained string on each repaint.
-        let (count, revision) = log.lock().map(|l| (l.lines.len(), l.revision)).unwrap_or_default();
+        // Acquire one consistent revision for count, range and selection.
+        // Never block the UI on a protocol worker or blank the log merely
+        // because another line arrived between two separate lock calls.
+        let mut snapshot=self.panes[index].ftp_log_snapshot.take().filter(|s|s.belongs_to(&log));
+        let mut guard=log.try_lock().ok();
+        let (count,revision)=guard.as_ref().map(|l|(l.lines.len(),l.revision))
+            .or_else(||snapshot.as_ref().map(|s|(s.count,s.revision))).unwrap_or_default();
+        if guard.is_none(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
         let row = ui.text_style_height(&egui::TextStyle::Body) + 1.0;
         let highlight = {
             let (r, g, b) = native::system_color(13);
@@ -1645,18 +1692,20 @@ impl App {
         let mut clicked = None;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
         child.spacing_mut().item_spacing.y = 0.0;
-        let count_id = egui::Id::new(("ndr-ftp-log-revision", index));
-        let stamp = (Arc::as_ptr(&log) as usize, revision);
-        let mut area = egui::ScrollArea::vertical().id_salt(("ndr-ftp-log", index)).auto_shrink([false, false]);
-        if ui.ctx().data(|d| d.get_temp::<(usize, u64)>(count_id)) != Some(stamp) {
-            area = area.vertical_scroll_offset(count as f32 * row);
+        let mut area=egui::ScrollArea::vertical().id_salt(("ndr-ftp-log",index)).auto_shrink([false,false]);
+        if snapshot.as_ref().is_none_or(|s|s.revision!=revision){
+            area=area.vertical_scroll_offset(count as f32*row);
         }
-        area.show_rows(&mut child, row, count, |ui, range| {
-            let (visible, selected) = log.lock().ok().filter(|l| l.revision == revision)
-                .map(|l| (l.lines.get(range.clone()).unwrap_or_default().to_vec(), l.selected)).unwrap_or_default();
-            for (i, line) in range.zip(visible) {
-                let (line_rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row), egui::Sense::click());
-                let chosen = selected == Some(i);
+        area.show_rows(&mut child,row,count,|ui,range|{
+            if let Some(locked)=guard.take(){
+                snapshot=Some(FtpLogSnapshot::update(snapshot.take(),&log,&locked,range.clone()));
+                drop(locked);
+            }
+            for i in range{
+                let (line_rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),row),egui::Sense::click());
+                let Some(s)=snapshot.as_ref()else{continue};
+                let Some(line)=s.line(i)else{continue};
+                let chosen=s.selected==Some(i);
                 if chosen {
                     ui.painter().rect_filled(line_rect, 0.0, highlight);
                 }
@@ -1666,10 +1715,11 @@ impl App {
                 }
             }
         });
-        ui.ctx().data_mut(|d| d.insert_temp(count_id, stamp));
-        if let Some(i) = clicked {
-            if let Ok(mut log) = log.lock() {
-                if log.revision == revision { log.selected = Some(i); }
+        drop(guard);
+        self.panes[index].ftp_log_snapshot=snapshot;
+        if let Some(i)=clicked{
+            if let Ok(mut log)=log.try_lock(){
+                if log.revision==revision&&i<log.lines.len(){log.selected=Some(i);ui.ctx().request_repaint();}
             }
         }
         if count != 0 && self.panes[index].remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Relaxed)) {

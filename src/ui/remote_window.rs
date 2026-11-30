@@ -911,10 +911,8 @@ pub(super) fn transfer_ui(ui: &mut egui::Ui, form: &mut TransferForm) -> Option<
     ui.set_width(560.0);
     ui.add(egui::Label::new(form.status.as_str()).wrap());
     ui.add_space(12.0);
-    match form.progress {
-        Some(p) => ui.add(egui::ProgressBar::new(p).desired_height(10.0)),
-        None => ui.add(egui::ProgressBar::new(0.0).animate(true).desired_height(10.0)),
-    };
+    let response=ui.add(egui::ProgressBar::new(form.progress.unwrap_or(0.0)).desired_height(10.0));
+    if form.progress.is_none(){super::file_operation::paint_indeterminate_progress(ui,&response);}
     if form.show_details {
         ui.add_space(12.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {

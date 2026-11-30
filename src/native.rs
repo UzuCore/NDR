@@ -197,6 +197,48 @@ fn wsl_watch_sample(path:&Path,stop:&std::sync::atomic::AtomicBool,max_rows:usiz
     }
     WslWatchSample::Complete{rows,sum,xor,stamp}
 }
+/// Scan budget exhaustion is not itself a directory mutation. Retain a
+/// complete baseline through incomplete scans of the same root timestamp.
+/// The existing 30s periodic full listing still covers bounded directories.
+#[derive(Default)]
+struct WslWatchHistory{
+    previous:Option<WslWatchSample>,
+    complete:Option<WslWatchSample>,
+}
+impl WslWatchHistory{
+    fn observe(&mut self,sample:WslWatchSample)->bool{
+        let changed=match (&self.previous,&sample){
+            (None,_)=>true,
+            (Some(WslWatchSample::Missing),WslWatchSample::Missing)=>false,
+            (Some(WslWatchSample::Missing),_)|(_,WslWatchSample::Missing)=>true,
+            (Some(WslWatchSample::Complete{stamp:a,..}|WslWatchSample::Bounded{stamp:a}),WslWatchSample::Bounded{stamp:b})=>a!=b,
+            (_,WslWatchSample::Complete{..})=>self.complete.as_ref()!=Some(&sample),
+        };
+        match &sample{
+            WslWatchSample::Complete{..}=>self.complete=Some(sample.clone()),
+            WslWatchSample::Missing=>self.complete=None,
+            WslWatchSample::Bounded{..}=>{},
+        }
+        self.previous=Some(sample);
+        changed
+    }
+}
+#[test]
+fn batch7081_wsl_watch_budget_transitions_are_not_mutations(){
+    let mut history=WslWatchHistory::default();
+    let complete=|stamp,sum|WslWatchSample::Complete{rows:12,sum,xor:9,stamp};
+    let bounded=|stamp|WslWatchSample::Bounded{stamp};
+    assert!(history.observe(complete(1,5)));
+    assert!(!history.observe(bounded(1)));
+    assert!(!history.observe(complete(1,5)));
+    assert!(history.observe(complete(1,6)));
+    assert!(history.observe(bounded(2)));
+    assert!(!history.observe(bounded(2)));
+    assert!(history.observe(complete(2,6)));
+    assert!(history.observe(WslWatchSample::Missing));
+    assert!(!history.observe(WslWatchSample::Missing));
+    assert!(history.observe(complete(2,6)));
+}
 fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<FolderWatchStop>,on_change:impl Fn()+Send+'static){
     use std::time::{Duration,Instant};
     // Only this worker does the UNC I/O. Rapid navigation cancels the
@@ -204,7 +246,7 @@ fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<FolderWatchStop>,on_c
     std::thread::spawn(move||{
         const MAX_ROWS:usize=32768;
         const SCAN_BUDGET:Duration=Duration::from_millis(500);
-        let mut previous=None;
+        let mut history=WslWatchHistory::default();
         let mut last_full_notice=Instant::now();
         while !stop.cancelled(){
             let start=Instant::now();
@@ -214,12 +256,11 @@ fn spawn_wsl_folder_watch(path:PathBuf,stop:std::sync::Arc<FolderWatchStop>,on_c
             // The first sample closes the asynchronous arm/list race.
             // Thereafter notify only on a change. Very large or incomplete
             // scans receive a sparse full recheck, never a partial list.
-            let changed=previous.as_ref()!=Some(&sample);
+            let changed=history.observe(sample);
             if changed||(bounded&&last_full_notice.elapsed()>=Duration::from_secs(30)){
                 on_change();
                 last_full_notice=Instant::now();
             }
-            previous=Some(sample);
             let interval=if bounded{Duration::from_secs(10)}
                 else{start.elapsed().saturating_mul(8).clamp(Duration::from_secs(3),Duration::from_secs(10))};
             stop.wait(interval);
