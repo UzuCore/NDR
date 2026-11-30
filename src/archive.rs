@@ -350,7 +350,7 @@ fn create_with_progress_policy(
         let archive = output_stage_abs.join(expected);
         // Add: copy the existing archive to a staging folder and add to that copy (the original stays intact on failure).
         if options.append && output.is_file() && wrapped.is_none() {
-            fs::copy(output, &archive).map_err(|e| e.to_string())?;
+            copy_existing_archive(output, &archive, cancel)?;
             let mut permissions = fs::metadata(&archive).map_err(|e| e.to_string())?.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
@@ -1107,6 +1107,69 @@ fn inspect_tree(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+/// Cancellable native copy for an existing archive. Unlike copying only
+/// its main stream, CopyFileEx retains the Windows file-copy semantics
+/// (including alternate data streams on supported volumes). Both paths
+/// belong to the already validated archive transaction.
+#[cfg(windows)]
+fn copy_existing_archive(source:&Path,target:&Path,cancel:&AtomicBool)->Result<(),String>{
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::{Foundation::HANDLE,Storage::FileSystem::{CopyFileExW,COPY_FILE_FAIL_IF_EXISTS,PROGRESS_CANCEL,PROGRESS_CONTINUE}};
+    unsafe extern "system" fn progress(_:i64,_:i64,_:i64,_:i64,_:u32,_:u32,_:HANDLE,_:HANDLE,data:*const std::ffi::c_void)->u32{
+        // CopyFileEx invokes this synchronously; the AtomicBool outlives it.
+        let flag=unsafe{&*data.cast::<AtomicBool>()};
+        if flag.load(Ordering::Relaxed){PROGRESS_CANCEL}else{PROGRESS_CONTINUE}
+    }
+    check_cancel(cancel)?;
+    ensure_plain_path(source)?;
+    let source=resolve_archive_path(source)?;
+    let parent=resolve_archive_path(target.parent().ok_or("Archive staging path has no parent")?)?;
+    let target=parent.join(target.file_name().ok_or("Archive staging path has no name")?);
+    let wide=|p:&Path|p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (src,dst)=(wide(&source),wide(&target));
+    let result=unsafe{CopyFileExW(src.as_ptr(),dst.as_ptr(),Some(progress),std::ptr::from_ref(cancel).cast(),std::ptr::null_mut(),COPY_FILE_FAIL_IF_EXISTS)};
+    if result==0{
+        let error=std::io::Error::last_os_error();
+        check_cancel(cancel)?;
+        return Err(error.to_string());
+    }
+    // Stage cleanup must remain possible even if the original is read-only
+    // and cancellation arrives immediately after the native copy returns.
+    let mut permissions=fs::metadata(&target).map_err(|e|e.to_string())?.permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(&target,permissions).map_err(|e|e.to_string())?;
+    check_cancel(cancel)
+}
+#[cfg(not(windows))]
+fn copy_existing_archive(source:&Path,target:&Path,cancel:&AtomicBool)->Result<(),String>{
+    copy_tree(source,target,cancel,&mut Vec::new())
+}
+
+#[cfg(windows)]
+#[test]
+fn batch8101_existing_archive_native_copy_preserves_streams_and_refuses_overwrite(){
+    let root=unique_path(&std::env::temp_dir(),"ndr-archive-native-copy");
+    fs::create_dir(&root).unwrap();
+    let src=root.join("source.zip");let dst=root.join("staged.zip");
+    let data=vec![0x37u8;8*1024*1024];
+    fs::write(&src,&data).unwrap();
+    let stream=|p:&Path|PathBuf::from(format!("{}:ndr-test-stream",p.display()));
+    let has_stream=fs::write(stream(&src),b"alternate stream").is_ok();
+    let flag=AtomicBool::new(false);
+    copy_existing_archive(&src,&dst,&flag).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(),data);
+    if has_stream{assert_eq!(fs::read(stream(&dst)).unwrap(),b"alternate stream");}
+    fs::write(&dst,b"existing").unwrap();
+    assert!(copy_existing_archive(&src,&dst,&flag).is_err());
+    assert_eq!(fs::read(&dst).unwrap(),b"existing");
+    flag.store(true,std::sync::atomic::Ordering::Relaxed);
+    assert!(copy_existing_archive(&src,&root.join("cancelled.zip"),&flag).is_err());
+    assert!(!root.join("cancelled.zip").exists());
+    assert_eq!(fs::read(&src).unwrap(),data);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// The snapshot owns its destination and never changes the original.
 /// Depth-first iteration avoids queuing every file/path pair in wide
 /// directories; restore directory metadata immediately after its children.
@@ -1149,6 +1212,7 @@ fn copy_tree(source: &Path, target: &Path, cancel: &AtomicBool, buffer: &mut Vec
             output.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
             copied += n as u64;
         }
+        check_cancel(cancel)?;
         let current = input.metadata().map_err(|e| e.to_string())?;
         if copied != metadata.len() || current.len() != metadata.len() || current.modified().ok() != metadata.modified().ok() {
             return Err("Archive source changed while taking the snapshot".into());
@@ -1797,7 +1861,7 @@ fn modify_archive(archive: &Path, cancel: &AtomicBool, run: impl FnOnce(&Path) -
     fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let result = (|| {
         let copy = stage.join(&name);
-        fs::copy(&archive, &copy).map_err(|e| e.to_string())?;
+        copy_existing_archive(&archive, &copy, cancel)?;
         let mut permissions = fs::metadata(&copy).map_err(|e| e.to_string())?.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);

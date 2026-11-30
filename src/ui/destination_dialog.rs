@@ -72,12 +72,24 @@ impl DestinationItem {
     }
 }
 
+/// Presentation only: do not probe WSL, UNC, mapped drives or unknown
+/// providers just to draw a row. A selected destination is still validated
+/// before the callback may start an operation.
+fn visible_destination(path:&Path)->bool{
+    if path.as_os_str().is_empty(){return false;}
+    let full=std::path::absolute(path).unwrap_or_else(|_|path.to_owned());
+    if native::direct_disk_hint(&full){full.is_dir()}else{full.is_absolute()}
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum DestinationCheckKind { Accept, History, Work(usize), Browse }
+
 /// List of original FUN_004532d4: the initial folder (if any), recent folders other than it, non-empty existing work folders, drives other than CD/DVD.
 /// Returns (row, whether it is the first row of a group).
 pub(super) fn original_items(form: &DestinationForm) -> Vec<(DestinationItem, bool)> {
     let mut items = Vec::new();
     let initial = form.initial.to_string_lossy().into_owned();
-    if !initial.is_empty() && form.initial.is_dir() {
+    if !initial.is_empty() && visible_destination(&form.initial) {
         items.push((DestinationItem::Initial(initial.clone()), true));
     }
     let mut first = true;
@@ -90,7 +102,7 @@ pub(super) fn original_items(form: &DestinationForm) -> Vec<(DestinationItem, bo
     }
     let mut first = true;
     for (index, path) in form.work_folders.iter().enumerate() {
-        if path.trim().is_empty() || !Path::new(path).is_dir() {
+        if path.trim().is_empty() || !visible_destination(Path::new(path)) {
             continue;
         }
         items.push((DestinationItem::Work(index, path.clone()), first));
@@ -164,7 +176,7 @@ fn list_keys(ui: &egui::Ui, form: &DestinationForm, typing: bool) -> Option<Dest
             .filter(|p| !form.original || !ndr::names::equals_ignore_case(p, &initial))
             .nth(index)
             .map(|p| DestinationAction::MostUsed(p.clone())),
-        Pick::Initial if form.initial.is_dir() => Some(DestinationAction::MostUsed(initial.into_owned())),
+        Pick::Initial if visible_destination(&form.initial) => Some(DestinationAction::MostUsed(initial.into_owned())),
         Pick::Clear => Some(DestinationAction::Clear),
         Pick::Drive(letter) => form.drives.iter().find(|d| d.root.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&letter))).map(|d| DestinationAction::MostUsed(d.root.clone())),
         _ => None,
@@ -498,7 +510,7 @@ impl App {
             .unwrap_or_default();
         entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
         let limit = self.settings.values.get("MaxRecentFileCount").and_then(|v| v.as_i64()).unwrap_or(10).clamp(0, 1000) as usize;
-        entries.into_iter().filter(|(path, _, _)| !path.trim().is_empty() && Path::new(path).is_dir()).take(limit).map(|(p, c, _)| (p, c)).collect()
+        entries.into_iter().filter(|(path, _, _)| !path.trim().is_empty() && visible_destination(Path::new(path))).take(limit).map(|(p, c, _)| (p, c)).collect()
     }
 
     /// Refresh the destination list after a background drive probe. The
@@ -535,10 +547,10 @@ impl App {
             DestinationPurpose::FtpGet => ("RES.FTP_GET", "FTP Download"),
         };
         // GetDestinationInitialDirectory: DefaultDestinationMode 1 means the current pane's drive root.
-        let fallback = if initial_directory.is_dir() { std::path::absolute(&initial_directory).unwrap_or(initial_directory) } else { documents() };
+        let fallback = if visible_destination(&initial_directory) { std::path::absolute(&initial_directory).unwrap_or(initial_directory) } else { documents() };
         let mode = self.settings.values.get("DefaultDestinationMode").and_then(|v| v.as_i64()).unwrap_or(0);
         let initial = match current_pane.filter(|_| mode == 1).and_then(|p| std::path::absolute(p).ok()).and_then(|p| p.ancestors().last().map(Path::to_path_buf)) {
-            Some(root) if root.is_dir() => root,
+            Some(root) if visible_destination(&root) => root,
             _ => fallback,
         };
         let work = self.settings.strings("WorkingFolders");
@@ -555,7 +567,7 @@ impl App {
                 Some(DestinationDrive { root: root.to_string_lossy().into_owned(), name, kind, sizes })
             })
             .collect();
-        let special_folders = ["desktop", "documents", "pictures", "music", "videos"].map(|id| self.special_folder_path(id).map(|p| p.to_string_lossy().into_owned()));
+        let special_folders = ["desktop", "documents", "pictures", "music", "videos"].map(|id| self.special_folder_candidate(id).filter(|p|visible_destination(p)).map(|p| p.to_string_lossy().into_owned()));
         let form = DestinationForm {
             most_used: self.most_used_destinations(),
             work_folders: std::array::from_fn(|i| work.get(i).map(|w| w.trim().to_owned()).unwrap_or_default()),
@@ -600,36 +612,19 @@ impl App {
                 // Relative paths are based on the current pane folder (original PathCombine).
                 let base = self.panes[self.active].path.to_string_lossy().into_owned();
                 let full = PathBuf::from(ndr::names::combine_typed_name(&base, &typed));
-                if full.is_dir() {
-                    self.answer_dialog(DialogResult::Destination(Some(full)), ctx);
-                } else {
-                    self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_DEST_NOT_FOUND", "Folder not found: {0}", &[&full.display()]);
-                }
+                self.check_destination(full,DestinationCheckKind::Accept,ctx);
             }
             DestinationAction::MostUsed(path) => {
-                if Path::new(&path).is_dir() {
-                    let full = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
-                    self.answer_dialog(DialogResult::Destination(Some(full)), ctx);
-                }
+                self.check_destination(PathBuf::from(path),DestinationCheckKind::History,ctx);
             }
             DestinationAction::Work(index) => {
-                let path = form.work_folders[index].clone();
-                if !Path::new(&path).is_dir() {
-                    let message = self.language_pack.text("formNDRDestination.Message.InvalidWorkFolder", "Work folder {0} is not set or is unavailable.").replace("{0}", &(index + 1).to_string());
-                    return self.system_box(&title, &message, MB_OK | MB_ICONASTERISK, |_, _, _| {});
-                }
-                let full = std::path::absolute(&path).unwrap_or_else(|_| PathBuf::from(&path));
-                self.answer_dialog(DialogResult::Destination(Some(full)), ctx);
+                let Some(path)=form.work_folders.get(index).cloned() else{return;};
+                self.check_destination(PathBuf::from(path),DestinationCheckKind::Work(index),ctx);
             }
             DestinationAction::Browse => {
                 // FUN_00453de4: FUN_0040ca90 with the path field if it is an existing folder, otherwise empty text (title = this window's title). Closes with the chosen path as the destination.
                 let typed = form.path.trim().trim_matches('"').to_owned();
-                let initial = if !typed.is_empty() && Path::new(&typed).is_dir() { PathBuf::from(typed) } else { PathBuf::new() };
-                self.folder_tree_dialog(&initial, Some(title), |app, folder, ctx| {
-                    if let Some(folder) = folder {
-                        app.answer_dialog(DialogResult::Destination(Some(folder)), ctx);
-                    }
-                });
+                self.check_destination(PathBuf::from(typed),DestinationCheckKind::Browse,ctx);
             }
             DestinationAction::Remove(path) => {
                 let message = self.language_pack.text("RES.SELDEST_DELMUFOLDER", "Remove this folder from history?\n{0}").replace("{0}", &path);
@@ -672,6 +667,60 @@ impl App {
                     }
                 });
             }
+        }
+    }
+
+    /// One pending probe per dialog, with a global bound even if a network
+    /// provider stalls after the user closes its dialog.
+    fn check_destination(&mut self,path:PathBuf,kind:DestinationCheckKind,ctx:&egui::Context){
+        let Some(dialog)=self.original_dialogs.last() else{return;};
+        let DialogKind::Destination(form)=&dialog.kind else{return;};
+        let serial=dialog.serial;
+        let shown=form.path.clone();
+        if self.destination_checks.contains(&serial){return;}
+        let path=if path.as_os_str().is_empty(){path}else{std::path::absolute(&path).unwrap_or(path)};
+        if path.as_os_str().is_empty()||native::direct_disk_hint(&path){
+            let exists=!path.as_os_str().is_empty()&&path.is_dir();
+            self.finish_destination_check(path,kind,exists,ctx);
+            return;
+        }
+        if self.destination_checks.len()>=4{
+            self.status=self.language_pack.text("NDR.OP_JOB_FINISH_FIRST","Finish the current operation first.");
+            return;
+        }
+        self.destination_checks.insert(serial);
+        self.status=self.language_pack.text("RES.CALCULATING","Calculating...");
+        let tx=self.async_tx.clone();
+        if let Err(error)=thread::Builder::new().name("ndr-destination-check".into()).spawn(move||{
+            let exists=path.is_dir();
+            let _=tx.send(AsyncResult::DestinationChecked{serial,shown,path,kind,exists});
+        }){
+            self.destination_checks.remove(&serial);
+            self.status=error.to_string();
+        }
+    }
+
+    pub(super) fn destination_checked(&mut self,serial:u64,shown:String,path:PathBuf,kind:DestinationCheckKind,exists:bool,ctx:&egui::Context){
+        if !self.destination_checks.remove(&serial){return;}
+        let current=self.original_dialogs.last().is_some_and(|d|d.serial==serial&&matches!(&d.kind,DialogKind::Destination(form) if form.path==shown));
+        if current {self.finish_destination_check(path,kind,exists,ctx);}
+    }
+
+    fn finish_destination_check(&mut self,path:PathBuf,kind:DestinationCheckKind,exists:bool,ctx:&egui::Context){
+        if kind==DestinationCheckKind::Browse {
+            let initial=if exists{path}else{PathBuf::new()};
+            let title=self.original_dialogs.last().map(|d|d.title.clone()).unwrap_or_default();
+            self.folder_tree_dialog(&initial,Some(title),|app,folder,ctx|{
+                if let Some(folder)=folder{app.answer_dialog(DialogResult::Destination(Some(folder)),ctx);}
+            });
+        }else if exists{
+            self.answer_dialog(DialogResult::Destination(Some(path)),ctx);
+        }else if let DestinationCheckKind::Work(index)=kind{
+            let title=self.original_dialogs.last().map(|d|d.title.clone()).unwrap_or_default();
+            let message=self.language_pack.text("formNDRDestination.Message.InvalidWorkFolder","Work folder {0} is not set or is unavailable.").replace("{0}",&(index+1).to_string());
+            self.system_box(&title,&message,MB_OK|MB_ICONASTERISK,|_,_,_|{});
+        }else{
+            self.status=super::file_commands::operation_format(&self.language_pack,"NDR.OP_DEST_NOT_FOUND","Folder not found: {0}",&[&path.display()]);
         }
     }
 
@@ -753,7 +802,7 @@ impl App {
         } else {
             PathBuf::from(self.favorites_current())
         };
-        let initial = if preferred.is_dir() { preferred } else { documents() };
+        let initial = if visible_destination(&preferred) { preferred } else { documents() };
         let source_path = self.panes[i].path.clone();
         let purpose = if moving { DestinationPurpose::Move } else { DestinationPurpose::Copy };
         self.select_destination(purpose, initial, Some(source_path), move |app, destination| {

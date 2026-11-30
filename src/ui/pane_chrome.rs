@@ -1025,6 +1025,7 @@ impl App {
     pub(super) fn sync_folder_size_activity(&mut self) {
         let busy = self.job.as_ref().is_some_and(|j| !j.finished)
             || self.background_jobs.iter().any(|j| !j.finished)
+            || self.external_copy_scope.is_some()
             || self.vault_transfer.is_some()
             || self.disk_copy_active()
             || self.panes.iter().any(|p| p.remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Relaxed)))
@@ -1324,6 +1325,21 @@ pub(super) const FOLDER_SIZE_TTL: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub(super) struct FolderMutationScope { roots: Vec<PathBuf>, all: bool }
 impl FolderMutationScope {
+    pub(super) fn external_transfer(sources:&[PathBuf],destination:&Path,moving:bool)->Self{
+        // External handlers may rename on collision; invalidate the whole
+        // destination, not only the expected leaf names.
+        let mut scope=Self{roots:vec![destination.to_path_buf()],all:false};
+        if moving {
+            for source in sources {
+                let root=source.parent().unwrap_or(source);
+                if !scope.roots.iter().any(|p|p==root){
+                    if scope.roots.len()==64{return Self{roots:Vec::new(),all:true};}
+                    scope.roots.push(root.to_owned());
+                }
+            }
+        }
+        scope
+    }
     pub(super) fn from_operation(op: &Operation) -> Self {
         let mut scope = Self::default();
         let mut add = |path: &Path| {

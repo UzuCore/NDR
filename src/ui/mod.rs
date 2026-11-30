@@ -892,6 +892,7 @@ enum AsyncResult {
     ExternalCopy { result: Result<(), String>, status: Option<String>, clipboard_sequence:Option<u32> },
     ExternalCopyFallback{sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:file_operation::TransferKind,clipboard_sequence:Option<u32>},
     DestinationRemembered{serial:u64,full:String,utc:String},
+    DestinationChecked{serial:u64,shown:String,path:PathBuf,kind:destination_dialog::DestinationCheckKind,exists:bool},
     /// Archive entries were temporarily extracted (panel, archive file, password used, extracted paths, failures "name: error", whether to navigate into it if it is an archive).
     ArchiveEntriesOpened { pane: usize, archive: PathBuf, password: Option<String>, opened: Vec<PathBuf>, failures: Vec<String>, navigate_archives: bool },
     /// An archive extraction running without a job window asks for a password (reply via reply; None if cancelled).
@@ -958,8 +959,12 @@ pub struct App {
     job: Option<Job>,
     /// Independent local file jobs; the primary job keeps legacy operations compatible.
     background_jobs: Vec<Job>,
+    // External handlers can delegate to a single shared process. Serialize
+    // their filesystem work with scheduler-managed jobs until the runner returns.
+    external_copy_scope: Option<pane_chrome::FolderMutationScope>,
     next_job_serial: u64,
     destination_history_serial:u64,
+    destination_checks:std::collections::HashSet<u64>,
     destination_history_applied:u64,
     destination_history_floor:u64,
     password_request: Option<PasswordRequest>,
@@ -1372,8 +1377,10 @@ impl App {
             disk_queues:Default::default(),
             job: None,
             background_jobs: Vec::new(),
+            external_copy_scope: None,
             next_job_serial: 0,
             destination_history_serial:0,
+            destination_checks:Default::default(),
             destination_history_applied:0,
             destination_history_floor:0,
             password_request: None,
@@ -2245,8 +2252,9 @@ impl App {
                 AsyncResult::ArchiveStatus(text) => self.status = self.archive_error_text(&text),
                 AsyncResult::RemoteCommand { site, command, host, result } => self.remote_command_done(site, command, host, result),
                 AsyncResult::ExternalCopy{result,status,clipboard_sequence}=>self.external_copy_done(result,status,clipboard_sequence),
-                AsyncResult::ExternalCopyFallback{sources,destination,moving,kind,clipboard_sequence}=>self.local_transfer_native(sources,destination,moving,kind,clipboard_sequence),
+                AsyncResult::ExternalCopyFallback{sources,destination,moving,kind,clipboard_sequence}=>self.external_copy_fallback(sources,destination,moving,kind,clipboard_sequence),
                 AsyncResult::DestinationRemembered{serial,full,utc}=>self.apply_destination_history(serial,full,utc),
+                AsyncResult::DestinationChecked{serial,shown,path,kind,exists}=>self.destination_checked(serial,shown,path,kind,exists,ctx),
                 AsyncResult::ArchiveEntriesOpened { pane, archive, password, opened, failures, navigate_archives } => self.archive_entries_opened(pane, archive, password, opened, failures, navigate_archives),
                 AsyncResult::ArchivePassword { archive, reply } => self.password_request = Some(PasswordRequest { archive, reply }),
                 AsyncResult::TextSource { path, edit } => self.text_source_ready(path, edit),
@@ -2927,7 +2935,7 @@ impl eframe::App for App {
             self.preferences_dirty = false;
         }
         if self.close_when_idle && self.job.as_ref().is_none_or(|j| j.finished)
-            && self.background_jobs.iter().all(|j| j.finished) {
+            && self.background_jobs.iter().all(|j| j.finished) && self.external_copy_scope.is_none() {
             self.close_when_idle = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3255,7 +3263,11 @@ impl eframe::App for App {
                     "암호화 파일 전송을 완료하거나 취소한 후 종료하세요.",
                     "Finish or cancel the encrypted transfer before exiting.");
             }
-            if working || disk_busy || vault_busy {
+            let external_busy = self.external_copy_scope.is_some();
+            if external_busy {
+                self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+            }
+            if working || disk_busy || vault_busy || external_busy {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
                 // Freeze opens after handling this frame's input and navigation.

@@ -547,7 +547,8 @@ impl FolderTreeForm {
     pub(super) fn set_path(&mut self, path: &str) {
         let path = path.trim_end_matches('\\');
         let path = if path.len() == 2 && path.ends_with(':') { format!("{path}\\") } else { path.to_owned() };
-        if !Path::new(&path).is_dir() {
+        let candidate=Path::new(&path);
+        if path.is_empty() || ((!candidate.is_absolute() || native::direct_disk_hint(candidate)) && !candidate.is_dir()) {
             return;
         }
         let root = (self.root_of)(&path);

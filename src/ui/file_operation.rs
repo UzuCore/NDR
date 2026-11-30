@@ -72,6 +72,8 @@ impl TransferReservation {
             contains_path(a, b) || contains_path(b, a)
         }
         any(&self.targets, &other.targets)
+            || any(&self.targets, &other.sources)
+            || any(&other.targets, &self.sources)
             || (self.moving && (any(&self.sources, &other.sources) || any(&self.sources, &other.targets)))
             || (other.moving && (any(&other.sources, &self.sources) || any(&other.sources, &self.targets)))
     }
@@ -675,13 +677,17 @@ impl App {
     /// C# RunLocalFileOperationWithProgress(title, paths, destination, move): progress window and result notice. If an external copy program
     /// is configured, hands over to it (C# TryExternalCopyAsync).
     pub(super) fn local_transfer(&mut self, sources: Vec<PathBuf>, destination: PathBuf, moving: bool, kind: TransferKind) {
+        let program=self.settings.flag("UseCopyHandler",false)
+            .then(||compat::expand_setting(&self.settings.text("CopyHandlerPath","")))
+            .filter(|p|!p.trim().is_empty());
+        if self.external_copy_scope.is_some() || (program.is_some() && (self.job.as_ref().is_some_and(|j| !j.finished) || self.background_jobs.iter().any(|j| !j.finished))) {
+            self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+            return;
+        }
         if matches!(kind, TransferKind::OtherPane | TransferKind::Folder) {
             self.original_take_marks(&sources);
         }
         self.remember_destination(&destination);
-        let program=self.settings.flag("UseCopyHandler",false)
-            .then(||compat::expand_setting(&self.settings.text("CopyHandlerPath","")))
-            .filter(|p|!p.trim().is_empty());
         if let Some(program)=program{
             self.start_external_copy(program,sources,destination,moving,kind);
         }else{
@@ -1183,19 +1189,21 @@ impl App {
         for source in &mut sources{if let Ok(full)=std::path::absolute(&*source){*source=full;}}
         let destination=std::path::absolute(&destination).unwrap_or(destination);
         let program=std::path::absolute(&program).map(|p|p.to_string_lossy().into_owned()).unwrap_or(program);
+        self.external_copy_scope=Some(pane_chrome::FolderMutationScope::external_transfer(&sources,&destination,moving));
+        self.sync_folder_size_activity();
         self.status=super::file_commands::operation_format(&self.language_pack,"NDR.OP_TRANSFER_EXTERNAL_PROCESSING","External copy handler is processing {0} item(s).",&[&n0(sources.len())]);
         let clipboard_sequence=(moving&&kind==TransferKind::Paste).then_some(self.clipboard_sequence).flatten();
         let runner=self.program_runner;
         let tx=self.async_tx.clone();
         let language=self.language_pack.clone();
-        thread::spawn(move||{
+        let spawned=thread::Builder::new().name("ndr-external-copy".into()).spawn(move||{
             // The handler itself and its source metadata may be on an
             // unavailable redirector. No provider probes on the UI.
-            let paths=if Path::new(&program).is_file(){external_source_paths(&sources)}else{Vec::new()};
-            if paths.is_empty(){
+            let paths=if Path::new(&program).is_file(){external_source_paths(&sources)}else{None};
+            let Some(paths)=paths.filter(|p|!p.is_empty()) else{
                 let _=tx.send(AsyncResult::ExternalCopyFallback{sources,destination,moving,kind,clipboard_sequence});
                 return;
-            }
+            };
             let target=destination.to_string_lossy().into_owned();
             let name=Path::new(&program).file_stem().map(|s|s.to_string_lossy().to_lowercase()).unwrap_or_default();
             let kill_gui=name.contains("killcopy");
@@ -1215,9 +1223,21 @@ impl App {
             let result=run_external_copy(&language,runner,&program,&paths,&target,moving,kill_gui,kill_console,teracopy);
             let _=tx.send(AsyncResult::ExternalCopy{result,status:done,clipboard_sequence});
         });
+        if let Err(error)=spawned {
+            self.external_copy_done(Err(error.to_string()),None,clipboard_sequence);
+        }
+    }
+
+    pub(super) fn external_copy_fallback(&mut self,sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:TransferKind,clipboard_sequence:Option<u32>){
+        // Transfer ownership on the UI thread before admitting the native job.
+        self.external_copy_scope=None;
+        self.local_transfer_native(sources,destination,moving,kind,clipboard_sequence);
+        self.sync_folder_size_activity();
     }
 
     pub(super) fn external_copy_done(&mut self,result:Result<(),String>,status:Option<String>,clipboard_sequence:Option<u32>){
+        if let Some(scope)=self.external_copy_scope.take(){self.invalidate_folder_mutations(&scope);}
+        self.sync_folder_size_activity();
         self.refresh(0);
         self.refresh(1);
         match result {
@@ -1246,15 +1266,19 @@ fn capitalize(text: &str) -> String {
 }
 
 /// Linear deduplication, retaining original order and exact Linux names.
-fn external_source_paths(sources:&[PathBuf])->Vec<String>{
+fn external_source_paths(sources:&[PathBuf])->Option<Vec<String>>{
     let mut seen=std::collections::HashSet::with_capacity(sources.len());
     let mut paths=Vec::with_capacity(sources.len());
     for source in sources{
         let full=source.to_string_lossy().into_owned();
-        let key=if fsops::is_wsl_unc(source){fsops::operation_path_key(source)}else{full.to_ascii_lowercase()};
-        if !seen.contains(&key)&&source.exists(){seen.insert(key);paths.push(full);}
+        let key=fsops::operation_path_key(source);
+        if seen.insert(key){
+            // Never silently submit a subset and report the entire cut as done.
+            if !source.exists(){return None;}
+            paths.push(full);
+        }
     }
-    paths
+    Some(paths)
 }
 /// Temporary list file name (C# ndr-copy-{Guid:N}). Never truncate a
 /// pre-existing file and never fall back to a predictable random name.

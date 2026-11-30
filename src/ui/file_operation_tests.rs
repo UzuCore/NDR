@@ -116,6 +116,10 @@ fn concurrent_transfer_refuses_overlapping_destination_but_accepts_distinct_file
     assert!(!a.overlaps(&different));
     assert!(a.overlaps(&same));
     assert!(a.overlaps(&moving));
+    let reads_target = make(&[r"D:\target\a.txt"], r"E:\dest", false);
+    let reads_same = make(&[r"C:\source\a.txt"], r"E:\other", false);
+    assert!(a.overlaps(&reads_target) && reads_target.overlaps(&a));
+    assert!(!a.overlaps(&reads_same), "two readers can share a source");
 
     let folder = make(&[r"C:\source\folder"], r"D:\target", false);
     let inside = make(&[r"E:\elsewhere\item.txt"], r"d:/TARGET/FOLDER/sub", false);
@@ -828,5 +832,85 @@ fn batch5883_delete_result_does_not_turn_comment_warning_into_failure_popup(){
     tx.send(Event::Finished{cancelled:false,files:0,bytes:0}).unwrap();
     app.poll_active_job_events();
     assert!(app.text.as_ref().is_some_and(|d|d.text.contains("real deletion failure")));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch7981_external_copy_serializes_scheduler_and_releases_scope() {
+    use super::file_operation::TransferKind;
+    let (root,ctx,mut app)=fixture("external-reservation");
+    let handler=root.join("handler.exe");
+    fs::write(&handler,b"").unwrap();
+    let source=root.join("left/b.txt");
+    let target=root.join("right");
+    app.settings.values.insert("UseCopyHandler".into(),serde_json::json!(true));
+    app.settings.values.insert("CopyHandlerPath".into(),serde_json::json!(handler.to_string_lossy()));
+    app.local_transfer(vec![source.clone()],target.clone(),false,TransferKind::Paste);
+    assert!(app.external_copy_scope.is_some() && app.folder_auto_busy);
+    // No polling yet, so even an immediate handler exit is not observed.
+    app.local_transfer(vec![source.clone()],target.clone(),false,TransferKind::Paste);
+    app.local_transfer_native(vec![source.clone()],target.clone(),false,TransferKind::Paste,None);
+    assert!(!app.start_task("blocked archive operation".into(),|_,_|panic!("blocked task ran")));
+    assert!(app.job.is_none() && app.background_jobs.is_empty());
+    wait(&mut app,&ctx,|a|a.external_copy_scope.is_none()&&finished(a));
+    assert_eq!(EXTERNAL.lock().unwrap().iter().filter(|r|r.0==handler.to_string_lossy()).count(),1);
+    app.local_transfer_native(vec![source.clone()],target.clone(),false,TransferKind::Paste,None);
+    wait(&mut app,&ctx,finished);
+    assert_eq!(fs::read(target.join("b.txt")).unwrap(),b"bee");
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch7981_partial_missing_external_selection_uses_native_error_flow() {
+    use super::file_operation::TransferKind;
+    let (root,ctx,mut app)=fixture("external-missing-source");
+    let handler=root.join("handler.exe");fs::write(&handler,b"").unwrap();
+    let source=root.join("left/b.txt");
+    let missing=root.join("left/missing.txt");
+    app.settings.values.insert("UseCopyHandler".into(),serde_json::json!(true));
+    app.settings.values.insert("CopyHandlerPath".into(),serde_json::json!(handler.to_string_lossy()));
+    app.local_transfer(vec![missing,source],root.join("right"),false,TransferKind::Paste);
+    wait(&mut app,&ctx,|a|a.external_copy_scope.is_none()&&a.job.is_some());
+    assert!(!EXTERNAL.lock().unwrap().iter().any(|r|r.0==handler.to_string_lossy()));
+    // Answer any interactive error without mutating the original source.
+    if let Some(job)=&app.job{job.cancel.store(true,Ordering::Relaxed);}
+    let end=Instant::now()+Duration::from_secs(20);
+    while !finished(&app){
+        app.poll(&ctx);
+        if !app.msgboxes.is_empty(){app.answer_message_box(ndr::msgbox::IDNO,&ctx);}
+        assert!(Instant::now()<end);thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read(root.join("left/b.txt")).unwrap(),b"bee");
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch8041_destination_probe_rejects_stale_dialog_and_edited_path() {
+    use super::destination_dialog::{DestinationAction,DestinationCheckKind,DestinationPurpose};
+    let (root,ctx,mut app)=fixture("destination-stale");
+    let chosen=root.join("right");
+    let accepted=std::rc::Rc::new(std::cell::RefCell::new(Vec::<PathBuf>::new()));
+    let open=|app:&mut App|{
+        let accepted=accepted.clone();
+        app.select_destination(DestinationPurpose::Copy,chosen.clone(),None,move |_,p|accepted.borrow_mut().push(p));
+    };
+    open(&mut app);
+    let first=app.original_dialogs.last().unwrap().serial;
+    let first_shown=chosen.to_string_lossy().into_owned();
+    app.destination_checks.insert(first);
+    app.destination_action(DestinationAction::Cancel,&ctx);
+    open(&mut app);
+    let second=app.original_dialogs.last().unwrap().serial;
+    assert_ne!(first,second);
+    app.destination_checked(first,first_shown.clone(),chosen.clone(),DestinationCheckKind::Accept,true,&ctx);
+    assert!(accepted.borrow().is_empty()&&app.original_dialogs.last().unwrap().serial==second);
+    app.destination_checks.insert(second);
+    if let DialogKind::Destination(form)=&mut app.original_dialogs.last_mut().unwrap().kind{form.path="edited".into();}
+    app.destination_checked(second,first_shown.clone(),chosen.clone(),DestinationCheckKind::Accept,true,&ctx);
+    assert!(accepted.borrow().is_empty()&&app.destination_checks.is_empty());
+    if let DialogKind::Destination(form)=&mut app.original_dialogs.last_mut().unwrap().kind{form.path=first_shown.clone();}
+    app.destination_checks.insert(second);
+    app.destination_checked(second,first_shown,chosen.clone(),DestinationCheckKind::Accept,true,&ctx);
+    assert_eq!(&*accepted.borrow(),&[chosen]);
     drop(app);fs::remove_dir_all(root).unwrap();
 }

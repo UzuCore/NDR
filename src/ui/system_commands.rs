@@ -419,6 +419,9 @@ impl App {
 
     /// Special folder paths for special_folder_command and the folder tree window (FUN_0040db88). Only existing folders.
     pub(super) fn special_folder_path(&mut self, id: &str) -> Option<PathBuf> {
+        self.special_folder_candidate(id).filter(|path|path.is_dir())
+    }
+    pub(super) fn special_folder_candidate(&self, id: &str) -> Option<PathBuf> {
         let key = match id {
             "documents" => "Documents",
             "pictures" => "Pictures",
@@ -435,7 +438,7 @@ impl App {
             (None, "downloads") => PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Downloads"),
             (None, other) => native::special_folder(other).unwrap_or_default(),
         };
-        (!path.as_os_str().is_empty() && path.is_dir()).then_some(path)
+        (!path.as_os_str().is_empty()).then_some(path)
     }
 
     /// C# ShowProperties: the shell properties window of the first chosen item, otherwise of the current folder.

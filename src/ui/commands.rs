@@ -1062,7 +1062,7 @@ impl App {
         title: String,
         task: impl FnOnce(Sender<Event>, Arc<AtomicBool>) -> Result<(), String> + Send + 'static,
     ) -> bool {
-        if self.job.as_ref().is_some_and(|j| !j.finished) || !self.background_jobs.is_empty() {
+        if self.external_copy_scope.is_some() || self.job.as_ref().is_some_and(|j| !j.finished) || !self.background_jobs.is_empty() {
             self.status = self.catalog("NDR.UI_OPERATION_RUNNING", "이미 다른 작업을 진행 중입니다.", "An operation is already running");
             return false;
         }
