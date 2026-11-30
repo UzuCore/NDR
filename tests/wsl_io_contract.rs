@@ -19,6 +19,7 @@ fn wsl_cross_boundary_file_contract(){
         let source=source_dir.join(format!("{label}.bin"));let target=target_dir.join(source.file_name().unwrap());
         assert!(!source.exists()&&!target.exists());fs::write(&source,&data).unwrap();
         let (tx,rx)=mpsc::channel();let start=Instant::now();fsops::run(Operation::Copy{sources:vec![source.clone()],destination:target_dir.clone(),move_files:moving},tx,Arc::new(AtomicBool::new(false)));let events=rx.try_iter().collect::<Vec<_>>();
+        assert!(events.iter().any(|e|matches!(e,Event::Totals{files:Some(1),bytes:Some(n)} if *n==data.len() as u64)),"missing flat WSL progress total: {events:?}");
         let failed=events.iter().any(|e|matches!(e,Event::Fatal(_)|Event::Error{..}|Event::Failure{..}));
         assert_eq!(fs::read(&target).unwrap(),data,"destination bytes {label}: {events:?}");
         if moving&&failed{
@@ -60,6 +61,8 @@ f=s/'Case';f.write_bytes(bytes(range(256))*4096);os.chmod(f,0o640);os.utime(f,ns
 os.link(f,s/'case');os.link(f,s/'nested'/'alias');(s/'independent').write_bytes(b'other')"#);
     let (tx,rx)=mpsc::channel();fsops::run(Operation::Copy{sources:vec![base.join("src")],destination:base.join("dest"),move_files:false},tx,Arc::new(AtomicBool::new(false)));
     let events=rx.try_iter().collect::<Vec<_>>();
+    let totals=events.iter().position(|e|matches!(e,Event::Totals{files:Some(4),bytes:Some(3145733)})).expect("native WSL copy preflight total");
+    assert!(events[..totals].iter().all(|e|!matches!(e,Event::Progress{bytes,files,..} if *bytes>0||*files>0)));
     assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:4,bytes:3145733})),"{events:?}");
     assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})),"{events:?}");
     python(r#"import pathlib,os,sys,stat
@@ -101,6 +104,14 @@ for name in ('Case','case','folder','folder2'):
  d=s/name;d.mkdir();(d/'payload').write_bytes(name.encode())
 os.symlink(p/'outside',s/'link')"#);
     let tree=base.join("tree");
+    let cancel=AtomicBool::new(false);
+    let (_,total)=fsops::inspect_protected_delete_items(&[tree.clone()],&cancel).unwrap();
+    assert_eq!(total,Some(2010),"reuse complete protected-item scan for deletion progress");
+    let (_,total)=fsops::inspect_protected_delete_items(&[tree.clone(),base.join("outside")],&cancel).unwrap();
+    assert_eq!(total,None,"multiple roots must not publish an incomplete total");
+    let (_,total)=fsops::inspect_protected_delete_items(&[base.join("missing-owned-path")],&cancel).unwrap();
+    assert_eq!(total,None,"an incomplete scan must stay indeterminate");
+    assert!(fsops::inspect_protected_delete_items(&[tree.clone()],&AtomicBool::new(true)).is_none());
     let mut skipped=(0..1000).map(|i|tree.join(format!("keep-{i:04}"))).collect::<Vec<_>>();
     skipped.extend([tree.join("folder/payload"),tree.join("folder"),tree.join("Case"),tree.join("Case"),base.join("outside")]);
     let (tx,rx)=mpsc::channel();let start=Instant::now();

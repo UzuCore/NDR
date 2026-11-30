@@ -225,7 +225,13 @@ fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
     let total: f32=desired.iter().sum();
     // A compact dialog already scrolls its tabs horizontally. Do not
     // truncate translated names merely to fit an invisible 560px strip.
-    if width<560.0||total<=available{return desired;}
+    if width<560.0{
+        // A selected tab must fit inside the horizontal viewport even at
+        // extreme widths. Its existing hover tooltip retains the full name.
+        let max=(width-12.0).max(min);
+        return desired.into_iter().map(|w|w.min(max)).collect();
+    }
+    if total<=available{return desired;}
     // First remove surplus padding, then truncate only when the full
     // translated labels cannot fit. Every label retains its tooltip.
     let compact:Vec<_>=measured.iter().map(|w|(w+14.0).max(min)).collect();
@@ -925,6 +931,7 @@ mod tests { use super::*;
         }
         assert_eq!(page_scale(300.0),1.0);
         assert_eq!(tab_widths(&[50.,150.,200.],300.),vec![72.,172.,222.]);
+        assert_eq!(tab_widths(&[50.,150.,200.],120.),vec![72.,108.,108.]);
         assert_eq!(footer_widths([20.,30.,40.],560.),[96.;3]);
         assert_eq!(footer_widths([20.,30.,150.],560.),[96.,96.,168.]);
         let compact=footer_widths([20.,30.,150.],250.);

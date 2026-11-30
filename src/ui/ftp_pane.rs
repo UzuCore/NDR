@@ -279,9 +279,15 @@ impl CachedPaneFs {
         Some(rows)
     }
     fn remember(&mut self, path: &str, rows: Arc<[RemoteEntry]>, fetched: Instant) {
+        self.remember_at(path,rows,fetched,Instant::now());
+    }
+    fn remember_at(&mut self,path:&str,rows:Arc<[RemoteEntry]>,fetched:Instant,now:Instant){
         self.sync_epoch();
-        self.expire(fetched);
+        self.expire(now);
         if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
+        // Slow directory requests can consume the entire freshness window.
+        // Return their rows to the caller, but never allocate a stale LRU entry.
+        if now.saturating_duration_since(fetched)>=BROWSE_TTL{return;}
         let base = path.len().saturating_add(std::mem::size_of::<BrowseListing>());
         // Reject oversized listings before walking their strings. The result
         // remains available to the pane; it simply never occupies the LRU.
@@ -424,6 +430,8 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     // The cancellation can arrive while setting the cached log context.
     assert!(cache.list_browse_cancel("/first",true,&cancelled).is_err());
     assert!(cancelled.load(Ordering::Relaxed));
+    cache.remember_at("/slow",rows.clone(),now,now+BROWSE_TTL);
+    assert!(cache.listings.is_empty());assert_eq!(cache.bytes,0);
 }
 /// One directory's display-only permissions. Store its exact slash
 /// prefix once, not in every key. A stale snapshot can never match a

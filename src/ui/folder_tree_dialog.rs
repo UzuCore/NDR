@@ -1524,7 +1524,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let caption = language.raw("formSearchFolder.Form.Caption").unwrap_or_else(|| "Search Folder".into());
         let title_rect = egui::Rect::from_min_size(window.min + egui::vec2(8.0, 4.0), egui::vec2(sw - 40.0, 19.0));
         super::original_dialogs::put_left(ui, title_rect, egui::Label::new(caption.clone()).truncate()).on_hover_text(caption);
-        let close_search = ui.put(egui::Rect::from_min_size(window.right_top() + egui::vec2(-26.0, 3.0), egui::vec2(22.0, 18.0)), egui::Button::new("×")).clicked() && input;
+        let close_search = super::popup_close_button(ui,Some(egui::Rect::from_min_size(window.right_top() + egui::vec2(-26.0, 3.0), egui::vec2(22.0, 18.0)))).clicked() && input;
         let body = egui::Rect::from_min_size(window.min + egui::vec2(0.0, 24.0), egui::vec2(sw, sh - 24.0));
         let put = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(body.min + egui::vec2(x, y), egui::vec2(w, h));
         let edit_id = egui::Id::new("ndr-tree-search-text");

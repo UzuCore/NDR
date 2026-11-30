@@ -6,13 +6,13 @@ use serde::{Serialize,Deserialize};
 
 #[derive(Debug,PartialEq,Eq)]
 pub(crate) enum State { Deleted, Skipped, Failed }
-pub(crate) enum Notice { Progress{path:PathBuf,files:u64,bytes:u64}, Error{path:PathBuf,message:String,more:bool} }
+pub(crate) enum Notice { Totals{files:Option<u64>,bytes:Option<u64>}, Progress{path:PathBuf,files:u64,bytes:u64}, Error{path:PathBuf,message:String,more:bool} }
 #[derive(Serialize)]
 struct Request { parts:Vec<String>, skipped:Vec<Vec<String>> }
 #[derive(Deserialize)]
 #[serde(tag="event",rename_all="snake_case")]
 enum Message {
-    Ready,
+    Ready{#[serde(default)] files:Option<u64>,#[serde(default)] bytes:Option<u64>},
     Preparing{entries:u64},
     Declined{message:String},
     Refused{message:String},
@@ -83,7 +83,7 @@ fn run_helper(distro:&str,path:&Path,request:&[u8],script:&str,cancel:&AtomicBoo
     let sent=stdin.write_all(request).and_then(|_|stdin.write_all(b"\n")).and_then(|_|stdin.flush()).is_ok();
     let started=Instant::now();
     let mut deadline=started+Duration::from_secs(8);
-    let mut ready=false;let mut refusal=None;
+    let mut ready=false;let mut ready_totals=(None,None);let mut refusal=None;
     let mut prepared=0u64;let mut declined=false;
     if sent{
         while Instant::now()<deadline&&started.elapsed()<Duration::from_secs(180)&&!cancel.load(Ordering::Relaxed){
@@ -97,7 +97,7 @@ fn run_helper(distro:&str,path:&Path,request:&[u8],script:&str,cancel:&AtomicBoo
                             deadline=Instant::now()+Duration::from_secs(8);
                             continue;
                         },
-                        Ok(Message::Ready)=>ready=true,
+                        Ok(Message::Ready{files,bytes})=>{ready=true;ready_totals=(files,bytes);},
                         Ok(Message::Refused{message})=>refusal=Some(message),
                         Ok(Message::Declined{message})=>{let _=message;declined=true;},
                         Ok(Message::Done{state,..}) if state=="cancelled"=>refusal=Some("Cancelled".into()),
@@ -121,6 +121,10 @@ fn run_helper(distro:&str,path:&Path,request:&[u8],script:&str,cancel:&AtomicBoo
     }
     // No fallback after this point, including a partial pipe write.
     let result=(||{
+        if ready_totals.0.is_some()||ready_totals.1.is_some(){
+            handle(Notice::Totals{files:ready_totals.0,bytes:ready_totals.1})?;
+        }
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
         stdin.write_all(b"go\n").and_then(|_|stdin.flush()).map_err(|e|e.to_string())?;
         let mut cancelled_at=None;
         let mut failure=None;
@@ -154,7 +158,7 @@ fn run_helper(distro:&str,path:&Path,request:&[u8],script:&str,cancel:&AtomicBoo
                     return Ok(IoOutcome{state,files,bytes,folders,warning});
                 },
                 Message::Refused{message}|Message::Declined{message}=>return Err(message),
-                Message::Ready|Message::Preparing{..}=>return Err("Unexpected WSL operation handshake".into()),
+                Message::Ready{..}|Message::Preparing{..}=>return Err("Unexpected WSL operation handshake".into()),
             }
         }
     })();

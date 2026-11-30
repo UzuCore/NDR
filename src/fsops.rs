@@ -248,6 +248,7 @@ pub fn run_with_locale(
         copy_buffer: Vec::new(),
         verify_buffer: Vec::new(),
         skipped_count: 0,
+        wsl_single_root_totals: false,
     };
     let result = (|| -> Result<(), String> {
         check_cancel(&j.cancel)?;
@@ -272,7 +273,10 @@ pub fn run_with_locale(
                 fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
                 // UNC file enumeration can be slow even for a progress-only
                 // count. Let the worker report actual work for WSL transfers.
-                if let Some((files,bytes))=(!is_wsl_unc(&destination)&&!sources.iter().any(|p|is_wsl_unc(p))).then(||tree_totals(&sources,&destination,move_files,j.options.use_descriptions,&j.cancel)).flatten(){
+                let wsl=is_wsl_unc(&destination)||sources.iter().any(|p|is_wsl_unc(p));
+                j.wsl_single_root_totals=wsl&&sources.len()==1;
+                let totals=if wsl{wsl_flat_progress_totals(&sources,&j.cancel)}else{tree_totals(&sources,&destination,move_files,j.options.use_descriptions,&j.cancel)};
+                if let Some((files,bytes))=totals{
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: Some(bytes) });
                 }
                 let count = sources.len();
@@ -343,7 +347,7 @@ pub fn run_with_locale(
                 }else if sources.iter().any(|p|is_wsl_unc(p)){
                     // The protected-item preparation has already enumerated
                     // the tree. Do not scan WSL again just for a progress total.
-                    None
+                    wsl_flat_progress_totals(&sources,&j.cancel).map(|total|total.0)
                 }else{
                     delete_totals(&sources,&[],true,&j.cancel).map(|total|total.0)
                 };
@@ -1474,6 +1478,19 @@ use std::{
 const PROGRESS_SCAN_LIMIT: usize = 2048;
 const PROGRESS_SCAN_TIME: Duration = Duration::from_millis(80);
 
+/// Count only a small, entirely flat selection on the worker. Never repeat
+/// an expensive remote directory traversal merely to fill a progress bar.
+fn wsl_flat_progress_totals(sources:&[PathBuf],cancel:&AtomicBool)->Option<(u64,u64)>{
+    if sources.is_empty()||sources.len()>128{return None;}
+    let start=Instant::now();let mut bytes=0u64;
+    for source in sources{
+        if cancel.load(Ordering::Relaxed)||start.elapsed()>=Duration::from_millis(100){return None;}
+        let metadata=fs::symlink_metadata(source).ok()?;
+        if !metadata.is_file()||is_reparse(&metadata){return None;}
+        bytes=bytes.checked_add(metadata.len())?;
+    }
+    Some((sources.len() as u64,bytes))
+}
 fn tree_totals(sources: &[PathBuf], destination: &Path, moving: bool, descriptions: bool, cancel: &AtomicBool) -> Option<(u64, u64)> {
     // A large or slow directory uses indeterminate progress. Limit work
     // spent on counting before the first file can start transferring.
@@ -2027,6 +2044,8 @@ struct Job {
     copy_buffer: Vec<u8>,
     verify_buffer: Vec<u8>,
     skipped_count: usize,
+    // Native preflight counts are operation-wide only for a single selected root.
+    wsl_single_root_totals: bool,
     files: u64,
     bytes: u64,
     // One case-folded lookup per file instead of scanning every description
@@ -2606,10 +2625,15 @@ impl Job {
     fn copy_wsl_native(&mut self,source:&Path,target:&Path,moving:bool,description:Option<String>)->Option<Result<bool,String>>{
         use crate::wsl_delete::Notice;
         let cancel=self.cancel.clone();let (files,bytes)=(self.files,self.bytes);
+        self.copy_progress(source,target);
         let result=crate::wsl_delete::try_transfer(source,target,moving,self.options.use_descriptions,&cancel,|notice|match notice{
+            Notice::Totals{files,bytes}=>{
+                if self.wsl_single_root_totals{let _=self.events.send(Event::Totals{files,bytes});}Ok(())
+            },
             Notice::Progress{path,files:n,bytes:b}=>{
                 self.files=files.saturating_add(n);self.bytes=bytes.saturating_add(b);
-                self.copy_progress(&path,target);Ok(())
+                let destination=path.strip_prefix(source).ok().filter(|r|!r.as_os_str().is_empty()).map(|r|target.join(r)).unwrap_or_else(||target.to_owned());
+                self.copy_progress(&path,&destination);Ok(())
             },
             Notice::Error{message,..}=>Err(message),
         })?;
@@ -2659,7 +2683,9 @@ impl Job {
     fn delete_wsl_native(&mut self,p:&Path,skipped:&[PathBuf],boundary:bool)->Option<Result<Disposition,String>>{
         use crate::wsl_delete::{Notice,State};
         let cancel=self.cancel.clone();let (files,bytes)=(self.files,self.bytes);
+        self.delete_progress(p);
         crate::wsl_delete::try_delete(p,skipped,&cancel,|notice|match notice{
+            Notice::Totals{..}=>Ok(()),
             Notice::Progress{path,files:n,bytes:b}=>{self.files=files.saturating_add(n);self.bytes=bytes.saturating_add(b);self.delete_progress(&path);Ok(())},
             Notice::Error{path,message,more}=>self.report(path,message,boundary||more),
         }).map(|r|r.map(|state|match state{State::Deleted=>Disposition::Deleted,State::Skipped=>Disposition::Skipped,State::Failed=>Disposition::Failed}))
@@ -3744,18 +3770,24 @@ pub fn operation_path_key(path:&Path)->String{
 /// Enumerate no-follow attributes without reopening every ordinary child.
 /// Recheck directories before descending so a replaced link is not traversed.
 pub fn find_protected_delete_items_cancellable(paths:&[PathBuf],cancel:&AtomicBool)->Option<Vec<(PathBuf,u32)>>{
+    inspect_protected_delete_items(paths,cancel).map(|(items,_)|items)
+}
+/// The same no-follow traversal can supply an advisory progress count for
+/// one completely enumerated root. Never use this count to authorize deletion.
+pub fn inspect_protected_delete_items(paths:&[PathBuf],cancel:&AtomicBool)->Option<(Vec<(PathBuf,u32)>,Option<u64>)>{
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     const PROTECTED: u32 = 0x1 | 0x2 | 0x4;
     let mut result = Vec::new();
     let mut visited = std::collections::HashSet::new();
-    fn walk(path:&Path,listed:Option<fs::Metadata>,result:&mut Vec<(PathBuf,u32)>,visited:&mut std::collections::HashSet<String>,depth:usize,cancel:&AtomicBool,wsl:bool){
-        if depth>256||cancel.load(Ordering::Relaxed){return;}
-        let Ok(full)=std::path::absolute(path) else{return};
+    let mut count=(paths.len()==1).then_some(0u64);
+    fn walk(path:&Path,listed:Option<fs::Metadata>,result:&mut Vec<(PathBuf,u32)>,visited:&mut std::collections::HashSet<String>,depth:usize,cancel:&AtomicBool,wsl:bool,count:&mut Option<u64>){
+        if depth>256||cancel.load(Ordering::Relaxed){*count=None;return;}
+        let Ok(full)=std::path::absolute(path) else{*count=None;return};
         // Windows DirEntry metadata comes from directory enumeration. Ordinary
         // leaves do not require an additional SMB/9P attribute round trip.
         let m=match listed.filter(|m|!m.is_dir()){
-            Some(m)=>m,None=>match fs::symlink_metadata(&full){Ok(m)=>m,Err(_)=>return},
+            Some(m)=>m,None=>match fs::symlink_metadata(&full){Ok(m)=>m,Err(_)=>{*count=None;return}},
         };
         #[cfg(windows)]
         let attributes = m.file_attributes();
@@ -3763,28 +3795,31 @@ pub fn find_protected_delete_items_cancellable(paths:&[PathBuf],cancel:&AtomicBo
         let attributes = 0u32;
         let important = attributes & PROTECTED;
         if (m.is_dir()||important!=0)&&!visited.insert(if wsl{full.to_string_lossy().into_owned()}else{full.to_string_lossy().to_lowercase()}){
-            return;
+            *count=None;return;
         }
+        *count=count.and_then(|n|n.checked_add(1));
         if important != 0 {
             result.push((full.clone(), important));
         }
         if !m.is_dir() || is_reparse(&m) {
             return;
         }
-        if let Ok(children) = fs::read_dir(&full) {
-            for child in children.flatten(){
-                if cancel.load(Ordering::Relaxed){return;}
+        match fs::read_dir(&full){
+            Ok(children)=>for child in children{
+                if cancel.load(Ordering::Relaxed){*count=None;return;}
+                let Ok(child)=child else{*count=None;continue};
                 // On non-WSL retain the existing fresh-attribute behavior.
                 let listed=if wsl{child.metadata().ok()}else{None};
-                walk(&child.path(),listed,result,visited,depth+1,cancel,wsl);
-            }
+                walk(&child.path(),listed,result,visited,depth+1,cancel,wsl,count);
+            },
+            Err(_)=>*count=None,
         }
     }
     for path in paths{
         if cancel.load(Ordering::Relaxed){return None;}
-        walk(path,None,&mut result,&mut visited,0,cancel,is_wsl_unc(path));
+        walk(path,None,&mut result,&mut visited,0,cancel,is_wsl_unc(path),&mut count);
     }
-    (!cancel.load(Ordering::Relaxed)).then_some(result)
+    (!cancel.load(Ordering::Relaxed)).then_some((result,count))
 }
 
 /// Metadata::is_dir() of a link is false, so whether a link is a directory is decided by FILE_ATTRIBUTE_DIRECTORY.
@@ -3828,7 +3863,7 @@ mod optimized_delete_tests {
         for (name,wsl) in [("a",false),("b",true)]{
             let path=root.join(name);let mut expected=vec![];legacy_scan(&path,&mut expected);assert_eq!(fs::read_dir(path.join("nested")).unwrap().count(),12);
             for i in 0..12{let children=path.join("nested").join(i.to_string());assert_eq!(fs::read_dir(&children).unwrap().count(),40);for j in 0..40{let p=children.join(format!("file-{j:03}.txt"));let m=fs::symlink_metadata(&p).unwrap();assert!(m.is_file()&&!is_reparse(&m));assert_eq!(fs::read(&p).unwrap(),b"qa");}}
-            let (events,_rx)=mpsc::channel();let mut j=Job{events,cancel:Arc::new(AtomicBool::new(false)),files:0,bytes:0,descriptions:Default::default(),transfers:vec![],deleted_descriptions:None,options:OperationOptions::default(),language:None,last_copy_progress:None,last_progress:None,copy_buffer:vec![],verify_buffer:vec![],skipped_count:0};
+            let (events,_rx)=mpsc::channel();let mut j=Job{events,cancel:Arc::new(AtomicBool::new(false)),files:0,bytes:0,descriptions:Default::default(),transfers:vec![],deleted_descriptions:None,options:OperationOptions::default(),language:None,last_copy_progress:None,last_progress:None,copy_buffer:vec![],verify_buffer:vec![],skipped_count:0,wsl_single_root_totals:false};
             let start=Instant::now();let result=j.delete_filtered_listed(&path,&[],0,false,None,wsl);let ms=start.elapsed().as_secs_f64()*1000.0;
             println!("DELETE {name} optimized={wsl} ms={ms:.3} files={} bytes={} result={result:?}",j.files,j.bytes);assert_eq!(result.unwrap(),Disposition::Deleted);assert_eq!((j.files,j.bytes),(494,960));assert!(!path.exists());
         }
@@ -3868,7 +3903,7 @@ mod optimized_delete_tests {
         fn sample_tree(root:&Path)->Vec<Vec<u8>>{let mut out=Vec::new();for i in 0..20{let d=root.join("nested").join(i.to_string());assert_eq!(fs::read_dir(&d).unwrap().count(),12);for j in 0..12{let p=d.join(format!("file-{j:03}.txt"));let m=fs::symlink_metadata(&p).unwrap();assert!(m.is_file()&&!is_reparse(&m));let bytes=fs::read(&p).unwrap();assert_eq!(bytes,format!("{i}:{j}:").repeat(20).as_bytes());out.push(bytes);}}out}
         let source=root.join("legacy");let expected=sample_tree(&source);let total=expected.iter().map(|v|v.len() as u64).sum::<u64>();
         let old=root.join("dest-old/legacy");let new=root.join("dest-new/native");assert!(!old.exists()&&!new.exists());
-        let (events,_rx)=mpsc::channel();let mut j=Job{events,cancel:Arc::new(AtomicBool::new(false)),files:0,bytes:0,descriptions:Default::default(),transfers:vec![],deleted_descriptions:None,options:OperationOptions::default(),language:None,last_copy_progress:None,last_progress:None,copy_buffer:vec![],verify_buffer:vec![],skipped_count:0};
+        let (events,_rx)=mpsc::channel();let mut j=Job{events,cancel:Arc::new(AtomicBool::new(false)),files:0,bytes:0,descriptions:Default::default(),transfers:vec![],deleted_descriptions:None,options:OperationOptions::default(),language:None,last_copy_progress:None,last_progress:None,copy_buffer:vec![],verify_buffer:vec![],skipped_count:0,wsl_single_root_totals:false};
         let start=Instant::now();assert!(j.copy_depth_impl(&source,&old,false,0,false,false).unwrap());let old_ms=start.elapsed().as_secs_f64()*1000.0;
         assert_eq!((j.files,j.bytes),(240,total));
         let (tx,rx)=mpsc::channel();let start=Instant::now();run(Operation::Copy{sources:vec![root.join("native")],destination:root.join("dest-new"),move_files:false},tx,Arc::new(AtomicBool::new(false)));let new_ms=start.elapsed().as_secs_f64()*1000.0;let events=rx.try_iter().collect::<Vec<_>>();

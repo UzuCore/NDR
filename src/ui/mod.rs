@@ -2467,12 +2467,42 @@ pub(super) fn modal_title_start(ui: &mut egui::Ui, title: &str) -> egui::Rect {
     row.response.rect
 }
 
+/// Draw the close mark from its actual hit rectangle rather than relying on
+/// a font's multiplication-sign baseline (which varies with locale and DPI).
+pub(super) fn popup_close_button(ui:&mut egui::Ui,rect:Option<egui::Rect>)->egui::Response{
+    let button=egui::Button::new("").small();
+    let response=if let Some(rect)=rect{ui.put(rect,button)}else{
+        let side=ui.text_style_height(&egui::TextStyle::Button).max(14.0);
+        ui.add_sized([side+4.0,side],button)
+    };
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),"\u{00d7}"));
+    if ui.is_rect_visible(response.rect){
+        let (a,b,c,d)=popup_close_segments(response.rect);
+        let stroke=egui::Stroke::new(1.3,ui.style().interact(&response).fg_stroke.color);
+        ui.painter().line_segment([a,b],stroke);
+        ui.painter().line_segment([c,d],stroke);
+    }
+    response
+}
+fn popup_close_segments(rect:egui::Rect)->(egui::Pos2,egui::Pos2,egui::Pos2,egui::Pos2){
+    let c=rect.center();let r=(rect.width().min(rect.height())*0.23).clamp(2.0,5.0);
+    (c+egui::vec2(-r,-r),c+egui::vec2(r,r),c+egui::vec2(-r,r),c+egui::vec2(r,-r))
+}
+#[test]
+fn batch7021_popup_close_mark_centered_at_compact_sizes(){
+    for (w,h) in [(12.,12.),(22.,18.),(30.,24.)]{
+        let rect=egui::Rect::from_min_size(egui::pos2(17.25,33.75),egui::vec2(w,h));
+        let (a,b,c,d)=popup_close_segments(rect);
+        assert_eq!(a.lerp(b,0.5),rect.center());assert_eq!(c.lerp(d,0.5),rect.center());
+        assert!(rect.contains(a)&&rect.contains(b)&&rect.contains(c)&&rect.contains(d));
+    }
+}
 /// Second half of `modal_title_start`: true when the close button is pressed. Dragging the rest of the row moves the window.
 pub(super) fn modal_title_finish(ui: &mut egui::Ui, id: egui::Id, row: egui::Rect) -> bool {
     let right = ui.min_rect().right().max(row.right());
     let side = row.height();
     let button = egui::Rect::from_min_size(egui::pos2(right - side, row.top()), egui::vec2(side, side));
-    let close = ui.put(button, egui::Button::new("×").small()).clicked();
+    let close = popup_close_button(ui,Some(button)).clicked();
     drag_title(ui, id, egui::Rect::from_min_max(row.min, egui::pos2(button.left() - 2.0, row.bottom())));
     close
 }
@@ -2489,7 +2519,7 @@ pub(super) fn popup_title_row(ui: &mut egui::Ui, title: &str, width: Option<f32>
         ui.label(RichText::new(title).strong().family(egui::FontFamily::Name(BOLD_FONT_FAMILY.into())));
         if closable {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let response = ui.small_button("×");
+                let response = popup_close_button(ui,None);
                 button_left = Some(response.rect.left());
                 close = response.clicked();
             });
@@ -3214,7 +3244,10 @@ impl eframe::App for App {
         let fast = self.panes.iter().any(|p| p.loading)
             || self.job.as_ref().is_some_and(|j| !j.finished)
             || self.background_jobs.iter().any(|j| !j.finished);
-        let interactive = self.panes.iter().any(|p| p.remote.is_some() || p.vault.is_some())
+        // Settled remote panes do not need to repaint twice a second.
+        // Keep the existing 500ms safety cadence while a transfer or a
+        // visible remote protocol log is active; user input still wakes UI.
+        let interactive = self.panes.iter().any(|p| p.remote.as_ref().is_some_and(|r|r.busy.load(Ordering::Relaxed)||r.log.is_some()) || p.vault.is_some())
             || !self.original_dialogs.is_empty() || self.update_progress.is_some()
             || !self.vault_sessions.is_empty() || self.vault_transfer.is_some()
             || self.disk_copy_active() || self.password_request.is_some()

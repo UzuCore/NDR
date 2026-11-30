@@ -25,6 +25,7 @@ pub(super) struct DeleteRun {
     pub tree_target:Option<PathBuf>,
     pub paths: Vec<PathBuf>,
     pub items: Vec<(PathBuf, u32)>,
+    pub total_items:Option<u64>,
     pub index: usize,
     pub approve_all: bool,
     pub skipped: Vec<PathBuf>,
@@ -520,8 +521,9 @@ impl App {
             self.egui_ctx.request_repaint();
         }
         thread::spawn(move||{
-            if let Some(items)=fsops::find_protected_delete_items_cancellable(&paths,&cancel){
-                let _=tx.send(AsyncResult::ProtectedItems(DeleteRun{scan:wsl.then_some(cancel),tree_target,paths,items,index:0,approve_all:false,skipped:vec![]}));
+            if let Some((items,total_items))=fsops::inspect_protected_delete_items(&paths,&cancel){
+                let total_items=if wsl{total_items}else{None};
+                let _=tx.send(AsyncResult::ProtectedItems(DeleteRun{scan:wsl.then_some(cancel),tree_target,paths,items,total_items,index:0,approve_all:false,skipped:vec![]}));
             }
         });
     }
@@ -567,7 +569,10 @@ impl App {
             return;
         }
         let skipped = run.skipped.len();
-        let progress = super::file_operation::delete_progress(&run.paths, false);
+        let mut progress = super::file_operation::delete_progress(&run.paths, false);
+        // Skipped subtrees invalidate the all-items denominator. In that
+        // case retain the honest indeterminate indicator and actual count.
+        if skipped==0{progress.total_files=run.total_items;}
         let operation = if run.skipped.is_empty() {
             Operation::Delete { sources: run.paths, recycle: false }
         } else {

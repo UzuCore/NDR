@@ -463,6 +463,32 @@ pub(super) enum JobReport {
     Shred,
 }
 
+/// An unknown total is not zero percent. Keep the usual progress track
+/// and paint a bounded travelling segment without inventing a percentage.
+fn indeterminate_segment(rect:egui::Rect,time:f64)->egui::Rect{
+    let inner=rect.shrink(2.0);
+    let span=(inner.width()*0.24).max(0.0);
+    let phase=(time/1.6).rem_euclid(2.0);
+    let position=if phase<=1.0{phase}else{2.0-phase} as f32;
+    let left=inner.left()+(inner.width()-span).max(0.0)*position;
+    egui::Rect::from_min_size(egui::pos2(left,inner.top()),egui::vec2(span,inner.height().max(0.0)))
+}
+fn operation_progress_bar(ui:&mut egui::Ui,rect:egui::Rect,fraction:Option<f64>){
+    let response=ui.put(rect,egui::ProgressBar::new(fraction.unwrap_or(0.0) as f32).desired_height(rect.height()));
+    if fraction.is_none()&&ui.is_rect_visible(response.rect){
+        let time=ui.input(|i|i.time);
+        let segment=indeterminate_segment(response.rect,time);
+        ui.painter().rect_filled(segment,2.0,ui.visuals().selection.bg_fill);
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}
+#[test]
+fn batch6781_indeterminate_progress_has_visible_moving_segment(){
+    let rect=egui::Rect::from_min_size(egui::pos2(10.,20.),egui::vec2(327.,16.));
+    let first=indeterminate_segment(rect,0.0);let last=indeterminate_segment(rect,1.6);
+    assert!(first.width()>0.0&&first.height()>0.0&&last.left()>first.left());
+    for time in [0.0,0.3,1.6,2.0,3.2,100.0]{assert!(rect.contains_rect(indeterminate_segment(rect,time)));}
+}
 /// C# FileOperationProgressWindow arguments.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ProgressInfo {
@@ -805,6 +831,7 @@ impl App {
         // lRemaining: original FUN_00412558 = remaining bytes (StrFormatByteSizeW), only when the byte total is known. Initially (FUN_00411cbc) empty.
         let remaining = match info.total_bytes.filter(|t| *t > 0) {
             Some(total) if info.prefer_bytes => localized_byte_size(&self.language_pack, total.saturating_sub(job.bytes)),
+            None if info.prefer_bytes && job.bytes > 0 => localized_byte_size(&self.language_pack, job.bytes),
             _ => String::new(),
         };
         // lCount: original "(%d)" = remaining items. When the total is unknown, the done count like the C# version.
@@ -852,11 +879,7 @@ impl App {
                 }
             }
             put_left(ui, at(20.0, 71.0, 317.0, 17.0), egui::Label::new(RichText::new(&file_line).font(font.clone())).truncate());
-            let bar = match fraction {
-                Some(value) => egui::ProgressBar::new(value as f32),
-                None => egui::ProgressBar::new(0.0).animate(true),
-            };
-            ui.put(at(18.0, 94.0, 327.0, 16.0), bar.desired_height(16.0));
+            operation_progress_bar(ui,at(18.0,94.0,327.0,16.0),fraction);
             // Original btnCancelClick (0x451528): only sets the cancel flag (buttons and text stay; the job stops at its next check point).
             if put_enabled(ui, at(355.0, 90.0, 78.0, 25.0), true, egui::Button::new(&cancel_label)).clicked() {
                 cancel = true;
@@ -956,11 +979,7 @@ impl App {
                     }
                     put_left(ui, at(20.0, 71.0, 317.0, 17.0),
                         egui::Label::new(RichText::new(&file_line).font(font.clone())).truncate());
-                    let bar = match fraction {
-                        Some(value) => egui::ProgressBar::new(value as f32),
-                        None => egui::ProgressBar::new(0.0).animate(true),
-                    };
-                    ui.put(at(18.0, 94.0, 327.0, 16.0), bar.desired_height(16.0));
+                    operation_progress_bar(ui,at(18.0,94.0,327.0,16.0),fraction);
                     if put_enabled(ui, at(355.0, 90.0, 78.0, 25.0), true,
                         egui::Button::new(&cancel_label)).clicked() { cancel = true; }
                     put_left(ui, at(18.0, 116.0, 268.0, 14.0),

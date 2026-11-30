@@ -32,6 +32,7 @@ files = folders = size = 0
 last = 0.0
 preflight_at = 0.0
 prepared_entries = 0
+prepared_files = prepared_bytes = 0
 compat_required = None
 fds = []
 # A bounded table of inode identities; extra links live only in our stage.
@@ -122,7 +123,7 @@ def regular_metadata(fd, info):
 def inspect(parent, name, chain, mount, depth, descriptions):
     # Read-only preflight: reject special/reparse entries, cross-mount trees,
     # and metadata that the new fast path does not promise to reproduce.
-    global compat_required, prepared_entries, preflight_at
+    global compat_required, prepared_entries, preflight_at, prepared_files, prepared_bytes
     check()
     prepared_entries += 1
     now = time.monotonic()
@@ -152,6 +153,8 @@ def inspect(parent, name, chain, mount, depth, descriptions):
         finally:
             os.close(fd)
     elif stat.S_ISREG(info.st_mode):
+        prepared_files += 1
+        prepared_bytes += info.st_size
         if info.st_nlink > 1:
             prepared_links.add(ident(info))
             if len(prepared_links) > MAX_LINKED_INODES:
@@ -415,7 +418,12 @@ try:
             inspect(parent, name, chain, mount, 0, request['descriptions'])
             if compat_required:
                 raise Decline(compat_required)
-    send('ready')
+    if mode == 'copy':
+        send('ready', files=prepared_files, bytes=prepared_bytes)
+    elif mode == 'move':
+        send('ready', files=1)
+    else:
+        send('ready')
     authorized.wait()
     check()
     started = True
