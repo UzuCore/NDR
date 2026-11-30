@@ -6,7 +6,7 @@
 //! Difference (HANDOFF): transfers use the Rust remote module (download to a temp name then rename, name checks), and the progress bar is indeterminate when the file size is unknown.
 //! FTP remote commands send only the Rust safe control command list. An English UI shows all window text in English (C# is partly Korean).
 use super::grid::{self, Column, GridState, GridView};
-use super::original_dialogs::{DialogKind, DialogResult};
+use super::original_dialogs::{DialogKind, DialogResult, DeleteWarningMode, DeleteWarningChoice};
 use super::*;
 use ndr::fsops::ConflictChoice;
 use ndr::msgbox::{IDCANCEL, IDYES, MB_ICONEXCLAMATION, MB_OK, MB_YESNO, MB_YESNOCANCEL};
@@ -2248,11 +2248,9 @@ impl App {
         if selected.is_empty() {
             return self.remote_box(&caption, language.text("NDR.NET_SELECT_THE_REMOTE_FILES_OR_FOLDERS_TO_DELETE", "Select the remote files or folders to delete."));
         }
-        let text = net_template(language.text("NDR.NET_DELETE_CONFIRM", "Delete {count} remote items from the server?"), &[("count", &grouped(selected.len() as u64))]);
-        self.system_box(&language.text("NDR.NET_REMOTE_DELETE", "Remote delete"), &text, MB_YESNO | MB_ICONEXCLAMATION, move |app, answer, _| {
-            if answer != IDYES {
-                return;
-            }
+        let first=selected[0].name.clone();
+        self.delete_warning(DeleteWarningMode::NetworkDelete,selected.len(),&first,move|app,choice,_|{
+            if choice==DeleteWarningChoice::No{return;}
             let remaining: HashSet<String> = selected.iter().map(|e| e.remote_path.clone()).collect();
             let Some(form) = app.remote_form() else { return };
             let Some(client) = form.client.clone() else { return };

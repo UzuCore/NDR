@@ -10,6 +10,7 @@ pub(super) const INVALID_NAME_CHARACTERS: &str = "\\/:*?\"<>|";
 pub(super) enum DeleteWarningMode {
     Recycle,
     Delete,
+    NetworkDelete,
     Shred,
 }
 
@@ -407,7 +408,7 @@ impl App {
     /// C# DeleteWarningWindow.BuildMessage: for one item MSG_DELWARNING1 (mode text, file name), for several MSG_DELWARNING2 (mode text, count).
     pub(super) fn delete_warning_message(&self, mode: DeleteWarningMode, count: usize, first_name: &str) -> String {
         let mode_text = match mode {
-            DeleteWarningMode::Delete => self.language_pack.text("RES.MSG_DELWARN_DELETE", "<b>Delete</b>?\n\n"),
+            DeleteWarningMode::Delete | DeleteWarningMode::NetworkDelete => self.language_pack.text("RES.MSG_DELWARN_DELETE", "<b>Delete</b>?\n\n"),
             DeleteWarningMode::Shred => self.language_pack.text("RES.MSG_DELWARN_SHRED", "<b>Shred</b>?\n(Contents are wiped and <cFF0000>cannot be recovered</c>.)\n"),
             DeleteWarningMode::Recycle => self.language_pack.text("RES.MSG_DELWARN_RECYCLEBIN", "Move to the <b>Recycle Bin</b>?\n\n"),
         };
@@ -429,7 +430,7 @@ impl App {
         on_result: impl FnOnce(&mut App, DeleteWarningChoice, &egui::Context) + 'static,
     ) {
         let message = self.delete_warning_message(mode, count, first_name);
-        let show_delete = mode == DeleteWarningMode::Recycle && self.settings.flag("ShowDeleteButton", true);
+        let show_delete = mode == DeleteWarningMode::NetworkDelete || (mode == DeleteWarningMode::Recycle && self.settings.flag("ShowDeleteButton", true));
         let default_button = (self.settings.values.get("DefaultDeleteButton").and_then(|v| v.as_i64()).unwrap_or(2)).clamp(0, 2) as usize;
         let title = self.language_pack.text("formDelWarning.Form.Caption", "Delete");
         self.push_dialog(

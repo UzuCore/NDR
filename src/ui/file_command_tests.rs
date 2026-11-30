@@ -2604,8 +2604,8 @@ fn batch1628_wsl_tree_delete_uses_permanent_confirmation_and_verified_removal(){
     form.tree.assign_rows();form.focused=Some(item);
     let path=PathBuf::from(form.tree.full_path(item));
     app.push_original_dialog("Tree".into(),DialogKind::FolderTree(Box::new(form)),|_,_,_|{});
-    app.folder_tree_action(super::folder_tree_dialog::FolderTreeAction::Delete{recycle:true},&ctx);
-    assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{show_delete:false,..}));
+    app.finish_delete_route(vec![path.clone()],Some(path.clone()),true,false,true);
+    assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{show_delete:true,..}));
     app.answer_dialog(DialogResult::DeleteWarning(DeleteWarningChoice::No),&ctx);
     assert!(app.job.is_none());
     let DialogKind::FolderTree(form)=&app.original_dialogs.last().unwrap().kind else{panic!("tree must remain open")};
@@ -2932,4 +2932,25 @@ fn implied_archive_folders_take_the_date_of_their_first_entry() {
     let parent = &app.panes[0].entries[0];
     assert!(parent.is_parent() && parent.modified == dir.modified, "{:?} vs {:?}", parent.modified, dir.modified);
     let _ = fs::remove_dir_all(root);
+}
+#[test]
+fn batch5582_network_fallback_has_both_buttons_and_never_recycles(){
+    let (root,ctx,mut app)=fixture("network-fallback","en");
+    app.settings.set_flag("ConfirmDelete",false);
+    app.settings.set_flag("ShowDeleteButton",false);
+    let left=root.join("left");
+    for (name,choice) in [("alpha.txt",DeleteWarningChoice::Yes),("beta.txt",DeleteWarningChoice::Delete)]{
+        let path=left.join(name);
+        app.finish_delete_route(vec![path.clone()],None,true,false,true);
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{message,show_delete:true,..} if *message==app.delete_warning_message(DeleteWarningMode::Delete,1,name)));
+        answer_warning(&mut app,&ctx,choice);
+        wait_dialog_or_job(&mut app,&ctx);
+        wait_job(&mut app,&ctx);
+        assert!(!path.exists());
+    }
+    let path=left.join("gamma.log");
+    app.finish_delete_route(vec![path.clone()],None,true,false,true);
+    answer_warning(&mut app,&ctx,DeleteWarningChoice::No);
+    assert!(path.exists());
+    drop(app);fs::remove_dir_all(root).unwrap();
 }

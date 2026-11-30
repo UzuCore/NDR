@@ -841,6 +841,7 @@ enum AsyncResult {
     /// Original TNXShellChangeNotify thread notification (ThreadNotification 0x7b3830): the folder that panel was watching changed.
     FolderChanged { pane: usize, path: PathBuf, watch: Arc<AtomicBool>, queued: Arc<AtomicBool> },
     ProtectedItems(file_commands::DeleteRun),
+    DeleteRoute { paths:Vec<PathBuf>, tree_target:Option<PathBuf>, available:bool },
     TreeDeleteChecked{path:PathBuf,gone:bool},
     AttributesApplied(pane_commands::AttributeRun),
     SplitDone { source: PathBuf, outcome: Result<ndr::split::SplitResult, String>, cancelled: bool },
@@ -943,6 +944,7 @@ pub struct App {
     listing_rx: Receiver<Listing>,
     async_tx: WakeSender<AsyncResult>,
     async_rx: Receiver<AsyncResult>,
+    delete_route_pending:bool,
     disk_queues:[main_window::DiskQueue;2],
     job: Option<Job>,
     /// Independent local file jobs; the primary job keeps legacy operations compatible.
@@ -1352,6 +1354,7 @@ impl App {
             listing_rx,
             async_tx,
             async_rx,
+            delete_route_pending:false,
             disk_queues:Default::default(),
             job: None,
             background_jobs: Vec::new(),
@@ -2187,6 +2190,12 @@ impl App {
                     self.folder_changed(pane, &path, &watch);
                 }
                 AsyncResult::ProtectedItems(run) => self.protected_step(run),
+                AsyncResult::DeleteRoute{paths,tree_target,available}=>{
+                    self.delete_route_pending=false;
+                    if tree_target.is_none()||self.original_dialogs.iter().any(|d|matches!(&d.kind,original_dialogs::DialogKind::FolderTree(_))){
+                        self.finish_delete_route(paths,tree_target,true,available,true);
+                    }
+                },
                 AsyncResult::TreeDeleteChecked{path,gone}=>self.folder_tree_delete_checked(&path,gone),
                 AsyncResult::AttributesApplied(run) => self.attribute_step(run),
                 AsyncResult::SplitDone { source, outcome, cancelled } => self.split_done(source, outcome, cancelled),

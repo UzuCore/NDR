@@ -348,23 +348,20 @@ pub fn run_with_locale(
                     let _ = j.events.send(Event::Totals { files: Some(files), bytes: None });
                 }
                 let count = sources.len();
+                let mut bin_session=RecycleSession::default();
                 for (index, p) in sources.into_iter().enumerate() {
                     j.check()?;
                     let boundary = index + 1 < count;
                     if !use_bin { j.prepare_description_delete(&p); }
                     let result = if use_bin {
-                        if is_wsl_unc(&p){
-                            // Never let the Windows shell silently turn a
-                            // requested recycle operation into permanent delete.
-                            j.report(p,"WSL does not support the Windows Recycle Bin. Confirm permanent deletion instead.".into(),boundary)?;
-                            continue;
-                        }
-                        if fs::symlink_metadata(&p).is_err() {
-                            continue;
+                        match fs::symlink_metadata(&p){
+                            Ok(_)=>{},
+                            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>continue,
+                            Err(e)=>{j.report(p,e.to_string(),boundary)?;continue;}
                         }
                         // Original LAB_00412308 shows the current item before it is sent.
                         j.progress(&p);
-                        recycle(&p).map(|_| {
+                        recycle(&p,&mut bin_session).map(|_| {
                             j.files += 1;
                             j.progress(&p);
                             Disposition::Deleted
@@ -2627,7 +2624,11 @@ impl Job {
             if let Some(result)=self.delete_wsl_native(p,skipped,boundary){return result;}
         }
         let before_files=self.files;
-        let result=self.delete_filtered_listed(p,skipped,depth,boundary,None,wsl);
+        #[cfg(windows)]
+        let listed=initial.clone();
+        #[cfg(not(windows))]
+        let listed=None;
+        let result=self.delete_filtered_listed(p,skipped,depth,boundary,listed,wsl);
         #[cfg(windows)]
         if initial.as_ref().is_some_and(|m|!m.is_dir()&&!is_reparse(m))&&self.files==before_files&&result.is_err()&&!self.cancel.load(Ordering::Relaxed)&&fs::symlink_metadata(p).is_ok_and(|m|!m.is_dir()){
             // Some Linux symlinks look like regular files to the 9P client.
@@ -3107,7 +3108,55 @@ fn inside_absolute(source:&Path,target:&Path)->bool{
         target.starts_with(source)
     }
 }
-fn recycle(path: &Path) -> Result<(), String> {
+/// Network providers without a verified recoverable Trash route must not
+/// be passed to the Windows shell's FOF_ALLOWUNDO (which is only a hint).
+pub fn is_network_delete_path(path:&Path)->bool{
+    #[cfg(windows)]
+    {
+        use std::path::{Component,Prefix};
+        match path.components().next(){
+            Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::UNC(..)|Prefix::VerbatimUNC(..))=>true,
+            _=>crate::native::disk_capacity_root(path).is_some_and(|root|crate::native::is_network_drive(&root))
+                ||is_wsl_unc(path),
+        }
+    }
+    #[cfg(not(windows))]
+    {let _=path;false}
+}
+
+/// Local Windows paths retain the existing Recycle Bin route. On WSL use
+/// the distro's optional GIO provider only if it advertises can-trash.
+/// Other remote providers cannot promise recoverability.
+pub fn recycle_available(paths:&[PathBuf])->bool{
+    #[cfg(windows)]
+    {
+        let mut wsl=Vec::new();
+        for path in paths{
+            if is_wsl_unc(path){wsl.push(path.clone());}
+            else if is_network_delete_path(path){return false;}
+        }
+        wsl.is_empty()||crate::wsl_trash::can_trash(&wsl)
+    }
+    #[cfg(not(windows))]
+    {let _=paths;false}
+}
+
+#[derive(Default)]
+struct RecycleSession{
+    #[cfg(windows)]
+    wsl:Option<crate::wsl_trash::Session>,
+}
+fn recycle(path: &Path,session:&mut RecycleSession) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if is_wsl_unc(path){
+            ensure_plain_path(path)?;
+            return crate::wsl_trash::trash(path,&mut session.wsl);
+        }
+        if is_network_delete_path(path){
+            return Err("Recycle Bin is unavailable for this network path; permanent deletion requires confirmation".into());
+        }
+    }
     ensure_plain_path(path)?;
     #[cfg(windows)]
     {
@@ -3155,6 +3204,16 @@ fn recycle(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+    #[test]
+    fn batch5581_network_recycle_never_reaches_windows_shell(){
+        for p in [r"\\example.invalid\share\file",r"\\?\UNC\example.invalid\share\folder"]{
+            let path=Path::new(p);
+            assert!(is_network_delete_path(path));
+            assert!(!recycle_available(&[path.to_owned()]));
+            assert!(recycle(path,&mut RecycleSession::default()).unwrap_err().contains("confirmation"));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn normalized_containment_matches_legacy_for_copy_and_move_paths() {

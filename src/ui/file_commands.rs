@@ -391,33 +391,55 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        // WSL cannot use the Windows Recycle Bin. Require explicit permanent
-        // confirmation even when the user's ordinary recycle warning is off.
-        let recycle=recycle&&!paths.iter().any(|p|fsops::is_wsl_unc(p));
-        if self.settings.flag("ConfirmDelete", true) || !recycle {
-            let mode = if recycle { DeleteWarningMode::Recycle } else { DeleteWarningMode::Delete };
-            let first = display_name(&paths[0]);
-            self.delete_warning(mode, paths.len(), &first, move |app, choice, _| match choice {
-                DeleteWarningChoice::No => {}
-                DeleteWarningChoice::Delete => app.delete_confirmed(paths, false),
-                DeleteWarningChoice::Yes => app.delete_confirmed(paths, recycle),
+        self.request_delete_paths(paths,recycle,None);
+    }
+
+    /// Keep the same confirmation and default buttons across providers.
+    /// Capability discovery for WSL is read-only and runs off the UI thread.
+    pub(super) fn request_delete_paths(&mut self,paths:Vec<PathBuf>,recycle:bool,tree_target:Option<PathBuf>){
+        if paths.is_empty()||self.delete_route_pending{return;}
+        let network=paths.iter().any(|p|fsops::is_network_delete_path(p));
+        if recycle&&network&&paths.iter().any(|p|fsops::is_wsl_unc(p)){
+            self.delete_route_pending=true;
+            let tx=self.async_tx.clone();
+            thread::spawn(move||{
+                let available=fsops::recycle_available(&paths);
+                let _=tx.send(AsyncResult::DeleteRoute{paths,tree_target,available});
             });
             return;
         }
-        self.delete_confirmed(paths, recycle);
+        self.finish_delete_route(paths,tree_target,recycle,!network,network);
     }
 
-    fn delete_confirmed(&mut self,paths:Vec<PathBuf>,recycle:bool){
-        self.delete_confirmed_impl(paths,recycle,None);
+    pub(super) fn finish_delete_route(&mut self,paths:Vec<PathBuf>,tree_target:Option<PathBuf>,recycle:bool,available:bool,network:bool){
+        if paths.is_empty(){return;}
+        let use_bin=recycle&&available;
+        // Network fallback always confirms a permanent operation, even
+        // when ordinary recycle confirmations are disabled. Yes and Delete
+        // have identical effects; No and Escape are non-destructive.
+        if self.settings.flag("ConfirmDelete",true)||!use_bin{
+            let mode=if use_bin{DeleteWarningMode::Recycle}
+                else if network&&!available{DeleteWarningMode::NetworkDelete}
+                else{DeleteWarningMode::Delete};
+            let first=display_name(&paths[0]);
+            self.delete_warning(mode,paths.len(),&first,move|app,choice,_|match choice{
+                DeleteWarningChoice::No=>{},
+                DeleteWarningChoice::Delete=>app.delete_confirmed_impl(paths,false,tree_target),
+                DeleteWarningChoice::Yes=>app.delete_confirmed_impl(paths,use_bin,tree_target),
+            });
+        }else{self.delete_confirmed_impl(paths,use_bin,tree_target);}
     }
-    pub(super) fn delete_tree_confirmed(&mut self,path:PathBuf){
-        self.delete_confirmed_impl(vec![path.clone()],false,Some(path));
-    }
+
     fn delete_confirmed_impl(&mut self,paths:Vec<PathBuf>,recycle:bool,tree_target:Option<PathBuf>){
         if tree_target.is_none(){self.original_take_marks(&paths);}
         if recycle {
             let progress = super::file_operation::delete_progress(&paths, false);
-            return self.start_job("Delete".into(), Operation::Delete { sources: paths, recycle: true }, JobReport::Delete { recycle: true, skipped: 0 }, Some(progress));
+            let serial=self.next_job_serial;
+            self.start_job("Delete".into(),Operation::Delete{sources:paths,recycle:true},JobReport::Delete{recycle:true,skipped:0},Some(progress));
+            if self.next_job_serial!=serial{
+                if let Some(job)=self.job.as_mut(){job.tree_delete=tree_target;}
+            }
+            return;
         }
         // C# FindProtectedDeleteItems runs in Task.Run. Search separately so large trees do not freeze the screen, and pick up the result in poll.
         let tx=self.async_tx.clone();

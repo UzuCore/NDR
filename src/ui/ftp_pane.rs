@@ -1854,7 +1854,7 @@ impl App {
         }
         let items: Vec<(String, bool, String)> = self.target_entries(index).into_iter().filter_map(|e| Some((remote.remote_of(&e.path)?, e.is_dir, e.name))).collect();
         let Some(first) = items.first().map(|(_, _, name)| name.clone()) else { return };
-        self.delete_warning(DeleteWarningMode::Delete, items.len(), &first, move |app, choice, _| {
+        self.delete_warning(DeleteWarningMode::NetworkDelete, items.len(), &first, move |app, choice, _| {
             if choice == DeleteWarningChoice::No {
                 return;
             }

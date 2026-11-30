@@ -1933,15 +1933,10 @@ impl App {
         if Some(item) == form.tree.root || Path::new(&path).parent().is_none() {
             return;
         }
-        // WSL has no Windows Recycle Bin. Use the same explicit permanent
-        // confirmation and cancellable worker as the main file pane, rather
-        // than blocking the F10 window inside SHFileOperation.
-        if fsops::is_wsl_unc(Path::new(&path)){
+        // Network paths never call the shell with an unverified undo hint.
+        if fsops::is_network_delete_path(Path::new(&path)){
             let target=PathBuf::from(path);
-            let name=super::file_commands::display_name(&target);
-            self.delete_warning(DeleteWarningMode::Delete,1,&name,move|app,choice,_|{
-                if matches!(choice,DeleteWarningChoice::Yes|DeleteWarningChoice::Delete){app.delete_tree_confirmed(target);}
-            });
+            self.request_delete_paths(vec![target.clone()],recycle,Some(target));
             return;
         }
         if shell_delete(Path::new(&path), recycle) == 0 && !Path::new(&path).exists() {

@@ -8,6 +8,8 @@ pub mod fsops;
 mod wsl_delete;
 #[cfg(windows)]
 mod wsl_path;
+#[cfg(windows)]
+mod wsl_trash;
 mod operation_diagnostic;
 pub mod native;
 pub mod remote;

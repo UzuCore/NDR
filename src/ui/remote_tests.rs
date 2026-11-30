@@ -1,7 +1,7 @@
 //! Checks C# RemoteWindow, RemoteSitesWindow, RemoteSiteEditorWindow, RemotePermissionsWindow and RunRemoteCommandAsync in the Rust UI.
 //! Korean and English only. Server connections use a fake function (records the settings and returns failure); real transfers run only in the ignored test at the bottom,
 //! against a 127.0.0.1-only pyftpdlib server (isolated folder) started by that test.
-use super::original_dialogs::{DialogKind, DialogResult};
+use super::original_dialogs::{DialogKind, DialogResult, DeleteWarningChoice, DeleteWarningMode};
 use super::remote_window::{self as rw, RemoteAction};
 use super::remote_sites::SitesAction;
 use super::*;
@@ -436,8 +436,8 @@ fn remote_window_transfers_against_an_owned_ftp_server() {
         let index = form(&mut app).items.iter().position(|r| r.name == "renamed").unwrap();
         form(&mut app).remote_grid.selected = [index].into_iter().collect();
         app.remote_action(RemoteAction::Delete, &ctx);
-        assert_eq!(boxed(&app), ("원격 삭제".to_owned(), "원격 항목 1개를 서버에서 삭제할까요?".to_owned()));
-        app.answer_message_box(6, &ctx);
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{message,show_delete:true,..} if *message==app.delete_warning_message(DeleteWarningMode::NetworkDelete,1,"renamed")));
+        app.answer_dialog(DialogResult::DeleteWarning(DeleteWarningChoice::Yes),&ctx);
         wait_until(&mut app, &ctx, |app| app.remote_form().is_some_and(|f| f.busy.is_none() && f.listing_valid && !f.items.iter().any(|r| r.name == "renamed")));
         assert!(!served.join("docs").join("renamed").exists());
         // Permissions: permission window (OK) -> "changed permissions of 1/1 items, skipped 0".
@@ -780,7 +780,7 @@ fn ftp_pane_mode_connects_lists_transfers_and_disconnects_like_the_original() {
     // Original miShredClick (0x431c60) -> FUN_0042c734: the FTP mode branch shows the FTP delete confirmation (no Recycle Bin button) regardless of the mode.
     app.panes[0].cursor = app.panes[0].entries.iter().position(|e| e.name == "a.txt").unwrap();
     app.dispatch("shred", &ctx);
-    assert!(matches!(app.original_dialogs.last().map(|d| &d.kind), Some(DialogKind::DeleteWarning { show_delete: false, .. })), "shred goes to the FTP delete");
+    assert!(matches!(app.original_dialogs.last().map(|d| &d.kind), Some(DialogKind::DeleteWarning { show_delete: true, .. })), "shred goes to the FTP delete");
     app.answer_dialog(DialogResult::DeleteWarning(super::original_dialogs::DeleteWarningChoice::No), &ctx);
     assert!(app.job.is_none() && app.original_dialogs.is_empty() && app.msgboxes.is_empty());
     // Commands that only work on local files are still blocked.
@@ -819,7 +819,7 @@ fn ftp_pane_mode_connects_lists_transfers_and_disconnects_like_the_original() {
     // FTP branch of original FUN_0042c734: delete confirmation without the Recycle Bin -> FTP delete.
     app.panes[0].cursor = app.panes[0].entries.iter().position(|e| e.name == "made").unwrap();
     app.dispatch("deleteRecycle", &ctx);
-    assert!(matches!(app.original_dialogs.last().map(|d| &d.kind), Some(DialogKind::DeleteWarning { show_delete: false, .. })), "no recycle bin on FTP");
+    assert!(matches!(app.original_dialogs.last().map(|d| &d.kind), Some(DialogKind::DeleteWarning { show_delete: true, .. })), "FTP has both permanent-delete choices");
     app.answer_dialog(DialogResult::DeleteWarning(super::original_dialogs::DeleteWarningChoice::Yes), &ctx);
     wait_until(&mut app, &ctx, |app| app.job.as_ref().is_none_or(|j| j.finished) && !app.panes[0].loading && !app.panes[0].entries.iter().any(|e| e.name == "made"));
     assert!(!FAKE_FTP.lock().unwrap().contains_key("/pub/made"));
