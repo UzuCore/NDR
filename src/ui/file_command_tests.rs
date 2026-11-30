@@ -1029,6 +1029,62 @@ fn narrow_shortcut_window_remains_scrollable_after_resize() {
 }
 
 #[test]
+fn shortcut_table_selects_the_entire_row_and_keeps_geometry_when_filtered() {
+    let (root, ctx, mut app) = fixture("shortcut-table", "en");
+    app.settings.set_text("OriginalShortcutMapText", "NEXUSFILESHORTCUT1.0\r\nmiOpen=Enter\r\nmiCopy=F5\r\n");
+    app.show_shortcut_window();
+    let total = app.shortcut_rows("").len();
+    let row = app.shortcut_rows("").into_iter().find(|r| r.name == "miOpen").unwrap();
+    let mut time = 0.0;
+    let mut run = |app: &mut App, events| {
+        time += 0.05;
+        let out = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(944.0, 681.0))),
+            time: Some(time), predicted_dt: 0.05, events, ..Default::default()
+        }, |ctx| {
+            super::panes::windows_double_press(ctx);
+            app.shortcut_window_ui(ctx);
+        });
+        fn collect(shape: &egui::epaint::Shape, clip: egui::Rect, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => for shape in shapes { collect(shape, clip, texts); },
+                egui::epaint::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    if rect.is_positive() && clip.contains_rect(rect) { texts.push((text.galley.job.text.clone(), rect)); }
+                }
+                _ => {}
+            }
+        }
+        let mut texts=Vec::new();
+        for item in &out.shapes { collect(&item.shape,item.clip_rect,&mut texts); }
+        texts
+    };
+    let mut painted=Vec::new();
+    for _ in 0..4 { painted=run(&mut app,vec![]); }
+    let before=ctx.memory(|m|m.area_rect(egui::Id::new("ndr-shortcut-window"))).unwrap();
+    assert!(painted.iter().any(|(t,_)|t==&format!("{total}/{total}")));
+    let key_rect=painted.iter().find(|(t,_)|t=="Enter").expect("key column is visible").1;
+    let point=key_rect.center();
+    let pointer=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+    for _ in 0..2 {
+        run(&mut app,vec![egui::Event::PointerMoved(point),pointer(true)]);
+        run(&mut app,vec![pointer(false)]);
+    }
+    assert_eq!(app.shortcut_window.as_ref().unwrap().selected,Some(row.index));
+    assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::EditShortcut(form) if form.caption==row.caption));
+    app.answer_dialog(DialogResult::EditShortcut(Some("Ctrl+Shift+K".into())),&ctx);
+    let map=ndr::compat::ShortcutMap::parse(app.settings.values.get("OriginalShortcutMapText").and_then(|v|v.as_str()));
+    assert_eq!(map.resolve(ndr::compat::text_to_shortcut("Ctrl+Shift+K")).as_deref(),Some("miOpen"));
+    assert_eq!(App::menu_shortcut_text("open",&map),"Ctrl+Shift+K");
+    app.shortcut_window.as_mut().unwrap().filter="__no_matching_shortcut__".into();
+    for _ in 0..4 { painted=run(&mut app,vec![egui::Event::PointerMoved(egui::Pos2::ZERO)]); }
+    let after=ctx.memory(|m|m.area_rect(egui::Id::new("ndr-shortcut-window"))).unwrap();
+    assert!(painted.iter().any(|(t,_)|t==&format!("0/{total}")));
+    assert!((before.width()-after.width()).abs()<=2.0&&(before.height()-after.height()).abs()<=2.0,"{before:?} -> {after:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn narrow_shortcut_editor_accepts_escape_and_button_clicks_without_closing_list() {
     let (root, ctx, mut app) = fixture("compact-shortcut-editor", "de");
     app.settings.set_text("OriginalShortcutMapText", "NEXUSFILESHORTCUT1.0\r\nmiOpen=Enter\r\nmiCopy=F5\r\n");
