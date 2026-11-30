@@ -150,6 +150,13 @@ impl App {
                 } else {
                     format!("{}: {message}", path.display())
                 }),
+                Event::DeleteCommentWarning{path,message}=>{
+                    if let Some((count,_))=job.delete_comment_warning.as_mut(){
+                        *count=count.saturating_add(1);
+                    }else{
+                        job.delete_comment_warning=Some((1,format!("{}: {message}",path.display())));
+                    }
+                }
                 Event::Failure {
                     path,
                     message,

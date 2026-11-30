@@ -330,8 +330,23 @@ def count_entry(parent, name, chain, mount, depth):
         fd = open_dir(parent, name, info, mount)
         try:
             inside = chain + [(parent, name, ident(info))]
-            for child in os.listdir(fd):
-                count_entry(fd, child, inside, mount, depth + 1)
+            # This read-only walk owns the opened directory fd. Its
+            # identity and ancestry are checked before descending and
+            # after enumeration. Ordinary leaves need no repeated full
+            # ancestor traversal; no cached result authorizes a mutation.
+            with os.scandir(fd) as children:
+                for child in children:
+                    check()
+                    child_info = child.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(child_info.st_mode):
+                        count_entry(fd, child.name, inside, mount, depth + 1)
+                    elif stat.S_ISREG(child_info.st_mode):
+                        if depth + 1 > 256:
+                            raise OSError('Directory nesting exceeds 256')
+                        files += 1
+                        size += child_info.st_size
+                    elif depth + 1 > 256:
+                        raise OSError('Directory nesting exceeds 256')
             verify(inside)
             if signature(os.fstat(fd)) != signature(info):
                 raise OSError('Directory changed during folder-size scan')

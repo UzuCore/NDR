@@ -990,6 +990,7 @@ impl App {
         let report = job.report.clone();
         let errors = job.errors.clone();
         let fatal = job.fatal.clone();
+        let comment_warning=job.delete_comment_warning.clone();
         let (files, interactive, skipped, title) = (job.files, job.interactive, job.skipped, job.title.clone());
         let (chime, custom_status, bytes) = (job.chime, job.custom_status, job.bytes);
         let unreported: Vec<String> = errors.iter().skip(interactive.min(errors.len())).cloned().collect();
@@ -1013,6 +1014,17 @@ impl App {
                     self.language_pack.text("NDR.OP_TRANSFER_PARTIAL", "Operation partially completed"),
                     super::file_commands::operation_format(&self.language_pack, "NDR.OP_TRANSFER_PARTIAL_DETAIL", "{0} completed · {1} errors · {2} skipped", &[&files, &errors.len(), &skipped]),
                 );
+            } else if let Some((count,detail))=&comment_warning{
+                // The deleted file is gone; a separate nonmodal warning
+                // describes the failed comment maintenance. Never claim
+                // the selected files could not be deleted.
+                let title=match &report{
+                    JobReport::Delete{recycle:true,..}=>self.language_pack.text("NDR.OP_TRANSFER_RECYCLE_DONE","Moved to Recycle Bin"),
+                    JobReport::Delete{..}=>self.language_pack.text("NDR.OP_TRANSFER_DELETE_DONE","Delete completed"),
+                    JobReport::Shred=>self.language_pack.text("NDR.OP_TRANSFER_SHRED_DONE","Shredding completed"),
+                    _=>self.language_pack.text("NDR.OP_TRANSFER_PARTIAL","Operation partially completed"),
+                };
+                self.warning_notice_operation(title,format!("descript.dat ({count}): {detail}"));
             } else {
                 let completion = match &report {
                     JobReport::Transfer { verb, .. } => if verb.1.eq_ignore_ascii_case("move") || verb.1.eq_ignore_ascii_case("moving") {
@@ -1106,6 +1118,12 @@ impl App {
                 if !cancelled && failed == 0 && skipped == 0 && files > 0 {
                     self.play_operation_completion_sound();
                 }
+                if let Some((count,detail))=&comment_warning{
+                    // Keep the information available even when completion
+                    // toasts are disabled; actual deletion failures remain
+                    // in the original error dialog below.
+                    self.status.push_str(&format!(" | descript.dat ({count}): {detail}"));
+                }
                 let mut rest = unreported;
                 rest.extend(fatal);
                 if !rest.is_empty() {
@@ -1119,6 +1137,7 @@ impl App {
                 if all.is_empty() {
                     self.status = self.language_pack.text("NDR.OP_TRANSFER_SHREDDING_FINISHED", "Shredding finished.");
                     self.play_operation_completion_sound();
+                    if let Some((count,detail))=&comment_warning{self.status.push_str(&format!(" | descript.dat ({count}): {detail}"));}
                 } else {
                     let title = self.language_pack.text("NDR.OP_TRANSFER_SOME_ITEMS_COULD_NOT_BE_SHREDDED", "Some items could not be shredded.");
                     self.text = Some(TextDocument { title, text: all.join("\r\n") });

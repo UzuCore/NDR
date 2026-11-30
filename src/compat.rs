@@ -2035,16 +2035,28 @@ pub fn remove_descriptions(directory: &Path, names: &[String]) -> Result<(), Str
 pub(crate) fn remove_deleted_descriptions(
     directory: &Path, identity: (u32, u64, u64), names: &[String],
 ) -> Result<(), String> {
+    remove_deleted_descriptions_impl(directory,Some(identity),names)
+}
+#[cfg(windows)]
+pub(crate) fn remove_deleted_descriptions_immediate(directory:&Path,names:&[String])->Result<(),String>{
+    remove_deleted_descriptions_impl(directory,None,names)
+}
+#[cfg(windows)]
+fn remove_deleted_descriptions_impl(directory:&Path,identity:Option<(u32,u64,u64)>,names:&[String])->Result<(),String>{
     if names.is_empty() { return Ok(()); }
     let _write = description_write_guard()?;
     let check_directory = || -> Result<(), String> {
         crate::fsops::ensure_plain_path(directory)?;
-        if crate::native::folder_size_identity(directory) != Some(identity) {
+        if identity.is_some()&&crate::native::folder_size_identity(directory)!=identity {
             return Err(format!("Description directory changed: {}", directory.display()));
         }
         Ok(())
     };
-    check_directory()?;
+    // A missing comment file needs no modification. In particular do not
+    // report a failed deletion merely because a remote directory's
+    // creation timestamp or file identity changed during the operation.
+    // No metadata write is permitted until the identity check below.
+    crate::fsops::ensure_plain_path(directory)?;
     let metadata_path = directory.join("descript.dat");
     match fs::symlink_metadata(&metadata_path) {
         Ok(m) if crate::fsops::is_reparse(&m) || !m.is_file() =>
@@ -2053,6 +2065,7 @@ pub(crate) fn remove_deleted_descriptions(
         Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     }
+    check_directory()?;
     let mut entries = description_data(directory)?;
     let present: HashSet<_> = entries.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
     let mut missing = HashSet::with_capacity(names.len());
@@ -2960,6 +2973,11 @@ mod tests {
         assert_eq!(actual.get("again.txt").map(String::as_str),Some("new note"));
         assert_eq!(actual.get("keep.txt").map(String::as_str),Some("old note"));
         assert_eq!(fs::read(dir.join("again.txt")).unwrap(),b"new file");
+        // A directory with no comment file needs no metadata write, even
+        // if the cached identity has become invalid on a remote provider.
+        let no_comments=root.join("no-comments");fs::create_dir(&no_comments).unwrap();
+        remove_deleted_descriptions(&no_comments,(0,0,0),&["gone.txt".into()]).unwrap();
+        assert!(!no_comments.join("descript.dat").exists());
         let previous=root.join("previous");
         fs::rename(&dir,&previous).unwrap();
         fs::create_dir(&dir).unwrap();

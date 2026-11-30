@@ -402,10 +402,15 @@ impl App {
         if recycle&&network&&paths.iter().any(|p|fsops::is_wsl_unc(p)){
             self.delete_route_pending=true;
             let tx=self.async_tx.clone();
-            thread::spawn(move||{
+            let repaint=self.egui_ctx.clone();
+            let spawned=thread::Builder::new().name("ndr-delete-route".into()).spawn(move||{
                 let available=fsops::recycle_available(&paths);
-                let _=tx.send(AsyncResult::DeleteRoute{paths,tree_target,available});
+                if tx.send(AsyncResult::DeleteRoute{paths,tree_target,available}).is_ok(){repaint.request_repaint();}
             });
+            if spawned.is_err(){
+                self.delete_route_pending=false;
+                self.status=self.language_pack.text("NDR.OP_TRANSFER_OPERATION_FAILED","Operation failed");
+            }
             return;
         }
         self.finish_delete_route(paths,tree_target,recycle,!network,network);

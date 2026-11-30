@@ -179,6 +179,9 @@ pub enum Event {
         path: PathBuf,
         message: String,
     },
+    /// A successful delete may be followed by a comment cleanup failure.
+    /// This is not a failed file deletion; retain the diagnostic separately.
+    DeleteCommentWarning { path:PathBuf, message:String },
     /// C# FileOperationControl.ReportError (with an ErrorResolver): answer true = continue. With can_continue false it only notifies.
     Failure {
         path: PathBuf,
@@ -352,7 +355,7 @@ pub fn run_with_locale(
                 for (index, p) in sources.into_iter().enumerate() {
                     j.check()?;
                     let boundary = index + 1 < count;
-                    if !use_bin { j.prepare_description_delete(&p); }
+                    j.prepare_description_delete(&p);
                     let result = if use_bin {
                         match fs::symlink_metadata(&p){
                             Ok(_)=>{},
@@ -370,8 +373,7 @@ pub fn run_with_locale(
                         j.delete_filtered(&p, &[], 0, boundary)
                     };
                     match result {
-                        Ok(Disposition::Deleted) if !use_bin => j.queue_deleted_description(&p),
-                        Ok(Disposition::Deleted) => j.remove_description(&p),
+                        Ok(Disposition::Deleted) => j.queue_deleted_description(&p),
                         // A child may have failed after earlier children were
                         // removed. The parent still exists: keep its comment.
                         Ok(Disposition::Skipped | Disposition::Failed) => {},
@@ -1279,6 +1281,21 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    fn batch5882_comment_cleanup_is_not_a_delete_failure(){
+        let root=fixture();
+        let dir=root.join("descript.dat");fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("keep"),b"must not change").unwrap();
+        let file=root.join("owned.txt");fs::write(&file,b"owned").unwrap();
+        let events=run_events(Operation::Delete{sources:vec![file.clone()],recycle:false});
+        assert!(!file.exists());assert_eq!(fs::read(dir.join("keep")).unwrap(),b"must not change");
+        assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Failure{..}|Event::Fatal(_))),"{events:?}");
+        assert_eq!(events.iter().filter(|e|matches!(e,Event::DeleteCommentWarning{..})).count(),1);
+        assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:1,bytes:5})));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn permanent_delete_partial_failure_preserves_parent_description_and_successful_cleanup() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -2161,7 +2178,7 @@ impl Job {
         if let Some(batch)=self.deleted_descriptions.take() {
             if !batch.names.is_empty() {
                 if let Err(message)=compat::remove_deleted_descriptions(&batch.directory,batch.identity,&batch.names) {
-                    let _=self.events.send(Event::Error{path:batch.directory.join("descript.dat"),message});
+                    let _=self.events.send(Event::DeleteCommentWarning{path:batch.directory.join("descript.dat"),message});
                 }
             }
         }
@@ -2172,13 +2189,14 @@ impl Job {
         }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             if !compat::is_description_file(name) {
-                if let Err(message) = compat::remove_descriptions(
-                    path.parent().unwrap_or(Path::new(".")),
-                    &[name.into()],
-                ) {
-                    let _ = self.events.send(Event::Error {
-                        path: path.to_owned(),
-                        message,
+                let directory=path.parent().unwrap_or(Path::new("."));
+                #[cfg(windows)]
+                let result=compat::remove_deleted_descriptions_immediate(directory,&[name.into()]);
+                #[cfg(not(windows))]
+                let result=compat::remove_descriptions(directory,&[name.into()]);
+                if let Err(message)=result{
+                    let _=self.events.send(Event::DeleteCommentWarning{
+                        path:directory.join("descript.dat"),message,
                     });
                 }
             }
@@ -3865,6 +3883,50 @@ mod optimized_delete_tests {
         assert!(saw_progress);assert!(stop.load(Ordering::Relaxed));assert_eq!(fs::read_dir(&source).unwrap().count(),1800);
         match result{Some(Err(_))=>assert!(!target.exists()),Some(Ok(out))=>{assert_eq!(out.files,1800);assert_eq!(fs::read_dir(&target).unwrap().count(),1800);},None=>panic!("native cancellation path unsupported")}
         assert!(!fs::read_dir(&root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".ndr-wsl-copy-")));println!("WSL_CANCEL committed={} source_intact=true stage_clean=true",target.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires explicitly prepared NDR-owned WSL fixture"]
+    fn batch5881_wsl_delete_completion_matches_actual_result(){
+        let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").unwrap());
+        assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("ndr-wsl-io-qa-"));
+        assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
+        for with_desc in [false,true]{
+            let dir=root.join(format!("delete-popup-{with_desc}"));
+            fs::create_dir(&dir).unwrap();
+            let a=dir.join("a.txt");let b=dir.join("b.txt");let keep=dir.join("keep.txt");
+            fs::write(&a,b"a").unwrap();fs::write(&b,b"bb").unwrap();fs::write(&keep,b"keep").unwrap();
+            if with_desc{for (name,note) in [("a.txt","first"),("b.txt","second"),("keep.txt","preserve")]{compat::set_description(&dir,name,note,false).unwrap();}}
+            let before=crate::native::folder_size_identity(&dir);
+            let (tx,rx)=mpsc::channel();
+            run(Operation::Delete{sources:vec![a.clone(),b.clone()],recycle:false},tx,Arc::new(AtomicBool::new(false)));
+            let events=rx.into_iter().collect::<Vec<_>>();
+            let after=crate::native::folder_size_identity(&dir);
+            println!("DELETE_POPUP with_desc={with_desc} before={before:?} after={after:?} events={events:?}");
+            assert!(!a.exists()&&!b.exists());assert_eq!(fs::read(&keep).unwrap(),b"keep");
+            let errors=events.iter().filter(|e|matches!(e,Event::Error{..}|Event::Failure{..}|Event::Fatal(_))).count();
+            let desc_ok=!with_desc||compat::read_descriptions(&dir,false).is_ok_and(|m|m.len()==1&&m.get("keep.txt").is_some_and(|s|s=="preserve"));
+            fs::remove_dir_all(dir).unwrap();
+            assert_eq!(errors,0,"unexpected deletion popup: {events:?}");
+            assert!(desc_ok,"description cleanup did not preserve remaining metadata");
+            assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:2,bytes:3})));
+        }
+        // An invalid comment-file path must not be classified as a
+        // deletion failure once the selected object has been removed.
+        let dir=root.join("delete-popup-invalid-comment");fs::create_dir(&dir).unwrap();
+        let metadata=dir.join("descript.dat");fs::create_dir(&metadata).unwrap();
+        fs::write(metadata.join("keep"),b"metadata object preserved").unwrap();
+        let path=dir.join("owned.txt");fs::write(&path,b"owned").unwrap();
+        let (tx,rx)=mpsc::channel();
+        run(Operation::Delete{sources:vec![path.clone()],recycle:false},tx,Arc::new(AtomicBool::new(false)));
+        let events=rx.into_iter().collect::<Vec<_>>();
+        println!("DELETE_POPUP invalid_comment source_exists={} events={events:?}",path.exists());
+        assert!(!path.exists());assert_eq!(fs::read(metadata.join("keep")).unwrap(),b"metadata object preserved");
+        fs::remove_dir_all(dir).unwrap();
+        assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Failure{..}|Event::Fatal(_))),"{events:?}");
+        assert_eq!(events.iter().filter(|e|matches!(e,Event::DeleteCommentWarning{..})).count(),1);
+        assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:1,bytes:5})));
     }
     #[cfg(windows)]
     #[test]

@@ -748,3 +748,29 @@ fn collision_window_renders_selected_labels_for_every_bundled_locale() {
         }
     }
 }
+
+#[test]
+fn batch5883_delete_result_does_not_turn_comment_warning_into_failure_popup(){
+    let (root,_ctx,mut app)=fixture("delete-comment-warning");
+    app.settings.set_flag("ShowCompletionToast",false);
+    let (tx,rx)=mpsc::channel();
+    let mut job=Job::new(rx,Arc::new(AtomicBool::new(false)),"Delete".into());
+    job.report=file_operation::JobReport::Delete{recycle:false,skipped:0};
+    app.job=Some(job);
+    tx.send(Event::DeleteCommentWarning{path:root.join("descript.dat"),message:"comment access denied".into()}).unwrap();
+    tx.send(Event::Finished{cancelled:false,files:1,bytes:5}).unwrap();
+    app.poll_active_job_events();
+    assert!(app.job.as_ref().unwrap().errors.is_empty());
+    assert!(app.text.is_none(),"successful delete must not show the could-not-delete window");
+    assert!(app.status.contains("descript.dat")&&app.status.contains("comment access denied"));
+    assert!(app.original_dialogs.is_empty());
+    // A true failure must still produce the original error window.
+    let (tx,rx)=mpsc::channel();let mut job=Job::new(rx,Arc::new(AtomicBool::new(false)),"Delete".into());
+    job.report=file_operation::JobReport::Delete{recycle:false,skipped:0};
+    app.job=Some(job);
+    tx.send(Event::Error{path:root.join("left/a.txt"),message:"real deletion failure".into()}).unwrap();
+    tx.send(Event::Finished{cancelled:false,files:0,bytes:0}).unwrap();
+    app.poll_active_job_events();
+    assert!(app.text.as_ref().is_some_and(|d|d.text.contains("real deletion failure")));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}

@@ -725,6 +725,9 @@ struct Job {
     files: u64,
     bytes: u64,
     errors: Vec<String>,
+    // Comment cleanup is auxiliary to successful deletion. Store one
+    // detailed diagnostic and a count, not an unbounded list of warnings.
+    delete_comment_warning:Option<(usize,String)>,
     title: String,
     finished: bool,
     /// Clipboard extraction displays a delayed, compact progress panel.
@@ -766,6 +769,7 @@ impl Job {
             files: 0,
             bytes: 0,
             errors: vec![],
+            delete_comment_warning:None,
             title,
             finished: false,
             archive_clipboard_started: None,
