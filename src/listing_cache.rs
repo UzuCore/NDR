@@ -578,12 +578,15 @@ fn may_list(path:&Path)->bool{
 }
 fn update_modified(path:&Path, entries:&mut [CachedEntry],names:&HashSet<OsString>,
     linked:&mut HashSet<OsString>,show_hidden:bool,cancel:&AtomicBool)->Result<HashSet<OsString>,()>{
-    let mut found=HashSet::new();let mut changed=HashSet::new();let mut wide=Vec::new();
+    // Borrow the notification names: unchanged entries no longer allocate a
+    // second OsString solely to prove that every requested name was seen.
+    let mut found=HashSet::<&OsStr>::with_capacity(names.len());
+    let mut changed=HashSet::new();let mut wide=Vec::new();
     let mut probe=FolderPathProbe::new(path);
     for (i,entry) in entries.iter_mut().enumerate(){
         if i%256==0 && cancel.load(Ordering::Relaxed){return Err(())}
-        if !names.contains(entry.name.as_ref()){continue}
-        if !found.insert(entry.name.to_os_string())||entry.is_dir||entry.attributes&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Err(())}
+        let Some(name)=names.get(entry.name.as_ref())else{continue};
+        if !found.insert(name.as_os_str())||entry.is_dir||entry.attributes&FILE_ATTRIBUTE_REPARSE_POINT!=0{return Err(())}
         let m=match probe.as_mut().and_then(|p|p.fresh(entry.name.as_ref())){
             Some(m)=>m,None=>fresh_regular(&path.join(entry.name.as_ref()),&mut wide).map_err(|_|())?,
         };
@@ -595,7 +598,7 @@ fn update_modified(path:&Path, entries:&mut [CachedEntry],names:&HashSet<OsStrin
             changed.insert(entry.name.to_os_string());
         }
     }
-    for name in names.difference(&found){
+    for name in names.iter().filter(|name|!found.contains(name.as_os_str())){
         if !linked.contains(name){return Err(())}
         let m=match probe.as_mut().and_then(|p|p.fresh(name)){
             Some(m)=>m,None=>fresh_regular(&path.join(name),&mut wide).map_err(|_|())?,
@@ -606,7 +609,7 @@ fn update_modified(path:&Path, entries:&mut [CachedEntry],names:&HashSet<OsStrin
 }
 // For structural edits we must know the exact enumerated long name,
 // rather than accepting case folding or a short-name alias.
-fn exact_present(path:&Path,name:&OsString)->Result<bool,()>{
+fn exact_present(path:&Path,name:&OsStr)->Result<bool,()>{
     let target=path.join(name);
     let mut wide:Vec<u16>=target.as_os_str().encode_wide().chain(Some(0)).collect();
     if wide.len()>=260&&!target.as_os_str().to_string_lossy().starts_with(r"\\?\"){
@@ -619,7 +622,7 @@ fn exact_present(path:&Path,name:&OsString)->Result<bool,()>{
     }
     unsafe{FindClose(h);}
     let len=data.cFileName.iter().position(|&u|u==0).ok_or(())?;
-    if OsString::from_wide(&data.cFileName[..len])!=*name{return Err(())}
+    if OsString::from_wide(&data.cFileName[..len]).as_os_str()!=name{return Err(())}
     if data.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)!=0{return Err(())}
     Ok(true)
 }
@@ -632,9 +635,11 @@ fn ordinary_cached(e:&CachedEntry)->bool{
 // names, directory/vault/reparse changes and hidden transitions relist.
 fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
     show_hidden:bool,cancel:&AtomicBool)->Result<(HashSet<OsString>,Vec<OsString>),()>{
-    let touched:HashSet<&OsString>=events.iter().map(|(_,name)|name).collect();
-    if touched.len()>MAX_CHANGED||events.len()>512{return Err(())}
-    let mut states:HashMap<OsString,(bool,bool)>=touched.into_iter().map(|name|(name.clone(),(false,false))).collect();
+    if events.len()>512{return Err(())}
+    // The journal owns the names for the entire reconciliation. Use one
+    // borrowed-key map instead of a touched set followed by cloned names.
+    let mut states:HashMap<&OsStr,(bool,bool)>=events.iter().map(|(_,name)|(name.as_os_str(),(false,false))).collect();
+    if states.len()>MAX_CHANGED{return Err(())}
     for (i,row) in old.entries.iter().enumerate(){
         if i%256==0&&cancel.load(Ordering::Relaxed){return Err(())}
         if let Some(state)=states.get_mut(row.name.as_ref()){
@@ -643,7 +648,7 @@ fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
         }
     }
     for (action,name) in events{
-        let state=states.get_mut(name).ok_or(())?;
+        let state=states.get_mut(name.as_os_str()).ok_or(())?;
         match (*action,state.1){
             (FILE_ACTION_ADDED|FILE_ACTION_RENAMED_NEW_NAME,false)=>state.1=true,
             (FILE_ACTION_REMOVED|FILE_ACTION_RENAMED_OLD_NAME,true)=>state.1=false,
@@ -653,7 +658,7 @@ fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
     }
     let mut removed=Vec::new();let mut updates=HashMap::new();let mut wide=Vec::new();
     let mut probe=FolderPathProbe::new(path);
-    for (name,(was,exists)) in &states{
+    for (&name,(was,exists)) in &states{
         if cancel.load(Ordering::Relaxed)||old.linked.contains(name)
             ||Path::new(name).extension().is_some_and(|x|x.eq_ignore_ascii_case("ndr")){return Err(())}
         if exact_present(path,name)?!=*exists{return Err(())}
@@ -662,11 +667,11 @@ fn reconcile_structural(path:&Path,old:&mut Snapshot,events:&[(u32,OsString)],
                 Some(m)=>m,None=>fresh_regular(&path.join(name),&mut wide).map_err(|_|())?,
             };
             if fresh.links!=1||(!show_hidden&&fresh.attributes&6!=0){return Err(())}
-            updates.insert(name.clone(),CachedEntry{name:Box::from(name.as_os_str()),size:fresh.size,
+            updates.insert(name,CachedEntry{name:Box::from(name),size:fresh.size,
                 modified:fresh.modified,attributes:fresh.attributes,is_dir:false});
-        }else if *was{removed.push(name.clone());}
+        }else if *was{removed.push(name.to_os_string());}
     }
-    let changed:HashSet<_>=updates.keys().cloned().collect();
+    let changed:HashSet<_>=updates.keys().map(|name|name.to_os_string()).collect();
     let final_len=old.entries.len().checked_sub(removed.len()).and_then(|n|n.checked_add(states.values().filter(|&&(was,exists)|!was&&exists).count())).ok_or(())?;
     if final_len>MAX_ROWS{return Err(())}
     old.entries.retain_mut(|row|match states.get(row.name.as_ref()){

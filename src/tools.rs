@@ -497,7 +497,7 @@ pub fn folder_size_summary(roots: &[PathBuf], cancel: &AtomicBool) -> Option<Fol
             // only a complete bounded scan; otherwise switch to Linux-local
             // enumeration, never combine partial counts from two backends.
             let mut quick=FolderSizeSummary::default();
-            let mut budget=(2048,std::time::Instant::now()+std::time::Duration::from_millis(65));
+            let mut budget=FolderScanBudget::wsl_quick();
             if scan_known_directory(root,cancel,&mut quick,false,Some(&mut budget)).is_some()&&quick.errors.is_empty(){
                 summary.merge(quick);continue;
             }
@@ -529,19 +529,33 @@ pub(crate) fn folder_size_summary_known_directory(root: &Path, cancel: &AtomicBo
 pub(crate) fn folder_size_summary_bounded(root:&Path,cancel:&AtomicBool,limit:usize,
     deadline:std::time::Instant)->Option<FolderSizeSummary>{
     let mut summary=FolderSizeSummary::default();
-    let mut budget=(limit,deadline);
+    let mut budget=FolderScanBudget{remaining:limit,deadline,max_folders:None};
     scan_known_directory(root,cancel,&mut summary,true,Some(&mut budget))?;
     Some(summary)
 }
-fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSizeSummary,
-    verify:bool,mut budget:Option<&mut (usize,std::time::Instant)>) -> Option<()> {
-    let mut take_budget=||{
-        if let Some((remaining,deadline))=budget.as_deref_mut(){
-            if *remaining==0||std::time::Instant::now()>=*deadline{return false}
-            *remaining-=1;
-        }
+/// A bounded attempt is all-or-nothing. A wide WSL tree is handed to the
+/// native helper before descending hundreds of UNC directory handles.
+/// Give genuinely small trees enough time to avoid process startup cost.
+struct FolderScanBudget{
+    remaining:usize,
+    deadline:std::time::Instant,
+    max_folders:Option<u64>,
+}
+impl FolderScanBudget{
+    fn wsl_quick()->Self{
+        Self{remaining:2048,deadline:std::time::Instant::now()+std::time::Duration::from_millis(180),max_folders:Some(64)}
+    }
+    fn take(&mut self)->bool{
+        if self.remaining==0||std::time::Instant::now()>=self.deadline{return false;}
+        self.remaining-=1;
         true
-    };
+    }
+    fn permits_folders(&self,count:u64)->bool{
+        self.max_folders.is_none_or(|limit|count<=limit)
+    }
+}
+fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSizeSummary,
+    verify:bool,mut budget:Option<&mut FolderScanBudget>) -> Option<()> {
     use std::os::windows::fs::MetadataExt;
     const REPARSE: u32 = 0x400;
     const DIRECTORY: u32 = 0x10;
@@ -549,9 +563,10 @@ fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSi
         if summary.errors.len() < 100 { summary.errors.push(format!("{}: {message}", path.display())); }
     };
     summary.folders += 1;
+    if budget.as_deref().is_some_and(|b|!b.permits_folders(summary.folders)){return None;}
     let mut pending = vec![root.to_path_buf()];
     while let Some(folder) = pending.pop() {
-        if check_cancel(cancel).is_err() || !take_budget() {
+        if check_cancel(cancel).is_err() || !budget.as_deref_mut().is_none_or(FolderScanBudget::take) {
             return None;
         }
         // A directory could have become a junction after its parent's
@@ -575,7 +590,7 @@ fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSi
             // A single huge directory can contain millions of files.
             // Navigation and foreground file operations must cancel
             // automatic enumeration without waiting for that whole folder.
-            if check_cancel(cancel).is_err() || !take_budget() {
+            if check_cancel(cancel).is_err() || !budget.as_deref_mut().is_none_or(FolderScanBudget::take) {
                 return None;
             }
             let entry = match entry {
@@ -598,6 +613,7 @@ fn scan_known_directory(root: &Path, cancel: &AtomicBool, summary: &mut FolderSi
             }
             if attributes & DIRECTORY != 0 {
                 summary.folders += 1;
+                if budget.as_deref().is_some_and(|b|!b.permits_folders(summary.folders)){return None;}
                 children.push(entry.path());
             } else {
                 files.add(&entry,metadata.len(),summary);
@@ -1318,6 +1334,27 @@ mod advanced_tests {
         let clear = AttributeChanges { read_only: Some(false), recursive: true, apply_to_folders: true, ..Default::default() };
         assert!(change_attributes_and_time(&[p.join("tree"), p.join("b.txt")], &clear).is_empty());
         assert_eq!(attributes(&p.join("tree/sub/a.txt")) & 0x1, 0);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn batch3931_wsl_quick_budget_bounds_fanout_without_publishing_partial_counts(){
+        use std::time::{Duration,Instant};
+        let p=super::tests::fixture();
+        for i in 0..8{
+            let d=p.join(format!("dir-{i}"));fs::create_dir(&d).unwrap();fs::write(d.join("data"),b"abcd").unwrap();
+        }
+        let cancel=AtomicBool::new(false);
+        let mut limited=FolderScanBudget{remaining:100,deadline:Instant::now()+Duration::from_secs(10),max_folders:Some(4)};
+        let mut partial=FolderSizeSummary::default();
+        assert!(scan_known_directory(&p,&cancel,&mut partial,false,Some(&mut limited)).is_none());
+        assert_eq!(partial.folders,5);
+        assert_eq!(partial.files,0);
+        let mut permitted=FolderScanBudget{remaining:100,deadline:Instant::now()+Duration::from_secs(10),max_folders:Some(9)};
+        let mut complete=FolderSizeSummary::default();
+        assert!(scan_known_directory(&p,&cancel,&mut complete,false,Some(&mut permitted)).is_some());
+        assert_eq!((complete.files,complete.folders,complete.total_bytes),(8,9,32));
+        let mut expired=FolderScanBudget{remaining:100,deadline:Instant::now(),max_folders:None};
+        assert!(!expired.take());
         fs::remove_dir_all(p).unwrap();
     }
     #[test]

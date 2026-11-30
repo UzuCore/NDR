@@ -220,7 +220,7 @@ fn centered_height(rect:egui::Rect,h:f32)->egui::Rect {
 fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
     if measured.is_empty(){return Vec::new();}
     let min=42.0_f32;
-    let available=(width.max(700.0)-4.0-2.0*(measured.len()-1) as f32).max(min*measured.len() as f32);
+    let available=(width.max(560.0)-4.0-2.0*(measured.len()-1) as f32).max(min*measured.len() as f32);
     let desired:Vec<_>=measured.iter().map(|w|(w+22.0).max(min)).collect();
     let total: f32=desired.iter().sum();
     if total<=available{return desired;}
@@ -237,6 +237,21 @@ fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
     compact.iter().map(|w|min+(w-min)*room/excess).collect()
 }
 
+/// Preserve full-size Fluent geometry while fitting ordinary narrow windows.
+/// Keep a minimum content width for usable stepper and date/time controls;
+/// below it the same page remains horizontally scrollable.
+fn page_scale(width:f32)->f32{
+    ((width-22.0)/553.0).clamp(1.0,1.5)
+}
+fn bounded_wrap(ui:&egui::Ui,rect:egui::Rect,text:impl Into<egui::WidgetText>)->egui::Label{
+    let mut job=Arc::unwrap_or_clone(text.into().into_layout_job(ui.style(),egui::FontSelection::Default,egui::Align::Center));
+    let row_height=ui.fonts_mut(|fonts|job.sections.iter().map(|section|fonts.row_height(&section.format.font_id)).fold(1.0_f32,f32::max));
+    let rows=(rect.height()/row_height.max(1.0)).floor().max(1.0) as usize;
+    job.wrap.max_width=rect.width().max(1.0);
+    job.wrap.max_rows=rows;
+    job.wrap.break_anywhere=rows==1;
+    egui::Label::new(job).wrap()
+}
 fn chevron(ui:&egui::Ui,center:egui::Pos2,color:egui::Color32) {
     let stroke=egui::Stroke::new(1.4_f32,color);
     ui.painter().add(egui::Shape::line(vec![
@@ -252,8 +267,8 @@ fn label(ui: &mut egui::Ui, rect: egui::Rect, text: &str) -> egui::Response {
     put_left_centered(ui, rect, egui::Label::new(text).truncate()).on_hover_text(text)
 }
 fn centered_label(ui:&mut egui::Ui,rect:egui::Rect,text:egui::RichText,wrap:bool)->egui::Response {
-    let widget=egui::Label::new(text).halign(egui::Align::Center);
-    ui.put(rect,if wrap{widget.wrap()}else{widget.truncate()})
+    let widget=if wrap{bounded_wrap(ui,rect,text)}else{egui::Label::new(text).truncate()};
+    ui.put(rect,widget.halign(egui::Align::Center))
 }
 fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egui::Response {
     let r=ui.interact(rect,ui.make_persistent_id(("settings-button",text)),egui::Sense::click());
@@ -436,7 +451,8 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
     if (3..=5).contains(&item.kind) && item.presentation == 0 {
         if split > 0.0 {
             let text_rect=egui::Rect::from_min_max(rect.min,egui::pos2(rect.left()+split-6.0,rect.bottom()));
-            label_id=Some(put_left_centered(ui,text_rect,egui::Label::new(&title).wrap()).on_hover_text(&title).id);
+            let widget=bounded_wrap(ui,text_rect,&title);
+            label_id=Some(put_left_centered(ui,text_rect,widget).on_hover_text(&title).id);
             control.min.x += split;
         } else {
             label_id=Some(label(ui,egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),18.0)),&title).id);
@@ -449,7 +465,10 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
             let text = if item.kind == 1 { egui::RichText::new(&title) } else { egui::RichText::new(&title).strong() };
             if item.kind==10 || (item.kind==1 && item.target==Target::None && item.geometry[2]>=175.0){
                 centered_label(ui,rect,text,true).on_hover_text(&title);
-            }else{put_left_centered(ui,rect,egui::Label::new(text).wrap()).on_hover_text(&title);}
+            }else{
+                let widget=bounded_wrap(ui,rect,text);
+                put_left_centered(ui,rect,widget).on_hover_text(&title);
+            }
         }
         2 => {
             if mnemonic { item.checked = !item.checked; }
@@ -661,7 +680,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     });
     let page=form.tab;
     let mut items=project_page(form,page,&form.tabs[page]);
-    let xs=if width>=830.0 {(width-22.0)/553.0}else{1.50};
+    let xs=page_scale(width);
     let content_height=items.iter().map(|i|i.geometry[1]+i.geometry[3]+4.0).fold(437.0,f32::max)*1.30;
     let frame=egui::Frame::new().fill(ui.visuals().window_fill()).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(3).inner_margin(2);
     frame.show(ui,|ui|{
@@ -873,6 +892,33 @@ mod tests { use super::*;
         assert!((grown.height()-heights[0]).abs()<=2.0,"{grown:?}, {heights:?}");
     }
 
+    #[test]
+    fn batch3781_compact_page_width_preserves_control_minimum(){
+        for width in [560.0_f32,604.0,740.0,840.0]{
+            let x=page_scale(width);
+            assert!(553.0*x<=width-6.0,"width={width}, scale={x}");
+            assert!((145.0-62.0)*x>=83.0);
+            assert!(tab_widths(&[110.;9],width).iter().sum::<f32>()+16.0<=width);
+        }
+        assert_eq!(page_scale(300.0),1.0);
+        assert!((page_scale(840.)-(840.-22.)/553.).abs()<0.0001);
+    }
+    #[test]
+    fn batch3782_wrapped_labels_respect_the_vertical_slot(){
+        let ctx=egui::Context::default();
+        let full="A long translated label with several words that cannot fit in one line";
+        let _=ctx.run(Default::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let row=ui.text_style_height(&egui::TextStyle::Body);
+                for count in [1,2,3]{
+                    let rect=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(90.,row*count as f32+0.1));
+                    let widget=bounded_wrap(ui,rect,full);
+                    let response=put_left_centered(ui,rect,widget);
+                    assert!(response.rect.height()<=rect.height()+1.0,"{:?} {:?}",response.rect,rect);
+                }
+            });
+        });
+    }
     #[test]
     fn settings_control_geometry_is_balanced() {
         let form=form("en");
