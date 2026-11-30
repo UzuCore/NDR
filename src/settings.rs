@@ -3,6 +3,10 @@ use std::path::Path;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
+/// Minimum normal main-window outer size in logical 96-DPI pixels.
+pub const MAIN_WINDOW_MIN_WIDTH: f64 = 960.0;
+pub const MAIN_WINDOW_MIN_HEIGHT: f64 = 720.0;
+
 /// Default file list (pane) font size (ListFontSize, pixels). User decision: 16 px (the original default\nexusfile.ini has "Segoe UI",9 = 12 px).
 pub const DEFAULT_LIST_FONT_PIXELS: f64 = 16.;
 pub const MIN_FONT_POINTS: f64 = 6.0;
@@ -291,9 +295,9 @@ impl Settings {
             ("RightFolderTreeWidth", 120., 50., 600.),
             ("LeftPaneWidth", 50., 20., 80.),
             ("RightPaneWidth", 50., 20., 80.),
-            // Original TfMain Constraints.MinWidth/MinHeight 250.
-            ("WindowWidth", 800., 250., 8192.),
-            ("WindowHeight", 600., 250., 8192.),
+            // Main-window dimensions include the title bar and borders.
+            ("WindowWidth", MAIN_WINDOW_MIN_WIDTH, MAIN_WINDOW_MIN_WIDTH, 8192.),
+            ("WindowHeight", MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_HEIGHT, 8192.),
             ("WindowLeft", 10., -16384., 16384.),
             ("WindowTop", 10., -16384., 16384.),
             ("TreeWindowLeft", 10., -16384., 16384.),
@@ -878,10 +882,31 @@ mod tests {
         );
     }
     #[test]
+    fn main_window_minimum_normalizes_defaults_and_old_saved_bounds() {
+        let mut settings=Settings::default();
+        assert_eq!(settings.values["WindowWidth"].as_f64(),Some(960.0));
+        assert_eq!(settings.values["WindowHeight"].as_f64(),Some(720.0));
+        settings.set_flag("HasWindowBounds",true);
+        settings.set_flag("WindowMaximized",true);
+        settings.values.insert("WindowWidth".into(),json!(800.0));
+        settings.values.insert("WindowHeight".into(),json!(600.0));
+        settings.values.insert("WindowLeft".into(),json!(120.0));
+        settings.normalize();
+        assert_eq!(settings.values["WindowWidth"].as_f64(),Some(960.0));
+        assert_eq!(settings.values["WindowHeight"].as_f64(),Some(720.0));
+        assert_eq!(settings.values["WindowLeft"].as_f64(),Some(120.0));
+        assert!(settings.flag("WindowMaximized",false));
+        settings.values.insert("WindowWidth".into(),json!(1500.0));
+        settings.values.insert("WindowHeight".into(),json!(900.0));
+        settings.normalize();
+        assert_eq!(settings.values["WindowWidth"].as_f64(),Some(1500.0));
+        assert_eq!(settings.values["WindowHeight"].as_f64(),Some(900.0));
+    }
+    #[test]
     fn normalization_handles_wrong_shapes_and_bounds_without_losing_unknown_objects() {
         let mut settings=Settings{values:serde_json::from_value(serde_json::json!({"SchemaVersion":3,"ShowDeleteToolbarButton":false,"WindowWidth":1,"WindowHeight":99999,"FolderTreeDepth":0,"LeftColumnCount":99,"ThumbnailSize":4,"Language":" ","WorkingFolders":[null,7,"C:\\docs"],"Favorites":["C:\\first",null],"FavoriteNames":null,"ExternalPrograms":{"future":{"args":["keep"]}},"CommandHistory":{"bad":true},"RemoteSites":null,"WindowTop":{},"FunctionKeys":[]})).unwrap()};
         settings.normalize();
-        assert_eq!(settings.values["WindowWidth"].as_f64(), Some(250.));
+        assert_eq!(settings.values["WindowWidth"].as_f64(), Some(MAIN_WINDOW_MIN_WIDTH));
         assert_eq!(settings.values["WindowHeight"].as_f64(), Some(8192.));
         assert_eq!(settings.values["FolderTreeDepth"], 1);
         assert_eq!(settings.values["LeftColumnCount"], 19);

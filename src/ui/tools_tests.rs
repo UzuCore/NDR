@@ -1207,9 +1207,9 @@ fn system_commands_follow_csharp() {
     assert!(about.contains("RAM: ") && about.contains("CPU: ") && !about.contains("App version:"), "{about}");
     // User request: version 1.0.0, homepage = the NDR repository.
     assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
-    assert_eq!(app.menu_label("homepage", "Homepage"), "W. NDR project page");
+    assert_eq!(app.menu_label("homepage", "Homepage"), "W. NDR GitHub repository");
     let korean = ndr::compat::Language::load(&app.resources.join("Languages"), "ko");
-    assert_eq!(korean.text("Menu.miHomepage", ""), "W. NDR 프로젝트 페이지");
+    assert_eq!(korean.text("Menu.miHomepage", ""), "W. NDR Github 저장소");
     app.dispatch("homepage", &ctx);
     assert_eq!(launched().first().map(|(program, _, _)| program.clone()), Some("https://github.com/UzuCore/NDR".to_owned()));
     // User request: Help also opens the NDR repository.

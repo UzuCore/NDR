@@ -213,6 +213,25 @@ fn user_directory(value: &str) -> Result<PathBuf, String> {
     Err(message)
 }
 
+/// The persisted size is outer bounds; the native viewport API expects
+/// client dimensions. Count the frame only once at the current scale.
+fn main_window_inner_size(outer:[f32;2],frame:(f32,f32))->[f32;2]{
+    use ndr::settings::{MAIN_WINDOW_MIN_WIDTH,MAIN_WINDOW_MIN_HEIGHT};
+    [(outer[0].max(MAIN_WINDOW_MIN_WIDTH as f32)-frame.0).max(1.0),
+     (outer[1].max(MAIN_WINDOW_MIN_HEIGHT as f32)-frame.1).max(1.0)]
+}
+#[test]
+fn main_window_minimum_client_bounds_include_frame_once(){
+    for frame in [(16.0,39.0),(0.0,0.0),(12.8,31.2)]{
+        let minimum=main_window_inner_size([250.0,250.0],frame);
+        assert!((minimum[0]+frame.0-960.0).abs()<0.01);
+        assert!((minimum[1]+frame.1-720.0).abs()<0.01);
+        assert_eq!(main_window_inner_size([960.0,720.0],frame),minimum);
+        let restored=main_window_inner_size([1400.0,850.0],frame);
+        assert!((restored[0]+frame.0-1400.0).abs()<0.01);
+        assert!((restored[1]+frame.1-850.0).abs()<0.01);
+    }
+}
 fn main() {
     let result = (|| -> Result<(), String> {
         let mut options = Options::parse()?;
@@ -258,21 +277,22 @@ fn main() {
             .with_title("NDR")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/ndr-icon.png"))
                 .map_err(|e| format!("Invalid embedded NDR icon: {e}"))?)
-            .with_inner_size([1400.0, 850.0])
-            // Original TfMain DFM Constraints.MinWidth/MinHeight = 250 (outer size). Fixed: previously the window could not shrink below 800x480.
-            .with_min_inner_size([250.0, 250.0]);
-        // C# ApplyWindowBoundsFromSettings: with a saved window (HasWindowBounds), its size, position (kept on screen) and maximized state. Otherwise the original default settings
-        // (default/nexusfile.ini [Window] left=10 top=10 width=800 height=600 maximized=0). Fixed: previously the first run was 1400x850.
+            .with_inner_size([1400.0, 850.0]);
+        // Preserve saved normal/restore bounds, enforcing the new minimum
+        // for normal use only. Explicit small-screen smoke sizes remain testable.
         if options.smoke_seconds.is_none() {
+            use ndr::settings::{MAIN_WINDOW_MIN_WIDTH,MAIN_WINDOW_MIN_HEIGHT};
+            let frame=ndr::native::window_frame_points().unwrap_or((16.0,39.0));
+            viewport=viewport.with_min_inner_size(main_window_inner_size([MAIN_WINDOW_MIN_WIDTH as f32,MAIN_WINDOW_MIN_HEIGHT as f32],frame));
             let saved = settings.flag("HasWindowBounds", false);
             let number = |key: &str, default: f64| if saved { settings.values.get(key).and_then(|v| v.as_f64()).unwrap_or(default) as f32 } else { default as f32 };
-            let (width, height) = (number("WindowWidth", 800.0), number("WindowHeight", 600.0));
+            let (width,height)=(number("WindowWidth",MAIN_WINDOW_MIN_WIDTH).max(MAIN_WINDOW_MIN_WIDTH as f32),number("WindowHeight",MAIN_WINDOW_MIN_HEIGHT).max(MAIN_WINDOW_MIN_HEIGHT as f32));
             let (mut left, mut top) = (number("WindowLeft", 10.0), number("WindowTop", 10.0));
             if let Some(screen) = ndr::native::virtual_screen_points() {
                 (left, top) = ndr::native::clamp_window_position(left, top, width, height, screen);
             }
             // Saved values are outer sizes including the frame like the original and C# version, so the frame and title bar are subtracted to open with the inner size.
-            let (frame_width, frame_height) = ndr::native::window_frame_points().unwrap_or((16.0, 39.0));
+            let (frame_width,frame_height)=frame;
             let maximized = saved && settings.flag("WindowMaximized", false);
             let work = maximized.then(|| ndr::native::work_area_points(left + width / 2.0, top + height / 2.0)).flatten();
             if let Some((work_left, work_top, work_width, work_height)) = work {
@@ -281,14 +301,14 @@ fn main() {
                 options.maximize_restore = Some(((left, top, width, height), false));
             } else {
                 viewport = viewport
-                    .with_inner_size([(width - frame_width).max(250.0), (height - frame_height).max(250.0)])
+                    .with_inner_size(main_window_inner_size([width,height],frame))
                     .with_position([left, top])
                     .with_maximized(maximized);
             }
         }
         if options.smoke_seconds.is_some() {
             // The startup check opens off screen, without taking focus and without a taskbar entry (it does not cover the user's screen).
-            viewport = viewport.with_inner_size(options.smoke_size.unwrap_or([1400.0, 850.0])).with_position([-30000.0, -30000.0]).with_active(false).with_taskbar(options.smoke_taskbar);
+            viewport = viewport.with_min_inner_size([250.0,250.0]).with_inner_size(options.smoke_size.unwrap_or([1400.0, 850.0])).with_position([-30000.0, -30000.0]).with_active(false).with_taskbar(options.smoke_taskbar);
         } else {
             ndr::cache::schedule_maintenance();
         }

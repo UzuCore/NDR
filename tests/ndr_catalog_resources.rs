@@ -2,6 +2,19 @@ use ndr::{compat::{Language, available_codes}, markup::substitute};
 use std::path::Path;
 
 #[test]
+fn ndr_repository_menu_is_primary_and_localized_in_all_catalogs() {
+    let english=Language::load(catalogs(),"en");
+    let en=english.primary_raw("formmain.menu.mihomepage").unwrap();
+    assert_eq!(en,"&W. NDR GitHub repository");
+    for &(code,_) in ndr::compat::BUILTIN_LANGUAGES{
+        let language=Language::load(catalogs(),code);
+        let value=language.primary_raw("formmain.menu.mihomepage").unwrap_or_else(||panic!("{code}: missing repository menu"));
+        assert!(value.starts_with("&W. ")&&value.contains("NDR")&&value.to_ascii_lowercase().contains("github"),"{code}: {value}");
+        if code!="en"{assert_ne!(value,en,"{code}: English fallback");}
+    }
+    assert_eq!(Language::load(catalogs(),"ko").primary_raw("formmain.menu.mihomepage"),Some("&W. NDR Github 저장소"));
+}
+#[test]
 fn visual_regression_labels_are_localized_in_all_catalogs() {
     let english = Language::load(catalogs(), "en");
     let keys = [
