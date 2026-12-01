@@ -1752,6 +1752,9 @@ impl App {
     }
 
     fn record_local_history(&mut self,index:usize,path:&Path,history:LocalHistory){
+        if matches!(history, LocalHistory::CloseOthers(_)) {
+            self.discard_inactive_network_tabs(index);
+        }
         let pane=&mut self.panes[index];
         match history{
             LocalHistory::Remember=>{
@@ -1878,8 +1881,8 @@ impl App {
     pub(super) fn request_tab_navigation(&mut self,index:usize,path:PathBuf,history:LocalHistory,tab_origin:Option<(usize,PathBuf)>,focus:Option<String>,fallback_parent:bool)->bool{
         // The old FTP/archive/vault tab machinery is intentionally preserved.
         let shown=path.to_string_lossy();
-        if !self.committed_local_pane(index)||shown.starts_with("ftp://")||shown.starts_with("ftps://")||shown.starts_with("sftp://"){return false;}
-        self.ftp_cancel_connect(index);
+        if !self.committed_local_pane(index)||self.panes[index].remote_tabs.contains_key(&path)||shown.starts_with("ftp://")||shown.starts_with("ftps://")||shown.starts_with("sftp://"){return false;}
+        self.defer_network_tab_activation(index);
         self.active=index;
         let pane=&self.panes[index];
         let request=LocalNavigation{target:path,source:pane.path.clone(),tab:pane.tab,history,focus,tab_origin,fallback_parent,allow_auth:true};
@@ -1888,6 +1891,9 @@ impl App {
     }
 
     fn navigate_local_history(&mut self,index:usize,path:PathBuf,history:LocalHistory){
+        if self.panes[index].active_network_tab() {
+            return self.open_local_tab(index,path);
+        }
         if self.committed_local_pane(index){
             if self.panes[index].path==path&&!history.tab_change(){
                 let was_provisional=self.panes[index].pending_local_navigation.is_some()
@@ -1899,7 +1905,7 @@ impl App {
                 if !was_provisional&&self.panes[index].loading{self.refresh(index);}
                 return;
             }
-            self.ftp_cancel_connect(index);
+            self.defer_network_tab_activation(index);
             let pane=&self.panes[index];
             let focus=self.pending_focus[index].take().or_else(||pane.path.strip_prefix(&path).ok()
                 .and_then(|rest|rest.components().next()).map(|c|c.as_os_str().to_string_lossy().into_owned()));
@@ -1907,7 +1913,7 @@ impl App {
             self.start_local_navigation(index,request);
             return;
         }
-        self.ftp_cancel_connect(index);
+        self.defer_network_tab_activation(index);
         // Any real filesystem navigation leaves the encrypted virtual folder.
         self.discard_vault(index);
         // If an editor still owns a virtual-file handle, discard_vault

@@ -240,7 +240,7 @@ struct Pane {
     /// Original panel FTP mode (FUN_00481948 == 2): the connection and the remote folder. path stays as the local folder from before connecting.
     remote: Option<ftp_pane::PaneRemote>,
     ftp_connect_serial: u64,
-    ftp_connect_pending: bool,
+    remote_tabs: HashMap<PathBuf, ftp_pane::RemoteTab>,
     /// Original FTP log pane height (starts at 60, changed via the upper splitter bar).
     ftp_log_height: f32,
     ftp_log_snapshot: Option<ftp_pane::FtpLogSnapshot>,
@@ -408,7 +408,7 @@ impl Pane {
             vault: None,
             remote: None,
             ftp_connect_serial: 0,
-            ftp_connect_pending: false,
+            remote_tabs: HashMap::new(),
             ftp_log_height: ftp_pane::FTP_LOG_HEIGHT,
             ftp_log_snapshot: None,
             descriptions: HashMap::new(),
@@ -596,7 +596,7 @@ fn location_key(pane: &Pane) -> String {
         return format!("vault|{}", container.virtual_path().display());
     }
     match (&pane.archive, &pane.remote) {
-        (_, Some(remote)) => format!("ftp|{}|{}", remote.host, remote.path),
+        (_, Some(remote)) => format!("ftp|{}|{}|{}", pane.tabs.get(pane.tab).map(|p|p.to_string_lossy()).unwrap_or_default(), remote.endpoint(), remote.path),
         (Some(archive), None) => format!("arc|{}|{}", archive.file.display(), archive.prefix),
         (None, None) => format!("dir|{}", pane.path.display()).to_lowercase(),
     }
@@ -889,8 +889,8 @@ enum AsyncResult {
     /// Original FUN_004408f8: panel FTP connection succeeded / failed.
     FtpConnectFinished { pane: usize, serial: u64, request: Box<ftp_pane::PaneConnectRequest>, result: Result<ftp_pane::PaneRemote, String> },
     /// An FTP panel new-folder/rename finished (panel, name to place the cursor on, error).
-    FtpEdited { pane: usize, focus: Option<String>, error: Option<String> },
-    FtpReply { result: Result<String, String> },
+    FtpEdited { pane: usize, session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>, focus: Option<String>, error: Option<String> },
+    FtpReply { pane: usize, session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>, result: Result<String, String> },
     /// An external copy program finished (result, status text afterward, clear the clipboard if this was a paste move).
     ExternalCopy { result: Result<(), String>, status: Option<String>, clipboard_sequence:Option<u32> },
     ExternalCopyFallback{sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:file_operation::TransferKind,clipboard_sequence:Option<u32>},
@@ -1648,20 +1648,13 @@ impl App {
         }
         for (i, name) in ["Left", "Right"].into_iter().enumerate() {
             if self.panes[i].archive.is_none() {
-                self.settings.set_text(
-                    &format!("{name}Path"),
-                    self.panes[i].path.to_string_lossy().into_owned(),
-                );
-                self.settings.set_strings(
-                    &format!("{name}Tabs"),
-                    self.panes[i]
-                        .tabs
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect(),
-                );
-                // C# _settings.SelectedLeftTab = Math.Max(0, LeftTabs.SelectedIndex).
-                self.settings.values.insert(format!("Selected{name}Tab"), serde_json::json!(self.panes[i].tab));
+                // Network sessions (including pending logins) are process
+                // resources, not restorable local paths. Never persist a
+                // session identifier or connection credentials in tab history.
+                let (path, tabs, selected) = self.panes[i].persisted_local_tabs();
+                self.settings.set_text(&format!("{name}Path"), path);
+                self.settings.set_strings(&format!("{name}Tabs"), tabs);
+                self.settings.values.insert(format!("Selected{name}Tab"), serde_json::json!(selected));
             }
             self.settings
                 .set_flag(&format!("{name}ShowHiddenFiles"), self.panes[i].show_hidden);
@@ -2420,8 +2413,8 @@ impl App {
                 AsyncResult::DiskCapacity{pane,serial,disk}=>self.finish_disk_capacity(pane,serial,disk),
                 AsyncResult::ChecksumDone { serial, value } => self.checksum_done(serial, value),
                 AsyncResult::FtpConnectFinished { pane, serial, request, result } => self.ftp_connect_finished(pane, serial, *request, result),
-                AsyncResult::FtpEdited { pane, focus, error } => self.ftp_edited(pane, focus, error),
-                AsyncResult::FtpReply { result } => self.ftp_reply(result),
+                AsyncResult::FtpEdited { pane, session, focus, error } => self.ftp_edited(pane, session, focus, error),
+                AsyncResult::FtpReply { pane, session, result } => self.ftp_reply(pane, session, result),
                 AsyncResult::OverlayIcon { path, image } => {
                     self.overlay_pending.remove(&path);
                     if let Some(Some(old)) = self.overlay_icons.remove(&path) {
@@ -3337,7 +3330,7 @@ impl eframe::App for App {
         // Protocol logs only change during remote I/O. WakeSender wakes
         // completion events even if a worker cleared busy immediately before
         // sending; idle connected panes need no extra periodic UI refresh.
-        let interactive=self.panes.iter().any(|p|p.ftp_connect_pending||p.remote.as_ref().is_some_and(|r|r.busy.load(Ordering::Relaxed))||p.vault.is_some())
+        let interactive=self.panes.iter().any(|p|p.remote_tabs.values().any(ftp_pane::RemoteTab::connecting)||p.remote.as_ref().is_some_and(|r|r.busy.load(Ordering::Relaxed))||p.vault.is_some())
             || !self.original_dialogs.is_empty() || self.update_progress.is_some()
             || !self.vault_sessions.is_empty() || self.vault_transfer.is_some()
             || self.disk_copy_active() || self.password_request.is_some()
@@ -3387,6 +3380,17 @@ impl eframe::App for App {
         ndr::command_line::prune_missing(&mut rows, self.last_command_directory.as_deref());
         self.settings.set_strings("ExecutableHistory", rows);
         self.save();
+        // Close each independent session, including inactive tabs. The
+        // OS will release all remaining sockets when the process exits;
+        // don't let an unresponsive server prevent normal shutdown.
+        for pane in &mut self.panes {
+            if let Some(remote) = pane.remote.take() { ftp_pane::close_later(remote); }
+            for (_, slot) in std::mem::take(&mut pane.remote_tabs) {
+                if let ftp_pane::RemoteTabState::Parked { remote, .. } = slot.state {
+                    ftp_pane::close_later(remote);
+                }
+            }
+        }
         // Cache is disposable: never let a slow volume hold up exit.
         let deadline=Instant::now()+Duration::from_millis(300);
         for done in self.folder_size_done.drain(..){

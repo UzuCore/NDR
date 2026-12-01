@@ -349,7 +349,7 @@ impl App {
         let pane = &self.panes[i];
         let other = &self.panes[1-i];
         let idle=!self.job.as_ref().is_some_and(|j|!j.finished)&&self.background_jobs.is_empty();
-        let ready=!pane.loading && !pane.ftp_connect_pending;
+        let ready=!pane.loading;
         let vault_busy=self.vault_transfer.is_some();
         let ftp_active = pane.remote.is_some();
         let ftp_any = self.panes.iter().any(|p| p.remote.is_some());
@@ -378,7 +378,7 @@ impl App {
         } else {
             ordinary&&!vault&&!drives&&ready&&targets.count>0&&self.dual
                 &&other.remote.as_ref().is_some_and(|r|!r.busy.load(Ordering::Relaxed))
-                &&!other.loading&&!other.ftp_connect_pending
+                &&!other.loading
         };
         let system_paste=native::clipboard_has_files();
         let ordinary_clip=self.clipboard.is_some()||self.archive_clipboard.is_some()||system_paste;
@@ -413,7 +413,7 @@ impl App {
             transfer_other:idle&&!vault_busy&&self.dual&&if ftp_active {remote_ready&&other_local} else {true},
             parent:ready&&(in_archive||vault||pane.remote.as_ref().is_some_and(|r|remote_ready&&r.path!="/")
                 ||(ordinary&&!drives&&pane.path.parent().is_some())),
-            tabs:self.settings.flag("UseTabs",true),
+            tabs:self.settings.flag("UseTabs",true)||!pane.remote_tabs.is_empty(),
             compact,
         };
         ArchiveMenuState { selected, current, can_compress, paste, restore, last_destination, history_back, history_forward, find_next, file_info_bar, ftp_active, ftp_any, in_archive, original: false, capabilities }

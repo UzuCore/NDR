@@ -1102,3 +1102,304 @@ fn remote_conflict_rename_asks_for_the_new_name() {
     reply.send(Some("b.txt".into())).unwrap();
     assert_eq!(worker.join().unwrap(), (ConflictChoice::Rename, Some("b.txt".into())));
 }
+
+// Deliberately independent session identities: same host and directory
+// can expose entirely different contents for different authenticated users.
+static TAB_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TAB_RELEASE_SLOW: AtomicBool = AtomicBool::new(false);
+
+struct TabTestFs { name: String }
+impl super::ftp_pane::PaneFs for TabTestFs {
+    fn pwd(&mut self) -> Result<String,String> { Ok("/".into()) }
+    fn change_directory(&mut self, _: &str, path: &str) -> Result<(String,Option<String>),String> { Ok((path.into(),None)) }
+    fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>,String> {
+        TAB_EVENTS.lock().unwrap().push(format!("list:{}:{path}",self.name));
+        Ok(vec![
+            RemoteEntry { name:"next".into(), is_dir:true, ..Default::default() },
+            RemoteEntry { name:format!("{}.txt",self.name), size:7, ..Default::default() },
+        ])
+    }
+    fn download(&mut self,_:&str,_:&Path,_:&AtomicBool,_:&mut dyn FnMut(&str,&str,&ndr::remote::ConflictInfo)->ConflictChoice,_:&mut dyn FnMut(ndr::remote::TransferProgress))->Result<(),String>{Err("not used".into())}
+    fn upload(&mut self,_:&Path,_:&str,_:&AtomicBool,_:&mut dyn FnMut(&str,&str,&ndr::remote::ConflictInfo)->ConflictChoice,_:&mut dyn FnMut(ndr::remote::TransferProgress))->Result<(),String>{Err("not used".into())}
+    fn mkdir(&mut self,_:&str)->Result<(),String>{Err("not used".into())}
+    fn rename(&mut self,_:&str,_:&str)->Result<(),String>{Err("not used".into())}
+    fn delete(&mut self,_:&str,_:bool,_:&AtomicBool)->Result<(),String>{Err("not used".into())}
+    fn chmod(&mut self,_:&str,_:u32)->Result<(),String>{Err("not used".into())}
+    fn command(&mut self,_:&str)->Result<String,String>{Ok(self.name.clone())}
+    fn close(&mut self) { TAB_EVENTS.lock().unwrap().push(format!("close:{}",self.name)); }
+}
+fn tab_test_connect(config: &Config) -> Result<Box<dyn super::ftp_pane::PaneFs>,String> {
+    TAB_EVENTS.lock().unwrap().push(format!("connect:{}",config.name));
+    if config.name=="slow" {
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while !TAB_RELEASE_SLOW.load(Ordering::Acquire) {
+            if Instant::now()>=deadline {return Err("slow test timed out".into());}
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if config.name=="failed" { return Err("fixture rejected login".into()); }
+    if config.name=="verify" && config.fingerprint.is_empty() {
+        return Err(serde_json::json!({"kind":"unknown_host_key","candidate":"SHA256:tab-fixture"}).to_string());
+    }
+    Ok(Box::new(TabTestFs{name:config.name.clone()}))
+}
+fn tab_site(name:&str,protocol:&str)->rw::SiteProfile {
+    rw::SiteProfile{name:name.into(),protocol:protocol.into(),host:"same.example".into(),
+        port:if protocol=="SFTP"{22}else{21},user:name.into(),..Default::default()}
+}
+fn tab_event(event:&str)->bool { TAB_EVENTS.lock().unwrap().iter().any(|s|s==event) }
+fn network_tab_fixture(name:&str)->(PathBuf,egui::Context,App){
+    let (root,ctx,mut app)=fixture(name,"en");
+    app.remote_hooks.pane_connect=tab_test_connect;
+    app.active=0;
+    TAB_EVENTS.lock().unwrap().clear();
+    TAB_RELEASE_SLOW.store(false,Ordering::Release);
+    (root,ctx,app)
+}
+fn wait_tab_active(app:&mut App,ctx:&egui::Context,index:usize,name:&str){
+    wait_until(app,ctx,|a|!a.panes[index].loading && a.panes[index].remote.is_some()
+        && a.panes[index].entries.iter().any(|e|e.name==format!("{name}.txt")));
+}
+fn network_tab_index(app:&App,index:usize,name:&str)->usize {
+    let p=&app.panes[index];
+    p.tabs.iter().position(|key|p.remote_tabs.get(key).is_some_and(|slot|slot.caption.ends_with(&format!(" {name}")))).unwrap()
+}
+
+#[test]
+fn network_tabs_preserve_independent_sessions_local_tabs_and_history() {
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("network-tab-sessions");
+    let left=root.join("left");
+    let local=left.join("folder1");
+    app.navigate(0,local.clone(),true);
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+    let history=app.panes[0].back.clone();
+    app.ftp_connect(0,tab_site("first","FTP"),"first-secret".into());
+    assert_eq!(app.panes[0].tabs.len(),2,"login gets its own tab immediately");
+    assert_eq!(app.panes[0].tabs[0],local);
+    assert!(app.panes[0].pending_network_tab(1));
+    assert!(app.panes[0].remote.is_none(),"the previous pane remains usable during login");
+    wait_tab_active(&mut app,&ctx,0,"first");
+    let first=app.panes[0].remote.as_ref().unwrap().fs.clone();
+    app.ftp_open_dir(0,"next");
+    wait_tab_active(&mut app,&ctx,0,"first");
+    app.panes[0].ftp_log_height=93.0;
+    app.ftp_connect(0,tab_site("second","SFTP"),"second-secret".into());
+    wait_tab_active(&mut app,&ctx,0,"second");
+    let second=app.panes[0].remote.as_ref().unwrap().fs.clone();
+    assert_eq!(app.panes[0].tabs.len(),3);
+    assert!(!Arc::ptr_eq(&first,&second));
+    assert_eq!(app.panes[0].remote.as_ref().unwrap().path,"/");
+    assert_eq!(app.panes[0].remote.as_ref().unwrap().protocol,"SFTP");
+    let second_index=app.panes[0].tab;
+    let first_index=network_tab_index(&app,0,"first");
+    let first_generation=app.panes[0].generation;
+    app.ftp_edited(0,first.clone(),Some("stale".into()),None);
+    assert_eq!(app.panes[0].generation,first_generation,"late edit cannot refresh another account's tab");
+    let shown=app.status.clone();
+    app.ftp_reply(0,first.clone(),Ok("stale reply".into()));
+    assert_eq!(app.status,shown);
+    app.select_tab(0,first_index);
+    wait_tab_active(&mut app,&ctx,0,"first");
+    assert!(Arc::ptr_eq(&first,&app.panes[0].remote.as_ref().unwrap().fs));
+    assert_eq!(app.panes[0].remote.as_ref().unwrap().path,"/next");
+    assert_eq!(app.panes[0].ftp_log_height,93.0);
+    assert!(app.panes[0].network_tab_tooltip(first_index).ends_with("/next"));
+    app.select_tab(0,0);
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+    assert_eq!(app.panes[0].path,local);
+    assert_eq!(app.panes[0].back,history);
+    assert!(app.panes[0].remote.is_none());
+    app.select_tab(0,second_index);
+    wait_tab_active(&mut app,&ctx,0,"second");
+    assert!(Arc::ptr_eq(&second,&app.panes[0].remote.as_ref().unwrap().fs));
+    assert!(!tab_event("close:first")&&!tab_event("close:second"));
+    app.save();
+    let saved=fs::read_to_string(app.profile.join("settings.json")).unwrap();
+    assert!(!saved.contains("::ndr-remote-tab")&&!saved.contains("first-secret")&&!saved.contains("second-secret"));
+    assert_eq!(app.settings.strings("LeftTabs"),[local.to_string_lossy().into_owned()]);
+    assert_eq!(app.settings.text_ref("LeftPath",""),local.to_string_lossy());
+    app.tab_command(0,&format!("closeTab:{first_index}"),&ctx);
+    wait_until(&mut app,&ctx,|_|tab_event("close:first"));
+    assert!(Arc::ptr_eq(&second,&app.panes[0].remote.as_ref().unwrap().fs));
+    assert!(!tab_event("close:second"));
+    app.ftp_disconnect();
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&tab_event("close:second"));
+    assert_eq!(app.panes[0].tabs,[local]);
+    assert!(app.panes[0].remote_tabs.is_empty()&&app.panes[0].remote.is_none());
+    assert_eq!(TAB_EVENTS.lock().unwrap().iter().filter(|s|s.starts_with("connect:")).count(),2,"tab switches must not log in again");
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn network_tabs_pending_close_and_host_key_retry_are_session_scoped() {
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("network-tab-pending");
+    app.ftp_connect(0,tab_site("slow","FTP"),"pw".into());
+    app.ftp_connect(0,tab_site("fast","FTPS"),"pw".into());
+    wait_tab_active(&mut app,&ctx,0,"fast");
+    let fast=app.panes[0].remote.as_ref().unwrap().fs.clone();
+    let slow_index=network_tab_index(&app,0,"slow");
+    assert!(app.panes[0].pending_network_tab(slow_index));
+    app.tab_command(0,&format!("closeTab:{slow_index}"),&ctx);
+    TAB_RELEASE_SLOW.store(true,Ordering::Release);
+    wait_until(&mut app,&ctx,|_|tab_event("close:slow"));
+    assert_eq!(app.panes[0].tabs.len(),2);
+    assert!(Arc::ptr_eq(&fast,&app.panes[0].remote.as_ref().unwrap().fs));
+    app.ftp_connect(0,tab_site("failed","FTP"),"pw".into());
+    wait_until(&mut app,&ctx,|a|!a.msgboxes.is_empty());
+    assert_eq!(app.panes[0].tabs.len(),2);
+    assert!(Arc::ptr_eq(&fast,&app.panes[0].remote.as_ref().unwrap().fs));
+    app.answer_message_box(ndr::msgbox::IDOK,&ctx);
+    let site=tab_site("verify","SFTP");
+    rw::store_sites(&mut app.settings,&[site.clone()]);
+    app.ftp_connect(0,site,"pw".into());
+    wait_until(&mut app,&ctx,|a|!a.msgboxes.is_empty());
+    let key=app.panes[0].tabs[network_tab_index(&app,0,"verify")].clone();
+    assert!(app.panes[0].remote_tabs[&key].connecting());
+    assert!(rw::load_sites(&app.settings)[0].known_host_fingerprint.is_empty());
+    app.answer_message_box(ndr::msgbox::IDYES,&ctx);
+    wait_tab_active(&mut app,&ctx,0,"verify");
+    assert_eq!(app.panes[0].tabs[app.panes[0].tab],key,"trust retry must reuse the same tab");
+    assert_eq!(app.panes[0].tabs.len(),3);
+    assert_eq!(rw::load_sites(&app.settings)[0].known_host_fingerprint,"SHA256:tab-fixture");
+    assert!(!tab_event("close:fast"));
+    app.tab_command(0,&format!("closeOthers:{}",app.panes[0].tab),&ctx);
+    wait_until(&mut app,&ctx,|_|tab_event("close:fast"));
+    assert_eq!(app.panes[0].tabs.len(),1);
+    assert!(app.panes[0].active_network_tab());
+    app.ftp_disconnect();
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&tab_event("close:verify"));
+    assert_eq!(app.panes[0].path,root.join("left"));
+    assert_eq!(app.panes[0].tabs.len(),1);
+    assert!(app.panes[0].remote_tabs.is_empty());
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn network_tabs_busy_guard_and_new_local_tab_keep_connection_alive() {
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("network-tab-busy");
+    app.settings.set_flag("UseTabs",false);
+    app.ftp_connect(0,tab_site("first","FTP"),"pw".into());
+    wait_tab_active(&mut app,&ctx,0,"first");
+    let first=app.panes[0].remote.as_ref().unwrap().clone();
+    let active=app.panes[0].tab;
+    first.busy.store(true,Ordering::Release);
+    app.select_tab(0,0);
+    app.tab_command(0,&format!("closeTab:{active}"),&ctx);
+    assert_eq!(app.panes[0].tab,active);
+    assert_eq!(app.panes[0].tabs.len(),2);
+    app.ftp_connect(0,tab_site("second","SFTP"),"pw".into());
+    wait_until(&mut app,&ctx,|a|a.panes[0].remote_tabs.len()==2&&!a.panes[0].remote_tabs.values().any(super::ftp_pane::RemoteTab::connecting));
+    assert!(Arc::ptr_eq(&first.fs,&app.panes[0].remote.as_ref().unwrap().fs),"new login cannot replace a busy transfer");
+    let second=network_tab_index(&app,0,"second");
+    app.tab_command(0,&format!("closeTab:{second}"),&ctx);
+    wait_until(&mut app,&ctx,|_|tab_event("close:second"));
+    assert!(!tab_event("close:first"));
+    first.busy.store(false,Ordering::Release);
+    let local=root.join("right");
+    app.navigate(0,local.clone(),true);
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+    assert_eq!(app.panes[0].path,local);
+    assert!(app.panes[0].remote.is_none());
+    assert_eq!(app.panes[0].tabs.len(),3,"local navigation gets a new local tab without destroying the session");
+    app.select_tab(0,active);
+    wait_tab_active(&mut app,&ctx,0,"first");
+    assert!(Arc::ptr_eq(&first.fs,&app.panes[0].remote.as_ref().unwrap().fs));
+    app.tab_command(0,"closeTab:1",&ctx);
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&tab_event("close:first"));
+    assert!(app.panes[0].remote_tabs.is_empty());
+    assert!(!app.settings.flag("UseTabs",true),"do not rewrite the user's tab preference");
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "owned localhost FTP multi-session integration; Python and pyftpdlib"]
+fn network_tabs_real_ftp_same_server_two_accounts_close_independently() {
+    use std::io::BufRead;
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=fixture("network-tab-real-ftp","en");
+    let alpha=root.join("alpha-server");
+    let beta=root.join("beta-server");
+    fs::create_dir_all(alpha.join("docs")).unwrap();
+    fs::create_dir_all(&beta).unwrap();
+    fs::write(alpha.join("first.txt"),b"first").unwrap();
+    fs::write(alpha.join("docs/nested.txt"),b"nested").unwrap();
+    fs::write(beta.join("second.txt"),b"second").unwrap();
+    let event_file=root.join("server-events.txt");
+    let server=r#"
+import sys
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
+def record(event, name):
+    with open(sys.argv[3], 'a', encoding='utf-8') as f:
+        f.write(event+':'+name+'\n')
+class Handler(FTPHandler):
+    def on_login(self, username):
+        self.owned_user=username
+        record('login', username)
+    def on_disconnect(self):
+        if hasattr(self,'owned_user'):
+            record('close',self.owned_user)
+a=DummyAuthorizer()
+a.add_user('alpha','owned-alpha',sys.argv[1],perm='elr')
+a.add_user('beta','owned-beta',sys.argv[2],perm='elr')
+Handler.authorizer=a
+s=FTPServer(('127.0.0.1',0),Handler)
+print(s.address[1],flush=True)
+s.serve_forever()
+"#;
+    let mut child=std::process::Command::new("python").args(["-u","-c",server])
+        .arg(&alpha).arg(&beta).arg(&event_file).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null()).spawn().unwrap();
+    let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let mut line=String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port=line.trim().parse::<i64>().unwrap();
+        app.remote_hooks.pane_connect=super::ftp_pane::connect_client;
+        let site=|name:&str|rw::SiteProfile{name:name.into(),host:"127.0.0.1".into(),port,user:name.into(),..Default::default()};
+        app.active=0;
+        app.ftp_connect(0,site("alpha"),"owned-alpha".into());
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&a.panes[0].remote.is_some());
+        assert!(app.panes[0].entries.iter().any(|e|e.name=="first.txt"));
+        app.ftp_open_dir(0,"docs");
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+        assert!(app.panes[0].entries.iter().any(|e|e.name=="nested.txt"));
+        app.ftp_connect(0,site("beta"),"owned-beta".into());
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&a.panes[0].entries.iter().any(|e|e.name=="second.txt"));
+        assert_eq!(app.panes[0].tabs.len(),3);
+        app.select_tab(0,1);
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+        assert_eq!(app.panes[0].remote.as_ref().unwrap().path,"/docs");
+        assert!(app.panes[0].entries.iter().any(|e|e.name=="nested.txt"));
+        app.select_tab(0,2);
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+        assert!(app.panes[0].entries.iter().any(|e|e.name=="second.txt"));
+        app.select_tab(0,0);
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+        assert!(app.panes[0].remote.is_none()&&app.panes[0].entries.iter().any(|e|e.name=="alpha.txt"));
+        let events=||fs::read_to_string(&event_file).unwrap_or_default();
+        assert!(!events().contains("close:"));
+        app.tab_command(0,"closeTab:1",&ctx);
+        wait_until(&mut app,&ctx,|_|events().contains("close:alpha"));
+        assert!(!events().contains("close:beta"));
+        app.select_tab(0,1);
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+        app.refresh(0);
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+        assert!(app.panes[0].entries.iter().any(|e|e.name=="second.txt"));
+        app.ftp_disconnect();
+        wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&events().contains("close:beta"));
+        let result=events();
+        assert_eq!(result.lines().filter(|s|s.starts_with("login:")).count(),2,"{result}");
+        assert_eq!(result.lines().filter(|s|s.starts_with("close:")).count(),2,"{result}");
+        println!("Independent real FTP logins and disconnects: {result:?}");
+    }));
+    let _=child.kill();
+    let _=child.wait();
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+    if let Err(panic)=result{std::panic::resume_unwind(panic);}
+}

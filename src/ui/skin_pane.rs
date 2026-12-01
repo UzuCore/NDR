@@ -1090,14 +1090,15 @@ impl App {
     /// LeftScroll, RightScroll), TabsChanged on the tab list; the destructor 0x7d0664 only frees them.
     pub(super) fn skin_tab_set(&mut self, ui: &mut egui::Ui, index: usize, ctx: &egui::Context, skin: &Skin) {
         let count = self.panes[index].tabs.len();
-        if !self.settings.flag("UseTabs", true) || count < 2 {
+        let network_tabs = !self.panes[index].remote_tabs.is_empty();
+        if (!self.settings.flag("UseTabs", true) && !network_tabs) || (count < 2 && !network_tabs) {
             return;
         }
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TAB_SET_HEIGHT), egui::Sense::click());
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, skin_color(skin, "tabback", Color32::BLACK));
         let my_computer = self.language_pack.text("RES.MYCOMPUTER", "My Computer");
-        let names: Vec<String> = self.panes[index].tabs.iter().map(|t| super::pane_chrome::tab_name(t, &my_computer)).collect();
+        let names: Vec<String> = (0..count).map(|t| self.panes[index].network_tab_caption(t, &my_computer)).collect();
         let font = egui::FontId::proportional(super::BASE_TEXT_SIZE);
         let widths: Vec<i32> = names.iter().map(|n| ui.fonts_mut(|f| f.layout_no_wrap(n.clone(), font.clone(), Color32::WHITE)).size().x.ceil() as i32).collect();
         let layout = tab_set_layout(&widths, rect.width() as i32);
@@ -1131,9 +1132,10 @@ impl App {
         // Original UpdateMenu (0x7d182c): "&%d. %s" (1-9), then "&%c. %s" (A-), the current tab checked (MenuPopup 0x7d19c4). Typing that letter while the menu is open goes to that tab (Windows menu access letter).
         menu_popup(&menu).show(|ui| {
             for (t, name) in names.iter().enumerate() {
-                let key = if t < 9 { char::from(b'1' + t as u8) } else { char::from(b'A' + (t - 9) as u8) };
-                let item = ui.add(egui::Button::selectable(t == active, egui::RichText::new(format!("{key}. {name}"))));
-                if item.clicked() || self.note_menu_target(Some(key.to_ascii_lowercase()), &item) {
+                let key = if t < 9 { Some(char::from(b'1' + t as u8)) } else if t < 35 { Some(char::from(b'A' + (t - 9) as u8)) } else { None };
+                let ordinal = key.map(|k|k.to_string()).unwrap_or_else(||(t+1).to_string());
+                let item = ui.add(egui::Button::selectable(t == active, egui::RichText::new(format!("{ordinal}. {name}"))));
+                if item.clicked() || self.note_menu_target(key.map(|k|k.to_ascii_lowercase()), &item) {
                     command = Some(format!("tab:{t}"));
                     ui.close();
                 }
@@ -1152,14 +1154,20 @@ impl App {
                 command = Some(format!("tab:{}", (first + layout.visible).min(count - 1)));
             }
         }
-        // Close button of the current tab (SetTabIndex: left = end - 12 - 4, top = 1).
-        if active >= first && active < first + shown {
-            let x = rect.left() + lead + ((active - first + 1) as f32) * tab_width - TAB_BUTTON_WIDTH - 4.0;
-            let close_tip = self.language_pack.text("formMain.Menu.pmiCloseTab", if self.language == "ko" { "탭 닫기" } else { "Close Tab" });
-            let close = button(ui, 3, slot(x, rect.top() + 1.0), true, "close");
+        // Keep the original active-tab close button. Remote tabs also
+        // have their own close button when inactive, including pending
+        // logins which have not replaced the visible file list.
+        let close_tip = self.language_pack.text("formMain.Menu.pmiCloseTab", if self.language == "ko" { "\u{d0ed} \u{b2eb}\u{ae30}" } else { "Close Tab" });
+        for t in first..first+shown {
+            let remote_tab = self.panes[index].remote_tabs.contains_key(&self.panes[index].tabs[t]);
+            if t != active && !remote_tab { continue; }
+            let x = rect.left() + lead + ((t - first + 1) as f32) * tab_width - TAB_BUTTON_WIDTH - 4.0;
+            let salt = format!("close-{t}");
+            let top = rect.top() + if t == active { 1.0 } else { 3.0 };
+            let close = button(ui, 3, slot(x, top), true, &salt);
             over_button |= close.hovered();
-            if close.on_hover_text(close_tip).clicked() {
-                command = Some(format!("closeTab:{active}"));
+            if close.on_hover_text(close_tip.clone()).clicked() {
+                command = Some(format!("closeTab:{t}"));
             }
         }
         // IndexOfTabAt (0x7d1314): outside the leading area (16 or 32), (x - leading area) / tab width + first tab; -1 past the last or the visible count.
@@ -1201,7 +1209,9 @@ impl App {
                 blit(5.0, 10.0, right - 15.0);
                 blit(size.x - 5.0, 5.0, right - 5.0);
             }
-            let (top, text_right) = if t == active { (rect.top(), right - 17.0) } else { (rect.top() + 3.0, right - 7.0) };
+            let has_close = t == active || self.panes[index].remote_tabs.contains_key(&self.panes[index].tabs[t]);
+            let top = rect.top() + if t == active { 0.0 } else { 3.0 };
+            let text_right = right - if has_close { 19.0 } else { 7.0 };
             let mut job = egui::text::LayoutJob::simple_singleline(names[t].clone(), font.clone(), color);
             job.wrap = egui::text::TextWrapping { max_width: (text_right - x - 7.0).max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
             let galley = ui.fonts_mut(|f| f.layout_job(job));
@@ -1217,6 +1227,9 @@ impl App {
                 command = Some(format!("tab:{t}"));
             }
         }
+        if response.hovered() && !over_button && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Middle)) {
+            if let Some(t) = hot { command = Some(format!("closeTab:{t}")); }
+        }
         let menu_tab = egui::Id::new(("ndr-tab-menu-tab", index));
         if response.secondary_clicked() {
             let under = pointer.and_then(tab_at);
@@ -1229,7 +1242,7 @@ impl App {
             }
         });
         if let Some(t) = hot {
-            let path = self.panes[index].tabs[t].to_string_lossy().into_owned();
+            let path = self.panes[index].network_tab_tooltip(t);
             response.on_hover_text(path);
         }
         if let Some(first) = new_first {

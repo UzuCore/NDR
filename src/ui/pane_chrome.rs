@@ -16,20 +16,248 @@ fn is_archive(path: &Path) -> bool {
     ["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "iso", "cab", "lzh"].contains(&extension.as_str())
 }
 
+use super::ftp_pane::{self, RemoteTabState};
+
+impl Pane {
+    pub(super) fn active_network_tab(&self) -> bool {
+        self.tabs.get(self.tab).and_then(|key| self.remote_tabs.get(key))
+            .is_some_and(|slot| matches!(slot.state, RemoteTabState::Active))
+    }
+
+    pub(super) fn pending_network_tab(&self, tab: usize) -> bool {
+        self.tabs.get(tab).and_then(|key| self.remote_tabs.get(key)).is_some_and(ftp_pane::RemoteTab::connecting)
+    }
+
+    pub(super) fn persisted_local_tabs(&self) -> (String, Vec<String>, usize) {
+        let mut tabs = Vec::new();
+        let mut selected = None;
+        let mut fallback = None;
+        for (i, path) in self.tabs.iter().enumerate() {
+            if self.remote_tabs.contains_key(path) { continue; }
+            if i == self.tab { selected = Some(tabs.len()); }
+            if path == &self.path { fallback = Some(tabs.len()); }
+            tabs.push(path.to_string_lossy().into_owned());
+        }
+        if tabs.is_empty() { tabs.push(self.path.to_string_lossy().into_owned()); }
+        let selected = selected.or(fallback).unwrap_or(0);
+        (tabs[selected].clone(), tabs, selected)
+    }
+
+    pub(super) fn network_tab_caption(&self, tab: usize, my_computer: &str) -> String {
+        let path = &self.tabs[tab];
+        if let Some(slot) = self.remote_tabs.get(path) {
+            if slot.connecting() { format!("{} ?", slot.caption) } else { slot.caption.clone() }
+        } else { tab_name(path, my_computer) }
+    }
+
+    pub(super) fn network_tab_tooltip(&self, tab: usize) -> String {
+        let path = &self.tabs[tab];
+        if let Some(slot) = self.remote_tabs.get(path) {
+            if tab == self.tab {
+                if let Some(remote) = &self.remote { return remote.address(); }
+            }
+            return slot.endpoint.clone();
+        }
+        path.to_string_lossy().into_owned()
+    }
+}
+
 impl App {
+    fn tab_switch_blocked(&mut self, index: usize) -> bool {
+        if self.panes[index].remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Acquire)) {
+            self.status = self.language_pack.text("RES.FTP_CANNOTDISCONNECT", "Cannot be disconnected while any operation is working.");
+            return true;
+        }
+        false
+    }
+
+    /// Close a non-displayed slot; pending results are rejected by their
+    /// opaque key. Never call close on a client shared by a different tab.
+    pub(super) fn remove_inactive_network_tab(&mut self, index: usize, tab: usize) {
+        let pane = &mut self.panes[index];
+        if tab >= pane.tabs.len() || tab == pane.tab { return; }
+        pane.tab_history.resize(pane.tabs.len(), Default::default());
+        let key = pane.tabs.remove(tab);
+        pane.tab_history.remove(tab);
+        if let Some(slot) = pane.remote_tabs.remove(&key) {
+            if let RemoteTabState::Parked { remote, .. } = slot.state {
+                ftp_pane::close_later(remote);
+            }
+        }
+        if pane.tab > tab { pane.tab -= 1; }
+    }
+
+    /// Called only after a successful local CloseOthers navigation.
+    pub(super) fn discard_inactive_network_tabs(&mut self, index: usize) {
+        let pane = &mut self.panes[index];
+        debug_assert!(!pane.active_network_tab());
+        for (_, slot) in std::mem::take(&mut pane.remote_tabs) {
+            if let RemoteTabState::Parked { remote, .. } = slot.state {
+                ftp_pane::close_later(remote);
+            }
+        }
+    }
+
+    /// Cross-mode switch without reconnecting. Invalidates old listing
+    /// generations, stops the local watcher, and restores the saved client.
+    /// Pending login tabs do not replace the usable file list.
+    fn switch_network_tab(&mut self, index: usize, tab: usize) -> bool {
+        if tab >= self.panes[index].tabs.len() { return false; }
+        self.defer_network_tab_activation(index);
+        if self.panes[index].tab == tab { return true; }
+        let key = self.panes[index].tabs[tab].clone();
+        if self.panes[index].pending_network_tab(tab) {
+            if let Some(slot) = self.panes[index].remote_tabs.get_mut(&key) {
+                slot.state = RemoteTabState::Connecting { activate: true };
+                self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}?"), &[("host", &slot.caption)]);
+            }
+            self.active = index;
+            return false;
+        }
+        if self.tab_switch_blocked(index) { return false; }
+        self.discard_vault(index);
+        if self.panes[index].vault.is_some() { return false; }
+        self.cancel_local_navigation(index);
+        let ctx = self.egui_ctx.clone();
+        self.arm_folder_watch(index, None, &ctx);
+        self.pending_focus[index] = None;
+        self.typed_search[index] = TypedSearch::default();
+        if self.pane_message.as_ref().is_some_and(|(_,i,_)| *i == index) { self.pane_message = None; }
+        let pane = &mut self.panes[index];
+        pane.listing_cancel.store(true, Ordering::Relaxed);
+        pane.generation = pane.generation.wrapping_add(1);
+        pane.cancel_automatic_folder_jobs();
+        pane.cancel_manual_folder_jobs();
+        if let Some(remote) = pane.remote.take() {
+            let focus = pane.entries.get(pane.cursor).map(|e| e.name.clone());
+            if let Some(slot) = pane.remote_tabs.get_mut(&pane.tabs[pane.tab]) {
+                slot.endpoint = remote.address();
+                slot.state = RemoteTabState::Parked { remote, log_height: pane.ftp_log_height, focus };
+            } else {
+                // Compatibility with legacy/directly injected panes.
+                ftp_pane::close_later(remote);
+            }
+        }
+        pane.tab_history.resize(pane.tabs.len(), Default::default());
+        pane.tab_history[pane.tab] = (std::mem::take(&mut pane.back), std::mem::take(&mut pane.forward));
+        let (back, forward) = std::mem::take(&mut pane.tab_history[tab]);
+        pane.back = back;
+        pane.forward = forward;
+        pane.tab = tab;
+        pane.archive = None;
+        pane.ftp_log_snapshot = None;
+        pane.address_editing = false;
+        pane.entries.clear();
+        pane.selected.clear();
+        pane.cursor = 0;
+        pane.anchor = 0;
+        pane.listed = None;
+        pane.error = None;
+        pane.view = PaneView::default();
+        pane.local_snapshot = None;
+        pane.entry_share_revision = None;
+        pane.prepared_field_max = None;
+        pane.summary = None;
+        pane.descriptions.clear();
+        pane.folder_sizes.clear();
+        pane.folder_bytes.clear();
+        pane.folder_hint_bytes.clear();
+        pane.disk = None;
+        pane.drive_infos.clear();
+        pane.first_column = 0;
+        pane.detail_x = 0.0;
+        pane.thumb_rows = None;
+        if let Some(slot) = pane.remote_tabs.get_mut(&key) {
+            let RemoteTabState::Parked { remote, log_height, focus } = std::mem::replace(&mut slot.state, RemoteTabState::Active) else {
+                unreachable!("only a connected inactive network tab can be selected");
+            };
+            pane.path = slot.local_path.clone();
+            pane.address = remote.address();
+            pane.ftp_log_height = log_height;
+            pane.remote = Some(remote);
+            self.pending_focus[index] = focus;
+        } else {
+            pane.path = key;
+            pane.address = pane.path.to_string_lossy().into_owned();
+        }
+        self.active = index;
+        if self.panes[index].remote.is_some() {
+            self.status = self.panes[index].address.clone();
+            self.refresh_remote_navigation(index);
+        } else {
+            self.status.clear();
+            // No synchronous UNC/provider probe when leaving a network tab.
+            self.refresh(index);
+        }
+        true
+    }
+
+    /// Open a local location without consuming the live remote session.
+    pub(super) fn open_local_tab(&mut self, index: usize, path: PathBuf) {
+        if self.tab_switch_blocked(index) { return; }
+        if self.request_tab_navigation(index, path.clone(), super::panes::LocalHistory::NewTab, None, None, false) { return; }
+        // A locked vault cannot be replaced even by a new local tab.
+        self.discard_vault(index);
+        if self.panes[index].vault.is_some() { return; }
+        let pane = &mut self.panes[index];
+        pane.tab_history.resize(pane.tabs.len(), Default::default());
+        pane.tabs.push(path);
+        pane.tab_history.push(Default::default());
+        self.select_tab(index, self.panes[index].tabs.len()-1);
+    }
+
+    /// A connected tab can be closed even when it is the only tab; leave
+    /// a usable local folder rather than an empty pane.
+    fn close_network_aware_tab(&mut self, index: usize, tab: usize) {
+        let pane = &self.panes[index];
+        if tab >= pane.tabs.len() { return; }
+        self.cancel_local_navigation(index);
+        if tab != self.panes[index].tab {
+            self.remove_inactive_network_tab(index, tab);
+            return;
+        }
+        if self.tab_switch_blocked(index) { return; }
+        let next = {
+            let pane = &self.panes[index];
+            (tab+1..pane.tabs.len()).chain((0..tab).rev()).find(|&t| !pane.pending_network_tab(t))
+        };
+        let next = if let Some(next) = next { next } else {
+            let pane = &mut self.panes[index];
+            pane.tab_history.resize(pane.tabs.len(), Default::default());
+            pane.tabs.push(pane.path.clone());
+            pane.tab_history.push(Default::default());
+            pane.tabs.len()-1
+        };
+        let path = self.panes[index].tabs[next].clone();
+        if self.request_tab_navigation(index, path.clone(), super::panes::LocalHistory::CloseTab(next), Some((next,path)), None, true) { return; }
+        if self.switch_network_tab(index, next) { self.remove_inactive_network_tab(index, tab); }
+    }
+
+    fn close_other_network_aware_tabs(&mut self, index: usize, tab: usize) {
+        if tab >= self.panes[index].tabs.len() || self.panes[index].pending_network_tab(tab) || self.tab_switch_blocked(index) { return; }
+        self.cancel_local_navigation(index);
+        let path = self.panes[index].tabs[tab].clone();
+        if self.request_tab_navigation(index, path.clone(), super::panes::LocalHistory::CloseOthers(tab), Some((tab,path)), None, true) { return; }
+        if !self.switch_network_tab(index, tab) { return; }
+        for t in (0..self.panes[index].tabs.len()).rev() {
+            if t != self.panes[index].tab { self.remove_inactive_network_tab(index, t); }
+        }
+    }
 
     /// Original pmTab (DFM): pmiCloseTab, pmiCloseAllTab, N02 ("-"), pmiNewTab. The two close items are enabled only with two or more tabs, like C#.
     /// The original tab row (FUN_0048a534) disables the two close items when no tab is under the pointer (None).
     pub(super) fn tab_actions(&self, ui: &mut egui::Ui, index: usize, tab: Option<usize>) -> Option<String> {
         let menu = |key: &str, fallback: &str| self.language_pack.text(&format!("formMain.Menu.{key}"), fallback);
         let ko = self.language == "ko";
-        let several = self.panes[index].tabs.len() > 1 && tab.is_some();
+        let under = tab.is_some();
         let tab = tab.unwrap_or(self.panes[index].tab);
+        let several = self.panes[index].tabs.len() > 1 && under;
+        let closeable = under && (several || self.panes[index].active_network_tab());
         let mut chosen = None;
-        if ui.add_enabled(several, egui::Button::new(menu("pmiCloseTab", if ko { "탭 닫기" } else { "Close Tab" }))).clicked() {
+        if ui.add_enabled(closeable, egui::Button::new(menu("pmiCloseTab", if ko { "탭 닫기" } else { "Close Tab" }))).clicked() {
             chosen = Some(format!("closeTab:{tab}"));
         }
-        if ui.add_enabled(several, egui::Button::new(pane_text(&self.language_pack, "NDR.UI_PANE_CLOSE_OTHER_TABS", "Close other tabs", "다른 탭 모두 닫기"))).clicked() {
+        if ui.add_enabled(several && !self.panes[index].pending_network_tab(tab), egui::Button::new(pane_text(&self.language_pack, "NDR.UI_PANE_CLOSE_OTHER_TABS", "Close other tabs", "다른 탭 모두 닫기"))).clicked() {
             chosen = Some(format!("closeOthers:{tab}"));
         }
         ui.separator();
@@ -49,6 +277,11 @@ impl App {
             return self.select_tab(index, t);
         }
         if let Some(t) = number("newTabFrom:") {
+            if self.tab_switch_blocked(index) { return; }
+            if self.panes[index].vault.is_some() {
+                self.discard_vault(index);
+                if self.panes[index].vault.is_some() { return; }
+            }
             // C# AddTab(side, state): a new tab with that tab's location (empty history).
             let path = self.new_tab_location(index, t);
             if self.request_tab_navigation(index,path.clone(),super::panes::LocalHistory::NewTab,None,None,true){return;}
@@ -60,6 +293,9 @@ impl App {
             return self.select_tab(index, last);
         }
         if let Some(t) = number("closeTab:") {
+            if !self.panes[index].remote_tabs.is_empty() {
+                return self.close_network_aware_tab(index, t);
+            }
             // Original pmiCloseTabClick (0x442578) -> FUN_00442414, the × button TNXTabSet.CloseTabClick (0x7d17c8): after deleting a tab, TabsChanged (0x7d161c)
             // keeps TabIndex at the same number clamped to [0, count - 1]. So closing a tab before the current one shifted the mark to the next tab;
             // closing from the menu switched to that tab (OnChange), while closing with × only moved the mark and left the pane as is (mark and pane out of sync).
@@ -96,6 +332,9 @@ impl App {
             return self.show_tab(index);
         }
         if let Some(t) = number("closeOthers:") {
+            if !self.panes[index].remote_tabs.is_empty() {
+                return self.close_other_network_aware_tabs(index, t);
+            }
             // Original pmiCloseAllTabClick (0x4425d8): the tab under the popup point (IndexOfTabAt) is kept with its object, every other tab
             // object is freed, the list is cleared and the kept tab added again (TabIndex 0), and the tab row stays visible only with 2+ tabs.
             self.cancel_local_navigation(index);
@@ -148,16 +387,22 @@ impl App {
     /// Location of a new tab. Original miNewTabClick (0x4420f4) and pmiNewTabClick (0x44229c) create a "c:\\\tc:\\" (0x8ede2a) tab in FTP mode (2) (switching to it disconnects FTP).
     pub(super) fn new_tab_location(&self, index: usize, tab: usize) -> PathBuf {
         let pane = &self.panes[index];
-        if pane.remote.is_some() {
+        if pane.remote.is_some() || pane.tabs.get(tab).is_some_and(|p| pane.remote_tabs.contains_key(p)) {
             return PathBuf::from("c:\\");
         }
         pane.tabs.get(tab).cloned().unwrap_or_else(|| pane.path.clone())
     }
 
-    fn select_tab(&mut self, index: usize, tab: usize) {
+    pub(super) fn select_tab(&mut self, index: usize, tab: usize) {
         let pane=&self.panes[index];
         if tab>=pane.tabs.len(){return;}
-        if pane.tab==tab{self.cancel_local_navigation(index);return;}
+        if pane.tab==tab{self.cancel_local_navigation(index);self.defer_network_tab_activation(index);return;}
+        if pane.active_network_tab() || pane.remote_tabs.contains_key(&pane.tabs[tab]) {
+            self.switch_network_tab(index, tab);
+            return;
+        }
+        self.defer_network_tab_activation(index);
+        let pane=&self.panes[index];
         let path=pane.tabs[tab].clone();
         if self.request_tab_navigation(index,path.clone(),super::panes::LocalHistory::SelectTab(tab),Some((tab,path.clone())),None,true){return;}
         let pane = &mut self.panes[index];
@@ -552,6 +797,11 @@ impl App {
             let archive = resolve(value[..at].trim().trim_matches('"'));
             if archive.is_file() && is_archive(&archive) {
                 let prefix = value[at + 2..].replace('\\', "/").trim_matches('/').to_owned();
+                if self.panes[index].active_network_tab() {
+                    let Some(parent) = archive.parent().map(Path::to_path_buf) else { return };
+                    self.open_local_tab(index, parent);
+                    if self.panes[index].remote.is_some() { return; }
+                }
                 let pane = &mut self.panes[index];
                 pane.archive = Some(ArchiveLocation { file: archive, prefix: if prefix.is_empty() { prefix } else { format!("{prefix}/") }, password: String::new() });
                 self.active = index;
@@ -559,6 +809,10 @@ impl App {
             }
         }
         let path = resolve(&value);
+        if self.panes[index].active_network_tab() {
+            self.active = index;
+            return self.open_local_tab(index, path);
+        }
         if self.committed_local_pane(index){
             self.active=index;
             self.navigate(index,path,true);

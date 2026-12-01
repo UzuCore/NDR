@@ -652,7 +652,13 @@ impl App {
         let initial = local.then(|| self.panes[i].path.clone());
         let title = self.language_pack.text("RES.NETWORK", "Network");
         if let Some(folder) = (self.network_picker)(&title, initial.as_deref()) {
-            self.navigate(i, folder, true);
+            // SMB is managed by Windows; browsing it gets a separate local
+            // tab but closing that tab must not unmap a system-wide drive.
+            if self.settings.flag("UseTabs", true) || !self.panes[i].remote_tabs.is_empty() {
+                self.open_local_tab(i, folder);
+            } else {
+                self.navigate(i, folder, true);
+            }
         }
     }
 

@@ -552,6 +552,33 @@ pub(super) struct PaneRemote {
     pub log: Option<Arc<Mutex<ndr::remote::ProtocolLog>>>,
 }
 
+/// Session slots have opaque, pane-local identifiers. Unlike an FTP URL,
+/// the identifier is unique even for two logins to the same host and path.
+/// Only the displayed connection lives in Pane::remote; inactive connections
+/// retain their own client, cache, current directory, log and cursor.
+pub(super) struct RemoteTab {
+    pub caption: String,
+    pub endpoint: String,
+    pub local_path: PathBuf,
+    pub state: RemoteTabState,
+}
+
+pub(super) enum RemoteTabState {
+    Connecting { activate: bool },
+    Active,
+    Parked { remote: PaneRemote, log_height: f32, focus: Option<String> },
+}
+
+impl RemoteTab {
+    pub(super) fn connecting(&self) -> bool {
+        matches!(self.state, RemoteTabState::Connecting { .. })
+    }
+}
+
+pub(super) fn remote_tab_key(serial: u64) -> PathBuf {
+    PathBuf::from(format!("::ndr-remote-tab-{serial}::"))
+}
+
 /// A pending connection keeps its saved-profile identity. A user-approved
 /// SFTP key is persisted only after authentication succeeds.
 pub(super) struct PaneConnectRequest {
@@ -1158,87 +1185,115 @@ impl App {
         self.system_box(&title, &detail, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
     }
 
-    /// Original FUN_004408f8: connect the pane in FTP mode (if it is an FTP pane already transferring, FUN_00440d24 blocks it).
+    /// Every connection request gets its own tab. Existing local folders
+    /// and live sessions stay available, including while another login runs.
     pub(super) fn ftp_connect(&mut self, index: usize, site: SiteProfile, password: String) {
         let saved = load_sites(&self.settings).into_iter().find(|s| s == &site);
-        self.ftp_start_connect(index, PaneConnectRequest { site, password, saved });
+        self.ftp_start_connect(index, PaneConnectRequest { site, password, saved }, None);
     }
 
-    pub(super) fn ftp_cancel_connect(&mut self, index: usize) {
-        let pane = &mut self.panes[index];
-        pane.ftp_connect_serial = pane.ftp_connect_serial.wrapping_add(1);
-        pane.ftp_connect_pending = false;
-    }
-
-    fn ftp_start_connect(&mut self, index: usize, request: PaneConnectRequest) {
-        if self.panes[index].remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Relaxed)) {
-            return self.ftp_box("FTP_CANNOTDISCONNECT", "Cannot be disconnected while any operation is working.");
+    /// Navigation only revokes the request to auto-select a newly connected
+    /// tab. It must not cancel a login that belongs to another tab.
+    pub(super) fn defer_network_tab_activation(&mut self, index: usize) {
+        for slot in self.panes[index].remote_tabs.values_mut() {
+            if let RemoteTabState::Connecting { activate } = &mut slot.state { *activate = false; }
         }
-        self.ftp_cancel_connect(index);
+    }
+
+    fn ftp_start_connect(&mut self, index: usize, request: PaneConnectRequest, retry: Option<u64>) {
         let site = &request.site;
         let protocol = site.protocol.to_ascii_uppercase();
         let host = prepare_host(site.host.trim());
-        let Ok(port) = u16::try_from(site.port) else { return self.ftp_invalid_endpoint(); };
-        if host.is_empty() || port == 0 || !matches!(protocol.as_str(), "FTP" | "FTPS" | "SFTP")
+        let port = u16::try_from(site.port).ok().filter(|&p| p != 0);
+        if host.is_empty() || port.is_none() || !matches!(protocol.as_str(), "FTP" | "FTPS" | "SFTP")
             || (protocol == "SFTP" && site.user.trim().is_empty()) {
+            if let Some(serial) = retry { self.remove_pending_network_tab(index, serial); }
             return self.ftp_invalid_endpoint();
         }
+        let port = port.unwrap();
         let private_key = PathBuf::from(&site.private_key_path);
         if protocol == "SFTP" && !site.private_key_path.is_empty() && !private_key.is_file() {
+            if let Some(serial) = retry { self.remove_pending_network_tab(index, serial); }
             return self.ftp_failed(self.language_pack.text("NDR.NET_THE_PRIVATE_KEY_FILE_WAS_NOT_FOUND", "The private key file was not found."));
         }
         let config = Config {
-            name: site.name.clone(),
-            protocol: protocol.clone(),
-            host: host.clone(),
-            port,
-            user: site.user.clone(),
-            password: request.password.clone(),
-            private_key,
+            name: site.name.clone(), protocol: protocol.clone(), host: host.clone(), port,
+            user: site.user.clone(), password: request.password.clone(), private_key,
             key_passphrase: native::unprotect_secret(&site.encrypted_key_passphrase).unwrap_or_default(),
-            fingerprint: site.known_host_fingerprint.clone(),
-            passive: site.passive,
+            fingerprint: site.known_host_fingerprint.clone(), passive: site.passive,
             encoding_name: site.encoding_name.clone(),
+        };
+        let serial = if let Some(serial) = retry {
+            if !self.panes[index].remote_tabs.get(&remote_tab_key(serial)).is_some_and(RemoteTab::connecting) { return; }
+            serial
+        } else {
+            self.cancel_local_navigation(index);
+            self.defer_network_tab_activation(index);
+            let pane = &mut self.panes[index];
+            pane.ftp_connect_serial = pane.ftp_connect_serial.wrapping_add(1);
+            let serial = pane.ftp_connect_serial;
+            let key = remote_tab_key(serial);
+            let authority = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.clone() };
+            let endpoint = format!("{}://{}:{}", protocol.to_ascii_lowercase(), authority, port);
+            let caption = if site.name.trim().is_empty() { host.clone() } else { site.name.clone() };
+            pane.remote_tabs.insert(key.clone(), RemoteTab {
+                caption: format!("{protocol} ? {caption}"), endpoint,
+                local_path: pane.path.clone(), state: RemoteTabState::Connecting { activate: true },
+            });
+            pane.tab_history.resize(pane.tabs.len(), Default::default());
+            pane.tabs.push(key);
+            pane.tab_history.push(Default::default());
+            serial
         };
         let connect = self.remote_hooks.pane_connect;
         let initial = site.remote_directory.clone();
         let tx = self.async_tx.clone();
-        // New sessions must not inherit the protocol/log of the old one.
         let log = (protocol != "SFTP").then(Arc::default);
-        self.panes[index].ftp_connect_pending = true;
-        let serial = self.panes[index].ftp_connect_serial;
-        self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}…"), &[("host", &host)]);
-        thread::spawn(move || {
+        self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}?"), &[("host", &host)]);
+        let worker = thread::Builder::new().name("ndr-network-login".into()).spawn(move || {
             let result = ndr::remote::with_protocol_log(log.as_ref(), || connect(&config)).and_then(|fs| {
                 let mut fs: Box<dyn PaneFs> = match &log {
                     Some(log) => Box::new(LoggedFs { inner: fs, log: log.clone() }),
                     None => fs,
                 };
-                let home = fs.pwd()?;
-                let path = if initial.trim().is_empty() { home } else { fs.change_directory(&home, initial.trim())?.0 };
+                let opened = (|| {
+                    let home = fs.pwd()?;
+                    if initial.trim().is_empty() { Ok(home) } else { fs.change_directory(&home, initial.trim()).map(|p| p.0) }
+                })();
+                let path = match opened { Ok(path) => path, Err(error) => { fs.close(); return Err(error); } };
                 Ok(PaneRemote { fs: Arc::new(Mutex::new(Box::new(CachedPaneFs::new(fs)))), host, protocol, port, path, busy: Arc::new(AtomicBool::new(false)), modes: Arc::default(), permissions: Arc::default(), log })
             });
-            let _ = tx.send(AsyncResult::FtpConnectFinished { pane: index, serial, request: Box::new(request), result });
+            if let Err(error) = tx.send(AsyncResult::FtpConnectFinished { pane: index, serial, request: Box::new(request), result }) {
+                if let AsyncResult::FtpConnectFinished { result: Ok(remote), .. } = error.0 { close_later(remote); }
+            }
         });
+        if let Err(error) = worker {
+            self.remove_pending_network_tab(index, serial);
+            self.ftp_failed(error.to_string());
+        }
+    }
+
+    fn remove_pending_network_tab(&mut self, index: usize, serial: u64) {
+        let key = remote_tab_key(serial);
+        if self.panes[index].remote_tabs.get(&key).is_some_and(RemoteTab::connecting) {
+            if let Some(tab) = self.panes[index].tabs.iter().position(|p| p == &key) {
+                self.remove_inactive_network_tab(index, tab);
+            }
+        }
     }
 
     pub(super) fn ftp_connect_finished(&mut self, index: usize, serial: u64, mut request: PaneConnectRequest, result: Result<PaneRemote, String>) {
-        if self.panes[index].ftp_connect_serial != serial || !self.panes[index].ftp_connect_pending {
+        let key = remote_tab_key(serial);
+        let Some(slot) = self.panes[index].remote_tabs.get(&key) else {
             if let Ok(remote) = result { close_later(remote); }
             return;
-        }
-        self.panes[index].ftp_connect_pending = false;
+        };
+        let RemoteTabState::Connecting { activate } = slot.state else {
+            if let Ok(remote) = result { close_later(remote); }
+            return;
+        };
         match result {
             Ok(remote) => {
-                if self.panes[index].remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Relaxed)) {
-                    close_later(remote);
-                    return self.ftp_box("FTP_CANNOTDISCONNECT", "Cannot be disconnected while any operation is working.");
-                }
-                self.discard_vault(index);
-                if self.panes[index].vault.is_some() {
-                    close_later(remote);
-                    return;
-                }
                 if let Some(before) = request.saved.take() {
                     if before.known_host_fingerprint != request.site.known_host_fingerprint {
                         let mut sites = load_sites(&self.settings);
@@ -1249,7 +1304,18 @@ impl App {
                         }
                     }
                 }
-                self.ftp_connected(index, remote);
+                let slot = self.panes[index].remote_tabs.get_mut(&key).unwrap();
+                slot.endpoint = remote.address();
+                slot.state = RemoteTabState::Parked { remote, log_height: FTP_LOG_HEIGHT, focus: None };
+                // Do not replace a busy transfer, an open encrypted volume,
+                // or a pane the user left while the login was running.
+                if activate && self.active == index && self.panes[index].vault.is_none()
+                    && !self.panes[index].remote.as_ref().is_some_and(|r| r.busy.load(Ordering::Acquire)) {
+                    if let Some(tab) = self.panes[index].tabs.iter().position(|p| p == &key) {
+                        self.select_tab(index, tab);
+                    }
+                }
+                self.egui_ctx.request_repaint();
             }
             Err(error) => {
                 let challenge = serde_json::from_str::<serde_json::Value>(&error).ok()
@@ -1258,46 +1324,45 @@ impl App {
                     if let Some(challenge) = challenge {
                         let changed = challenge["kind"] == "host_key_mismatch";
                         let candidate = challenge["candidate"].as_str().unwrap_or_default().to_owned();
-                        if !candidate.starts_with("SHA256:") { return self.ftp_failed(error); }
-                        let title = self.language_pack.text(if changed { "NDRSFTPHostKey.ChangedTitle" } else { "NDRSFTPHostKey.FirstUseTitle" }, if changed { "SFTP server key changed" } else { "SFTP server verification" });
-                        let host_label = self.language_pack.text("NDRSFTPHostKey.HostLabel", "Host");
-                        let fingerprint_label = self.language_pack.text("NDRSFTPHostKey.FingerprintLabel", "SHA-256");
-                        let question = self.language_pack.text("NDRSFTPHostKey.TrustQuestion", "Trust this key and continue?");
-                        let prompt = format!("{host_label}: {}:{}\r\n{fingerprint_label}: {candidate}\r\n\r\n{question}", request.site.host, request.site.port);
-                        self.system_box(&title, &prompt, ndr::msgbox::MB_YESNO | MB_ICONEXCLAMATION, move |app, answer, _| {
-                            if app.panes[index].ftp_connect_serial != serial { return; }
-                            if answer == ndr::msgbox::IDYES {
-                                request.site.known_host_fingerprint = candidate;
-                                app.ftp_start_connect(index, request);
-                            } else {
-                                app.status.clear();
-                            }
-                        });
-                        return;
+                        if candidate.starts_with("SHA256:") {
+                            let title = self.language_pack.text(if changed { "NDRSFTPHostKey.ChangedTitle" } else { "NDRSFTPHostKey.FirstUseTitle" }, if changed { "SFTP server key changed" } else { "SFTP server verification" });
+                            let host_label = self.language_pack.text("NDRSFTPHostKey.HostLabel", "Host");
+                            let fingerprint_label = self.language_pack.text("NDRSFTPHostKey.FingerprintLabel", "SHA-256");
+                            let question = self.language_pack.text("NDRSFTPHostKey.TrustQuestion", "Trust this key and continue?");
+                            let prompt = format!("{host_label}: {}:{}\r\n{fingerprint_label}: {candidate}\r\n\r\n{question}", request.site.host, request.site.port);
+                            self.system_box(&title, &prompt, ndr::msgbox::MB_YESNO | MB_ICONEXCLAMATION, move |app, answer, _| {
+                                if !app.panes[index].remote_tabs.get(&remote_tab_key(serial)).is_some_and(RemoteTab::connecting) { return; }
+                                if answer == ndr::msgbox::IDYES {
+                                    request.site.known_host_fingerprint = candidate;
+                                    app.ftp_start_connect(index, request, Some(serial));
+                                } else {
+                                    app.remove_pending_network_tab(index, serial);
+                                    app.status.clear();
+                                }
+                            });
+                            return;
+                        }
                     }
                 }
+                self.remove_pending_network_tab(index, serial);
                 self.ftp_failed(error);
             }
         }
     }
 
+    /// Synthetic connection used by the built-in screenshot fixture.
     pub(super) fn ftp_connected(&mut self, index: usize, remote: PaneRemote) {
-        let same_log = self.panes[index].remote.as_ref().and_then(|r| r.log.as_ref()).zip(remote.log.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-        if let Some(old) = self.panes[index].remote.take() {
-            close_later(old);
-        }
-        self.status = remote.address();
         let pane = &mut self.panes[index];
-        if !same_log {
-            // Original FUN_0048d7ac: a new log pane has height 60.
-            pane.ftp_log_height=FTP_LOG_HEIGHT;
-            pane.ftp_log_snapshot=None;
-        }
-        pane.archive = None;
-        pane.address = remote.address();
-        pane.remote = Some(remote);
-        pane.cursor = 0;
-        self.refresh(index);
+        pane.ftp_connect_serial = pane.ftp_connect_serial.wrapping_add(1);
+        let key = remote_tab_key(pane.ftp_connect_serial);
+        pane.remote_tabs.insert(key.clone(), RemoteTab {
+            caption: format!("{} ? {}", remote.protocol, remote.host), endpoint: remote.address(),
+            local_path: pane.path.clone(), state: RemoteTabState::Parked { remote, log_height: FTP_LOG_HEIGHT, focus: None },
+        });
+        pane.tab_history.resize(pane.tabs.len(), Default::default());
+        pane.tabs.push(key);
+        pane.tab_history.push(Default::default());
+        self.select_tab(index, self.panes[index].tabs.len()-1);
     }
 
     pub(super) fn ftp_failed(&mut self, error: String) {
@@ -1309,7 +1374,11 @@ impl App {
     /// Original miFTPDisconnectClick(0x43e8d4): FTP_CANNOTDISCONNECT if transferring, otherwise disconnect and go to a local folder.
     pub(super) fn ftp_disconnect(&mut self) {
         let i = self.active;
-        self.ftp_cancel_connect(i);
+        if self.panes[i].active_network_tab() {
+            let tab = self.panes[i].tab;
+            let ctx = self.egui_ctx.clone();
+            return self.tab_command(i, &format!("closeTab:{tab}"), &ctx);
+        }
         let Some(remote) = self.panes[i].remote.clone() else { self.status.clear(); return };
         if remote.busy.load(Ordering::Relaxed) {
             return self.ftp_box("FTP_CANNOTDISCONNECT", "Cannot be disconnected while any operation is working.");
@@ -1329,7 +1398,7 @@ impl App {
     /// is the joined path rather than the server's resolved one. Connect FUN_0045cd40 also starts a TTimer whose OnTimer (0x45e6b0) is
     /// an empty function, so there is no keep-alive to port.
     pub(super) fn ftp_open_dir(&mut self, index: usize, name: &str) {
-        self.ftp_cancel_connect(index);
+        self.defer_network_tab_activation(index);
         let Some(remote) = self.panes[index].remote.as_mut() else { return };
         remote.path = join_remote(&remote.path, name);
         let address = remote.address();
@@ -1339,7 +1408,7 @@ impl App {
 
     /// The parent folder of an FTP pane (unchanged at the root).
     pub(super) fn ftp_parent(&mut self, index: usize) {
-        self.ftp_cancel_connect(index);
+        self.defer_network_tab_activation(index);
         let Some(remote) = self.panes[index].remote.as_mut() else { return };
         let parent = parent_path(&remote.path);
         if parent == remote.path.trim_end_matches('/') || remote.path == "/" {
@@ -1356,7 +1425,7 @@ impl App {
 
     /// The root of an FTP pane.
     pub(super) fn ftp_root(&mut self, index: usize) {
-        self.ftp_cancel_connect(index);
+        self.defer_network_tab_activation(index);
         let Some(remote) = self.panes[index].remote.as_mut() else { return };
         if remote.path == "/" {
             return;
@@ -2114,16 +2183,16 @@ impl App {
                 Err(_) => Err("FTP connection is unavailable".to_owned()),
             };
             remote.busy.store(false, Ordering::Relaxed);
-            let _ = tx.send(AsyncResult::FtpEdited { pane: index, focus, error: result.err() });
+            let _ = tx.send(AsyncResult::FtpEdited { pane: index, session: remote.fs.clone(), focus, error: result.err() });
         });
     }
 
-    pub(super) fn ftp_edited(&mut self, index: usize, focus: Option<String>, error: Option<String>) {
+    pub(super) fn ftp_edited(&mut self, index: usize, session: Arc<Mutex<Box<dyn PaneFs>>>, focus: Option<String>, error: Option<String>) {
         if let Some(error) = error {
             let title = self.ftp_title();
             self.system_box(&title, &super::remote_window::remote_error_text(&self.language_pack, &error), MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
         }
-        if self.panes[index].remote.is_some() {
+        if self.panes[index].remote.as_ref().is_some_and(|r| Arc::ptr_eq(&r.fs, &session)) {
             self.refresh_and_focus(index, focus);
         }
     }
@@ -2146,11 +2215,12 @@ impl App {
                 Err(_) => Err("FTP connection is unavailable".to_owned()),
             };
             remote.busy.store(false, Ordering::Relaxed);
-            let _ = tx.send(AsyncResult::FtpReply { result });
+            let _ = tx.send(AsyncResult::FtpReply { pane: index, session: remote.fs.clone(), result });
         });
     }
 
-    pub(super) fn ftp_reply(&mut self, result: Result<String, String>) {
+    pub(super) fn ftp_reply(&mut self, index: usize, session: Arc<Mutex<Box<dyn PaneFs>>>, result: Result<String, String>) {
+        if !self.panes[index].remote.as_ref().is_some_and(|r| Arc::ptr_eq(&r.fs, &session)) { return; }
         match result {
             Ok(reply) => self.status = reply.trim().to_owned(),
             Err(error) => {
@@ -2180,7 +2250,7 @@ impl App {
 }
 
 /// Closes the connection on a separate thread (so a slow server reply does not freeze the screen).
-fn close_later(remote: PaneRemote) {
+pub(super) fn close_later(remote: PaneRemote) {
     thread::spawn(move || {
         if let Ok(mut fs) = remote.fs.lock() {
             fs.close();

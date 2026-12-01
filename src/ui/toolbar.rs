@@ -203,7 +203,7 @@ impl App {
     pub(super) fn toolbar_button_visible(&self, action: &str) -> bool {
         match action {
             "deleteToolbar" => self.settings.flag("ShowDeleteToolbarButton", true),
-            "newTab" | "closeTab" => self.settings.flag("UseTabs", true),
+            "newTab" | "closeTab" => self.settings.flag("UseTabs", true) || !self.panes[self.active].remote_tabs.is_empty(),
             _ => true,
         }
     }

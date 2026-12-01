@@ -570,10 +570,16 @@ impl App {
             return true;
         }
         // Ctrl+Tab / Ctrl+Shift+Tab: with tabs on (+0xf3) and two or more tabs, next/previous tab (wrapping). Fixed: previously missing.
-        if key == egui::Key::Tab && modifiers.ctrl && !modifiers.alt && self.settings.flag("UseTabs", true) && self.panes[index].tabs.len() > 1 {
-            let (count, tab) = (self.panes[index].tabs.len(), self.panes[index].tab);
-            let next = if modifiers.shift { (tab + count - 1) % count } else { (tab + 1) % count };
-            self.tab_command(index, &format!("tab:{next}"), ctx);
+        if key == egui::Key::Tab && modifiers.ctrl && !modifiers.alt
+            && (self.settings.flag("UseTabs", true) || !self.panes[index].remote_tabs.is_empty())
+            && self.panes[index].tabs.len() > 1 {
+            let pane = &self.panes[index];
+            let count = pane.tabs.len();
+            let next = (1..count).map(|offset| if modifiers.shift {
+                (pane.tab + count - offset) % count
+            } else { (pane.tab + offset) % count })
+                .find(|&tab| !pane.pending_network_tab(tab));
+            if let Some(next) = next { self.tab_command(index, &format!("tab:{next}"), ctx); }
             return true;
         }
         // Shift+letter (Shift only): at local and archive locations that drive (its last folder if any, FUN_0046f714).
