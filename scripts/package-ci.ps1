@@ -47,7 +47,7 @@ $required = @(
 $toolbarRoot = Join-Path $project 'Resources/Skins/toolbar-sets'
 $toolbarManifest = Get-Content -LiteralPath (Join-Path $toolbarRoot 'manifest.json') -Raw | ConvertFrom-Json
 $toolbarOrder = 'back,forward,desktop,documents,pictures,music,videos,downloads,recyclebin,favorites,addpath'
-if ($toolbarManifest.schema -ne 2 -or $toolbarManifest.sets.Count -ne 30 -or
+if ($toolbarManifest.schema -ne 2 -or $toolbarManifest.order_version -ne 2 -or $toolbarManifest.sets.Count -ne 30 -or
     $toolbarManifest.cell[0] -ne 32 -or $toolbarManifest.cell[1] -ne 32 -or
     ($toolbarManifest.order -join ',') -cne $toolbarOrder) {
     throw 'Invalid shared toolbar concept manifest'
@@ -58,7 +58,8 @@ for ($i = 1; $i -le 30; $i++) {
     $style = $toolbarManifest.sets[$i-1]
     $name = '{0:D2}.png' -f $i
     $asset = Join-Path $toolbarRoot $name
-    if ($style.id -ne $i -or $style.asset -cne $name -or $style.icons.Count -ne 11 -or
+    $sourceId = if ($i -eq 1) { 25 } elseif ($i -le 25) { $i - 1 } else { $i }
+    if ($style.id -ne $i -or $style.source_id -ne $sourceId -or $style.asset -cne $name -or $style.icons.Count -ne 11 -or
         ($style.icons.name -join ',') -cne $toolbarOrder -or
         ($atlasNames -cnotcontains $name) -or
         (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant() -cne $style.sha256) {

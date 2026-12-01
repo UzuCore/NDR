@@ -327,7 +327,6 @@ fn original_pages(built: Vec<Vec<Row>>, language: &compat::Language, _ko: bool) 
         take("UseWindowAlpha", l("Caption.chkAlphaWindow", "Use Transparent Window")),
         take("WindowAlpha", Some(format!("{} — {}", lang("Caption.lTransMin", "Transparent"), lang("Caption.lTransMax", "Opaque")))),
         take("UseMenuAlpha", l("Caption.chkMenuAlpha", "Use Transparent Menu")),
-        take("ToolbarIconSet", None),
     ];
     let function_keys = {
         let index = pool.iter().position(|r| matches!(r, Some(Row::FunctionKeys)));
@@ -491,14 +490,6 @@ impl SettingsForm {
             check("RemoveReadOnlyWhenCopying", language.localized("NDR.UI_SETTINGS_REMOVE_THE_READ_ONLY_F6122F", "CD/DVD에서 복사할 때 읽기 전용 속성 해제", "Remove the read-only attribute when copying from CD/DVD"), true),
             combo("Theme", language.localized("NDR.UI_SETTINGS_THEME_A980E4", "테마", "Theme"), &ndr::styles::THEMES, ndr::styles::canonical_theme_name(&draft.text("Theme", ndr::styles::DEFAULT_THEME))),
         ]);
-        let mut toolbar_sets=vec![("default".into(),language.text("NDR.UI_SETTINGS_DEFAULT_0A5B1A","Default"))];
-        toolbar_sets.extend(ndr::commands::TOOLBAR_ICON_SET_NAMES.iter().enumerate().map(|(i,name)|{
-            let id=format!("{:02}",i+1);
-            (id.clone(),format!("{id}. {name}"))
-        }));
-        let selected_toolbar=draft.text("ToolbarIconSet","default");
-        let selected_toolbar=if ndr::commands::toolbar_icon_set_id(&selected_toolbar).is_some(){selected_toolbar.as_str()}else{"default"};
-        general.push(choice_row("ToolbarIconSet",language.text("NDR.UI_SETTINGS_TOOLBAR_ICON_SET","Toolbar icon set"),toolbar_sets,selected_toolbar));
         let escape_labels = [
             language.localized("NDR.SETTINGS_CHOICE_MINIMIZE", "최소화", "Minimize"),
             language.localized("NDR.SETTINGS_CHOICE_EXIT_NDR", "NDR 종료", "Exit NDR"),
@@ -886,7 +877,7 @@ impl SettingsForm {
                     let value = selected.and_then(|i| choices.get(i)).map(|(v, _)| v.clone()).unwrap_or_default();
                     match key.as_str() {
                         "LeftViewStyle" | "RightViewStyle" | "LeftSortMode" | "RightSortMode" | "LeftFolderSortMode" | "RightFolderSortMode" | "LeftGroupMode" | "RightGroupMode"
-                        | "LeftFolderCategoryMode" | "RightFolderCategoryMode" | "SizeUnit" | "Language" | "VaultSessionPolicy" | "ToolbarIconSet" => {
+                        | "LeftFolderCategoryMode" | "RightFolderCategoryMode" | "SizeUnit" | "Language" | "VaultSessionPolicy" => {
                             values.insert(key.clone(), Value::String(value));
                         }
                         "LeftColumnCount" | "RightColumnCount" => {

@@ -1,8 +1,9 @@
-﻿"""Import the supplied regenerated 11-icon NDR toolbar sets without recoloring.
+﻿"""Import the supplied regenerated 11-icon NDR toolbar sets.
 
 Usage: python scripts/import-toolbar-boards.py D:/NDRworks/assets/regenerated-video
-Requires Pillow for validation only. Copies exact PNG bytes to one common
-atlas per style. Source artwork and per-style source manifests are untouched.
+Preserve the exact PNG bytes of every source atlas, including complete
+redraws in redraw-05-28 (numbered by the published display order).
+Never recolor, move, resample, or overwrite source artwork.
 """
 from pathlib import Path
 import argparse
@@ -22,16 +23,24 @@ ORDER = ["back", "forward", "desktop", "documents", "pictures", "music",
          "videos", "downloads", "recyclebin", "favorites", "addpath"]
 CELL = 32
 
+# Original source 04 is displayed as 05 after the Isometric promotion.
+# Redraw directories use the published numbers, not the original IDs.
+REDRAW_IDS = {4: 5, 28: 28}
+
+
 def load_source(source):
     records = []
     distinct = set()
     for i, name in enumerate(NAMES, 1):
+        input_id = REDRAW_IDS.get(i, i)
         folder = source / f"{i:02d}"
+        if i in REDRAW_IDS:
+            folder = source / "redraw-05-28" / f"{input_id:02d}"
         manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8-sig"))
-        asset = folder / f"{i:02d}-dark.png"
+        asset = folder / f"{input_id:02d}-dark.png"
         data = asset.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
-        if (manifest["id"] != i or manifest["cell"] != [CELL, CELL]
+        if (manifest["id"] != input_id or manifest["cell"] != [CELL, CELL]
                 or manifest["order"] != ORDER or manifest["asset"] != asset.name
                 or manifest["sha256"] != digest or digest in distinct):
             raise ValueError(f"Invalid source manifest or duplicate artwork: {asset}")
@@ -49,9 +58,20 @@ def load_source(source):
                         or expected != {"name": kind, "bounds": list(bounds)}):
                     raise ValueError(f"Invalid artwork or bounds: {asset} / {kind}")
                 icons.append(expected)
-        records.append(({"id": i, "name": name, "asset": f"{i:02d}.png",
-                         "sha256": digest, "icons": icons}, data))
-    return records
+        record = {"id": i, "name": name, "asset": f"{i:02d}.png",
+                  "sha256": digest, "icons": icons}
+        if i in REDRAW_IDS:
+            record["redraw_id"] = input_id
+            record["source_asset"] = asset.relative_to(source).as_posix()
+        records.append((record, data))
+    # Source numbers remain unchanged; only the published display order
+    # changes. Keep source provenance for repeatable packaging.
+    ordered = [records[24], *records[:24], *records[25:]]
+    for i, (record, _) in enumerate(ordered, 1):
+        record["source_id"] = record["id"]
+        record["id"] = i
+        record["asset"] = f"{i:02d}.png"
+    return ordered
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -69,14 +89,14 @@ def main():
             raise ValueError(f"Unexpected output entry: {p}")
     for record, data in records:
         (out / record["asset"]).write_bytes(data)
-    manifest = {"schema": 2, "cell": [CELL, CELL], "order": ORDER,
+    manifest = {"schema": 2, "order_version": 2, "cell": [CELL, CELL], "order": ORDER,
                 "sets": [record for record, _ in records]}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2)+"\n", encoding="utf-8")
     # Only retire the known old generated variants; original source is untouched.
     for i in range(1,31):
         for variant in ("dark", "light"):
             (out / f"{i:02d}-{variant}.png").unlink(missing_ok=True)
-    print(f"Imported {len(records)} shared atlases / {len(records)*len(ORDER)} icons, exact source bytes.")
+    print(f"Imported {len(records)} shared atlases / {len(records)*len(ORDER)} icons, including two complete redraws; exact source bytes.")
 
 if __name__ == "__main__":
     main()

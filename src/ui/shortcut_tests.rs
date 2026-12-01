@@ -451,6 +451,36 @@ fn archive_each_context_menu_uses_actual_selection_and_supported_formats(){
     drop(app);fs::remove_dir_all(root).unwrap();
 }
 
+
+#[test]
+fn responsive_menu_inside_writable_and_readonly_archives(){
+    let (root,_ctx,mut app,zip)=archive_clipboard_fixture("responsive-archive");
+    app.active=0;
+    app.panes[0].selected.clear();
+    app.panes[0].cursor=app.panes[0].entries.iter().position(|e|e.name=="a.txt").unwrap();
+    let enabled=|app:&App,id:&str|app.archive_menu_state().item(id).1;
+    for id in ["textView","textEdit","@checksum","copy","copyName","copyFullPath","cut","rename","deleteRecycle","newFolder","newEmpty","extractAuto"]{
+        assert!(enabled(&app,id),"writable ZIP: {id}");
+    }
+    for id in ["split","join","attributes","properties","advancedRename","archiveAdd","calculateFolderSize","pasteShortcut","newVault"]{
+        assert!(!enabled(&app,id),"ZIP cannot run {id}");
+    }
+    // A known non-writable archive suffix must never offer mutations,
+    // while the currently displayed rows remain readable. The original
+    // real ZIP and all its bytes are untouched.
+    let readonly=root.join("left/readonly.rar");
+    fs::copy(&zip,&readonly).unwrap();
+    app.panes[0].archive.as_mut().unwrap().file=readonly;
+    for id in ["cut","rename","deleteRecycle","newFolder","newEmpty","moveToFolder","paste"]{
+        assert!(!enabled(&app,id),"read-only archive: {id}");
+    }
+    assert!(enabled(&app,"copy")&&enabled(&app,"textView"));
+    for (_,id,flag) in app.list_menu_items(0).into_iter().flatten(){
+        assert_eq!(flag,enabled(&app,id),"archive context parity: {id}");
+    }
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn archive_each_compress_menu_dispatch_creates_separate_zip_archives(){
     let(root,ctx,mut app)=fixture("archive-each-compress","ko");

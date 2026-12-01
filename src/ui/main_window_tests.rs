@@ -403,6 +403,8 @@ fn main_menu_follows_the_original_tfmain_dropdowns() {
 fn hovered_file_menu_shortcut_keeps_the_row_highlight() {
     let (root, ctx, mut app) = fixture("menu-shortcut-hover");
     app.settings.set_text("Theme", "Black");
+    app.panes[0].cursor=app.panes[0].entries.iter().position(|e| !e.is_dir&&!e.drive&&!e.is_parent()).unwrap();
+    app.active=0;
     let command = menu_data::ORIGINAL_ACTIONS.iter()
         .find(|(name, _)| *name == "miParameterOpen").unwrap().1;
     let shortcut = App::menu_shortcut_text(command, &compat::ShortcutMap::parse(None));
@@ -470,6 +472,33 @@ fn menu_arrows_and_enter_follow_windows_menus() {
     menu_frame(&mut app, &ctx, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
     assert_eq!(app.original_dialogs.last().map(|d| d.title.clone()), Some(app.language_pack.text("RES.TITLE_NEWFOLDER", "?")), "the third row (new folder) ran");
     fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn responsive_menu_access_keys_cannot_run_disabled_commands_and_reenable_live(){
+    let (root,ctx,mut app)=fixture("responsive-access");
+    draw(&mut app,&ctx);
+    app.active=0;
+    let folder=app.panes[0].entries.iter().position(|e|e.name=="folder").unwrap();
+    let file=app.panes[0].entries.iter().position(|e|e.name=="a.txt").unwrap();
+    app.panes[0].cursor=folder;
+    let alt=|key|egui::Event::Key{key,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::ALT};
+    menu_frame(&mut app,&ctx,vec![alt(egui::Key::T)]);
+    menu_frame(&mut app,&ctx,vec![]);
+    menu_frame(&mut app,&ctx,vec![]);
+    assert!(egui::Popup::is_any_open(&ctx),"Tools menu must open");
+    let has_letter=|app:&App,wanted|app.menu_targets.borrow().iter().any(|(c,_)|*c==wanted);
+    assert!(!has_letter(&app,'s')&&!has_letter(&app,'v')&&!has_letter(&app,'e'),"disabled file-only items cannot receive menu access keys");
+    menu_frame(&mut app,&ctx,typed(egui::Key::S,"s"));
+    assert!(app.original_dialogs.is_empty(),"Split must not dispatch for a directory");
+    assert!(egui::Popup::is_any_open(&ctx));
+    app.panes[0].cursor=file;
+    menu_frame(&mut app,&ctx,vec![]);
+    assert!(has_letter(&app,'s')&&has_letter(&app,'v')&&has_letter(&app,'e'),"same popup must immediately re-enable file commands");
+    menu_frame(&mut app,&ctx,typed(egui::Key::S,"s"));
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(super::original_dialogs::DialogKind::Split(_))),"enabled Split menu must dispatch");
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -3063,6 +3092,7 @@ fn main_menu_items_follow_the_tfmain_dfm() {
         "@sort" => "miSortBy",
         "@filter" => "miFilter",
         "@ftpSites" => "miFTPConnect",
+        "@toolbarDesign" => "ndrToolbarDesign",
         _ => "?",
     };
     let shown = |items: &[(&str, &str, &str)]| {
@@ -3095,7 +3125,7 @@ fn main_menu_items_follow_the_tfmain_dfm() {
         // The existing NDR-specific vault item now has an editable original-style ID.
         "miFolderTree miFavorites - miNewFolder miNDRCreateVault - miHistoryBack miHistoryForward - miToParent miToRoot miToLastDest - miNetwork - miSetWorkFolder+miGoToWorkFolder - miRefresh",
         "miEditCopy miEditCut miEditPaste miPasteAsShortcut - miCopyFullPath miCopyFileName miCopyPath - miSelect miSelectAll miInvertSelection miAdvSelect miAdvDeselect - miRestoreLastSel miSelectSameExt miSelectSameName - miFind miFindNext",
-        "miLanguage miSkin - miDualView miShowFolders - miViewToolbar miViewFindResult miViewVertBar miViewButtonBar - miShowDriveButtons miViewFolderInfoBar miViewFileInfoBar - miNewTab - miListStyle miColumn - miSortBy miFilter - miShowHidden",
+        "miLanguage miSkin ndrToolbarDesign - miDualView miShowFolders - miViewToolbar miViewFindResult miViewVertBar miViewButtonBar - miShowDriveButtons miViewFolderInfoBar miViewFileInfoBar - miNewTab - miListStyle miColumn - miSortBy miFilter - miShowHidden",
         "miToDesktop miToDocuments miToPictures miToMusic miToVideos miToDownloads - miControlPanel miAddRemoveProg - miRecycleBin miEmptyRecycleBin - miCommandLine",
         "miArcAdd - miArcExtract miArcExtractToCurr miArcExtractAuto",
         "miFTPQuickConnect - miFTPConnect miFTPDisconnect - miFTPGet miFTPPut - miMapNetworkDrive miUnmapNetworkDrive",
@@ -4372,8 +4402,8 @@ fn regenerated_toolbar_uses_same_eleven_textures_across_themes(){
             }
         }
     }
-    app.settings.set_text("ToolbarIconSet","default");
-    assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[20,20]);
+    app.settings.set_text("ToolbarIconSet","01");
+    assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[32,32]);
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

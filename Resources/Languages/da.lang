@@ -1144,7 +1144,8 @@ RenameTitle=Omdøb
 ProgressCancel=Annuller
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Værktøjslinjens ikonsæt
+UI_SETTINGS_TOOLBAR_ICON_SET=Værktøjslinje
+UI_TOOLBAR_ICON_SIZE=Størrelse
 UI_SETTINGS_LABORATORY=Laboratorium
 UI_SETTINGS_SHORTCUT_FALLBACK=Hvis Win+bogstav ikke er tilgængelig, prøver NDR Win+Shift+bogstav.
 UI_PAIR_7DCDE919960FFABC=NDR-indstillinger

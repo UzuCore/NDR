@@ -560,7 +560,6 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
                 ui.spacing_mut().interact_size=egui::vec2(0.0,control.height());
                 ui.spacing_mut().icon_width=16.0;
                 let combo=egui::ComboBox::from_id_salt("choice").width(control.width().max(1.0)).selected_text(shown).truncate().icon(|ui,r,v,_|chevron(ui,r.center(),v.fg_stroke.color));
-                let combo=if item.key=="ToolbarIconSet"{combo.height(260.0)}else{combo};
                 let response=combo.show_opaque(ui,|ui|{
                     for (i,choice) in item.choices.iter().enumerate(){
                         ui.selectable_value(&mut item.selected,i as i32,choice);

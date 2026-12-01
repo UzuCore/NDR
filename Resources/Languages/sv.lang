@@ -1131,7 +1131,8 @@ InvalidVersion=Uppdateringskällan saknar ett giltigt versionsnummer.
 InvalidDownloadUrl=Uppdateringskällan saknar en giltig HTTPS-adress för nedladdning.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Ikonuppsättning för verktygsfältet
+UI_SETTINGS_TOOLBAR_ICON_SET=Verktygsfält
+UI_TOOLBAR_ICON_SIZE=Storlek
 UI_SETTINGS_LABORATORY=Laboratorium
 UI_SETTINGS_SHORTCUT_FALLBACK=Om Win+bokstav inte är tillgänglig provar NDR Win+Skift+bokstav.
 UI_PAIR_7DCDE919960FFABC=NDR-inställningar

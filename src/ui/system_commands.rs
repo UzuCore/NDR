@@ -117,7 +117,159 @@ pub(super) fn form_style(ui: &mut egui::Ui) {
     style.visuals.handle_shape=egui::style::HandleShape::Circle;
 }
 
-/// Item states when a menu opens: C# UpdateArchiveMenuItems (archive menu) + original pmEditPopup (0x43727c) and pmFolderPopup (0x437210).
+/// Summary of exactly the same marked-items-or-cursor selection used by
+/// file operations. Parent/drive rows are excluded from destructive targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) struct MenuTargets {
+    pub count: usize,
+    files: usize,
+    folders: usize,
+    focused: bool,
+    focused_file: bool,
+    focused_item: bool,
+    focused_folder: bool,
+    focused_drive: bool,
+    focus_is_target: bool,
+    listed: bool,
+    all_archives: bool,
+}
+impl MenuTargets {
+    fn from_pane(pane: &Pane, check_archives: bool) -> Self {
+        if pane.loading { return Self::default(); }
+        let valid = |e: &Entry| !e.drive && !e.is_parent();
+        let focus = pane.entries.get(pane.cursor);
+        let mut result = Self {
+            focused: focus.is_some(),
+            focused_file: focus.is_some_and(|e| valid(e) && !e.is_dir),
+            focused_item: focus.is_some_and(valid),
+            focused_folder: focus.is_some_and(|e| e.is_dir),
+            focused_drive: focus.is_some_and(|e| e.drive) && pane.selected.is_empty(),
+            focus_is_target: focus.is_some_and(valid)
+                && (pane.selected.is_empty() || pane.selected.contains(&pane.cursor)),
+            listed: pane.entries.iter().any(valid),
+            all_archives: check_archives,
+            ..Default::default()
+        };
+        let mut visit = |e: &Entry| {
+            if !valid(e) { return; }
+            result.count += 1;
+            if e.is_dir { result.folders += 1; } else { result.files += 1; }
+            if result.all_archives {
+                result.all_archives = !e.is_dir && ndr::archive::bundled_can_browse(Path::new(&e.name));
+            }
+        };
+        if pane.selected.is_empty() {
+            if let Some(e) = focus { visit(e); }
+        } else {
+            for row in &pane.selected {
+                if let Some(e) = pane.entries.get(*row) { visit(e); }
+            }
+        }
+        result.all_archives &= result.count > 0;
+        result
+    }
+    fn single_file(self) -> bool {
+        self.count == 1 && self.focus_is_target && self.focused_file
+    }
+    fn all_files(self) -> bool { self.count > 0 && self.files == self.count }
+}
+
+/// The same snapshot drives top-level and context menu availability. No
+/// duplicate command implementations: handlers still validate at execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) struct MenuCapabilities {
+    pub targets: MenuTargets,
+    ready: bool,
+    filesystem: bool,
+    ordinary: bool,
+    drives: bool,
+    vault: bool,
+    vault_busy: bool,
+    writable_archive: bool,
+    idle: bool,
+    remote_ready: bool,
+    remote_connected_idle: bool,
+    other_vault: bool,
+    system_paste: bool,
+    compare: bool,
+    upload: bool,
+    upload_target: bool,
+    transfer_other: bool,
+    parent: bool,
+    tabs: bool,
+    compact: bool,
+}
+impl MenuCapabilities {
+    fn enabled(&self, command: &str, in_archive: bool, remote: bool) -> bool {
+        let t = self.targets;
+        let has = t.count > 0;
+        let single = t.single_file();
+        let local = self.filesystem && !self.drives;
+        let mutable = self.ready && self.idle && !self.vault_busy
+            && (local || self.vault || self.writable_archive || self.remote_ready);
+        let copy = self.ready && self.idle && !self.vault_busy && has
+            && (local || self.vault || in_archive);
+        match command {
+            "open" => self.ready && t.focused && (!remote || self.remote_ready && t.focused_folder),
+            "openAll" => self.ready && (local && has || in_archive && t.files > 0),
+            // These existing handlers address the cursor, not a marked
+            // entry elsewhere in the list. Do not offer an action that
+            // would silently operate on the wrong file or a mixed selection.
+            "textView" | "textEdit" | "contextView" | "contextEdit" | "openWith" |
+            "@checksum" | "checksum" => self.ready && single && (local || in_archive),
+            "openWithParameters" => self.ready && (local || in_archive)
+                && t.count == 1 && t.focus_is_target,
+            "split" => self.ready && self.idle && local && single,
+            "join" | "merge" => self.ready && self.idle && local && t.all_files(),
+            "calculateFolderSize" => self.ready && local && t.folders > 0,
+            "copy" | "contextCopy" => copy,
+            "cut" | "contextCut" => copy && (!in_archive || self.writable_archive),
+            "copyToFolder" | "contextCopyTo" => (copy && (!self.other_vault || self.vault))
+                || self.remote_ready && self.idle && has,
+            "moveToFolder" | "contextMoveTo" => copy && (!self.other_vault || self.vault)
+                && (!in_archive || self.writable_archive),
+            "copyToOther" => self.ready && has && self.transfer_other,
+            "newFolder" => mutable,
+            "newEmpty" => mutable && !remote,
+            "newVault" => self.ready && self.idle && self.ordinary && !self.vault && !self.drives,
+            "vaultCompact" => self.compact,
+            "deleteRecycle" | "deletePermanent" | "contextDelete" | "deleteToolbar" => mutable && has,
+            "rename" | "contextRename" => mutable && has || self.ready && self.drives && t.focused_drive,
+            "shred" => mutable && has && (!self.vault || local),
+            "advancedRename" | "batchRename" => self.ready && self.idle && local && has,
+            "attributes" | "contextAttributes" => self.ready && has && !self.vault_busy && (local || self.remote_ready),
+            "description" | "contextDescription" => self.ready && local && has,
+            "properties" | "contextProperties" => self.ready
+                && (self.filesystem && (has || t.focused_drive) || remote && has),
+            "shortcut" => self.ready && local && has,
+            "explorerMenu" => self.ready && local && has,
+            "pasteShortcut" => self.ready && self.idle && local && self.system_paste,
+            "copyFullPath" | "copyPathOnly" | "copyName" => self.ready
+                && (has || t.focused_drive) && (self.filesystem || in_archive || remote),
+            "clearDescriptions" => self.ready && local,
+            "saveList" => self.ready && (local || in_archive) && t.listed,
+            "select" => self.ready && t.focused_item,
+            "selectAll" | "invertSelection" | "advancedSelect" | "advancedDeselect" => self.ready && t.listed,
+            "selectSameExt" => self.ready && t.focused_item,
+            "selectSameName" => self.ready && t.focused_file,
+            "compare" | "synchronize" => self.compare,
+            "folderTree" => self.ready && self.ordinary && !self.vault,
+            "goParent" => self.parent,
+            "newTab" => self.tabs,
+            "openInNewTab" => self.tabs && self.ready && local && !self.vault && t.focused_folder,
+            "ftpDownload" => self.remote_ready && self.idle && has,
+            "ftpDisconnect" => self.remote_connected_idle,
+            "refresh" if remote => self.remote_ready,
+            "ftpUpload" => self.upload,
+            "ftpUploadFiles" | "ftpUploadFolder" => self.upload_target,
+            _ if command.starts_with("checksum:") => self.ready && single && (local || in_archive),
+            _ => true,
+        }
+    }
+}
+
+/// Item states when a menu opens: archive, clipboard, navigation, and
+/// selection/mode capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) struct ArchiveMenuState {
     pub selected: bool,
@@ -144,6 +296,7 @@ pub(super) struct ArchiveMenuState {
     pub in_archive: bool,
     /// Skin presentation marker; archive eligibility is shared by all themes.
     pub original: bool,
+    pub capabilities: MenuCapabilities,
 }
 
 impl ArchiveMenuState {
@@ -153,10 +306,21 @@ impl ArchiveMenuState {
     /// archiveProperties visible and enabled only with a chosen or current archive. Paste, restore last selection and last destination are
     /// enabled only when there is something to use, like the original. The rest stay as is.
     pub fn item(&self, command: &str) -> (bool, bool) {
+        // Remote handlers intentionally reject local filesystem commands.
+        // Submenus are handled separately; never disable their labels merely
+        // because they are not dispatch identifiers.
+        if self.ftp_active && !command.starts_with('@') && !super::ftp_pane::ftp_allows(command) {
+            return (true, false);
+        }
+        if command == "@checksum" && self.ftp_active {
+            return (true, false);
+        }
         match command {
             "extractCurrent" | "extractNewFolder" => (true,self.selected&&!self.in_archive),
             "extractAuto" | "extractSelected" => (true,self.selected||self.current),
             "archiveAdd" | "archiveMove" => (true,self.can_compress),
+            "compressEach" => (true,self.can_compress && self.capabilities.targets.count > 1),
+            "extractEach" => (true,self.selected && !self.in_archive),
             "archiveInstall" => (self.selected, self.selected),
             "archiveProperties" => {
                 let available = self.selected || self.current;
@@ -169,9 +333,7 @@ impl ArchiveMenuState {
             "historyForward" => (true, self.history_forward),
             "findNext" => (true, self.find_next),
             "toggleExtensionInfoBar" => (true, self.file_info_bar),
-            "ftpDisconnect" | "ftpDownload" => (true, self.ftp_active),
-            "ftpUpload" => (true, self.ftp_any),
-            _ => (true, true),
+            _ => (true, self.capabilities.enabled(command,self.in_archive,self.ftp_active)),
         }
     }
 }
@@ -180,22 +342,81 @@ impl App {
     /// Use the same supported-format and local-selection checks as the
     /// right-click menu; do not inspect archive contents while rendering.
     pub(super) fn archive_menu_state(&self) -> ArchiveMenuState {
-        let i = self.active;
-        let (count,selected)=self.archive_selection_state(i);
+        self.menu_state_for(self.active)
+    }
+
+    pub(super) fn menu_state_for(&self, i: usize) -> ArchiveMenuState {
+        let pane = &self.panes[i];
+        let other = &self.panes[1-i];
         let idle=!self.job.as_ref().is_some_and(|j|!j.finished)&&self.background_jobs.is_empty();
-        let selected=selected&&idle;
-        let current=idle&&!self.panes[i].loading&&self.panes[i].archive.as_ref().is_some_and(|l|ndr::archive::bundled_can_browse(&l.file));
-        let can_compress=idle&&count>0;
-        // Rust also pastes archive items through the NDR internal clipboard, so those count as pasteable too.
-        let paste = self.vault_clipboard.is_some() || self.clipboard.is_some() || native::clipboard_has_files();
-        let restore = !self.last_selection[i].is_empty();
-        let last_destination = !self.settings.text("LastDestination", "").trim().is_empty();
-        let ftp_active = self.panes[i].remote.is_some();
+        let ready=!pane.loading && !pane.ftp_connect_pending;
+        let vault_busy=self.vault_transfer.is_some();
+        let ftp_active = pane.remote.is_some();
         let ftp_any = self.panes.iter().any(|p| p.remote.is_some());
-        let (history_back, history_forward) = (!self.panes[i].back.is_empty(), !self.panes[i].forward.is_empty());
-        let find_next = !self.last_find.is_empty();
+        let in_archive=pane.archive.is_some();
+        let vault=pane.vault.is_some();
+        let ordinary=!ftp_active&&!in_archive;
+        let drives=super::panes::is_drives(&pane.path);
+        let filesystem=ordinary&&self.vault_has_filesystem(i);
+        // Summarize marks once; do not rescan the selection separately for
+        // every menu row or for archive eligibility.
+        let targets=MenuTargets::from_pane(pane,filesystem&&!drives);
+        let can_compress=ready&&idle&&!vault_busy&&filesystem&&!drives&&targets.count>0;
+        let selected=can_compress&&targets.all_archives;
+        let current=idle&&ready&&!vault_busy&&pane.archive.as_ref().is_some_and(|l|ndr::archive::bundled_can_browse(&l.file));
+        // Use the existing archive capability check (including split ZIP
+        // rejection). No local/remote directory enumeration here.
+        let writable_archive=in_archive&&ready&&self.editable_archive(i).is_some();
+        let remote_connected_idle=pane.remote.as_ref().is_some_and(|r| !r.busy.load(Ordering::Relaxed));
+        let remote_ready=ready&&remote_connected_idle;
+        let other_local=other.archive.is_none()&&other.remote.is_none()&&other.vault.is_none()
+            &&!other.loading&&!super::panes::is_drives(&other.path);
+        let local_pair=ordinary&&other.archive.is_none()&&other.remote.is_none()
+            &&!drives&&!super::panes::is_drives(&other.path)&&self.vault_has_filesystem(i)&&self.vault_has_filesystem(1-i);
+        let upload=idle&&!vault_busy&&if ftp_active {
+            remote_ready&&self.dual&&other_local&&MenuTargets::from_pane(other,false).count>0
+        } else {
+            ordinary&&!vault&&!drives&&ready&&targets.count>0&&self.dual
+                &&other.remote.as_ref().is_some_and(|r|!r.busy.load(Ordering::Relaxed))
+                &&!other.loading&&!other.ftp_connect_pending
+        };
+        let system_paste=native::clipboard_has_files();
+        let ordinary_clip=self.clipboard.is_some()||self.archive_clipboard.is_some()||system_paste;
+        let virtual_clip=self.vault_clipboard.is_some();
+        let paste=ready&&idle&&!vault_busy&&if ftp_active {
+            remote_ready&&!virtual_clip&&ordinary_clip
+        } else if in_archive {
+            writable_archive&&!virtual_clip&&ordinary_clip
+        } else if drives {
+            false
+        } else {
+            ordinary_clip||virtual_clip
+        };
+        let restore = ready&&!self.last_selection[i].is_empty();
+        let last_destination = !self.settings.text("LastDestination", "").trim().is_empty();
+        let (history_back, history_forward) = (!pane.back.is_empty(), !pane.forward.is_empty());
+        let find_next = ready&&!self.last_find.is_empty();
         let file_info_bar = self.settings.flag("ShowFileInfoBar", true);
-        ArchiveMenuState { selected, current, can_compress, paste, restore, last_destination, history_back, history_forward, find_next, file_info_bar, ftp_active, ftp_any, in_archive: self.panes[i].archive.is_some(), original: false }
+        let mut compact=vault&&ready&&idle&&!vault_busy;
+        #[cfg(feature="winfsp-vault")]
+        if compact {
+            if let Some(v)=pane.vault.as_ref() {
+                compact=!self.vault_mounts.iter().any(|m|m.vault_path==v.file)
+                    &&!self.vault_trees.iter().any(|m|m.vault_path==v.file&&m.has_open_files());
+            }
+        }
+        let capabilities=MenuCapabilities {
+            targets,ready,filesystem,ordinary,drives,vault,vault_busy,writable_archive,idle,
+            remote_ready,remote_connected_idle,other_vault:other.vault.is_some(),system_paste,
+            compare:ready&&!other.loading&&local_pair,
+            upload,upload_target:idle&&remote_ready&&!vault_busy,
+            transfer_other:idle&&!vault_busy&&self.dual&&if ftp_active {remote_ready&&other_local} else {true},
+            parent:ready&&(in_archive||vault||pane.remote.as_ref().is_some_and(|r|remote_ready&&r.path!="/")
+                ||(ordinary&&!drives&&pane.path.parent().is_some())),
+            tabs:self.settings.flag("UseTabs",true),
+            compact,
+        };
+        ArchiveMenuState { selected, current, can_compress, paste, restore, last_destination, history_back, history_forward, find_next, file_info_bar, ftp_active, ftp_any, in_archive, original: false, capabilities }
     }
 
     /// Check marks of the View menu (Checked of original pmViewPopup 0x436fb8, C# AddToggleMenuItem): None is an ordinary item.

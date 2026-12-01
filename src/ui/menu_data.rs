@@ -86,6 +86,7 @@ pub const MENUS: &[(&str,&str,&str,&[(&str,&str,&str)])] = &[
 ("ToolButton.tbView","보기","View",&[
 ("language","언어 선택…","Language"),
 ("theme","테마 전환…","Skin"),
+("@toolbarDesign","",""),
 ("-","",""),
 ("toggleDual","두 패널 표시/숨김","Dual Window"),
 ("toggleFolders","폴더 표시","Show Folders"),

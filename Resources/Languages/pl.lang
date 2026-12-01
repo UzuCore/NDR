@@ -1131,7 +1131,8 @@ InvalidVersion=Źródło aktualizacji nie zawiera prawidłowego numeru wersji.
 InvalidDownloadUrl=Źródło aktualizacji nie zawiera prawidłowego adresu pobierania HTTPS.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Zestaw ikon paska narzędzi
+UI_SETTINGS_TOOLBAR_ICON_SET=Pasek narzędzi
+UI_TOOLBAR_ICON_SIZE=Rozmiar
 UI_SETTINGS_LABORATORY=Laboratorium
 UI_SETTINGS_SHORTCUT_FALLBACK=Jeśli Win+litera jest niedostępne, NDR próbuje Win+Shift+litera.
 UI_PAIR_7DCDE919960FFABC=Ustawienia NDR

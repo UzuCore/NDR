@@ -1131,7 +1131,8 @@ InvalidVersion=Päivityslähteessä ei ole kelvollista versionumeroa.
 InvalidDownloadUrl=Päivityslähteessä ei ole kelvollista HTTPS-latausosoitetta.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Työkalurivin kuvakejoukko
+UI_SETTINGS_TOOLBAR_ICON_SET=Työkalurivi
+UI_TOOLBAR_ICON_SIZE=Koko
 UI_SETTINGS_LABORATORY=Laboratorio
 UI_SETTINGS_SHORTCUT_FALLBACK=Jos Win+kirjain ei ole käytettävissä, NDR kokeilee yhdistelmää Win+Vaihto+kirjain.
 UI_PAIR_7DCDE919960FFABC=NDR:n asetukset

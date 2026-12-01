@@ -591,7 +591,8 @@ JobCancelled=Đã hủy chuyển mục mã hóa. Các mục đã hoàn thành v�
 JobDone=Đã hoàn tất chuyển các mục mã hóa
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Bộ biểu tượng thanh công cụ
+UI_SETTINGS_TOOLBAR_ICON_SET=Thanh công cụ
+UI_TOOLBAR_ICON_SIZE=Kích thước
 UI_SETTINGS_LABORATORY=Phòng thí nghiệm
 UI_SETTINGS_SHORTCUT_FALLBACK=Nếu Win+chữ cái không khả dụng, NDR sẽ thử Win+Shift+chữ cái.
 UI_PAIR_7DCDE919960FFABC=Cài đặt NDR

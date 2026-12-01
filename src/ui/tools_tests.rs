@@ -1857,7 +1857,7 @@ fn batch1611_control_borders_and_github_flat_focus(){
         assert!(matches!(c.focus_shapes(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(100.0,20.0)),&bar)[0],egui::Shape::Rect(_)));
     }}}
     let skin=app.current_skin().unwrap();let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,600.0))),..Default::default()},|ctx|{
-        egui::TopBottomPanel::top("flat-test-toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
+        egui::TopBottomPanel::top("flat-test-toolbar").exact_height(app.toolbar_height()).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
         egui::TopBottomPanel::bottom("flat-test-functionbar").exact_height(20.0).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_function_key_bar(ui,ctx,&skin));
     });
     let fill=Color32::from_rgb(0x21,0x26,0x2D);
@@ -2012,7 +2012,7 @@ fn skin_toolbar_follows_the_original_layout() {
     let tile = app.skin_bitmap(&ctx, "toolbar_back.bmp").expect("toolbar_back.bmp");
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), ..Default::default() };
     let output = ctx.run(raw, |ctx| {
-        egui::TopBottomPanel::top("toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
+        egui::TopBottomPanel::top("toolbar").exact_height(app.toolbar_height()).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
     });
     let bounds = |id: egui::TextureId| output.shapes.iter().filter_map(|c| match &c.shape { egui::Shape::Mesh(m) if m.texture_id == id => Some(m.calc_bounds()), _ => None }).collect::<Vec<_>>();
     let first = app.toolbar.items.iter().position(|i| i.kind == ndr::commands::ToolbarKind::Command && i.icon.ends_with("tb_back.png")).expect("a Back item");
@@ -2020,15 +2020,15 @@ fn skin_toolbar_follows_the_original_layout() {
     // Original default\toolbar.xml: back, forward | desktop, documents, pictures, music, videos, favorites | Recycle Bin (right).
     let commands: Vec<(&str, bool)> = app.toolbar.items.iter().filter(|i| i.kind == ndr::commands::ToolbarKind::Command).map(|i| (i.icon.rsplit('\\').next().unwrap_or(""), i.align_right)).collect();
     assert_eq!(commands, [("tb_back.png", false), ("tb_forward.png", false), ("tb_desktop.png", false), ("tb_documents.png", false), ("tb_pictures.png", false), ("tb_music.png", false), ("tb_videos.png", false), ("tb_downloads.png", false), ("tb_favorites.png", false), ("tb_recyclebin.png", true)]);
-    assert_eq!(bounds(back.id()).first().copied(), Some(egui::Rect::from_min_size(egui::pos2(4.0, 8.0), egui::vec2(20.0, 20.0))));
+    assert_eq!(bounds(back.id()).first().copied(), Some(egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(24.0, 24.0))));
     let tiles = bounds(tile.id());
-    assert!(tiles.len() >= 1000 / 8 && tiles.iter().all(|r| r.height() == 36.0), "{}", tiles.len());
+    assert!(tiles.len() >= 1000 / 8 && tiles.iter().all(|r| r.height() == 40.0), "{}", tiles.len());
     // Original TNXImageButton (one image cell): hovering changes nothing, pressing makes colors x 6 / 10 (FUN_007c39e4).
     let at = egui::pos2(20.0, 20.0);
     let frame = |app: &mut App, events: Vec<egui::Event>| {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), events, ..Default::default() };
         ctx.run(raw, |ctx| {
-            egui::TopBottomPanel::top("toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
+            egui::TopBottomPanel::top("toolbar").exact_height(app.toolbar_height()).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
         })
     };
     let back_color = |output: &egui::FullOutput| output.shapes.iter().find_map(|c| match &c.shape { egui::Shape::Mesh(m) if m.texture_id == back.id() => m.vertices.first().map(|v| v.color), _ => None });
@@ -2055,7 +2055,7 @@ fn downloads_toolbar_uses_the_active_pane_and_configured_downloads_folder() {
     let i = app.toolbar.items.iter().position(|item| item.action == "downloads").unwrap();
     assert_eq!(app.toolbar.items[i - 1].action, "videos");
     let icon = app.toolbar_icon(&ctx, "tb_downloads.png").expect("download icon");
-    assert_eq!(icon.size(), [20, 20]);
+    assert_eq!(icon.size(), [32, 32]);
     app.active = 1;
     let left = app.panes[0].path.clone();
     app.toolbar_command("downloads", &ctx);
@@ -2074,20 +2074,20 @@ fn skin_toolbar_favorites_drops_down_the_favorites_menu() {
     let frame = |app: &mut App, events: Vec<egui::Event>| {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), events, ..Default::default() };
         ctx.run(raw, |ctx| {
-            egui::TopBottomPanel::top("toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
+            egui::TopBottomPanel::top("toolbar").exact_height(app.toolbar_height()).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
         })
     };
     // Left group starts at 4 and advances by 24 per button; Favorites begins at x=215.
-    let at = egui::pos2(225.0, 18.0);
+    let at = egui::pos2(327.0, 20.0);
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     frame(&mut app, vec![egui::Event::PointerMoved(at)]);
     frame(&mut app, vec![button(true)]);
     // TNXImageButton MouseDown → DropDown: the menu is already open on the press.
-    assert_eq!(app.popup.as_ref().and_then(|p| p.position), Some(egui::pos2(215.0, 28.0)), "opened on the press");
+    assert_eq!(app.popup.as_ref().and_then(|p| p.position), Some(egui::pos2(311.0, 36.0)), "opened on the press");
     let popup_frame = |app: &mut App, events: Vec<egui::Event>| {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))), events, ..Default::default() };
         ctx.run(raw, |ctx| {
-            egui::TopBottomPanel::top("toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
+            egui::TopBottomPanel::top("toolbar").exact_height(app.toolbar_height()).frame(egui::Frame::NONE).show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
             app.popup_menu_ui(ctx);
         })
     };
@@ -2095,7 +2095,7 @@ fn skin_toolbar_favorites_drops_down_the_favorites_menu() {
     popup_frame(&mut app, vec![button(false)]);
     popup_frame(&mut app, vec![]);
     let popup = app.popup.as_ref().expect("the release of the opening press keeps the favorites menu");
-    assert_eq!(popup.position, Some(egui::pos2(215.0, 28.0)), "under the button");
+    assert_eq!(popup.position, Some(egui::pos2(311.0, 36.0)), "under the button");
     assert!(app.original_dialogs.is_empty(), "not the organize dialog");
     let _ = fs::remove_dir_all(root);
 }
@@ -2491,36 +2491,233 @@ fn control_panel_and_add_remove_programs_follow_original() {
     let _ = fs::remove_dir_all(root);
 }
 
+
 #[test]
-fn concept_toolbar_settings_roundtrip_and_texture_switch(){
-    use super::settings_window::{SettingsForm,Row};
+fn responsive_menu_uses_marks_or_cursor_and_never_operates_on_unselected_files(){
+    let (root,_ctx,mut app)=fixture("responsive-menu","en");
+    app.active=0;
+    let file=row(&app,"alpha.txt");
+    let second=row(&app,"beta.txt");
+    let folder=row(&app,"folder1");
+    let parent=app.panes[0].entries.iter().position(|e|e.is_parent()).unwrap();
+    let single=["textView","textEdit","split","@checksum","openWithParameters"];
+    let item=|app:&App,id:&str|app.archive_menu_state().item(id).1;
+    for theme in ["GitHub","Nexus","Classic"]{
+        app.settings.set_text("Theme",theme);
+        app.panes[0].selected.clear();
+        app.panes[0].cursor=folder;
+        for id in ["textView","textEdit","split","join","@checksum","selectSameName"]{
+            assert!(!item(&app,id),"{theme}: folder cannot run {id}");
+        }
+        for id in ["open","copy","cut","rename","deleteRecycle","archiveAdd","calculateFolderSize","selectSameExt","newFolder"]{
+            assert!(item(&app,id),"{theme}: folder supports {id}");
+        }
+        app.panes[0].cursor=file;
+        for id in single{assert!(item(&app,id),"{theme}: single file supports {id}");}
+        assert!(item(&app,"join"));
+        assert!(!item(&app,"calculateFolderSize"));
+        app.panes[0].selected=[file,second].into_iter().collect();
+        for id in single{assert!(!item(&app,id),"{theme}: multi-file cannot run single-target {id}");}
+        assert!(item(&app,"join")&&item(&app,"copy")&&item(&app,"archiveAdd"));
+        app.panes[0].selected=[file,folder].into_iter().collect();
+        assert!(!item(&app,"join")&&!item(&app,"split"));
+        assert!(item(&app,"calculateFolderSize")&&item(&app,"copy")&&item(&app,"archiveAdd"));
+        // A marked folder takes precedence over the unmarked file cursor.
+        app.panes[0].selected=[folder].into_iter().collect();
+        assert!(!item(&app,"textView")&&!item(&app,"textEdit")&&!item(&app,"split"));
+        assert!(item(&app,"select"),"an unmarked focused file can still be marked");
+        for (_,id,enabled) in app.list_menu_items(0).into_iter().flatten(){
+            assert_eq!(enabled,item(&app,id),"{theme}: context menu disagrees for {id}");
+        }
+        app.panes[0].selected=[second].into_iter().collect();
+        assert!(!item(&app,"split"),"the handler addresses the cursor, not this mark");
+        assert!(item(&app,"join"));
+        app.panes[0].selected.clear();
+        app.panes[0].cursor=parent;
+        for id in ["textView","textEdit","split","join","@checksum","copy","cut","rename","deleteRecycle","attributes","properties","archiveAdd","calculateFolderSize"]{
+            assert!(!item(&app,id),"{theme}: parent row is not a target for {id}");
+        }
+        assert!(item(&app,"open")&&item(&app,"goParent")&&item(&app,"newFolder"));
+        app.panes[0].cursor=file;
+        app.panes[0].loading=true;
+        for id in ["textView","textEdit","split","join","@checksum","copy","deleteRecycle","archiveAdd"]{
+            assert!(!item(&app,id),"{theme}: stale loading rows must not enable {id}");
+        }
+        app.panes[0].loading=false;
+        assert!(item(&app,"split"));
+    }
+    // Commands must follow the active pane, not the other pane's selection.
+    app.active=1;
+    assert!(!item(&app,"textView")&&!item(&app,"split")&&!item(&app,"copy"));
+    assert!(item(&app,"newFolder"));
+    app.active=0;
+    assert!(item(&app,"textView"));
+    assert!(app.original_dialogs.is_empty(),"menu state never dispatches an operation");
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn toolbar_menu_short_label_has_all_forty_primary_translations(){
+    let directory=resource_dir().join("Languages");
+    let codes=compat::available_codes(&directory);
+    assert_eq!(codes.len(),40);
+    for code in codes{
+        let language=compat::Language::load(&directory,&code);
+        let value=language.primary_raw("NDR.UI_SETTINGS_TOOLBAR_ICON_SET").unwrap_or_else(||panic!("{code}: missing toolbar menu translation"));
+        assert!(!value.trim().is_empty()&&!value.contains('\u{fffd}'),"{code}: {value}");
+        match code.as_str(){
+            "ko"=>assert_eq!(value,"\u{d234}\u{bc14}"),
+            "en"=>assert_eq!(value,"Toolbar"),
+            "ja"=>assert_eq!(value,"\u{30c4}\u{30fc}\u{30eb}\u{30d0}\u{30fc}"),
+            "zh-CN"=>assert_eq!(value,"\u{5de5}\u{5177}\u{680f}"),
+            "zh-TW"=>assert_eq!(value,"\u{5de5}\u{5177}\u{5217}"),
+            _=>{}
+        }
+    }
+}
+
+
+#[test]
+fn toolbar_sizes_are_persistent_and_all_styles_render_without_overlap(){
+    let (root,ctx,mut app)=fixture("toolbar-size-matrix","en");
+    let names=["tb_back.png","tb_forward.png","tb_desktop.png","tb_documents.png","tb_pictures.png","tb_music.png","tb_videos.png","tb_downloads.png","tb_favorites.png","tb_recyclebin.png"];
+    let original=app.toolbar.items.clone();
+    assert_eq!(app.settings.toolbar_icon_size(),24);
+    assert_eq!(app.settings.text_ref("ToolbarIconSet",""),"01");
+    for size in [16,24,32]{
+        app.apply_toolbar_icon_size(size,&ctx);
+        assert_eq!(app.settings.toolbar_icon_size(),size);
+        assert_eq!(app.toolbar_height(),size as f32+16.0);
+        assert_eq!(ndr::settings::Settings::load(&root.join("profile/settings.json")).unwrap().toolbar_icon_size(),size);
+    }
+    for invalid in [0,1,20,48,u32::MAX]{
+        app.apply_toolbar_icon_size(invalid,&ctx);
+        assert_eq!(app.settings.toolbar_icon_size(),32);
+    }
+    let mut corrupt=app.settings.clone();
+    for invalid in [serde_json::json!(-1),serde_json::json!("16"),serde_json::json!(21),serde_json::Value::Null]{
+        corrupt.values.insert("ToolbarIconSize".into(),invalid);
+        corrupt.normalize();
+        assert_eq!(corrupt.values["ToolbarIconSize"],24);
+    }
+    let mut cases=0;
+    for theme in ["GitHub","Classic","Nexus"]{
+        app.settings.set_text("Theme",theme);
+        let skin=app.current_skin().unwrap();
+        for style in 1..=30{
+            let set=format!("{style:02}");
+            app.settings.set_text("ToolbarIconSet",&set);
+            let mut textures:Vec<_>=names.iter().map(|name|app.toolbar_icon(&ctx,name).unwrap()).collect();
+            textures.push(app.toolbar_icon(&ctx,"tb_addpath.png").unwrap());
+            assert!(textures.iter().all(|t|t.size()==[32,32]),"{theme}/{set}");
+            let ids:std::collections::HashSet<_>=textures.iter().map(|t|t.id()).collect();
+            assert_eq!(ids.len(),textures.len());
+            for size in [16,24,32]{
+                app.settings.values.insert("ToolbarIconSize".into(),serde_json::json!(size));
+                let height=app.toolbar_height();
+                let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0))),..Default::default()},|ctx|{
+                    egui::TopBottomPanel::top("size-matrix").exact_height(height).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
+                });
+                let mut rects:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape{
+                    egui::Shape::Mesh(mesh) if ids.contains(&mesh.texture_id)=>Some(mesh.calc_bounds()),
+                    _=>None
+                }).collect();
+                assert_eq!(rects.len(),textures.len(),"{theme}/{set}/{size}");
+                rects.sort_by(|a,b|a.left().total_cmp(&b.left()));
+                for r in &rects{
+                    assert_eq!(r.size(),egui::Vec2::splat(size as f32),"{theme}/{set}/{size}");
+                    assert!(r.left()>=0.0&&r.right()<=960.0&&r.top()>=0.0&&r.bottom()<=height);
+                    assert_eq!(r.center().y,height*0.5);
+                }
+                assert!(rects.windows(2).all(|r|r[0].right()+4.0<=r[1].left()),"{theme}/{set}/{size} overlapping icons");
+                assert_eq!(app.toolbar_icon(&ctx,"tb_back.png").unwrap().id(),textures[0].id(),"resizing must reuse the canonical texture");
+                cases+=1;
+            }
+        }
+    }
+    assert_eq!(cases,270);
+    app.apply_toolbar_icon_size(24,&ctx);
+    let form=super::settings_window::SettingsForm::new(&app.settings,&app.language_pack,&app.resources);
+    let committed=form.commit().unwrap();
+    assert_eq!(committed.toolbar_icon_size(),24);
+    assert_eq!(app.toolbar.items,original);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
+fn retired_default_toolbar_never_returns_when_a_style_is_missing(){
+    let (root,ctx,mut app)=fixture("toolbar-fallback","en");
+    let source=app.resources.join("Skins/toolbar-sets/01.png");
+    let isolated=root.join("resources/Skins/toolbar-sets");
+    fs::create_dir_all(&isolated).unwrap();
+    fs::copy(source,isolated.join("01.png")).unwrap();
+    app.resources=root.join("resources");
+    app.toolbar_set_textures=None;
+    app.settings.set_text("ToolbarIconSet","30");
+    let icon=app.toolbar_icon(&ctx,"tb_addpath.png").expect("missing 30 uses new 01 artwork");
+    assert_eq!(icon.size(),[32,32]);
+    assert_eq!(app.settings.text_ref("ToolbarIconSet",""),"30");
+    app.apply_toolbar_icon_set("default",&ctx);
+    assert_eq!(app.settings.text_ref("ToolbarIconSet",""),"30","removed default cannot be selected");
+    app.settings.set_text("ToolbarIconSet","02");
+    fs::remove_file(isolated.join("01.png")).unwrap();
+    assert!(app.toolbar_icon(&ctx,"tb_back.png").is_none(),"no old toolbar fallback");
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn toolbar_size_submenu_has_all_primary_locale_captions(){
+    let directory=resource_dir().join("Languages");
+    let codes=compat::available_codes(&directory);
+    assert_eq!(codes.len(),40);
+    for code in codes{
+        let lang=compat::Language::load(&directory,&code);
+        let caption=lang.primary_raw("NDR.UI_TOOLBAR_ICON_SIZE").expect(&code);
+        assert!(!caption.trim().is_empty()&&!caption.contains('\u{fffd}'),"{code}");
+        if code=="ko"{assert_eq!(caption,"\u{d06c}\u{ae30}");}
+        if code=="en"{assert_eq!(caption,"Size");}
+    }
+}
+
+#[test]
+fn concept_toolbar_view_menu_roundtrip_and_texture_switch(){
+    use super::settings_window::SettingsForm;
+    let view=super::menu_data::MENUS.iter().find(|(title,_,_,_)| *title=="ToolButton.tbView").unwrap();
+    let items=view.3;
+    let theme=items.iter().position(|(id,_,_)| *id=="theme").unwrap();
+    assert_eq!(items[theme+1].0,"@toolbarDesign");
+    assert_eq!(super::menu_data::MENUS.iter().flat_map(|(_,_,_,items)|items.iter()).filter(|(id,_,_)|*id=="@toolbarDesign").count(),1);
+    assert!(!App::csharp_only_menu_item("@toolbarDesign"));
     let (root,ctx,mut app)=fixture("concept-toolbar","en");
     let original=app.toolbar.items.clone();
     let baseline=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
-    assert_eq!(baseline.size(),[20,20]);
+    assert_eq!(baseline.size(),[32,32]);
     let mut form=SettingsForm::new(&app.settings,&app.language_pack,&app.resources);
-    let row=form.row_mut("ToolbarIconSet").unwrap();
-    match row{
-        Row::Combo{choices,selected,..}=>{
-            assert_eq!(choices.len(),31);
-            assert_eq!(choices[0].0,"default");
-            assert_eq!(choices[30].0,"30");
-            *selected=Some(21);
-        }
-        _=>panic!("expected icon-set combo"),
-    }
+    assert!(form.row_mut("ToolbarIconSet").is_none());
+    assert_eq!(ndr::commands::TOOLBAR_ICON_SET_NAMES.len(),30);
+    app.apply_toolbar_icon_set("21",&ctx);
+    assert_eq!(app.settings.text("ToolbarIconSet",""),"21");
+    let stored=ndr::settings::Settings::load(&root.join("profile/settings.json")).unwrap();
+    assert_eq!(stored.text("ToolbarIconSet",""),"21");
+    let mut form=SettingsForm::new(&app.settings,&app.language_pack,&app.resources);
+    assert!(form.row_mut("ToolbarIconSet").is_none());
     let committed=form.commit().unwrap();
     assert_eq!(committed.text("ToolbarIconSet",""),"21");
     app.apply_settings(committed);
     assert_eq!(app.toolbar.items,original);
+    for invalid in ["","default","00","31","../01"]{
+        app.apply_toolbar_icon_set(invalid,&ctx);
+        assert_eq!(app.settings.text("ToolbarIconSet",""),"21");
+    }
     for id in 1..=30{
-        app.settings.set_text("ToolbarIconSet",&format!("{id:02}"));
+        app.apply_toolbar_icon_set(&format!("{id:02}"),&ctx);
         let texture=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
         assert_eq!(texture.size(),[32,32]);
         assert_eq!(app.toolbar_icon(&ctx,"TB_BACK.PNG").unwrap().id(),texture.id());
         assert_eq!(app.toolbar_icon(&ctx,"tb_downloads.png").unwrap().size(),[32,32]);
         assert_eq!(app.toolbar_icon(&ctx,"tb_videos.png").unwrap().size(),[32,32]);
     }
+    app.apply_toolbar_icon_size(32,&ctx);
     let previous_back=app.toolbar_icon(&ctx,"tb_back.png").unwrap();
     let previous_video=app.toolbar_icon(&ctx,"tb_videos.png").unwrap();
     app.settings.set_text("Theme","Classic");
@@ -2533,7 +2730,7 @@ fn concept_toolbar_settings_roundtrip_and_texture_switch(){
     let plus=app.toolbar_icon(&ctx,"tb_addpath.png").unwrap();
     let raw=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,700.0))),..Default::default()};
     let output=ctx.run(raw,|ctx|{
-        egui::TopBottomPanel::top("concept-toolbar").exact_height(36.0).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
+        egui::TopBottomPanel::top("concept-toolbar").exact_height(app.toolbar_height()).frame(egui::Frame::NONE).show(ctx,|ui|app.skin_toolbar(ui,ctx,&skin));
     });
     let meshes=output.shapes.iter().filter_map(|shape|match &shape.shape{egui::Shape::Mesh(m) if m.texture_id==plus.id()=>Some(m.calc_bounds()),_=>None}).collect::<Vec<_>>();
     assert_eq!(meshes.len(),1);
@@ -2543,8 +2740,9 @@ fn concept_toolbar_settings_roundtrip_and_texture_switch(){
     assert_eq!(video_meshes[0].size(),egui::vec2(32.0,32.0));
     app.toolbar_command("addToFavorites",&ctx);
     assert!(!app.original_dialogs.is_empty(),"Plus uses the existing favorite path dialog");
-    app.settings.set_text("ToolbarIconSet","default");
-    assert_eq!(app.toolbar_icon(&ctx,"tb_back.png").unwrap().size(),[20,20]);
+    app.apply_toolbar_icon_set("01",&ctx);
+    assert_eq!(app.toolbar_icon(&ctx,"tb_back.png").unwrap().size(),[32,32]);
+    assert_eq!(ndr::settings::Settings::load(&root.join("profile/settings.json")).unwrap().text("ToolbarIconSet",""),"01");
     assert_eq!(app.toolbar.items,original);
     drop(app);let _=fs::remove_dir_all(root);
 }

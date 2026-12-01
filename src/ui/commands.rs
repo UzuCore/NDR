@@ -247,15 +247,7 @@ impl App {
                             pending = shown;
                             continue;
                         }
-                        let (visible, mut enabled) = archive_state.item(id);
-                        if *id == "newVault" {
-                            enabled = self.panes[self.active].vault.is_none()
-                                && self.panes[self.active].archive.is_none()
-                                && self.panes[self.active].remote.is_none();
-                        }
-                        if *id == "vaultCompact" {
-                            enabled = self.panes[self.active].vault.is_some() && self.vault_transfer.is_none();
-                        }
+                        let (visible, enabled) = archive_state.item(id);
                         if !visible || Self::csharp_only_menu_item(id) || menu_data::ORIGINAL_HIDDEN.contains(id) {
                             continue;
                         }
@@ -265,7 +257,17 @@ impl App {
                         }
                         shown = true;
                         if let Some(submenu) = id.strip_prefix('@') {
-                            self.original_submenu(submenu, ui, &ctx, ko);
+                            if enabled {
+                                self.original_submenu(submenu, ui, &ctx, ko);
+                            } else {
+                                // Render the disabled row without registering
+                                // an access key or creating a child popup.
+                                let raw = if submenu=="checksum" {
+                                    self.raw_menu("miChecksum", "Checksum")
+                                } else { submenu.to_owned() };
+                                ui.add_enabled(false, egui::Button::new(super::favorites_dialog::access_key(&raw).0)
+                                    .right_text(egui::containers::menu::SubMenuButton::RIGHT_ARROW));
+                            }
                             row += 1;
                             continue;
                         }
@@ -301,13 +303,18 @@ impl App {
                         row += 1;
                         if let Some(colors) = shortcut_colors {
                             let emphasized = selected || response.hovered() || response.has_focus();
-                            widest = widest.max(super::skin_pane::paint_menu_shortcut(ui, response.rect, &shortcut, colors, emphasized));
+                            // The shortcut column is painted manually in the
+                            // original skin. Disabled rows must be dim there too.
+                            let colors = if enabled { colors } else {
+                                (colors.0, colors.1.gamma_multiply(0.5), colors.2.gamma_multiply(0.5))
+                            };
+                            widest = widest.max(super::skin_pane::paint_menu_shortcut(ui, response.rect, &shortcut, colors, enabled && emphasized));
                         }
                         let letter_hit = !sub_open && enabled && {
                             let letter = self.menu_access_letter(id);
                             self.menu_target(letter, &response)
                         };
-                        if response.clicked() || letter_hit {
+                        if enabled && (response.clicked() || letter_hit) {
                             Self::drop_menu_keys(ui);
                             self.menu_letter = None;
                             self.dispatch(id, &ctx);
@@ -524,6 +531,44 @@ impl App {
                 });
                 if let Some(name) = chosen {
                     self.apply_theme(name);
+                }
+            }
+            "toolbarDesign" => {
+                let title = self.language_pack.text("NDR.UI_SETTINGS_TOOLBAR_ICON_SET", "Toolbar");
+                let saved = self.settings.text_ref("ToolbarIconSet", ndr::commands::DEFAULT_TOOLBAR_ICON_SET);
+                let current = ndr::commands::toolbar_icon_set_id(saved).unwrap_or(1);
+                let mut chosen = None;
+                let mut chosen_size = None;
+                let size_title = self.language_pack.text("NDR.UI_TOOLBAR_ICON_SIZE", "Size");
+                let size = self.settings.toolbar_icon_size();
+                self.access_submenu(ui, &title, |app, ui| {
+                    app.access_submenu(ui, &size_title, |_, ui| {
+                        for value in [16, 24, 32] {
+                            if super::skin_pane::menu_check_button(ui, true, size == value, true, egui::Button::new(format!("{value}px"))).clicked() {
+                                chosen_size = Some(value);
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().id_salt("ndr-toolbar-design-menu")
+                        .max_height((ctx.content_rect().height()*0.65).clamp(100.0, 440.0))
+                        .auto_shrink([true, true]).show(ui, |ui| {
+                            for (index, name) in ndr::commands::TOOLBAR_ICON_SET_NAMES.iter().enumerate() {
+                                let id = (index+1) as u8;
+                                let label = format!("{id:02}. {name}");
+                                if super::skin_pane::menu_check_button(ui, true, current == id, true, egui::Button::new(label)).clicked() {
+                                    chosen = Some(format!("{id:02}"));
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+                if let Some(value) = chosen {
+                    self.apply_toolbar_icon_set(&value, ctx);
+                }
+                if let Some(size) = chosen_size {
+                    self.apply_toolbar_icon_size(size, ctx);
                 }
             }
             "language" => {

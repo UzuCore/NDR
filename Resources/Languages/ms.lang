@@ -1144,7 +1144,8 @@ RenameTitle=Namakan semula
 ProgressCancel=Batal
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Set ikon bar alat
+UI_SETTINGS_TOOLBAR_ICON_SET=Bar alat
+UI_TOOLBAR_ICON_SIZE=Saiz
 UI_SETTINGS_LABORATORY=Makmal
 UI_SETTINGS_SHORTCUT_FALLBACK=Jika Win+huruf tidak tersedia, NDR mencuba Win+Shift+huruf.
 UI_PAIR_7DCDE919960FFABC=Tetapan NDR

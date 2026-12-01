@@ -1384,6 +1384,9 @@ impl Vault {
     }
     fn compact_impl(mut self, before_replace:impl FnOnce(&Path)->Result<(),String>)->Result<Self,String>{
         if self.pending.is_some(){return Err("Finish or cancel encrypted transfers before secure compaction".into());}
+        // A stopped WinFsp writer may have committed after the pane's last
+        // refresh. Reauthenticate its latest index before choosing live blocks.
+        self.reload_after_mount()?;
         self.verify_integrity()?;
         self.check_compaction_file_safety()?;
         let original=self.file.clone();
@@ -2246,6 +2249,30 @@ mod tests {
         assert_eq!(unlocked.read_file(keep).unwrap(),keep_data);
         drop(unlocked);
         assert_eq!(fs::read_dir(&root).unwrap().count(),1,"only one .ndr must remain after compaction");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn compaction_preserves_latest_mount_commit_even_with_stale_pane_index() {
+        let root=fixture("compact-mount-commit");
+        let path=root.join("mounted.ndr");
+        let mut vault=Vault::create(&path,"long passphrase for test".into()).unwrap();
+        let removed=vault.add_file(1,"deleted.bin",&vec![7;2*1024*1024]).unwrap();
+        let mut mount=vault.fork_for_mount().unwrap();
+        let latest=mount.add_file(1,"latest.txt",b"latest authenticated mount write").unwrap();
+        mount.remove(removed).unwrap();
+        drop(mount);
+        assert!(vault.find_child(1,"latest.txt").unwrap().is_none());
+        let before=fs::metadata(&path).unwrap().len();
+        let mut rebuilt=vault.compact().unwrap();
+        assert!(rebuilt.find_child(1,"deleted.bin").unwrap().is_none());
+        assert_eq!(rebuilt.read_file(latest).unwrap(),b"latest authenticated mount write");
+        assert!(fs::metadata(&path).unwrap().len()<before/2);
+        rebuilt.verify_integrity().unwrap();
+        drop(rebuilt);
+        let mut reopened=Vault::unlock(&path,"long passphrase for test".into()).unwrap();
+        assert_eq!(reopened.read_file(latest).unwrap(),b"latest authenticated mount write");
+        assert!(reopened.find_child(1,"deleted.bin").unwrap().is_none());
+        drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

@@ -1131,7 +1131,8 @@ InvalidVersion=В источнике обновлений нет действи�
 InvalidDownloadUrl=В источнике обновлений нет действительной ссылки HTTPS для скачивания.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Набор значков панели инструментов
+UI_SETTINGS_TOOLBAR_ICON_SET=Панель инструментов
+UI_TOOLBAR_ICON_SIZE=Размер
 UI_SETTINGS_LABORATORY=Лаборатория
 UI_SETTINGS_SHORTCUT_FALLBACK=Если Win+буква недоступно, NDR пробует Win+Shift+буква.
 UI_PAIR_7DCDE919960FFABC=Настройки NDR

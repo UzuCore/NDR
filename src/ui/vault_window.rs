@@ -821,13 +821,13 @@ impl App {
     /// Explicit encrypted-only compaction. The user chooses when to incur
     /// the cost, leaving the normal fast delete and copy path unchanged.
     pub(super) fn vault_compact_confirm(&mut self) {
+        let pane=self.active;
+        let Some(expected_path)=self.panes[pane].vault.as_ref().map(|v| v.file.clone()) else { return; };
         #[cfg(feature = "winfsp-vault")]
-        if self.vault_mounts.iter().any(|mount| mount.pane == self.active) {
+        if self.vault_mounts.iter().any(|mount| mount.vault_path == expected_path) {
             self.status = self.language_pack.text("NDR.SEC_CLOSE_EXTERNALLY_OPENED_ENCRYPTED_FILES_BEFORE_MODIFYING_THE", "Close externally opened encrypted files before modifying the container.");
             return;
         }
-        let pane=self.active;
-        if self.panes[pane].vault.is_none() { return; }
         if self.vault_transfer.is_some() {
             self.status = self.language_pack.text("NDR.SEC_FINISH_THE_ENCRYPTED_TRANSFER_BEFORE_COMPACTING", "Finish the encrypted transfer before compacting.");
             return;
@@ -837,15 +837,18 @@ impl App {
         self.system_box(&title,&prompt,ndr::msgbox::MB_YESNO | ndr::msgbox::MB_ICONEXCLAMATION,
             move |app,confirmed,_|{
                 if confirmed!=ndr::msgbox::IDYES { return; }
+                // The confirmation belongs to this container, not whichever
+                // encrypted folder the pane happens to display later.
+                if !app.panes[pane].vault.as_ref().is_some_and(|v| v.file == expected_path) { return; }
                 if app.vault_transfer.is_some() {
                     app.status = app.language_pack.text("NDR.SEC_FINISH_THE_ENCRYPTED_TRANSFER_BEFORE_COMPACTING", "Finish the encrypted transfer before compacting.");
                     return;
                 }
                 #[cfg(feature = "winfsp-vault")]
                 {
-                    let Some(path) = app.panes[pane].vault.as_ref().map(|v| v.file.clone())
-                        else { return; };
-                    if app.vault_trees.iter().any(|tree|
+                    let path = expected_path.clone();
+                    if app.vault_mounts.iter().any(|mount| mount.vault_path == path) ||
+                        app.vault_trees.iter().any(|tree|
                         tree.vault_path == path && tree.has_open_files()) {
                         app.status = app.language_pack.text("NDR.SEC_CLOSE_EXTERNAL_APPLICATIONS_USING_THIS_ENCRYPTED_DRIVE", "Close external applications using this encrypted drive.");
                         return;

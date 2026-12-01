@@ -1144,7 +1144,8 @@ RenameTitle=Preimenuj
 ProgressCancel=Odustani
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Skup ikona alatne trake
+UI_SETTINGS_TOOLBAR_ICON_SET=Alatna traka
+UI_TOOLBAR_ICON_SIZE=Veličina
 UI_SETTINGS_LABORATORY=Laboratorij
 UI_SETTINGS_SHORTCUT_FALLBACK=Ako Win+slovo nije dostupno, NDR pokušava Win+Shift+slovo.
 UI_PAIR_7DCDE919960FFABC=Postavke NDR-a

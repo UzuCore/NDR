@@ -1131,7 +1131,8 @@ InvalidVersion=更新情報に有効なバージョンが含まれていませ�
 InvalidDownloadUrl=更新情報に有効な HTTPS ダウンロード URL が含まれていません。
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=ツールバーアイコンセット
+UI_SETTINGS_TOOLBAR_ICON_SET=ツールバー
+UI_TOOLBAR_ICON_SIZE=サイズ
 UI_SETTINGS_LABORATORY=実験室
 UI_PAIR_7DCDE919960FFABC=NDR の設定
 UI_PAIR_C9E5FF21A7C4799A=検索をキャンセル中…

@@ -1131,7 +1131,8 @@ InvalidVersion=Джерело оновлень не містить дійсно�
 InvalidDownloadUrl=Джерело оновлень не містить дійсної адреси HTTPS для завантаження.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Набір піктограм панелі інструментів
+UI_SETTINGS_TOOLBAR_ICON_SET=Панель інструментів
+UI_TOOLBAR_ICON_SIZE=Розмір
 UI_SETTINGS_LABORATORY=Лабораторія
 UI_SETTINGS_SHORTCUT_FALLBACK=Якщо Win+літера недоступна, NDR пробує Win+Shift+літера.
 UI_PAIR_7DCDE919960FFABC=Налаштування NDR

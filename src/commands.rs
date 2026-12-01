@@ -426,13 +426,15 @@ pub struct ToolbarConfig {
     pub warning: Option<String>,
 }
 
-/// Stable identifiers and names for the supplied concept-board styles.
+/// Display order v2: original style 25 leads, styles 01-24 move down.
+pub const DEFAULT_TOOLBAR_ICON_SET: &str = "01";
+pub const TOOLBAR_ICON_ORDER_VERSION: u64 = 2;
 pub const TOOLBAR_ICON_SET_NAMES: [&str; 30] = [
-    "Fluent", "Outline", "Filled", "Rounded", "Geometric", "Minimal",
+    "Isometric", "Fluent", "Outline", "Filled", "Rounded", "Geometric", "Minimal",
     "Glossy", "Subtle Gradient", "Monochrome", "High Contrast",
     "Neon Line", "Soft Pastel", "Glassmorphism", "Skeuomorphic", "Pixel",
     "Duotone", "Metallic", "Ribbon", "Technical", "Accent Block",
-    "Claymorphism", "Origami", "Holographic", "Stencil", "Isometric",
+    "Claymorphism", "Origami", "Holographic", "Stencil",
     "Cut Paper", "Sticker", "Blueprint", "Crystal", "Soft Shadow",
 ];
 

@@ -1131,7 +1131,8 @@ InvalidVersion=L’origine degli aggiornamenti non contiene una versione valida.
 InvalidDownloadUrl=L’origine degli aggiornamenti non contiene un URL di download HTTPS valido.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Set di icone della barra degli strumenti
+UI_SETTINGS_TOOLBAR_ICON_SET=Barra degli strumenti
+UI_TOOLBAR_ICON_SIZE=Dimensione
 UI_SETTINGS_LABORATORY=Laboratorio
 UI_SETTINGS_SHORTCUT_FALLBACK=Se Win+lettera non è disponibile, NDR prova Win+Maiusc+lettera.
 UI_PAIR_7DCDE919960FFABC=Impostazioni di NDR

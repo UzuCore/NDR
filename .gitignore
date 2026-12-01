@@ -30,3 +30,4 @@
 !/Resources/Tools/
 !/Resources/complete.wav
 !/THIRD-PARTY-NOTICES.txt
+!/tests/ndr_toolbar_visual.rs

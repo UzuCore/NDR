@@ -1144,7 +1144,8 @@ RenameTitle=Μετονομασία
 ProgressCancel=Ακύρωση
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Σετ εικονιδίων γραμμής εργαλείων
+UI_SETTINGS_TOOLBAR_ICON_SET=Γραμμή εργαλείων
+UI_TOOLBAR_ICON_SIZE=Μέγεθος
 UI_SETTINGS_LABORATORY=Εργαστήριο
 UI_SETTINGS_SHORTCUT_FALLBACK=Αν το Win+γράμμα δεν είναι διαθέσιμο, το NDR δοκιμάζει Win+Shift+γράμμα.
 UI_PAIR_7DCDE919960FFABC=Ρυθμίσεις NDR

@@ -637,6 +637,49 @@ fn wait_ftp_clipboard(app: &mut App, ctx: &egui::Context) {
     for _ in 0..4 { app.poll(ctx); }
 }
 
+
+#[test]
+fn responsive_menu_remote_targets_and_busy_state(){
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=ftp_clipboard_fixture("responsive-remote");
+    {
+        let mut store=FAKE_FTP.lock().unwrap();
+        store.insert("/pub/a.txt".into(),(false,b"a".to_vec()));
+        store.insert("/pub/folder".into(),(true,Vec::new()));
+    }
+    app.refresh(1);
+    wait_until(&mut app,&ctx,|app|!app.panes[1].loading);
+    app.dual=true;
+    app.active=1;
+    app.panes[0].cursor=app.panes[0].entries.iter().position(|e|e.name=="alpha.txt").unwrap();
+    let file=app.panes[1].entries.iter().position(|e|e.name=="a.txt").unwrap();
+    let folder=app.panes[1].entries.iter().position(|e|e.name=="folder").unwrap();
+    let enabled=|app:&App,id:&str|app.menu_state_for(1).item(id).1;
+    app.panes[1].cursor=file;
+    for id in ["open","textView","textEdit","split","join","@checksum","archiveAdd","copy","cut","newVault","calculateFolderSize"]{
+        assert!(!enabled(&app,id),"remote file cannot run {id}");
+    }
+    for id in ["ftpDownload","ftpUpload","ftpDisconnect","rename","deletePermanent","attributes","copyName","newFolder","update"]{
+        assert!(enabled(&app,id),"remote file supports {id}");
+    }
+    app.panes[1].cursor=folder;
+    assert!(enabled(&app,"open")&&enabled(&app,"ftpDownload"));
+    app.panes[1].remote.as_ref().unwrap().busy.store(true,Ordering::Relaxed);
+    for id in ["open","ftpDownload","ftpUpload","ftpDisconnect","newFolder","rename","deletePermanent","attributes","refresh"]{
+        assert!(!enabled(&app,id),"busy remote must disable {id}");
+    }
+    assert!(enabled(&app,"copyName"),"metadata-only action remains available");
+    for (_,id,flag) in app.list_menu_items(1).into_iter().flatten(){
+        assert_eq!(flag,enabled(&app,id),"remote context parity: {id}");
+    }
+    app.panes[1].remote.as_ref().unwrap().busy.store(false,Ordering::Relaxed);
+    assert!(enabled(&app,"open")&&enabled(&app,"ftpDownload"));
+    app.active=0;
+    assert!(app.archive_menu_state().item("textView").1,"local pane remains independent");
+    assert!(app.archive_menu_state().item("ftpUpload").1);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn ctrl_v_to_ftp_uploads_clipboard_file_and_moves_only_after_success() {
     let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -1144,7 +1144,8 @@ RenameTitle=Pārdēvēt
 ProgressCancel=Atcelt
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Rīkjoslas ikonu komplekts
+UI_SETTINGS_TOOLBAR_ICON_SET=Rīkjosla
+UI_TOOLBAR_ICON_SIZE=Izmērs
 UI_SETTINGS_LABORATORY=Laboratorija
 UI_SETTINGS_SHORTCUT_FALLBACK=Ja Win+burts nav pieejams, NDR mēģina Win+Shift+burts.
 UI_PAIR_7DCDE919960FFABC=NDR iestatījumi

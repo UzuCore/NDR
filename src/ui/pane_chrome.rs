@@ -629,38 +629,14 @@ impl App {
     pub(super) fn list_menu_items(&self, index: usize) -> Vec<Option<(String, &'static str, bool)>> {
         let pane = &self.panes[index];
         if pane.remote.is_some() { return self.ftp_list_menu_items(index); }
-        let rows: Vec<usize> = if pane.loading {
-            vec![]
-        } else if pane.selected.is_empty() {
-            pane.entries.get(pane.cursor).filter(|e|!e.drive&&!e.is_parent()).map(|_| vec![pane.cursor]).unwrap_or_default()
-        } else {
-            pane.selected.iter().copied().filter(|i|pane.entries.get(*i).is_some_and(|e|!e.drive&&!e.is_parent())).collect()
-        };
+        let state=self.menu_state_for(index);
+        let enabled=|id| state.item(id).1;
         let local = pane.archive.is_none();
-        let archive = pane.archive.is_some();
-        let writable_archive = archive && self.editable_archive(index).is_some();
-        let has = !rows.is_empty();
-        // Original pmMainPopup (0x437f54): when the focused item is a file (+0x3c == 3) shows mipOpenWith, mipView and mipEdit; shows mipOpenInNewTab only on a local pane (kind 0)
-        // when the focused item is a folder (1). Archive commands follow the selected supported formats below.
         let focused = (!pane.loading).then(|| pane.entries.get(pane.cursor)).flatten();
-        let focused_file = focused.is_some_and(|e| !e.is_dir);
-        // Original 0x438003: mipOpenInNewTab.Visible = pane kind 0 (local) && focused item kind 1 (folder). Independent of the tabs setting (the handler checks it on click).
-        // Drive rows of the My PC view are original kind 4, so it is not shown.
-        let new_tab = local && pane.remote.is_none() && focused.is_some_and(|e| e.is_dir && !e.drive) && !super::panes::is_drives(&pane.path);
-        // Original pmMainPopup (0x437f54): mipEditPaste.Enabled = IsClipboardFormatAvailable(CF_HDROP).
-        // Archive commands are now enabled only for valid selected targets.
-        // Fixed: previously every frame while the menu was open opened the clipboard and read the file list (blocking other programs' clipboard writes,
-        // and a clipboard change at the same time released the data being read). Like the original it only checks whether the format exists.
-        let paste = (local || writable_archive) && (self.vault_clipboard.is_some() || self.clipboard.is_some() || self.archive_clipboard.is_some() || native::clipboard_has_files());
-        let (archive_sources,all_archives)=self.archive_selection_state(index);
-        let current_archive=archive&&!pane.loading&&pane.archive.as_ref().is_some_and(|l|ndr::archive::bundled_can_browse(&l.file));
-        let archive_idle=!self.job.as_ref().is_some_and(|j|!j.finished)&&self.background_jobs.is_empty();
-        let can_add=archive_idle&&archive_sources>0;
-        let compress_each=archive_idle&&archive_sources>1;
-        let auto_extract=archive_idle&&(all_archives||current_archive);
-        let extract_each=archive_idle&&all_archives;
-        // Original mipExplorerMenu (+0x770) is untouched by pmMainPopup, so it is always visible.
-        let explorer = local && has;
+        let focused_file = focused.is_some_and(|e| !e.is_dir && !e.drive);
+        let new_tab = local && focused.is_some_and(|e| e.is_dir && !e.drive)
+            && !super::panes::is_drives(&pane.path);
+        let explorer = enabled("explorerMenu");
         // Original text (with &): & is removed when drawing, and a letter typed while the menu is open (menu_letter) picks the item with that access letter.
         let text = |key: &str, fallback: &str| self.language_pack.raw(&format!("formMain.Menu.{key}")).unwrap_or_else(|| fallback.to_owned());
         type Item<'a> = Option<(String, &'static str, bool)>;
@@ -673,39 +649,39 @@ impl App {
         }
         // None is a separator in this list, so the new tab item is added only when present.
         if new_tab {
-            items.push(Some((text("mipOpenInNewTab", "새 탭에서 열기"), "openInNewTab", true)));
+            items.push(Some((text("mipOpenInNewTab", "새 탭에서 열기"), "openInNewTab", enabled("openInNewTab"))));
         }
         items.extend([None]);
         if focused_file {
             items.extend([
-                Some((text("mipOpenWith", "다른 프로그램으로 열기…"), "openWith", true)),
-                Some((text("mipView", "파일 보기"), "textView", true)),
-                Some((text("mipEdit", "파일 편집"), "textEdit", true)),
+                Some((text("mipOpenWith", "다른 프로그램으로 열기…"), "openWith", enabled("openWith"))),
+                Some((text("mipView", "파일 보기"), "textView", enabled("textView"))),
+                Some((text("mipEdit", "파일 편집"), "textEdit", enabled("textEdit"))),
                 None,
             ]);
         }
         items.extend([
-            Some((text("mipEditCopy", "복사"), "copy", (local || archive) && has)),
-            Some((text("mipEditCut", "잘라내기"), "cut", (local || writable_archive) && has)),
-            Some((text("mipEditPaste", "붙여넣기"), "paste", paste)),
+            Some((text("mipEditCopy", "복사"), "copy", enabled("copy"))),
+            Some((text("mipEditCut", "잘라내기"), "cut", enabled("cut"))),
+            Some((text("mipEditPaste", "붙여넣기"), "paste", enabled("paste"))),
             None,
-            Some((text("mipCopyTo", "복사 위치…"), "copyToFolder", has)),
-            Some((text("mipMoveTo", "이동 위치…"), "moveToFolder", local && has)),
+            Some((text("mipCopyTo", "복사 위치…"), "copyToFolder", enabled("copyToFolder"))),
+            Some((text("mipMoveTo", "이동 위치…"), "moveToFolder", enabled("moveToFolder"))),
         ]);
 
         items.extend([
             None,
-            Some((text("mipDelete", "삭제"), "deleteRecycle", local && has)),
-            Some((text("mipRename", "이름 변경…"), "rename", local && has)),
-            Some((text("mipChangeAttr", "속성/시간 변경…"), "attributes", local && has)),
-            Some((text("mipDescription", "설명 추가/편집…"), "description", local && has)),
+            Some((text("mipDelete", "삭제"), "deleteRecycle", enabled("deleteRecycle"))),
+            Some((text("mipRename", "이름 변경…"), "rename", enabled("rename"))),
+            Some((text("mipChangeAttr", "속성/시간 변경…"), "attributes", enabled("attributes"))),
+            Some((text("mipDescription", "설명 추가/편집…"), "description", enabled("description"))),
             None,
-            Some((text("mipAddToArchive", "압축 파일에 추가…"), "archiveAdd", can_add)),
-            Some((text("mipCompressEach", "Compress by each file/folder name"), "compressEach", compress_each)),
-            Some((text("mipArcExtractAuto", "Smart extract"), "extractAuto", auto_extract)),
-            Some((text("mipExtractEach", "Extract to each archive name"), "extractEach", extract_each)),
+            Some((text("mipAddToArchive", "압축 파일에 추가…"), "archiveAdd", enabled("archiveAdd"))),
+            Some((text("mipCompressEach", "Compress by each file/folder name"), "compressEach", enabled("compressEach"))),
+            Some((text("mipArcExtractAuto", "Smart extract"), "extractAuto", enabled("extractAuto"))),
+            Some((text("mipExtractEach", "Extract to each archive name"), "extractEach", enabled("extractEach"))),
             None,
-            Some((text("mipProperties", "속성"), "properties", local && has)),
+            Some((text("mipProperties", "속성"), "properties", enabled("properties"))),
         ]);
 
         // Like VCL menus (AutoLineReduction = maAutomatic), leading, trailing and doubled separators are not drawn.
@@ -726,48 +702,31 @@ impl App {
     /// have a real remote implementation, even when Explorer-menu mode
     /// is enabled for local panels.
     fn ftp_list_menu_items(&self, index: usize) -> Vec<Option<(String, &'static str, bool)>> {
-        let pane = &self.panes[index];
-        let remote = pane.remote.as_ref().expect("remote menu");
-        let idle = !remote.busy.load(Ordering::Relaxed) && !pane.loading && !pane.ftp_connect_pending;
-        let valid = |e: &Entry| !e.is_parent() && !e.drive;
-        let has = !pane.loading && if pane.selected.is_empty() {
-            pane.entries.get(pane.cursor).is_some_and(valid)
-        } else {
-            pane.selected.iter().any(|&i| pane.entries.get(i).is_some_and(valid))
-        };
-        let folder = !pane.loading && pane.entries.get(pane.cursor).is_some_and(|e| e.is_dir);
-        let other = &self.panes[1-index];
-        let local_other = self.dual && other.remote.is_none() && other.archive.is_none()
-            && other.vault.is_none() && !other.loading && !super::panes::is_drives(&other.path);
-        let upload_selected = local_other && if other.selected.is_empty() {
-            other.entries.get(other.cursor).is_some_and(valid)
-        } else {
-            other.selected.iter().any(|&i| other.entries.get(i).is_some_and(valid))
-        };
-        let paste = self.vault_clipboard.is_none() && (self.clipboard.is_some() || self.archive_clipboard.is_some() || native::clipboard_has_files());
+        let state=self.menu_state_for(index);
+        let enabled=|id| state.item(id).1;
         let text = |key: &str, fallback: &str| self.language_pack.text(key, fallback);
         vec![
-            Some((text("formMain.Menu.miOpen", "Open"), "open", idle && folder)),
-            Some((text("formMain.Menu.miFTPGet", "Download selected items"), "ftpDownload", idle && has)),
-            Some((text(if index == 0 { "RES.FUNC_COPYTORIGHT" } else { "RES.FUNC_COPYTOLEFT" }, "Copy to the other pane"), "copyToOther", idle && has && local_other)),
+            Some((text("formMain.Menu.miOpen", "Open"), "open", enabled("open"))),
+            Some((text("formMain.Menu.miFTPGet", "Download selected items"), "ftpDownload", enabled("ftpDownload"))),
+            Some((text(if index == 0 { "RES.FUNC_COPYTORIGHT" } else { "RES.FUNC_COPYTOLEFT" }, "Copy to the other pane"), "copyToOther", enabled("copyToOther"))),
             None,
-            Some((text("formMain.Menu.miFTPPut", "Upload selected items"), "ftpUpload", idle && upload_selected)),
-            Some((text("NDR.NET_SELECT_FILES_TO_UPLOAD", "Select files to upload"), "ftpUploadFiles", idle)),
-            Some((text("NDR.NET_SELECT_A_FOLDER_TO_UPLOAD", "Select a folder to upload"), "ftpUploadFolder", idle)),
-            Some((text("formMain.Menu.mipEditPaste", "Paste"), "paste", idle && paste)),
+            Some((text("formMain.Menu.miFTPPut", "Upload selected items"), "ftpUpload", enabled("ftpUpload"))),
+            Some((text("NDR.NET_SELECT_FILES_TO_UPLOAD", "Select files to upload"), "ftpUploadFiles", enabled("ftpUploadFiles"))),
+            Some((text("NDR.NET_SELECT_A_FOLDER_TO_UPLOAD", "Select a folder to upload"), "ftpUploadFolder", enabled("ftpUploadFolder"))),
+            Some((text("formMain.Menu.mipEditPaste", "Paste"), "paste", enabled("paste"))),
             None,
-            Some((text("formMain.Menu.miNewFolder", "New folder"), "newFolder", idle)),
-            Some((text("formMain.Menu.mipRename", "Rename"), "rename", idle && has)),
-            Some((text("formMain.Menu.mipDelete", "Delete"), "deletePermanent", idle && has)),
-            Some((text("NDR.NET_REMOTE_PERMISSIONS", "Remote permissions"), "attributes", idle && has)),
+            Some((text("formMain.Menu.miNewFolder", "New folder"), "newFolder", enabled("newFolder"))),
+            Some((text("formMain.Menu.mipRename", "Rename"), "rename", enabled("rename"))),
+            Some((text("formMain.Menu.mipDelete", "Delete"), "deletePermanent", enabled("deletePermanent"))),
+            Some((text("NDR.NET_REMOTE_PERMISSIONS", "Remote permissions"), "attributes", enabled("attributes"))),
             None,
-            Some((text("formMain.Menu.miCopyFileName", "Copy file name"), "copyName", has)),
-            Some((text("formMain.Menu.miCopyFullPath", "Copy full path"), "copyFullPath", has)),
-            Some((text("formMain.Menu.miCopyPath", "Copy folder path"), "copyPathOnly", has)),
-            Some((text("formMain.Menu.mipProperties", "Properties"), "properties", has)),
+            Some((text("formMain.Menu.miCopyFileName", "Copy file name"), "copyName", enabled("copyName"))),
+            Some((text("formMain.Menu.miCopyFullPath", "Copy full path"), "copyFullPath", enabled("copyFullPath"))),
+            Some((text("formMain.Menu.miCopyPath", "Copy folder path"), "copyPathOnly", enabled("copyPathOnly"))),
+            Some((text("formMain.Menu.mipProperties", "Properties"), "properties", enabled("properties"))),
             None,
-            Some((text("NDR.NET_REFRESH_REMOTE_FOLDER", "Refresh remote folder"), "refresh", idle)),
-            Some((text("formMain.Menu.miFTPDisconnect", "Disconnect"), "ftpDisconnect", !remote.busy.load(Ordering::Relaxed))),
+            Some((text("NDR.NET_REFRESH_REMOTE_FOLDER", "Refresh remote folder"), "refresh", enabled("refresh"))),
+            Some((text("formMain.Menu.miFTPDisconnect", "Disconnect"), "ftpDisconnect", enabled("ftpDisconnect"))),
         ]
     }
 
@@ -789,7 +748,7 @@ impl App {
                     let (label, access) = super::favorites_dialog::access_key(&label);
                     let response=ui.add_enabled(enabled,egui::Button::new(label).shortcut_text(Self::list_menu_shortcut(command,remote,&shortcuts)));
                     let letter_hit = enabled && chosen.is_none() && self.note_menu_target(access.map(|c| c.to_ascii_lowercase()), &response);
-                    if response.clicked() || letter_hit {
+                    if enabled && (response.clicked() || letter_hit) {
                         chosen = Some(command);
                     }
                 }

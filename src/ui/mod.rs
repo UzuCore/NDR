@@ -3058,7 +3058,7 @@ impl eframe::App for App {
         if let Some(skin) = skin_now {
             // Original pToolbar (alTop): height tbheight (black 51), background image and image buttons (toolbar.rs skin_toolbar).
             if self.settings.flag("ShowToolBar", true) {
-                let height = skin.positive_integer("Toolbar", "tbheight", 51) as f32;
+                let height = self.toolbar_height();
                 egui::TopBottomPanel::top("toolbar").exact_height(height).frame(egui::Frame::NONE).show_separator_line(false).show(ctx, |ui| self.skin_toolbar(ui, ctx, &skin));
             }
             // Original bbFunctions (DFM Height 20): F2-F8 cells (user_commands.rs skin_function_key_bar). Turned off, no row at all.

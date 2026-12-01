@@ -591,7 +591,8 @@ JobCancelled=Transferência encriptada cancelada; os itens concluídos foram man
 JobDone=Transferência de itens encriptados concluída
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Conjunto de ícones da barra de ferramentas
+UI_SETTINGS_TOOLBAR_ICON_SET=Barra de ferramentas
+UI_TOOLBAR_ICON_SIZE=Tamanho
 UI_SETTINGS_LABORATORY=Laboratório
 UI_SETTINGS_SHORTCUT_FALLBACK=Se Win+letra não estiver disponível, o NDR tenta Win+Shift+letra.
 UI_PAIR_7DCDE919960FFABC=Definições do NDR

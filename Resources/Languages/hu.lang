@@ -1131,7 +1131,8 @@ InvalidVersion=A frissítési forrás nem tartalmaz érvényes verziószámot.
 InvalidDownloadUrl=A frissítési forrás nem tartalmaz érvényes HTTPS-letöltési címet.
 
 [NDR]
-UI_SETTINGS_TOOLBAR_ICON_SET=Eszköztárikonkészlet
+UI_SETTINGS_TOOLBAR_ICON_SET=Eszköztár
+UI_TOOLBAR_ICON_SIZE=Méret
 UI_SETTINGS_LABORATORY=Laboratórium
 UI_SETTINGS_SHORTCUT_FALLBACK=Ha a Win+betű nem érhető el, az NDR a Win+Shift+betű kombinációt próbálja.
 UI_PAIR_7DCDE919960FFABC=NDR-beállítások

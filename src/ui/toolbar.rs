@@ -3,10 +3,8 @@
 use super::*;
 use ndr::commands::{ToolbarItem, ToolbarKind};
 
-const TOOLBAR_ICON_NAMES: [&str; 10] = [
-    "tb_back.png", "tb_forward.png", "tb_desktop.png", "tb_documents.png", "tb_pictures.png",
-    "tb_music.png", "tb_videos.png", "tb_favorites.png", "tb_recyclebin.png", "tb_noimage.png",
-];
+const LEGACY_TOOLBAR_CELLS: usize = 10;
+const LEGACY_PLACEHOLDER_INDEX: usize = 9;
 
 // Regenerated concept atlases include all eleven commands. Every theme
 // uses the same artwork, including the separate Videos and Downloads cells.
@@ -210,17 +208,48 @@ impl App {
         }
     }
 
+    /// Apply the View menu choice immediately without rebuilding the file
+    /// panes, touching the customized toolbar, or waiting for Settings OK.
+    pub(super) fn apply_toolbar_icon_set(&mut self, value: &str, ctx: &egui::Context) {
+        if ndr::commands::toolbar_icon_set_id(value).is_none() {
+            return;
+        }
+        if self.settings.text_ref("ToolbarIconSet", ndr::commands::DEFAULT_TOOLBAR_ICON_SET) == value {
+            return;
+        }
+        self.settings.set_text("ToolbarIconSet", value);
+        self.ensure_toolbar_set(ctx);
+        self.save();
+        ctx.request_repaint();
+    }
+
+    /// Keep a single canonical 32px texture per icon; size changes only
+    /// affect layout and sampling, not the texture cache or file panes.
+    pub(super) fn apply_toolbar_icon_size(&mut self, size: u32, ctx: &egui::Context) {
+        if !matches!(size, 16 | 24 | 32) || self.settings.toolbar_icon_size() == size {
+            return;
+        }
+        self.settings.values.insert("ToolbarIconSize".into(), serde_json::json!(size));
+        self.save();
+        ctx.request_repaint();
+    }
+
+    pub(super) fn toolbar_height(&self) -> f32 {
+        self.settings.toolbar_icon_size() as f32 + 16.0
+    }
+
     /// Cache one selected concept set only, sharing its textures across
-    /// themes and releasing them when the style changes. Invalid resources use the
-    /// existing skin without changing the user's saved choice.
+    /// themes and releasing them when the style changes. A missing or
+    /// damaged selected atlas falls back to style 01, never the retired
+    /// legacy toolbar; keep the user's saved preference unchanged.
     fn ensure_toolbar_set(&mut self,ctx:&egui::Context)->bool{
-        let Some(id)=ndr::commands::toolbar_icon_set_id(self.settings.text_ref("ToolbarIconSet","default"))else{
-            self.toolbar_set_textures=None;
-            return false;
-        };
+        let id=ndr::commands::toolbar_icon_set_id(self.settings.text_ref("ToolbarIconSet",ndr::commands::DEFAULT_TOOLBAR_ICON_SET)).unwrap_or(1);
         if !self.toolbar_set_textures.as_ref().is_some_and(|set|set.id==id){
-            let path=self.resources.join("Skins").join("toolbar-sets").join(format!("{id:02}.png"));
-            let textures=decode_concept_atlas(&path).ok().map(|tiles|{
+            let dir=self.resources.join("Skins").join("toolbar-sets");
+            let tiles=decode_concept_atlas(&dir.join(format!("{id:02}.png"))).or_else(|error|{
+                if id==1 {Err(error)} else {decode_concept_atlas(&dir.join("01.png"))}
+            });
+            let textures=tiles.ok().map(|tiles|{
                 tiles.into_iter().enumerate().map(|(i,pixels)|ctx.load_texture(
                     format!("toolbar-concept:{id:02}:{i}"),
                     egui::ColorImage::from_rgba_unmultiplied([CONCEPT_CELL,CONCEPT_CELL],&pixels),
@@ -243,6 +272,9 @@ impl App {
                     return Some(texture.clone());
                 }
             }
+            // Do not resurrect the removed default style. The caller may
+            // use a neutral missing-icon placeholder or the command label.
+            return None;
         }
         let theme = self.settings.text("Theme", ndr::styles::DEFAULT_THEME);
         let key = format!("{theme}|{icon}");
@@ -250,35 +282,28 @@ impl App {
             return cached.clone();
         }
         let skin=self.current_skin();
-        let basename=icon.replace('\\',"/");
-        let basename=basename.rsplit('/').next().unwrap_or("");
-        if let Some(index)=TOOLBAR_ICON_NAMES.iter().position(|name|name.eq_ignore_ascii_case(basename)){
-            let canonical=format!("{theme}|{}",TOOLBAR_ICON_NAMES[index]);
-            if let Some(texture)=self.toolbar_icons.get(&canonical).and_then(Clone::clone){
-                self.toolbar_icons.insert(key,Some(texture.clone()));
-                return Some(texture);
-            }
-            if let Some((w,h,rgba))=skin.as_ref().and_then(|s|s.image_path("toolbar-icons.png")).and_then(|p|decode_png(&p).ok())
-                && w>0 && h>0 && w%TOOLBAR_ICON_NAMES.len()==0 {
-                let cell=w/TOOLBAR_ICON_NAMES.len();
-                for (i,name) in TOOLBAR_ICON_NAMES.iter().enumerate(){
-                    let cache_key=format!("{theme}|{name}");
-                    if self.toolbar_icons.get(&cache_key).is_some_and(Option::is_some){continue;}
+        let texture = if icon.eq_ignore_ascii_case("tb_noimage.png") {
+            // The legacy strip remains a compatibility resource for
+            // custom commands without artwork. Decode only its placeholder,
+            // not the other nine retired toolbar icons.
+            skin.as_ref().and_then(|s|s.image_path("toolbar-icons.png"))
+                .and_then(|p|decode_png(&p).ok())
+                .and_then(|(w,h,rgba)|{
+                    if w==0 || h==0 || w%LEGACY_TOOLBAR_CELLS!=0{return None;}
+                    let cell=w/LEGACY_TOOLBAR_CELLS;
                     let mut pixels=Vec::with_capacity(cell*h*4);
-                    for y in 0..h{let start=(y*w+i*cell)*4;pixels.extend_from_slice(&rgba[start..start+cell*4]);}
-                    let texture=ctx.load_texture(format!("toolbar:{cache_key}"),
-                        egui::ColorImage::from_rgba_unmultiplied([cell,h],&pixels),egui::TextureOptions::LINEAR);
-                    self.toolbar_icons.insert(cache_key,Some(texture));
-                }
-                if let Some(texture)=self.toolbar_icons.get(&canonical).and_then(Clone::clone){
-                    self.toolbar_icons.insert(key,Some(texture.clone()));
-                    return Some(texture);
-                }
-            }
-        }
-        let texture=skin.and_then(|s|s.image_path(icon)).and_then(|p|decode_png(&p).ok())
-            .map(|(w,h,rgba)|ctx.load_texture(format!("toolbar:{key}"),
-                egui::ColorImage::from_rgba_unmultiplied([w,h],&rgba),egui::TextureOptions::LINEAR));
+                    for y in 0..h{
+                        let start=(y*w+LEGACY_PLACEHOLDER_INDEX*cell)*4;
+                        pixels.extend_from_slice(&rgba[start..start+cell*4]);
+                    }
+                    Some(ctx.load_texture(format!("toolbar:{key}"),
+                        normalized_placeholder_icon(cell,h,&pixels),egui::TextureOptions::LINEAR))
+                })
+        } else {
+            skin.and_then(|s|s.image_path(icon)).and_then(|p|decode_png(&p).ok())
+                .map(|(w,h,rgba)|ctx.load_texture(format!("toolbar:{key}"),
+                    egui::ColorImage::from_rgba_unmultiplied([w,h],&rgba),egui::TextureOptions::LINEAR))
+        };
         self.toolbar_icons.insert(key, texture.clone());
         texture
     }
@@ -330,23 +355,39 @@ impl App {
                 x += tile_width;
             }
         }
-        let selected_set=self.ensure_toolbar_set(ctx);
+        self.ensure_toolbar_set(ctx);
         let mut items:Vec<ToolbarItem>=self.toolbar.items.iter().filter(|item|item.kind!=ToolbarKind::Command||self.toolbar_button_visible(&item.action)).cloned().collect();
         // The supplied board includes a Plus for adding the current path.
-        // Only add it to the built-in toolbar while a new set is selected;
-        // never rewrite an existing customized toolbar.xml or its commands.
-        if selected_set&&self.toolbar.items==ndr::commands::default_toolbar().items{
+        // All 30 supported designs include Plus. Never rewrite an existing
+        // customized toolbar.xml or its commands.
+        if self.toolbar.items==ndr::commands::default_toolbar().items{
             items.push(ToolbarItem{kind:ToolbarKind::Command,action:"addToFavorites".into(),icon:"tb_addpath.png".into(),caption:String::new(),align_right:true,width:1.0,children:Vec::new()});
         }
-        let standard=egui::vec2(skin.positive_integer("Toolbar","tbbtnwidth",35) as f32,skin.positive_integer("Toolbar","tbbtnheight",35) as f32);
-        let wide_needed: f32=items.iter().map(|item|match item.kind{
+        let icon_size=self.settings.toolbar_icon_size() as f32;
+        let button=egui::Vec2::splat(icon_size+8.0);
+        let needed: f32=items.iter().map(|item|match item.kind{
             ToolbarKind::Separator=>15.0,
             ToolbarKind::QuickSearch=>item.width as f32,
-            ToolbarKind::Command=>32.0,
+            ToolbarKind::Command=>button.x,
         }).sum::<f32>()+4.0*items.len() as f32+10.0;
-        let use_large=selected_set&&rect.height()>=32.0&&wide_needed<=rect.width();
-        let button=if use_large{egui::vec2(32.0,32.0)}else{standard};
-        let top=if use_large{((rect.height()-32.0)*0.5).max(0.0)}else{skin.positive_integer("Toolbar","tbtopoffset",4) as f32};
+        if needed>rect.width() {
+            // Oversized customized toolbars scroll instead of overlapping
+            // or silently changing the selected icon size.
+            egui::ScrollArea::horizontal().id_salt("ndr-toolbar-overflow")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false,false]).show(ui, |ui| {
+                    let area=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(needed,rect.height()));
+                    ui.allocate_space(area.size());
+                    self.draw_toolbar_items(ui,ctx,items,area,icon_size);
+                });
+        } else {
+            self.draw_toolbar_items(ui,ctx,items,rect,icon_size);
+        }
+    }
+
+    fn draw_toolbar_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, items: Vec<ToolbarItem>, rect: egui::Rect, icon_size:f32) {
+        let button=egui::Vec2::splat(icon_size+8.0);
+        let top=((rect.height()-button.y)*0.5).max(0.0);
         let width_of = |item: &ToolbarItem| match item.kind {
             ToolbarKind::Separator => 15.0,
             ToolbarKind::QuickSearch => item.width as f32,
@@ -364,7 +405,7 @@ impl App {
                 self.favorites_button = Some(slot.left_bottom());
             }
             let before = clicked.is_some();
-            self.skin_toolbar_item(ui, ctx, item, slot, &mut clicked);
+            self.skin_toolbar_item(ui, ctx, item, slot, icon_size, &mut clicked);
             if !before && clicked.as_deref() == Some("favorites") {
                 favorites_at = Some(slot.left_bottom());
             }
@@ -391,7 +432,7 @@ impl App {
         }
     }
 
-    fn skin_toolbar_item(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, item: &ToolbarItem, slot: egui::Rect, clicked: &mut Option<String>) {
+    fn skin_toolbar_item(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, item: &ToolbarItem, slot: egui::Rect, icon_size:f32, clicked: &mut Option<String>) {
         match item.kind {
             ToolbarKind::Separator => {}
             ToolbarKind::QuickSearch => {
@@ -427,10 +468,11 @@ impl App {
                         } else {
                             Color32::WHITE
                         };
-                        let draw=if slot.width()==32.0&&slot.height()==32.0&&texture.size()!=[32,32]{
-                            let size=texture.size_vec2();
-                            egui::Rect::from_center_size(slot.center(),size*(32.0/size.x.max(size.y)).min(1.0))
-                        }else{slot};
+                        // Render a square canonical canvas at the requested
+                        // size. Non-square custom images retain their aspect
+                        // ratio and are centered in the same padded button.
+                        let size=texture.size_vec2();
+                        let draw=egui::Rect::from_center_size(slot.center(),size*(icon_size/size.x.max(size.y)));
                         ui.painter().image(texture.id(), draw, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
                     }
                     None => {
@@ -522,6 +564,35 @@ pub(super) fn toolbar_slots(left: &[f32], right: &[f32], width: f32) -> (Vec<f32
     (place(left, 4.0), place(right, width - 6.0 - right.iter().map(|w| w + 4.0).sum::<f32>()))
 }
 
+/// Normalize the retained custom-command placeholder without changing the
+/// source PNG. A 26px content box with 3px transparent margins matches
+/// the concept atlases. Bilinear interpolation in premultiplied color
+/// prevents colored/black fringes around transparent pixels.
+fn normalized_placeholder_icon(w:usize,h:usize,rgba:&[u8])->egui::ColorImage {
+    let original=egui::ColorImage::from_rgba_unmultiplied([w,h],rgba);
+    let mut out=egui::ColorImage::filled([CONCEPT_CELL,CONCEPT_CELL],Color32::TRANSPARENT);
+    let (dw,dh)=if w>=h{(26,(h*26+w/2)/w)}else{((w*26+h/2)/h,26)};
+    let (dw,dh)=(dw.max(1),dh.max(1));
+    let (ox,oy)=((CONCEPT_CELL-dw)/2,(CONCEPT_CELL-dh)/2);
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx=((x as f32+0.5)*w as f32/dw as f32-0.5).clamp(0.0,(w-1) as f32);
+            let sy=((y as f32+0.5)*h as f32/dh as f32-0.5).clamp(0.0,(h-1) as f32);
+            let (x0,y0)=(sx.floor() as usize,sy.floor() as usize);
+            let (x1,y1)=((x0+1).min(w-1),(y0+1).min(h-1));
+            let (a,b)=(sx-x0 as f32,sy-y0 as f32);
+            let samples=[(original.pixels[y0*w+x0],(1.0-a)*(1.0-b)),(original.pixels[y0*w+x1],a*(1.0-b)),(original.pixels[y1*w+x0],(1.0-a)*b),(original.pixels[y1*w+x1],a*b)];
+            let mut channels=[0.0f32;4];
+            for (pixel,weight) in samples {
+                for (c,v) in channels.iter_mut().zip(pixel.to_array()) { *c+=v as f32*weight; }
+            }
+            let [r,g,b,a]=channels.map(|v|v.round() as u8);
+            out.pixels[(oy+y)*CONCEPT_CELL+ox+x]=Color32::from_rgba_premultiplied(r,g,b,a);
+        }
+    }
+    out
+}
+
 /// Toolbar image (PNG) -> (width, height, RGBA).
 fn decode_png(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -563,6 +634,7 @@ mod tests {
         let manifest:serde_json::Value=serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
         use sha2::{Digest,Sha256};
         assert_eq!(manifest["schema"],2);
+        assert_eq!(manifest["order_version"],2);
         assert_eq!(manifest["cell"],serde_json::json!([32,32]));
         let order:Vec<_>=CONCEPT_ICON_NAMES.iter().map(|n|n.trim_start_matches("tb_").trim_end_matches(".png")).collect();
         assert_eq!(manifest["order"],serde_json::json!(order));
@@ -573,6 +645,8 @@ mod tests {
             assert_eq!(ndr::commands::toolbar_icon_set_id(&format!("{id:02}")),Some(id));
             let record=&sets[usize::from(id)-1];
             assert_eq!(record["id"],id);
+            assert_eq!(record["name"],ndr::commands::TOOLBAR_ICON_SET_NAMES[usize::from(id)-1]);
+            assert_eq!(record["source_id"],if id==1 {25} else if id<=25 {id-1} else {id});
             assert_eq!(record["asset"],format!("{id:02}.png"));
             assert!(!dir.join(format!("{id:02}-light.png")).exists());
             assert!(!dir.join(format!("{id:02}-dark.png")).exists());
@@ -609,19 +683,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_custom_placeholder_preserves_aspect_and_transparent_padding(){
+        let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins/black/toolbar-icons.png");
+        let (w,h,rgba)=decode_png(&path).unwrap();
+        let cell=w/LEGACY_TOOLBAR_CELLS;
+        for i in [LEGACY_PLACEHOLDER_INDEX]{
+            let mut tile=Vec::new();
+            for y in 0..h{let start=(y*w+i*cell)*4;tile.extend_from_slice(&rgba[start..start+cell*4]);}
+            let image=normalized_placeholder_icon(cell,h,&tile);
+            assert_eq!(image.size,[32,32]);
+            assert!(image.pixels.iter().any(|c|c.a()>=128));
+            for (j,c) in image.pixels.iter().enumerate(){
+                let (x,y)=(j%32,j/32);
+                if x<3||x>=29||y<3||y>=29 {assert_eq!(c.a(),0,"{i}:{x},{y}");}
+            }
+        }
+        let src=vec![255u8;20*10*4];
+        let wide=normalized_placeholder_icon(20,10,&src);
+        let points:Vec<_>=wide.pixels.iter().enumerate().filter(|(_,c)|c.a()>0).map(|(i,_)|(i%32,i/32)).collect();
+        assert_eq!(points.iter().map(|p|p.0).max().unwrap()-points.iter().map(|p|p.0).min().unwrap()+1,26);
+        assert_eq!(points.iter().map(|p|p.1).max().unwrap()-points.iter().map(|p|p.1).min().unwrap()+1,13);
+    }
+
+    #[test]
     fn toolbar_icons_from_the_shipped_skins_decode() {
         let skins = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Resources").join("Skins");
         for (theme, cell) in [("Nexus", 20), ("Classic", 20), ("GitHub", 20)] {
             let skin = ndr::styles::Skin::load(&skins, theme).unwrap();
             let path = skin.image_path("toolbar-icons.png").expect("the toolbar strip ships in the skin");
             let (width, height, rgba) = decode_png(&path).unwrap();
-            assert_eq!((width, height, rgba.len()), (cell * TOOLBAR_ICON_NAMES.len(), cell, width * height * 4));
+            assert_eq!((width, height, rgba.len()), (cell * LEGACY_TOOLBAR_CELLS, cell, width * height * 4));
             let (w, h, pixels) = decode_png(&skin.image_path("tb_downloads.png").unwrap()).unwrap();
             assert_eq!((w, h), (cell, cell), "{theme}: Downloads icon uses the same logical size");
             assert!(pixels.chunks_exact(4).any(|p| p[3] != 0));
-            for name in TOOLBAR_ICON_NAMES {
-                assert!(!path.with_file_name(name).exists(), "{theme} should only ship the strip for {name}");
-            }
+            assert!(!path.with_file_name("tb_noimage.png").exists(), "{theme}: placeholder is still in the compatibility strip");
         }
     }
 }

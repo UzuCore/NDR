@@ -1,5 +1,6 @@
 {
   "schema": 2,
+  "order_version": 2,
   "cell": [
     32,
     32
@@ -20,2576 +21,8 @@
   "sets": [
     {
       "id": 1,
-      "name": "Fluent",
-      "asset": "01.png",
-      "sha256": "db3b934c71287f1a2629302da33bd177498d5f2f92d497bdcb77e7ed308ae846",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            5,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 2,
-      "name": "Outline",
-      "asset": "02.png",
-      "sha256": "2b76a4d5f768a46a132e35f69d0c88c07d7347b96a52c722b01ea2a4354a3f1f",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            9,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 3,
-      "name": "Filled",
-      "asset": "03.png",
-      "sha256": "b589341cbf4a299140bebbe90e57ce56c14a690d3dc65545298aa617ba819722",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 4,
-      "name": "Rounded",
-      "asset": "04.png",
-      "sha256": "91ff2f4a449b699a2ed2a9c574afcbf15d4bcb4d0d7fa2d46249d8299d6f99d2",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 5,
-      "name": "Geometric",
-      "asset": "05.png",
-      "sha256": "0e1f227348923b08d3863a26153c5ecace46d77f340f83194b15690bb087dc64",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 6,
-      "name": "Minimal",
-      "asset": "06.png",
-      "sha256": "2c89d8acd6396c4180b98e632f9b3eaf30bc5303f11639d6214e2fefd91bdcaf",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            9,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            9,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 7,
-      "name": "Glossy",
-      "asset": "07.png",
-      "sha256": "a08dd52ef9af73c18e8101813e338bb32a94f5c4eb0c2c7eca7230406add51d5",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 8,
-      "name": "Subtle Gradient",
-      "asset": "08.png",
-      "sha256": "53202683d5184c86dd3f2a2a5562e75fad1e429a46d2ba341d70c97386027ab5",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            6,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 9,
-      "name": "Monochrome",
-      "asset": "09.png",
-      "sha256": "42da78be4137e7bd3b410be19b8ae0285e54232b94b43bf4dfeac611ac04ce40",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 10,
-      "name": "High Contrast",
-      "asset": "10.png",
-      "sha256": "8fd76fedb40e7ba297ed325ad5ca3e18fe3707ae53eed098edb5a5241f9c78c3",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 11,
-      "name": "Neon Line",
-      "asset": "11.png",
-      "sha256": "6971bb58d082e28d56553a9ea7bd5416d5627590835c0eaf67e3af649990579a",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 12,
-      "name": "Soft Pastel",
-      "asset": "12.png",
-      "sha256": "0e8280be5ce7eb1dfb2f18f0d4a7fd22f30d08c6df749d7dd942ad08aa21a8bc",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 13,
-      "name": "Glassmorphism",
-      "asset": "13.png",
-      "sha256": "eb2b7fe6099bd1703c5b5e1a2fe7228ce98a0f3ebda5a7818a5232a786312829",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            7,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 14,
-      "name": "Skeuomorphic",
-      "asset": "14.png",
-      "sha256": "9aa9c83f59575935e69c6eb9ba061d94aa78e4bcf6a07dff2cab374b07026979",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            5,
-            3,
-            26,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 15,
-      "name": "Pixel",
-      "asset": "15.png",
-      "sha256": "73674d39290512de231a47927393a7b89564cd48c7e881583365a6e8b5fa927f",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            5,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 16,
-      "name": "Duotone",
-      "asset": "16.png",
-      "sha256": "7356a3e18bc125f0015cb36edb17937b19d830f18156d336593ed46292350611",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 17,
-      "name": "Metallic",
-      "asset": "17.png",
-      "sha256": "8d1f640af92b636f66cf7ca7991409efb2b4281bbb8a5e03043ef10481e04278",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            5,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 18,
-      "name": "Ribbon",
-      "asset": "18.png",
-      "sha256": "18e433f090ef2a2e8037cb035c4f159d35946a9afe416a125e78dd5759a33f84",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            7,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 19,
-      "name": "Technical",
-      "asset": "19.png",
-      "sha256": "0ead616d0610261385aeb3a3ef5527694dd96fc8c0f25757530cd331cc199ab5",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        }
-      ]
-    },
-    {
-      "id": 20,
-      "name": "Accent Block",
-      "asset": "20.png",
-      "sha256": "37652b57fc26f51c34d71cd5fe91c1f8604956f7a5ee356e66044cad8171cba6",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 21,
-      "name": "Claymorphism",
-      "asset": "21.png",
-      "sha256": "797084261ffc759b01d193efb563202edad7d917caa05554e6566ccee939c017",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            7,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            7,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 22,
-      "name": "Origami",
-      "asset": "22.png",
-      "sha256": "c580a67c351434911070408af3a113e41e21fccef053d4ff39e7cd429ea10dde",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            7,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            7,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 23,
-      "name": "Holographic",
-      "asset": "23.png",
-      "sha256": "2a6e37bb37b7f74b09b9c662555033b51be929cc6d22af098852d8bcf831d8d3",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            8,
-            3,
-            24,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            4,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            5,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 24,
-      "name": "Stencil",
-      "asset": "24.png",
-      "sha256": "77c5b28fd710edb2889cfd3f40596c35a5baee3a661a66edd08d5c46f1e8966a",
-      "icons": [
-        {
-          "name": "back",
-          "bounds": [
-            8,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "forward",
-          "bounds": [
-            9,
-            3,
-            23,
-            29
-          ]
-        },
-        {
-          "name": "desktop",
-          "bounds": [
-            3,
-            4,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "documents",
-          "bounds": [
-            3,
-            5,
-            29,
-            27
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            5,
-            29,
-            26
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            4,
-            3,
-            28,
-            29
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            4,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "recyclebin",
-          "bounds": [
-            5,
-            3,
-            27,
-            29
-          ]
-        },
-        {
-          "name": "favorites",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "addpath",
-          "bounds": [
-            3,
-            3,
-            28,
-            29
-          ]
-        }
-      ]
-    },
-    {
-      "id": 25,
       "name": "Isometric",
-      "asset": "25.png",
+      "asset": "01.png",
       "sha256": "cdb7e83a77b75e18f9f5cf14edc0dab73b9095a4f37951b47c7f7c7e444d1051",
       "icons": [
         {
@@ -2691,7 +124,2602 @@
             29
           ]
         }
-      ]
+      ],
+      "source_id": 25
+    },
+    {
+      "id": 2,
+      "name": "Fluent",
+      "asset": "02.png",
+      "sha256": "db3b934c71287f1a2629302da33bd177498d5f2f92d497bdcb77e7ed308ae846",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            5,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 1
+    },
+    {
+      "id": 3,
+      "name": "Outline",
+      "asset": "03.png",
+      "sha256": "2b76a4d5f768a46a132e35f69d0c88c07d7347b96a52c722b01ea2a4354a3f1f",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            9,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 2
+    },
+    {
+      "id": 4,
+      "name": "Filled",
+      "asset": "04.png",
+      "sha256": "b589341cbf4a299140bebbe90e57ce56c14a690d3dc65545298aa617ba819722",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 3
+    },
+    {
+      "id": 5,
+      "name": "Rounded",
+      "asset": "05.png",
+      "sha256": "6473dc34de5f3d3e31606fad734e14f73e2134b428d6487689c5f99d9173df87",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "redraw_id": 5,
+      "source_asset": "redraw-05-28/05/05-dark.png",
+      "source_id": 4
+    },
+    {
+      "id": 6,
+      "name": "Geometric",
+      "asset": "06.png",
+      "sha256": "0e1f227348923b08d3863a26153c5ecace46d77f340f83194b15690bb087dc64",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 5
+    },
+    {
+      "id": 7,
+      "name": "Minimal",
+      "asset": "07.png",
+      "sha256": "2c89d8acd6396c4180b98e632f9b3eaf30bc5303f11639d6214e2fefd91bdcaf",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            9,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            9,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 6
+    },
+    {
+      "id": 8,
+      "name": "Glossy",
+      "asset": "08.png",
+      "sha256": "a08dd52ef9af73c18e8101813e338bb32a94f5c4eb0c2c7eca7230406add51d5",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 7
+    },
+    {
+      "id": 9,
+      "name": "Subtle Gradient",
+      "asset": "09.png",
+      "sha256": "53202683d5184c86dd3f2a2a5562e75fad1e429a46d2ba341d70c97386027ab5",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            6,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 8
+    },
+    {
+      "id": 10,
+      "name": "Monochrome",
+      "asset": "10.png",
+      "sha256": "42da78be4137e7bd3b410be19b8ae0285e54232b94b43bf4dfeac611ac04ce40",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 9
+    },
+    {
+      "id": 11,
+      "name": "High Contrast",
+      "asset": "11.png",
+      "sha256": "8fd76fedb40e7ba297ed325ad5ca3e18fe3707ae53eed098edb5a5241f9c78c3",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 10
+    },
+    {
+      "id": 12,
+      "name": "Neon Line",
+      "asset": "12.png",
+      "sha256": "6971bb58d082e28d56553a9ea7bd5416d5627590835c0eaf67e3af649990579a",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 11
+    },
+    {
+      "id": 13,
+      "name": "Soft Pastel",
+      "asset": "13.png",
+      "sha256": "0e8280be5ce7eb1dfb2f18f0d4a7fd22f30d08c6df749d7dd942ad08aa21a8bc",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 12
+    },
+    {
+      "id": 14,
+      "name": "Glassmorphism",
+      "asset": "14.png",
+      "sha256": "eb2b7fe6099bd1703c5b5e1a2fe7228ce98a0f3ebda5a7818a5232a786312829",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 13
+    },
+    {
+      "id": 15,
+      "name": "Skeuomorphic",
+      "asset": "15.png",
+      "sha256": "9aa9c83f59575935e69c6eb9ba061d94aa78e4bcf6a07dff2cab374b07026979",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            5,
+            3,
+            26,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 14
+    },
+    {
+      "id": 16,
+      "name": "Pixel",
+      "asset": "16.png",
+      "sha256": "73674d39290512de231a47927393a7b89564cd48c7e881583365a6e8b5fa927f",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            5,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        }
+      ],
+      "source_id": 15
+    },
+    {
+      "id": 17,
+      "name": "Duotone",
+      "asset": "17.png",
+      "sha256": "7356a3e18bc125f0015cb36edb17937b19d830f18156d336593ed46292350611",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 16
+    },
+    {
+      "id": 18,
+      "name": "Metallic",
+      "asset": "18.png",
+      "sha256": "8d1f640af92b636f66cf7ca7991409efb2b4281bbb8a5e03043ef10481e04278",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            5,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 17
+    },
+    {
+      "id": 19,
+      "name": "Ribbon",
+      "asset": "19.png",
+      "sha256": "18e433f090ef2a2e8037cb035c4f159d35946a9afe416a125e78dd5759a33f84",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 18
+    },
+    {
+      "id": 20,
+      "name": "Technical",
+      "asset": "20.png",
+      "sha256": "0ead616d0610261385aeb3a3ef5527694dd96fc8c0f25757530cd331cc199ab5",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        }
+      ],
+      "source_id": 19
+    },
+    {
+      "id": 21,
+      "name": "Accent Block",
+      "asset": "21.png",
+      "sha256": "37652b57fc26f51c34d71cd5fe91c1f8604956f7a5ee356e66044cad8171cba6",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 20
+    },
+    {
+      "id": 22,
+      "name": "Claymorphism",
+      "asset": "22.png",
+      "sha256": "797084261ffc759b01d193efb563202edad7d917caa05554e6566ccee939c017",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 21
+    },
+    {
+      "id": 23,
+      "name": "Origami",
+      "asset": "23.png",
+      "sha256": "c580a67c351434911070408af3a113e41e21fccef053d4ff39e7cd429ea10dde",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            7,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 22
+    },
+    {
+      "id": 24,
+      "name": "Holographic",
+      "asset": "24.png",
+      "sha256": "2a6e37bb37b7f74b09b9c662555033b51be929cc6d22af098852d8bcf831d8d3",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            8,
+            3,
+            24,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            4,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            5,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        }
+      ],
+      "source_id": 23
+    },
+    {
+      "id": 25,
+      "name": "Stencil",
+      "asset": "25.png",
+      "sha256": "77c5b28fd710edb2889cfd3f40596c35a5baee3a661a66edd08d5c46f1e8966a",
+      "icons": [
+        {
+          "name": "back",
+          "bounds": [
+            8,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "forward",
+          "bounds": [
+            9,
+            3,
+            23,
+            29
+          ]
+        },
+        {
+          "name": "desktop",
+          "bounds": [
+            3,
+            4,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            27
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "videos",
+          "bounds": [
+            4,
+            3,
+            28,
+            29
+          ]
+        },
+        {
+          "name": "downloads",
+          "bounds": [
+            4,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "recyclebin",
+          "bounds": [
+            5,
+            3,
+            27,
+            29
+          ]
+        },
+        {
+          "name": "favorites",
+          "bounds": [
+            3,
+            3,
+            29,
+            28
+          ]
+        },
+        {
+          "name": "addpath",
+          "bounds": [
+            3,
+            3,
+            28,
+            29
+          ]
+        }
+      ],
+      "source_id": 24
     },
     {
       "id": 26,
@@ -2798,7 +2826,8 @@
             28
           ]
         }
-      ]
+      ],
+      "source_id": 26
     },
     {
       "id": 27,
@@ -2905,34 +2934,71 @@
             28
           ]
         }
-      ]
+      ],
+      "source_id": 27
     },
     {
       "id": 28,
       "name": "Blueprint",
       "asset": "28.png",
-      "sha256": "7c3bba0a8fc4a83578850af2eff108221927bfca222feea2f12f0da224abf201",
+      "sha256": "96d700fff5ff105d97ae23087602202b4fbac70b4488e10c16b7b7d89efaefc5",
       "icons": [
         {
           "name": "back",
           "bounds": [
-            5,
+            9,
             3,
-            26,
+            23,
             29
           ]
         },
         {
           "name": "forward",
           "bounds": [
-            5,
+            9,
             3,
-            27,
+            23,
             29
           ]
         },
         {
           "name": "desktop",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "documents",
+          "bounds": [
+            3,
+            5,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "pictures",
+          "bounds": [
+            3,
+            6,
+            29,
+            26
+          ]
+        },
+        {
+          "name": "music",
+          "bounds": [
+            3,
+            3,
+            29,
+            29
+          ]
+        },
+        {
+          "name": "videos",
           "bounds": [
             3,
             4,
@@ -2941,48 +3007,12 @@
           ]
         },
         {
-          "name": "documents",
+          "name": "downloads",
           "bounds": [
             3,
             4,
             29,
             28
-          ]
-        },
-        {
-          "name": "pictures",
-          "bounds": [
-            3,
-            3,
-            29,
-            29
-          ]
-        },
-        {
-          "name": "music",
-          "bounds": [
-            6,
-            3,
-            26,
-            29
-          ]
-        },
-        {
-          "name": "videos",
-          "bounds": [
-            3,
-            3,
-            29,
-            28
-          ]
-        },
-        {
-          "name": "downloads",
-          "bounds": [
-            5,
-            3,
-            27,
-            29
           ]
         },
         {
@@ -2990,17 +3020,17 @@
           "bounds": [
             5,
             3,
-            26,
+            27,
             29
           ]
         },
         {
           "name": "favorites",
           "bounds": [
-            4,
             3,
-            27,
-            29
+            4,
+            29,
+            28
           ]
         },
         {
@@ -3009,10 +3039,13 @@
             3,
             3,
             29,
-            29
+            28
           ]
         }
-      ]
+      ],
+      "redraw_id": 28,
+      "source_asset": "redraw-05-28/28/28-dark.png",
+      "source_id": 28
     },
     {
       "id": 29,
@@ -3119,7 +3152,8 @@
             29
           ]
         }
-      ]
+      ],
+      "source_id": 29
     },
     {
       "id": 30,
@@ -3226,7 +3260,8 @@
             28
           ]
         }
-      ]
+      ],
+      "source_id": 30
     }
   ]
 }

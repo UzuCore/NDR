@@ -1004,7 +1004,7 @@ pub(super) fn local_tree_size(folder: &Path, cancel: &AtomicBool) -> Option<u64>
 pub(super) fn ftp_allows(id: &str) -> bool {
     const EXACT: &[&str] = &[
         "refresh", "goParent", "goRoot", "open", "selectAll", "invertSelection", "select", "copyToOther", "moveToOther", "paste",
-        "remote", "sites", "remoteCommand", "exit", "options", "language", "theme", "about", "help", "homepage", "checkUpdates",
+        "remote", "sites", "remoteCommand", "exit", "options", "language", "theme", "about", "help", "homepage", "checkUpdates", "update", "shortcuts",
         "filter", "newTab", "closeTab", "historyBack", "historyForward", "back", "forward", "favoritesMenu", "switchPane",
         // The FTP mode (2) branch of the original miNewFolderClick(0x432378)·miRenameClick(0x4351cc)·miDeleteClick(0x431c04 → FUN_0042c734).
         "newFolder", "rename", "deleteRecycle", "deletePermanent", "deleteToolbar", "shred", "attributes",

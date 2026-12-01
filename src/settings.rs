@@ -2,6 +2,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const DEFAULT_TOOLBAR_ICON_SIZE: u32 = 24;
 
 /// Minimum normal main-window outer size in logical 96-DPI pixels.
 pub const MAIN_WINDOW_MIN_WIDTH: f64 = 960.0;
@@ -158,13 +159,32 @@ impl Settings {
     pub fn set_strings(&mut self, key: &str, value: Vec<String>) {
         self.values.insert(key.to_owned(), serde_json::json!(value));
     }
+    /// Validated display size of the shared toolbar icon canvas.
+    pub fn toolbar_icon_size(&self) -> u32 {
+        match self.values.get("ToolbarIconSize").and_then(Value::as_u64) {
+            Some(16) => 16,
+            Some(32) => 32,
+            _ => DEFAULT_TOOLBAR_ICON_SIZE,
+        }
+    }
+
     /// Original schema migrations and essential bounds, retaining unknown keys and dictionary contents.
     pub fn normalize(&mut self) {
         use serde_json::json;
         let original_schema = self.integer("SchemaVersion", 0);
-        if self.values.contains_key("ToolbarIconSet") && crate::commands::toolbar_icon_set_id(self.text_ref("ToolbarIconSet", "default")).is_none() {
-            self.values.insert("ToolbarIconSet".into(), json!("default"));
-        }
+        self.values.insert("ToolbarIconSize".into(), json!(self.toolbar_icon_size()));
+        // Migrate display IDs only once. Retain the selected artwork, not
+        // the old number. The removed legacy default now selects Isometric.
+        let order = self.values.get("ToolbarIconOrderVersion").and_then(Value::as_u64).unwrap_or(1);
+        let saved = crate::commands::toolbar_icon_set_id(self.text_ref("ToolbarIconSet", ""));
+        let selected = match (order < crate::commands::TOOLBAR_ICON_ORDER_VERSION, saved) {
+            (true, Some(25)) => 1,
+            (true, Some(id @ 1..=24)) => id + 1,
+            (_, Some(id)) => id,
+            _ => 1,
+        };
+        self.values.insert("ToolbarIconSet".into(), json!(format!("{selected:02}")));
+        self.values.insert("ToolbarIconOrderVersion".into(), json!(order.max(crate::commands::TOOLBAR_ICON_ORDER_VERSION)));
         let mut path_click = self.integer("PathClickMode", 0);
         if path_click == 0 && self.flag("NavigateOnPathClick", false) {
             path_click = 1;
@@ -672,6 +692,39 @@ fn is_legacy_stock_palette(map:&Map<String,Value>)->bool{
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn toolbar_display_order_migration_preserves_artwork_and_explicit_sizes(){
+        use super::*;
+        let mut defaults=Settings::default();
+        assert_eq!(defaults.text_ref("ToolbarIconSet",""),"01");
+        assert_eq!(defaults.toolbar_icon_size(),24);
+        assert_eq!(defaults.values["ToolbarIconOrderVersion"],2);
+        for old in 1..=30{
+            for size in [16,24,32]{
+                let mut settings=Settings{values:Map::new()};
+                settings.values.insert("ToolbarIconSet".into(),json!(format!("{old:02}")));
+                settings.values.insert("ToolbarIconSize".into(),json!(size));
+                let expected=if old==25{1}else if old<25{old+1}else{old};
+                for _ in 0..3{
+                    settings.normalize();
+                    assert_eq!(settings.text_ref("ToolbarIconSet",""),format!("{expected:02}"));
+                    assert_eq!(settings.toolbar_icon_size(),size);
+                    assert_eq!(settings.values["ToolbarIconOrderVersion"],2);
+                }
+            }
+        }
+        for invalid in ["","default","31","00","../01"]{
+            let mut settings=Settings{values:Map::new()};
+            settings.values.insert("ToolbarIconSet".into(),json!(invalid));
+            settings.normalize();
+            assert_eq!(settings.text_ref("ToolbarIconSet",""),"01");
+            assert_eq!(settings.toolbar_icon_size(),24);
+        }
+        defaults.set_text("ToolbarIconSet","25");
+        defaults.normalize();
+        assert_eq!(defaults.text_ref("ToolbarIconSet",""),"25","new IDs are never migrated twice");
+    }
     #[test]
     fn skin_defaults_migrate_exact_legacy_sets_and_keep_edits(){
         for theme in crate::styles::THEMES{
