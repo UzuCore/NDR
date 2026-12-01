@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Bilatu
 Menu.miShowHiddenFolder=&H. Erakutsi ezkutuko karpetak
 Menu.miSubRefresh=&S. Freskatu adar hau
 Menu.miTreeRefresh=&F. Freskatu guztia
+Menu.miTreeRefreshFull=Behartu eskaneatze osoa
 
 [formfilesplit]
 caption.lpath=Gorde zatiak hemen(&P)

@@ -720,6 +720,7 @@ Menu.miClose=&C. Užverti
 Menu.miShowHiddenFolder=&H. Rodyti paslėptus aplankus
 Menu.miSubRefresh=&S. Atnaujinti šią šaką
 Menu.miTreeRefresh=&F. Atnaujinti viską
+Menu.miTreeRefreshFull=Priverstinis visas nuskaitymas
 
 [formPreferences]
 caption.chkuseion=Naudoti „Windows“ failų operacijų dialogo langus

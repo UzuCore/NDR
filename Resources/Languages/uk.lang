@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Знайти наступний збіг
 Menu.miShowHiddenFolder=&H. Показувати приховані теки
 Menu.miSubRefresh=&S. Оновити цю гілку
 Menu.miTreeRefresh=&F. Оновити все
+Menu.miTreeRefreshFull=Примусове повне сканування
 
 [formShortcut]
 Caption.lTip=Двічі клацніть дію, щоб змінити її комбінацію клавіш.

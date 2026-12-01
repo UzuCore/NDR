@@ -269,6 +269,18 @@ pub fn preview(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,s
     })
 }
 
+/// A root/provenance reset must not reuse a previous membership cache.
+pub fn preview_fresh(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,state:&mut State,progress:&mut dyn FnMut(&Path))->Option<(Tree,HashSet<usize>)>{
+    let result=folder_tree::preview_with_reader(root,target,options,cancel,|path|{
+        progress(path);
+        let (names,stamp)=read_branch(path,options,cancel,true)?;
+        state.record(path.to_owned(),stamp);Some(names)
+    })?;
+    if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
+        ||state.root_identity.is_some()&&crate::native::folder_size_identity(root)!=state.root_identity{return None;}
+    Some(result)
+}
+
 #[derive(Serialize,Deserialize)]
 struct Disk {
     version:u32,root:PathBuf,serial:Option<u32>,show_hidden:bool,excluded:Vec<String>,max_level:Option<usize>,
@@ -355,6 +367,10 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
 /// Compare cached parents, then enumerate only changed direct child lists.
 /// Providers lacking reliable local metadata are conservatively read again.
 pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Option<Revalidation>{
+    reconcile_with_progress(tree,partial,state,root,options,cancel,&mut |_|{})
+}
+
+fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Revalidation>{
     let mut paths=Vec::new();let mut at=tree.root;
     while let Some(i)=at{
         if partial.as_ref().map_or_else(||options.max_level.is_none_or(|d|d==0||tree.items[i].level<d),|known|known.contains(&i)){paths.push((i,PathBuf::from(tree.full_path(i))));}
@@ -396,6 +412,7 @@ pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut S
         stats.checked+=1;
         if !renamed&&!dirty.contains(old_path)&&state.stamps.get(&path).is_some_and(|s|s.unchanged(&path,cancel,journal,&mut stats.metadata_checks,observed.as_ref())){continue;}
         stats.enumerated+=1;
+        progress(&path);
         if let Some((names,stamp))=read_branch(&path,options,cancel,true){
             let before=tree.items.len();
             let changed=tree.reconcile_children(i,names)?;
@@ -423,7 +440,48 @@ pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut S
     if !failed{state.cursor=next_cursor;}
     let bytes=&mut state.stamp_bytes;
     state.stamps.retain(|p,s|if live.contains(p){true}else{*bytes=bytes.saturating_sub(stamp_bytes(p,s));false});
-    tree.assign_rows();state.stats=stats;Some(stats)
+    if stats.changed!=0{tree.assign_rows();}state.stats=stats;Some(stats)
+}
+
+/// Manual F5 refresh of an existing model. Keep unknown branches lazy;
+/// a previously complete model additionally discovers new subtrees.
+/// The caller owns a worker copy and publishes only a non-cancelled result.
+pub fn refresh(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Revalidation>{
+    if cancel.load(Ordering::Relaxed)||!tree.root.is_some_and(|i|Path::new(&tree.items[i].name)==root){return None;}
+    crate::fsops::ensure_plain_path(root).ok()?;
+    let identity=crate::native::folder_size_identity(root);
+    if state.root_identity.is_some()&&state.root_identity!=identity{return None;}
+    let was_complete=partial.is_none();
+    let before=tree.items.len();
+    // Failed observations revoke coverage but can leave displayed children.
+    // Retry those parents and the root, not every never-visited leaf.
+    if let Some(known)=partial.as_mut(){
+        let mut at=tree.root;
+        while let Some(i)=at{
+            let item=&tree.items[i];
+            if (Some(i)==tree.root||item.child.is_some()||item.expanded)
+                &&item.level<99&&options.max_level.is_none_or(|d|d==0||item.level<d)
+                &&known.insert(i){state.forget(Path::new(&tree.full_path(i)));}
+            at=tree.next_any(i);
+        }
+    }
+    let mut stats=reconcile_with_progress(tree,partial,state,root,options,cancel,progress)?;
+    if was_complete&&partial.is_some(){
+        let known=partial.as_mut().unwrap();
+        let width=if crate::listing_cache::supported_local_path(root){1}else{4};
+        extend_frontier_mode(tree,known,state,root,options,cancel,progress,true,width,Some(&mut stats))?;
+        if (0..tree.items.len()).all(|i|!tree.is_live(i)||options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d)||known.contains(&i)){*partial=None;}
+    }
+    if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
+        ||identity.is_some()&&crate::native::folder_size_identity(root)!=identity{return None;}
+    state.root_identity=identity;
+    // New branches should not open dozens of rows or disturb the viewport.
+    if tree.items.len()>before{
+        for item in &mut tree.items[before..]{item.expanded=false;}
+        tree.assign_rows();
+    }
+    if let Some(known)=partial.as_mut(){known.retain(|&i|tree.is_live(i));}
+    state.stats=stats;Some(stats)
 }
 
 /// Resume an explicit search/recursive operation from verified coverage.
@@ -432,7 +490,7 @@ pub fn extend(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&P
     extend_mode(tree,known,state,scope,options,cancel,progress,true)
 }
 
-/// Explicit F5 full scan collects restart proofs during the same fresh walk.
+/// Explicit forced full scan collects restart proofs during the same fresh walk.
 /// Its cursor predates every directory read; no second enumeration is needed.
 pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
     if cancel.load(Ordering::Relaxed){return None;}
@@ -456,6 +514,10 @@ fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&
 }
 
 fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize)->Option<()>{
+    extend_frontier_mode(tree,known,state,scope,options,cancel,progress,fresh,width,None)
+}
+
+fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,mut refresh_stats:Option<&mut Revalidation>)->Option<()>{
     let start=tree.find_path(&scope.to_string_lossy())?;
     let mut stack=vec![start];
     while !stack.is_empty(){
@@ -468,6 +530,7 @@ fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,sco
             if known.contains(&i){stack.extend(tree.children(i));continue;}
             let path=PathBuf::from(tree.full_path(i));
             progress(&path);
+            if let Some(stats)=refresh_stats.as_deref_mut(){stats.checked+=1;stats.enumerated+=1;}
             if cancel.load(Ordering::Relaxed){return None;}
             // Children enter the frontier only after this parent's result
             // is applied, so simultaneous paths cannot be ancestors of one
@@ -480,9 +543,12 @@ fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,sco
             if cancel.load(Ordering::Relaxed){return None;}
             if !tree.is_live(i)||Path::new(&tree.full_path(i))!=path{return None;}
             match result{
-                Some((names,stamp))=>{tree.reconcile_children(i,names)?;state.record(path,stamp);known.insert(i);}
+                Some((names,stamp))=>{let changed=tree.reconcile_children(i,names)?;if changed{if let Some(stats)=refresh_stats.as_deref_mut(){stats.changed+=1;}}state.record(path,stamp);known.insert(i);}
                 None=>{
                     if cancel.load(Ordering::Relaxed){return None;}
+                    // Manual refresh keeps the last visible subtree on a
+                    // failed read, but must not label it verified coverage.
+                    if refresh_stats.is_some(){state.forget(&path);continue;}
                     let skippable=fs::read_dir(&path).err().is_some_and(|e|matches!(e.kind(),std::io::ErrorKind::PermissionDenied|std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory));
                     if skippable&&Some(i)!=tree.root&&tree.items[i].child.is_none(){tree.remove(i);continue;}
                     return None;

@@ -720,6 +720,7 @@ Menu.miClose=&C. Κλείσιμο
 Menu.miShowHiddenFolder=&H. Εμφάνιση κρυφών φακέλων
 Menu.miSubRefresh=&S. Ανανέωση αυτού του κλάδου
 Menu.miTreeRefresh=&F. Ανανέωση όλων
+Menu.miTreeRefreshFull=Επιβολή πλήρους σάρωσης
 
 [formPreferences]
 caption.chkuseion=Χρήση των παραθύρων διαλόγου των Windows για λειτουργίες αρχείων

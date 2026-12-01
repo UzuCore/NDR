@@ -850,7 +850,7 @@ impl App {
         let Some(progress) = self.update_progress.as_ref() else { return };
         let active = progress.phase != UpdatePhase::Failed;
         let screen = ctx.content_rect();
-        let width = (screen.width() - 32.0).clamp(160.0, 420.0);
+        let width = (screen.width() - 32.0).clamp(160.0, 400.0);
         let mut dismiss = !active && self.original_dialogs.is_empty() && self.msgboxes.is_empty()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let title = self.catalog("NDR.UPD_TITLE", "NDR 업데이트", "NDR Update");
@@ -863,84 +863,106 @@ impl App {
             .collapsible(false).resizable(false)
             // Anchoring makes egui windows immovable. Keep the original
             // centered starting location while allowing title-bar dragging.
-            .default_pos(screen.center() - egui::vec2(width * 0.5 + 20.0, 130.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(screen.center())
             .movable(true)
             .min_width(width)
             .max_width(width)
+            .min_height(0.0)
+            .default_height((screen.height() - 52.0).max(80.0))
             .max_height((screen.height() - 52.0).max(80.0))
-            .vscroll(true)
             .show(ctx, |ui| {
+                // The non-resizable window sizes to its content; this is
+                // available layout space, not a minimum body height. Restore
+                // it when a previously small viewport grows again.
+                ui.set_max_height((screen.height() - 52.0).max(80.0));
                 // An active update remains non-dismissible, as before.
                 if super::popup_title_row(ui, &title, Some(width), !active).0 {
                     dismiss = true;
                 }
-                ui.add_space(8.0);
-                ui.heading(format!("NDR  {}", progress.tag));
-                if matches!(progress.phase, UpdatePhase::Preparing | UpdatePhase::Installing) {
-                    ui.label(self.catalog("NDR.UPD_VERIFIED_INIT", "검증된 업데이트를 안전하게 설치합니다.", "Securely installing the verified update."));
-                }
-                ui.add_space(15.0);
-                let active_phase = if progress.phase == UpdatePhase::Failed { progress.failed_phase.unwrap_or(UpdatePhase::Downloading) } else { progress.phase };
-                let step = match active_phase {
-                    UpdatePhase::Downloading => 0,
-                    UpdatePhase::Verifying => 1,
-                    UpdatePhase::Preparing => 2,
-                    UpdatePhase::Installing | UpdatePhase::Failed => 3,
-                };
-                let stages = [
-                    self.catalog("NDR.UPD_STEP_DOWNLOAD", "다운로드", "Download"),
-                    self.catalog("NDR.UPD_STEP_VERIFY", "무결성 검사", "Integrity"),
-                    self.catalog("NDR.UPD_STEP_PREPARE", "설치 준비", "Prepare"),
-                    self.catalog("NDR.UPD_STEP_INSTALL", "설치 및 재시작", "Install and restart"),
-                ];
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for (index, label) in stages.iter().enumerate() {
-                        let label = if index < step { format!("✓ {label}") }
-                            else if index == step && progress.phase == UpdatePhase::Failed { format!("× {label}") }
-                            else if index == step { format!("● {label}") }
-                            else { format!("○ {label}") };
-                        ui.label(if index <= step { egui::RichText::new(label).strong() }
-                            else { egui::RichText::new(label).weak() });
+                // Window-level scrolling reserves the default 420pt body
+                // even for a single short progress row. Shrink the body to
+                // actual content instead; only long translations/errors scroll.
+                ui.spacing_mut().item_spacing.y = 4.0;
+                egui::ScrollArea::vertical().id_salt("ndr-update-body")
+                    .max_width(width)
+                    .max_height((screen.height() - if active { 64.0 } else { 94.0 }).max(48.0))
+                    .auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add_space(2.0);
+                    ui.heading(format!("NDR  {}", progress.tag));
+                    if matches!(progress.phase, UpdatePhase::Preparing | UpdatePhase::Installing) {
+                        ui.label(self.catalog("NDR.UPD_VERIFIED_INIT", "검증된 업데이트를 안전하게 설치합니다.", "Securely installing the verified update."));
                     }
-                });
-                ui.add_space(12.0);
-                match progress.phase {
-                    UpdatePhase::Downloading => {
-                        let total = progress.total.max(1);
-                        let fraction = (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(fraction)
-                            .text(format!("{:.0}% · {:.1} / {:.1} MiB", fraction * 100.0,
-                                progress.downloaded as f64 / 1048576.0, total as f64 / 1048576.0))
-                            .desired_width(ui.available_width()));
-                    }
-                    UpdatePhase::Verifying | UpdatePhase::Preparing | UpdatePhase::Installing => {
-                        ui.horizontal_wrapped(|ui| {
-                            update_activity_indicator(ui);
-                            ui.add(egui::Label::new(match progress.phase {
-                                UpdatePhase::Verifying => self.catalog("NDR.UPD_VERIFY_HASH", "SHA-256 무결성을 확인하고 있습니다...", "Verifying SHA-256..."),
-                                UpdatePhase::Preparing => self.catalog("NDR.UPD_PREPARING", "설치 패키지를 준비하고 있습니다...", "Preparing package..."),
-                                _ => self.catalog("NDR.UPD_INSTALLER_START", "설치 프로그램으로 전환합니다...", "Starting installer..."),
-                            }).wrap());
-                        });
-                        ui.add(egui::ProgressBar::new(1.0).text("ZIP 100%").desired_width(ui.available_width()));
-                    }
-                    UpdatePhase::Failed => {
-                        ui.colored_label(ui.visuals().error_fg_color, self.catalog("NDR.UPD_FAILED", "업데이트에 실패했습니다.", "Update failed."));
-                        if let Some(detail) = &progress.error {
-                            let shown = ndr::update::localized_failure(&self.language_pack, detail);
-                            egui::CollapsingHeader::new(self.catalog("NDR.UPD_ERROR_DETAILS", "오류 세부 정보", "Technical details")).default_open(true).show(ui, |ui| {
-                                ui.add(egui::Label::new(shown).wrap());
-                            });
+                    ui.add_space(2.0);
+                    let active_phase = if progress.phase == UpdatePhase::Failed { progress.failed_phase.unwrap_or(UpdatePhase::Downloading) } else { progress.phase };
+                    let step = match active_phase {
+                        UpdatePhase::Downloading => 0,
+                        UpdatePhase::Verifying => 1,
+                        UpdatePhase::Preparing => 2,
+                        UpdatePhase::Installing | UpdatePhase::Failed => 3,
+                    };
+                    let stages = [
+                        self.catalog("NDR.UPD_STEP_DOWNLOAD", "다운로드", "Download"),
+                        self.catalog("NDR.UPD_STEP_VERIFY", "무결성 검사", "Integrity"),
+                        self.catalog("NDR.UPD_STEP_PREPARE", "설치 준비", "Prepare"),
+                        self.catalog("NDR.UPD_STEP_INSTALL", "설치 및 재시작", "Install and restart"),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for (index, label) in stages.iter().enumerate() {
+                            let label = if index < step { format!("✓ {label}") }
+                                else if index == step && progress.phase == UpdatePhase::Failed { format!("× {label}") }
+                                else if index == step { format!("● {label}") }
+                                else { format!("○ {label}") };
+                            ui.label(if index <= step { egui::RichText::new(label).strong() }
+                                else { egui::RichText::new(label).weak() });
                         }
-                        if ui.button(self.catalog("NDR.UPD_CLOSE", "닫기", "Close")).clicked() { dismiss = true; }
+                    });
+                    ui.add_space(2.0);
+                    match progress.phase {
+                        UpdatePhase::Downloading => {
+                            let total = progress.total.max(1);
+                            let fraction = (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(fraction)
+                                .text(format!("{:.0}% · {:.1} / {:.1} MiB", fraction * 100.0,
+                                    progress.downloaded as f64 / 1048576.0, total as f64 / 1048576.0))
+                                .desired_width(ui.available_width()));
+                        }
+                        UpdatePhase::Verifying | UpdatePhase::Preparing | UpdatePhase::Installing => {
+                            ui.horizontal_wrapped(|ui| {
+                                update_activity_indicator(ui);
+                                ui.add(egui::Label::new(match progress.phase {
+                                    UpdatePhase::Verifying => self.catalog("NDR.UPD_VERIFY_HASH", "SHA-256 무결성을 확인하고 있습니다...", "Verifying SHA-256..."),
+                                    UpdatePhase::Preparing => self.catalog("NDR.UPD_PREPARING", "설치 패키지를 준비하고 있습니다...", "Preparing package..."),
+                                    _ => self.catalog("NDR.UPD_INSTALLER_START", "설치 프로그램으로 전환합니다...", "Starting installer..."),
+                                }).wrap());
+                            });
+                            ui.add(egui::ProgressBar::new(1.0).text("ZIP 100%").desired_width(ui.available_width()));
+                        }
+                        UpdatePhase::Failed => {
+                            ui.colored_label(ui.visuals().error_fg_color, self.catalog("NDR.UPD_FAILED", "업데이트에 실패했습니다.", "Update failed."));
+                            if let Some(detail) = &progress.error {
+                                let shown = ndr::update::localized_failure(&self.language_pack, detail);
+                                egui::CollapsingHeader::new(self.catalog("NDR.UPD_ERROR_DETAILS", "오류 세부 정보", "Technical details")).default_open(true).show(ui, |ui| {
+                                    ui.add(egui::Label::new(shown).wrap());
+                                });
+                            }
+                        }
                     }
+                    if progress.phase != UpdatePhase::Failed {
+                        ui.label(egui::RichText::new(self.catalog("NDR.UPD_RESTART_NOTE", "설치 후 자동으로 재시작합니다. 기존 설정은 그대로 유지됩니다.", "NDR restarts automatically. Your settings stay intact.")).small().weak());
+                    }
+                    });
+                if !active {
+                    // Keep the close action in a single compact horizontal
+                    // row. A bare right-to-left layout claims all remaining
+                    // vertical space, even when the error is one line.
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(self.catalog("NDR.UPD_CLOSE", "닫기", "Close")).clicked() { dismiss = true; }
+                        });
+                    });
                 }
-                ui.add_space(10.0);
-                if progress.phase != UpdatePhase::Failed {
-                    ui.label(egui::RichText::new(self.catalog("NDR.UPD_RESTART_NOTE", "설치 후 자동으로 재시작합니다. 기존 설정은 그대로 유지됩니다.", "NDR restarts automatically. Your settings stay intact.")).small().weak());
-                }
-                ui.add_space(6.0);
             });
         if dismiss { self.update_progress = None; }
         else if active { ctx.request_repaint_after(Duration::from_millis(100)); }

@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Znajdź następne dopasowanie
 Menu.miShowHiddenFolder=&H. Pokaż ukryte foldery
 Menu.miSubRefresh=&S. Odśwież tę gałąź
 Menu.miTreeRefresh=&F. Odśwież wszystko
+Menu.miTreeRefreshFull=Wymuś pełne skanowanie
 
 [formShortcut]
 Caption.lTip=Kliknij dwukrotnie akcję, aby zmienić jej skrót.

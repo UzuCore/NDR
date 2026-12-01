@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Søk
 Menu.miShowHiddenFolder=&H. Vis skjulte mapper
 Menu.miSubRefresh=&S. Oppdater denne grenen
 Menu.miTreeRefresh=&F. Oppdater alle
+Menu.miTreeRefreshFull=Tving full skanning
 
 [formfilesplit]
 caption.btnok=&OK

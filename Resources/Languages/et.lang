@@ -720,6 +720,7 @@ Menu.miClose=&C. Sulge
 Menu.miShowHiddenFolder=&H. Kuva peidetud kaustad
 Menu.miSubRefresh=&S. Värskenda seda haru
 Menu.miTreeRefresh=&F. Värskenda kõike
+Menu.miTreeRefreshFull=Sunni täielik skannimine
 
 [formPreferences]
 caption.chkuseion=Kasuta Windowsi failitoimingute dialooge

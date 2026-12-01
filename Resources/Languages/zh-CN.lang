@@ -713,6 +713,7 @@ Menu.miFindNext=&N. 查找下一个匹配项
 Menu.miShowHiddenFolder=&H. 显示隐藏文件夹
 Menu.miSubRefresh=&S. 刷新此分支
 Menu.miTreeRefresh=&F. 全部刷新
+Menu.miTreeRefreshFull=强制完整扫描
 
 [formShortcut]
 Caption.lTip=双击某项操作即可更改其快捷键。

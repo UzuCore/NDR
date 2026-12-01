@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Caută
 Menu.miShowHiddenFolder=&H. Afișează dosarele ascunse
 Menu.miSubRefresh=&S. Reîmprospătează această ramură
 Menu.miTreeRefresh=&F. Reîmprospătează tot
+Menu.miTreeRefreshFull=Forțează scanarea completă
 
 [formfilesplit]
 caption.btnok=&OK

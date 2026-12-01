@@ -720,6 +720,7 @@ Menu.miClose=&C. Luk
 Menu.miShowHiddenFolder=&H. Vis skjulte mapper
 Menu.miSubRefresh=&S. Opdater denne gren
 Menu.miTreeRefresh=&F. Opdater alle
+Menu.miTreeRefreshFull=Gennemtving fuld scanning
 
 [formPreferences]
 caption.chkuseion=Brug Windows-dialoger til filhandlinger

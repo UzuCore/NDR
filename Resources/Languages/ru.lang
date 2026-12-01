@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Найти следующее совпадение
 Menu.miShowHiddenFolder=&H. Показывать скрытые папки
 Menu.miSubRefresh=&S. Обновить эту ветвь
 Menu.miTreeRefresh=&F. Обновить всё
+Menu.miTreeRefreshFull=Принудительное полное сканирование
 
 [formShortcut]
 Caption.lTip=Дважды щёлкните действие, чтобы изменить сочетание клавиш.

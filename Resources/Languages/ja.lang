@@ -713,6 +713,7 @@ Menu.miFindNext=&N. 次の一致を検索
 Menu.miShowHiddenFolder=&H. 隠しフォルダーを表示
 Menu.miSubRefresh=&S. この枝を更新
 Menu.miTreeRefresh=&F. すべて更新
+Menu.miTreeRefreshFull=強制的に全体を再スキャン
 
 [formShortcut]
 Caption.lTip=ショートカットを変更するには、操作をダブルクリックしてください。

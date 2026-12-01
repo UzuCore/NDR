@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Trova corrispondenza successiva
 Menu.miShowHiddenFolder=&H. Mostra cartelle nascoste
 Menu.miSubRefresh=&S. Aggiorna questo ramo
 Menu.miTreeRefresh=&F. Aggiorna tutto
+Menu.miTreeRefreshFull=Forza scansione completa
 
 [formShortcut]
 Caption.lTip=Fai doppio clic su un’azione per cambiarne la scorciatoia.

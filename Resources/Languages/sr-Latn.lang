@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Pretraži
 Menu.miShowHiddenFolder=&H. Prikaži skrivene fascikle
 Menu.miSubRefresh=&S. Osveži ovu granu
 Menu.miTreeRefresh=&F. Osveži sve
+Menu.miTreeRefreshFull=Prinudno potpuno skeniranje
 
 [formfilesplit]
 caption.lpath=Sačuvaj delove u(&P)

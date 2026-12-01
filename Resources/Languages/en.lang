@@ -711,6 +711,7 @@ Menu.miLevelExpand4=&4
 Menu.miLevelExpand5=&5
 Menu.miSubRefresh=&S. Refresh this branch
 Menu.miTreeRefresh=&F. Refresh the tree
+Menu.miTreeRefreshFull=Force full rescan
 Menu.miShowHiddenFolder=&H. Show hidden folders
 Menu.miFindNext=&N. Find next match
 ButtonBar.bbFunctions=F2=Rename;F3=Next match;F5=Refresh tree;F6=Refresh branch;F7=New folder;F9=Properties

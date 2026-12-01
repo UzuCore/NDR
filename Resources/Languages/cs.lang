@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Najít další shodu
 Menu.miShowHiddenFolder=&H. Zobrazit skryté složky
 Menu.miSubRefresh=&S. Obnovit tuto větev
 Menu.miTreeRefresh=&F. Obnovit vše
+Menu.miTreeRefreshFull=Vynutit úplné prohledání
 
 [formShortcut]
 Caption.lTip=Dvojitým kliknutím na akci změníte její klávesovou zkratku.

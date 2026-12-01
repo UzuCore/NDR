@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Maghanap
 Menu.miShowHiddenFolder=&H. Ipakita ang mga nakatagong folder
 Menu.miSubRefresh=&S. I-refresh ang sangay na ito
 Menu.miTreeRefresh=&F. I-refresh lahat
+Menu.miTreeRefreshFull=Sapilitang buong pag-scan
 
 [formfilesplit]
 caption.lpath=I-save ang mga bahagi sa(&P)

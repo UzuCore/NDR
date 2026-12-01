@@ -711,6 +711,7 @@ Menu.miLevelExpand4=&4
 Menu.miLevelExpand5=&5
 Menu.miSubRefresh=&S. 하위 폴더 새로 고침
 Menu.miTreeRefresh=&F. 트리 새로 고침
+Menu.miTreeRefreshFull=강제 전체 탐색
 Menu.miShowHiddenFolder=&H. 숨긴 폴더 표시
 Menu.miFindNext=&N. 다음 항목 찾기
 ButtonBar.bbFunctions=F2=이름 변경;F3=다음 결과;F5=트리 새로 고침;F6=하위 새로 고침;F7=새 폴더;F9=속성

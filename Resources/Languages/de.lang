@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Nächsten Treffer suchen
 Menu.miShowHiddenFolder=&H. Ausgeblendete Ordner anzeigen
 Menu.miSubRefresh=&S. Diesen Zweig aktualisieren
 Menu.miTreeRefresh=&F. Alles aktualisieren
+Menu.miTreeRefreshFull=Vollständigen Scan erzwingen
 
 [formShortcut]
 Caption.lTip=Doppelklicken Sie auf eine Aktion, um ihr Tastenkürzel zu ändern.

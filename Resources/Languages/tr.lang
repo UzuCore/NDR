@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Sonraki eşleşmeyi bul
 Menu.miShowHiddenFolder=&H. Gizli klasörleri göster
 Menu.miSubRefresh=&S. Bu dalı yenile
 Menu.miTreeRefresh=&F. Tümünü yenile
+Menu.miTreeRefreshFull=Tam taramayı zorla
 
 [formShortcut]
 Caption.lTip=Kısayolunu değiştirmek için bir eyleme çift tıklayın.

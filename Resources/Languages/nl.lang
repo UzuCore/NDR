@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Volgende overeenkomst zoeken
 Menu.miShowHiddenFolder=&H. Verborgen mappen weergeven
 Menu.miSubRefresh=&S. Deze tak vernieuwen
 Menu.miTreeRefresh=&F. Alles vernieuwen
+Menu.miTreeRefreshFull=Volledige scan afdwingen
 
 [formShortcut]
 Caption.lTip=Dubbelklik op een actie om de sneltoets te wijzigen.

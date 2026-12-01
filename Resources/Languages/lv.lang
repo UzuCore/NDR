@@ -720,6 +720,7 @@ Menu.miClose=&C. Aizvērt
 Menu.miShowHiddenFolder=&H. Rādīt slēptās mapes
 Menu.miSubRefresh=&S. Atsvaidzināt šo zaru
 Menu.miTreeRefresh=&F. Atsvaidzināt visu
+Menu.miTreeRefreshFull=Piespiedu pilna skenēšana
 
 [formPreferences]
 caption.chkuseion=Izmantot Windows failu darbību dialoglodziņus

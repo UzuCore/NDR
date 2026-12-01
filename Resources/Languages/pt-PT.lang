@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Pesquisar
 Menu.miShowHiddenFolder=&H. Mostrar pastas ocultas
 Menu.miSubRefresh=&S. Atualizar este ramo
 Menu.miTreeRefresh=&F. Atualizar tudo
+Menu.miTreeRefreshFull=Forçar análise completa
 
 [formfilesplit]
 caption.btnok=&OK

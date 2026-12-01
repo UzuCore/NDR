@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Rechercher l’occurrence suivante
 Menu.miShowHiddenFolder=&H. Afficher les dossiers masqués
 Menu.miSubRefresh=&S. Actualiser cette branche
 Menu.miTreeRefresh=&F. Tout actualiser
+Menu.miTreeRefreshFull=Forcer une analyse complète
 
 [formShortcut]
 Caption.lTip=Double-cliquez sur une action pour modifier son raccourci.

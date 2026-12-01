@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Localizar próxima correspondência
 Menu.miShowHiddenFolder=&H. Mostrar pastas ocultas
 Menu.miSubRefresh=&S. Atualizar este ramo
 Menu.miTreeRefresh=&F. Atualizar tudo
+Menu.miTreeRefreshFull=Forçar verificação completa
 
 [formShortcut]
 Caption.lTip=Clique duas vezes em uma ação para alterar o atalho.

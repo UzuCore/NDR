@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Etsi seuraava osuma
 Menu.miShowHiddenFolder=&H. Näytä piilotetut kansiot
 Menu.miSubRefresh=&S. Päivitä tämä haara
 Menu.miTreeRefresh=&F. Päivitä kaikki
+Menu.miTreeRefreshFull=Pakota täydellinen tarkistus
 
 [formShortcut]
 Caption.lTip=Vaihda pikanäppäin kaksoisnapsauttamalla toimintoa.

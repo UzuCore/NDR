@@ -720,6 +720,7 @@ Menu.miClose=&C. Затваряне
 Menu.miShowHiddenFolder=&H. Покажи скритите папки
 Menu.miSubRefresh=&S. Обнови този клон
 Menu.miTreeRefresh=&F. Обнови всичко
+Menu.miTreeRefreshFull=Принудително пълно сканиране
 
 [formPreferences]
 caption.chkuseion=Използване на прозорците на Windows за файлови операции

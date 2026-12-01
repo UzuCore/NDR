@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Soek
 Menu.miShowHiddenFolder=&H. Wys versteekte vouers
 Menu.miSubRefresh=&S. Verfris hierdie tak
 Menu.miTreeRefresh=&F. Verfris alles
+Menu.miTreeRefreshFull=Dwing volledige herskandering af
 
 [formfilesplit]
 caption.lpath=Stoor dele in(&P)

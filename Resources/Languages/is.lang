@@ -720,6 +720,7 @@ Menu.miClose=&C. Loka
 Menu.miShowHiddenFolder=&H. Sýna faldar möppur
 Menu.miSubRefresh=&S. Endurhlaða þessa grein
 Menu.miTreeRefresh=&F. Endurhlaða allt
+Menu.miTreeRefreshFull=Þvinga fulla skönnun
 
 [formPreferences]
 caption.chkuseion=Nota Windows-glugga fyrir skráaaðgerðir

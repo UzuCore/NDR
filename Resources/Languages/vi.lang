@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Tìm kiếm
 Menu.miShowHiddenFolder=&H. Hiện thư mục ẩn
 Menu.miSubRefresh=&S. Làm mới nhánh này
 Menu.miTreeRefresh=&F. Làm mới tất cả
+Menu.miTreeRefreshFull=Buộc quét lại toàn bộ
 
 [formfilesplit]
 caption.lpath=Lưu các phần vào(&P)

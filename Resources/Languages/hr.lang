@@ -720,6 +720,7 @@ Menu.miClose=&C. Zatvori
 Menu.miShowHiddenFolder=&H. Prikaži skrivene mape
 Menu.miSubRefresh=&S. Osvježi ovu granu
 Menu.miTreeRefresh=&F. Osvježi sve
+Menu.miTreeRefreshFull=Prisilno potpuno skeniranje
 
 [formPreferences]
 caption.chkuseion=Koristi dijaloške okvire sustava Windows za rad s datotekama

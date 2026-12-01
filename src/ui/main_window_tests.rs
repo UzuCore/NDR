@@ -739,7 +739,7 @@ fn github_update_installs_after_one_approval_without_second_dialog() {
 fn update_progress_remains_inside_small_viewports_and_throttles_animation() {
     use ndr::update::UpdatePhase;
     let (root, _ctx, mut app) = fixture("update-progress-bounds");
-    for phase in [UpdatePhase::Downloading, UpdatePhase::Verifying, UpdatePhase::Installing, UpdatePhase::Failed] {
+    for phase in [UpdatePhase::Downloading, UpdatePhase::Verifying, UpdatePhase::Preparing, UpdatePhase::Installing, UpdatePhase::Failed] {
         let ctx = egui::Context::default();
         // Actual NDR installs the named bold font used by its common popup title.
         super::set_app_fonts(&ctx, None, false, 1.0, &app.language);
@@ -762,12 +762,54 @@ fn update_progress_remains_inside_small_viewports_and_throttles_animation() {
             let area = ctx.memory(|m| m.area_rect(egui::Id::new("ndr-update-progress"))).expect("update window");
             assert!(area.left() >= -1.0 && area.top() >= -1.0 && area.right() <= w + 1.0 && area.bottom() <= h + 1.0,
                 "{phase:?}: {w}x{h}: {area:?}");
+            if phase != UpdatePhase::Failed && w >= 548.0 {
+                assert!(area.height() <= 240.0, "{phase:?}: unused window height: {area:?}");
+            }
             assert!(delay >= Duration::from_millis(50),
                 "{phase:?}: update dialog should not request continuous repaint: {delay:?}");
         }
     }
     drop(app);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn update_progress_shrinks_after_long_error_and_keeps_active_window_non_dismissible(){
+    use ndr::update::UpdatePhase;
+    let (root,ctx,mut app)=fixture("update-progress-compact");
+    super::set_app_fonts(&ctx,None,false,1.0,&app.language);
+    fn visible_texts(shape:&egui::Shape,clip:egui::Rect,texts:&mut Vec<String>){
+        match shape{
+            egui::Shape::Vec(shapes)=>for shape in shapes{visible_texts(shape,clip,texts);},
+            egui::Shape::Text(t) if clip.expand(1.0).contains_rect(t.visual_bounding_rect())=>texts.push(t.galley.text().to_owned()),
+            _=>{}
+        }
+    }
+    let paint=|app:&mut App,escape:bool|{
+        let mut texts=Vec::new();
+        for i in 0..5{
+            let events=if escape&&i==0{vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}]}else{vec![]};
+            let raw=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0))),events,..Default::default()};
+            let output=ctx.run(raw,|ctx|app.update_progress_ui(ctx));
+            texts.clear();for shape in &output.shapes{visible_texts(&shape.shape,shape.clip_rect,&mut texts);}
+        }
+        (ctx.memory(|m|m.area_rect(egui::Id::new("ndr-update-progress"))),texts)
+    };
+    app.update_progress=Some(super::main_window::UpdateProgress{tag:"build-9999".into(),phase:UpdatePhase::Failed,downloaded:64,total:128,error:Some("Long diagnostic line. ".repeat(300)),failed_phase:Some(UpdatePhase::Verifying)});
+    let (long,_)=paint(&mut app,false);let long=long.unwrap();
+    let p=app.update_progress.as_mut().unwrap();p.error=None;p.phase=UpdatePhase::Downloading;
+    let (compact,texts)=paint(&mut app,true);let compact=compact.unwrap();assert!(app.update_progress.is_some(),"active update dismissed by Escape");
+    assert!(compact.height()<long.height()/2.0,"failed to shrink: long={long:?} compact={compact:?}");
+    assert!(compact.height()<=200.0,"unexpected blank height {compact:?}");
+    assert!(texts.iter().any(|t|t.contains("50%")),"progress text clipped: {texts:?}");
+    let note=app.catalog("NDR.UPD_RESTART_NOTE","Restart","Restart");
+    assert!(texts.iter().any(|t|t==&note),"restart notice clipped: {texts:?}");
+    eprintln!("Update progress: long error {:.1}pt -> downloading {:.1}pt",long.height(),compact.height());
+    let p=app.update_progress.as_mut().unwrap();p.phase=UpdatePhase::Failed;p.error=Some("Short diagnostic".into());
+    let (short,texts)=paint(&mut app,false);let short=short.unwrap();assert!(short.height()<=240.0,"short error not compact: {short:?}");
+    assert!(texts.iter().any(|t|t=="Short diagnostic"),"short error details clipped: {texts:?}");
+    let _=paint(&mut app,true);assert!(app.update_progress.is_none(),"failed update should close with Escape");
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

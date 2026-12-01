@@ -1828,6 +1828,7 @@ toolbutton.tbsearch=Išči
 Menu.miShowHiddenFolder=&H. Pokaži skrite mape
 Menu.miSubRefresh=&S. Osveži to vejo
 Menu.miTreeRefresh=&F. Osveži vse
+Menu.miTreeRefreshFull=Vsili popolno pregledovanje
 
 [formfilesplit]
 caption.lpath=Shrani dele v(&P)

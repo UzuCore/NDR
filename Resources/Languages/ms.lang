@@ -720,6 +720,7 @@ Menu.miClose=&C. Tutup
 Menu.miShowHiddenFolder=&H. Tunjukkan folder tersembunyi
 Menu.miSubRefresh=&S. Muat semula cabang ini
 Menu.miTreeRefresh=&F. Muat semula semua
+Menu.miTreeRefreshFull=Paksa imbasan penuh
 
 [formPreferences]
 caption.chkuseion=Gunakan dialog operasi fail Windows

@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Cerca la coincidència següent
 Menu.miShowHiddenFolder=&H. Mostra les carpetes ocultes
 Menu.miSubRefresh=&S. Actualitza aquesta branca
 Menu.miTreeRefresh=&F. Actualitza-ho tot
+Menu.miTreeRefreshFull=Força una exploració completa
 
 [formShortcut]
 Caption.lTip=Feu doble clic en una acció per canviar-ne la drecera.

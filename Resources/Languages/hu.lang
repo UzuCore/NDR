@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Következő találat keresése
 Menu.miShowHiddenFolder=&H. Rejtett mappák megjelenítése
 Menu.miSubRefresh=&S. Ág frissítése
 Menu.miTreeRefresh=&F. Összes frissítése
+Menu.miTreeRefreshFull=Teljes újraolvasás kényszerítése
 
 [formShortcut]
 Caption.lTip=Kattintson duplán egy műveletre a billentyűparancs módosításához.

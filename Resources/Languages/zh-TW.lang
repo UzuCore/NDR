@@ -713,6 +713,7 @@ Menu.miFindNext=&N. 尋找下一個相符項目
 Menu.miShowHiddenFolder=&H. 顯示隱藏資料夾
 Menu.miSubRefresh=&S. 重新整理此分支
 Menu.miTreeRefresh=&F. 全部重新整理
+Menu.miTreeRefreshFull=強制完整掃描
 
 [formShortcut]
 Caption.lTip=按兩下某項操作以變更其快速鍵。

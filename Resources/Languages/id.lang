@@ -720,6 +720,7 @@ Menu.miClose=&C. Tutup
 Menu.miShowHiddenFolder=&H. Tampilkan folder tersembunyi
 Menu.miSubRefresh=&S. Segarkan cabang ini
 Menu.miTreeRefresh=&F. Segarkan semua
+Menu.miTreeRefreshFull=Paksa pemindaian penuh
 
 [formPreferences]
 caption.chkuseion=Gunakan dialog operasi berkas Windows

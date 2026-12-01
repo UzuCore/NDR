@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Hitta nästa träff
 Menu.miShowHiddenFolder=&H. Visa dolda mappar
 Menu.miSubRefresh=&S. Uppdatera den här grenen
 Menu.miTreeRefresh=&F. Uppdatera alla
+Menu.miTreeRefreshFull=Tvinga fullständig genomsökning
 
 [formShortcut]
 Caption.lTip=Dubbelklicka på en åtgärd för att ändra dess kortkommando.

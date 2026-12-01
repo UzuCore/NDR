@@ -713,6 +713,7 @@ Menu.miFindNext=&N. Buscar siguiente coincidencia
 Menu.miShowHiddenFolder=&H. Mostrar carpetas ocultas
 Menu.miSubRefresh=&S. Actualizar esta rama
 Menu.miTreeRefresh=&F. Actualizar todo
+Menu.miTreeRefreshFull=Forzar exploración completa
 
 [formShortcut]
 Caption.lTip=Haga doble clic en una acción para cambiar su atajo.
