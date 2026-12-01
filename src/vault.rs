@@ -1252,7 +1252,16 @@ impl Vault {
             Ok(count)
         })
     }
-    fn export_tree(&self,id:i64,name:&str,target:&Path,created:&mut Vec<PathBuf>,depth:usize,reader:&mut RecordReader<'_>)->Result<usize,String>{
+    // Build an operation-scoped adjacency table only for folder exports.
+    // Borrow authenticated entries, never duplicate decrypted names.
+    fn export_children(&self)->HashMap<i64,Vec<&Item>>{
+        let mut children=HashMap::<i64,Vec<&Item>>::new();
+        for item in self.index.items.values(){
+            children.entry(item.parent).or_default().push(item);
+        }
+        children
+    }
+    fn export_tree(&self,id:i64,name:&str,target:&Path,created:&mut Vec<PathBuf>,depth:usize,reader:&mut RecordReader<'_>,children:&HashMap<i64,Vec<&Item>>)->Result<usize,String>{
         if depth>64{return Err("Encrypted folder depth exceeded".into());}
         valid_name(name)?;if reserved(name){return Err("Reserved Windows export name".into());}
         let item=self.item(id)?;
@@ -1262,7 +1271,7 @@ impl Vault {
             fs::create_dir(&path).map_err(|e|e.to_string())?;
             created.push(path.clone());
             let mut count=1;
-            for child in self.index.items.values().filter(|i|i.parent==id){count+=self.export_tree(child.id,&child.name,&path,created,depth+1,reader)?;}
+            for child in children.get(&id).into_iter().flatten(){count+=self.export_tree(child.id,&child.name,&path,created,depth+1,reader,children)?;}
             Ok(count)
         }else{
             let mut output=OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
@@ -1277,13 +1286,14 @@ impl Vault {
     }
     pub fn export_items(&mut self,parent:i64,names:&[String],destination:&Path)->Result<usize,String>{
         self.folder(parent)?;ensure_real_dir(destination)?;
+        let selected:Vec<_>=names.iter().map(|name|self.child(parent,name).ok_or("Encrypted source item does not exist")).collect::<Result<_,_>>()?;
+        let children=if selected.iter().any(|item|item.folder){self.export_children()}else{HashMap::new()};
         let mut reader=RecordReader::new(&self.read_handle,&self.key)?;
         let mut created=Vec::new();
         let result=(||{
             let mut count=0;
-            for name in names{
-                let id=self.child(parent,name).ok_or("Encrypted source item does not exist")?.id;
-                count+=self.export_tree(id,name,destination,&mut created,0,&mut reader)?;
+            for (item,name) in selected.iter().zip(names){
+                count+=self.export_tree(item.id,name,destination,&mut created,0,&mut reader,&children)?;
             }
             Ok(count)
         })();
@@ -1291,7 +1301,9 @@ impl Vault {
     }
     pub fn export_one(&mut self,from:i64,name:&str,destination:&Path,target_name:&str,replace:bool)->Result<usize,String>{
         valid_name(target_name)?;ensure_real_dir(destination)?;self.folder(from)?;
-        let id=self.child(from,name).ok_or("Encrypted source item does not exist")?.id;
+        let item=self.child(from,name).ok_or("Encrypted source item does not exist")?;
+        let id=item.id;
+        let children=if item.folder{self.export_children()}else{HashMap::new()};
         let mut reader=RecordReader::new(&self.read_handle,&self.key)?;
         let final_path=destination.join(target_name);
         let mut backup=None;
@@ -1306,7 +1318,7 @@ impl Vault {
             backup=Some(spare);
         }
         let mut created=Vec::new();
-        let result=self.export_tree(id,target_name,destination,&mut created,0,&mut reader);
+        let result=self.export_tree(id,target_name,destination,&mut created,0,&mut reader,&children);
         if result.is_err(){
             cleanup(&created);
             if let Some(spare)=&backup{
@@ -2129,6 +2141,32 @@ mod tests {
         assert_eq!(fs::read(out.join("Projects/report.bin")).unwrap(),payload);
         b.verify_integrity().unwrap();
         drop(a);drop(b);fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn indexed_folder_export_preserves_nested_payloads_and_rolls_back_conflicts(){
+        let root=fixture("indexed-export");
+        let mut vault=Vault::create(&root.join("data.ndr"),"correct secret".into()).unwrap();
+        let parent=vault.add_folder(1,"selected").unwrap();
+        let unrelated=vault.add_folder(1,"unrelated").unwrap();
+        vault.add_file(unrelated,"other.txt",b"other").unwrap();
+        for n in 0..8{
+            let folder=vault.add_folder(parent,&format!("dir-{n}")).unwrap();
+            let nested=vault.add_folder(folder,"nested").unwrap();
+            vault.add_file(nested,"payload.bin",&[n as u8;33]).unwrap();
+        }
+        vault.add_file(1,"single.txt",b"single").unwrap();
+        let out=root.join("export");fs::create_dir(&out).unwrap();
+        assert_eq!(vault.export_items(1,&["selected".into(),"single.txt".into()],&out).unwrap(),26);
+        for n in 0..8{assert_eq!(fs::read(out.join(format!("selected/dir-{n}/nested/payload.bin"))).unwrap(),[n as u8;33]);}
+        assert_eq!(fs::read(out.join("single.txt")).unwrap(),b"single");
+        assert!(!out.join("unrelated").exists());
+        assert!(vault.export_items(1,&["unrelated".into(),"single.txt".into()],&out).is_err());
+        assert!(!out.join("unrelated").exists());
+        assert_eq!(fs::read(out.join("single.txt")).unwrap(),b"single");
+        assert_eq!(vault.export_one(1,"selected",&out,"renamed",false).unwrap(),25);
+        assert_eq!(fs::read(out.join("renamed/dir-7/nested/payload.bin")).unwrap(),[7;33]);
+        vault.verify_integrity().unwrap();
+        drop(vault);fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn substituted_block_from_another_position_fails_authentication() {

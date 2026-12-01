@@ -2923,7 +2923,9 @@ impl Job {
         {
             let mut file = OpenOptions::new().write(true).open(p).map_err(|e| e.to_string())?;
             let length = m.len();
-            let buffer = vec![0u8; 0xffff];
+            // Immutable zero block shared by every file/job; preserve the cancel unit.
+            static BUFFER: [u8; 0xffff] = [0; 0xffff];
+            let buffer = &BUFFER;
             let mut remaining = length;
             while remaining > 0 {
                 check_cancel(&self.cancel)?;

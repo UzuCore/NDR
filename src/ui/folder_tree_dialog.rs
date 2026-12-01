@@ -1235,18 +1235,22 @@ fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
 
 /// FUN_007e6544: truncate to the characters that fit within `max` and replace the last character with '~'.
 fn fit_with_tilde(ui: &egui::Ui, text: &str, max: f32, font: &egui::FontId) -> String {
-    let chars: Vec<char> = text.chars().collect();
+    // Keep the legacy scalar-prefix fit rule without allocating a
+    // Vec<char> and an intermediate String for each width probe.
     let mut fit = 0;
-    for n in 1..=chars.len() {
-        if text_width(ui, &chars[..n].iter().collect::<String>(), font) > max {
+    let mut before_last = 0;
+    for end in text.char_indices().skip(1).map(|(i,_)|i).chain(std::iter::once(text.len())).filter(|&i|i!=0) {
+        if text_width(ui, &text[..end], font) > max {
             break;
         }
-        fit = n;
+        before_last = fit;
+        fit = end;
     }
     if fit == 0 {
         return "~".into();
     }
-    let mut out: String = chars[..fit - 1].iter().collect();
+    let mut out = String::with_capacity(before_last+1);
+    out.push_str(&text[..before_last]);
     out.push('~');
     out
 }
@@ -1352,7 +1356,7 @@ fn draw_item(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, form: &Fo
             }
         }
     }
-    let mut text = if is_root { item.name.clone() } else { item.name.clone() };
+    let mut text = std::borrow::Cow::Borrowed(item.name.as_str());
     let mut width = text_width(ui, &text, font);
     if item.child.is_some() && item.expanded {
         if !is_root {
@@ -1360,7 +1364,7 @@ fn draw_item(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, form: &Fo
         }
         let max = metrics.name - (if form.show_icon { 16.0 } else { 0.0 } + 8.0);
         if max < width {
-            text = fit_with_tilde(ui, &text, max, font);
+            text = std::borrow::Cow::Owned(fit_with_tilde(ui, &text, max, font));
             width = max;
         }
     }
@@ -1391,7 +1395,7 @@ fn draw_item(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, form: &Fo
         let fill = if opened { colors.opened } else { colors.focused };
         painter.rect_filled(text_rect, 0.0, fill);
         let selected_fore=super::skin_pane::readable_color(colors.back,fill,4.5);
-        let drawn = painter.text(text_rect.left_center(), egui::Align2::LEFT_CENTER, &text, font.clone(), selected_fore);
+        let drawn = painter.text(text_rect.left_center(), egui::Align2::LEFT_CENTER, text.as_ref(), font.clone(), selected_fore);
         super::tree_text_effects(painter,drawn,selected_fore,form.font_style);
         let frame = Color32::from_rgb(fill.r().saturating_sub(0x46), fill.g().saturating_sub(0x46), fill.b().saturating_sub(0x46));
         painter.rect_stroke(text_rect.expand2(egui::vec2(1.0, 1.0)), 0.0, egui::Stroke::new(1.0_f32, frame), egui::StrokeKind::Inside);
@@ -1420,7 +1424,7 @@ fn draw_item(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, form: &Fo
         }
     } else {
         let color = if opened { colors.opened } else { colors.fore };
-        let drawn = painter.text(text_rect.left_center(), egui::Align2::LEFT_CENTER, &text, font.clone(), color);
+        let drawn = painter.text(text_rect.left_center(), egui::Align2::LEFT_CENTER, text.as_ref(), font.clone(), color);
         super::tree_text_effects(painter,drawn,color,form.font_style);
     }
 }
@@ -2428,6 +2432,27 @@ fn check_directory(path:&Path)->DirectoryCheck{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilde_fit_matches_legacy_unicode_scalar_boundaries(){
+        fn legacy(ui:&egui::Ui,text:&str,max:f32,font:&egui::FontId)->String{
+            let chars:Vec<char>=text.chars().collect();
+            let fit=(1..=chars.len()).take_while(|&n|text_width(ui,&chars[..n].iter().collect::<String>(),font)<=max).last().unwrap_or(0);
+            if fit==0{return "~".into();}
+            let mut out:String=chars[..fit-1].iter().collect();out.push('~');out
+        }
+        let ctx=egui::Context::default();
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let font=egui::FontId::proportional(14.0);
+                for text in ["","a","a-long-folder-name","A\u{00e9}B","\u{d55c}\u{ae00}\u{d3f4}\u{b354}","e\u{0301}x\u{1f680}"]{
+                    for width in [0.0,1.0,8.0,16.0,30.0,64.0,160.0,1024.0]{
+                        assert_eq!(fit_with_tilde(ui,text,width,&font),legacy(ui,text,width,&font),"{text:?} at {width}");
+                    }
+                }
+            });
+        });
+    }
 
     #[test]
     fn batch1131_ordered_background_tree_save_and_warm_acknowledgment(){

@@ -1234,7 +1234,8 @@ fn copy_tree(source: &Path, target: &Path, cancel: &AtomicBool, buffer: &mut Vec
             return Err("Archive source changed before taking the snapshot".into());
         }
         let mut output = fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| e.to_string())?;
-        let buffer_len = metadata.len().clamp(4096, 1024 * 1024) as usize;
+        let buffer_len = metadata.len().min(1024 * 1024) as usize;
+        // Empty/tiny files do not require a 4 KiB staging allocation.
         if buffer.len() < buffer_len { buffer.resize(buffer_len, 0); }
         let mut copied = 0;
         while copied < metadata.len() {
@@ -3950,6 +3951,10 @@ mod tests {
         let root = fixture();
         let cancel = AtomicBool::new(false);
         let mut buffer = Vec::new();
+        let empty = root.join("empty-first");
+        fs::write(&empty, []).unwrap();
+        copy_tree(&empty, &root.join("empty-copy"), &cancel, &mut buffer).unwrap();
+        assert!(buffer.is_empty());
         for (index, data) in [
             vec![0x1f; 19],
             (0..2 * 1024 * 1024 + 17).map(|i| (i % 251) as u8).collect(),
@@ -3964,7 +3969,7 @@ mod tests {
             assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(),
                 fs::metadata(&target).unwrap().modified().unwrap());
             if index == 0 {
-                assert_eq!(buffer.len(), 4096, "tiny files do not allocate a large buffer");
+                assert_eq!(buffer.len(), data.len(), "tiny files only allocate their actual length");
             } else {
                 assert_eq!(buffer.len(), 1024 * 1024, "reuse after large files");
             }

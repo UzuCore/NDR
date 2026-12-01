@@ -41,6 +41,9 @@ pub(super) struct RemoteTree {
     hidden: bool,
     caption: String,
     dirty: bool,
+    // A clean, fully observed tree has no branch work. Do not walk all
+    // visible rows on every idle frame (including very wide directories).
+    request_scan_needed: bool,
     rows: Arc<[RemoteTreeRow]>,
     offset: egui::Vec2,
     viewport: egui::Vec2,
@@ -55,7 +58,7 @@ impl Default for RemoteTree {
         Self {
             visible: true, open: HashSet::from(["/".into()]), collapsed: HashSet::new(), branches: HashMap::new(),
             pending: None, closed: false, clock: 0, current: String::new(),
-            hidden: false, caption: String::new(), dirty: true, rows: Arc::from([]),
+            hidden: false, caption: String::new(), dirty: true, request_scan_needed: true, rows: Arc::from([]),
             offset: egui::Vec2::ZERO, viewport: egui::Vec2::ZERO, stride: 0.0, width: 0.0,
             width_key: (0,0), reveal: true,
         }
@@ -86,10 +89,16 @@ fn ancestors(path: &str) -> Vec<String> {
 fn under(path: &str, parent: &str) -> bool {
     path == parent || parent == "/" || path.strip_prefix(parent).is_some_and(|rest| rest.starts_with('/'))
 }
-pub(super) fn directory_names(items: &[RemoteEntry]) -> Vec<String> {
-    let mut names: Vec<_> = items.iter().filter(|e| e.is_dir && valid_name(&e.name)).map(|e|e.name.clone()).collect();
+pub(super) fn directory_name(entry:&RemoteEntry)->Option<&str>{
+    (entry.is_dir && valid_name(&entry.name)).then_some(entry.name.as_str())
+}
+pub(super) fn sort_directory_names(names:&mut Vec<String>){
     names.sort_unstable();
     names.dedup();
+}
+pub(super) fn directory_names(items: &[RemoteEntry]) -> Vec<String> {
+    let mut names: Vec<_> = items.iter().filter_map(directory_name).map(str::to_owned).collect();
+    sort_directory_names(&mut names);
     names
 }
 
@@ -102,7 +111,7 @@ impl RemoteTree {
         // Keep visible observations while an explicit refresh obtains
         // replacements. This avoids collapsing the tree on every F5/edit.
         for branch in self.branches.values_mut() { branch.stale=true; }
-        self.dirty = true;
+        self.request_scan_needed = true;
     }
     pub(super) fn close(&mut self) {
         self.closed = true;
@@ -114,9 +123,12 @@ impl RemoteTree {
     }
 
     pub(super) fn sync(&mut self, path: &str, hidden: bool, caption: &str) {
-        let path = path_key(path);
-        if self.current != path {
-            self.current = path;
+        let normalized=path.trim_end_matches('/');
+        let same=if normalized.is_empty(){self.current=="/"}else if normalized.starts_with('/'){
+            self.current==normalized
+        }else{self.current.strip_prefix('/')==Some(normalized)};
+        if !same {
+            self.current = path_key(path);
             let chain = ancestors(&self.current);
             for folder in chain {
                 if folder!=self.current {
@@ -126,11 +138,13 @@ impl RemoteTree {
             }
             self.reveal = true;
             self.dirty = true;
+            self.request_scan_needed = true;
         }
         if self.hidden != hidden || self.caption != caption {
             self.hidden = hidden;
             self.caption = caption.into();
             self.dirty = true;
+            self.request_scan_needed = true;
         }
     }
 
@@ -144,10 +158,21 @@ impl RemoteTree {
             Ok(names) => (names, None), Err(error) => (Vec::new(), Some(Arc::<str>::from(error))),
         };
         self.clock = self.clock.wrapping_add(1);
+        // Revalidating identical directory membership must not replace
+        // every visible row, discard measured widths or shift the viewport.
+        if let Some(old) = self.branches.get_mut(&path) {
+            if old.names == names && old.error == error {
+                old.touched = self.clock;
+                old.stale = false;
+                self.prune();
+                return;
+            }
+        }
         let bytes = path.len() + names.iter().map(|s|s.capacity()+std::mem::size_of::<String>()).sum::<usize>()
             + error.as_ref().map_or(0, |s|s.len());
         self.branches.insert(path, Branch { names, error, touched:self.clock, bytes, stale:false });
         self.dirty = true;
+        self.request_scan_needed = true;
         self.prune();
     }
     fn prune(&mut self) {
@@ -166,6 +191,8 @@ impl RemoteTree {
             self.branches.remove(&path);
             self.open.remove(&path);
             self.collapsed.remove(&path);
+            self.dirty = true;
+            self.request_scan_needed = true;
             count -= 1; bytes = bytes.saturating_sub(weight);
         }
     }
@@ -228,12 +255,17 @@ impl RemoteTree {
             if self.pending.as_ref().is_some_and(|r|under(&r.path,path)) {self.cancel_pending();}
         }
         self.dirty = true;
+        self.request_scan_needed = true;
         self.prune();
     }
     fn next_request(&mut self) -> Option<(String,Arc<AtomicBool>)> {
-        if self.closed || !self.visible || self.pending.is_some() { return None; }
+        if self.closed || !self.visible || self.pending.is_some() || !self.request_scan_needed { return None; }
         let rows=self.rows();
-        let path=rows.iter().find(|r|r.open && self.branches.get(r.path.as_ref()).is_none_or(|b|b.stale))?.path.to_string();
+        let Some(row)=rows.iter().find(|r|r.open && self.branches.get(r.path.as_ref()).is_none_or(|b|b.stale)) else {
+            self.request_scan_needed = false;
+            return None;
+        };
+        let path=row.path.to_string();
         let cancel=Arc::new(AtomicBool::new(false));
         self.pending=Some(Request{path:path.clone(),cancel:cancel.clone()});
         Some((path,cancel))
@@ -408,9 +440,11 @@ impl App {
                         else {select=Some(node.path.clone());}
                     }
                     if response.double_clicked() && node.expandable {toggle=Some(node.path.clone());}
-                    let mut tip=remote.url(&node.path);
-                    if let Some(error)=&node.error{tip.push_str("\n");tip.push_str(error);}
-                    response.on_hover_text(tip);
+                    response.on_hover_ui(|ui| {
+                        let mut tip=remote.url(&node.path);
+                        if let Some(error)=&node.error{tip.push_str("\n");tip.push_str(error);}
+                        ui.label(tip);
+                    });
                 }
                 ui.set_min_width(width);
             });
@@ -430,6 +464,14 @@ impl App {
 
     pub(super) fn remote_tree_keys(&mut self,ctx:&egui::Context,index:usize)->bool{
         let Some(remote)=self.panes[index].remote.clone()else{return false;};
+        let (key,typed)=ctx.input(|i|{
+            let key=i.events.iter().find_map(|e|match e{egui::Event::Key{key,pressed:true,modifiers,..}if !modifiers.ctrl&&!modifiers.alt=>Some(*key),_=>None});
+            let typed=i.events.iter().find_map(|e|if let egui::Event::Text(t)=e{t.chars().next()}else{None});
+            (key,typed.filter(|_|!i.modifiers.ctrl&&!i.modifiers.alt))
+        });
+        // In the focused tree, keyboard polling runs every frame. Skip
+        // the row search and lock when no navigation or text is present.
+        if key.is_none() && typed.is_none() { return false; }
         let (rows,at,page)={
             let Ok(mut tree)=remote.tree.lock()else{return false;};
             tree.sync(&remote.path,self.panes[index].show_hidden,&format!("{}:/",remote.host));
@@ -438,11 +480,6 @@ impl App {
             (rows,at,(tree.viewport.y/tree.stride.max(1.0)).floor().max(1.0) as usize)
         };
         if rows.is_empty(){return false;}
-        let (key,typed)=ctx.input(|i|{
-            let key=i.events.iter().find_map(|e|match e{egui::Event::Key{key,pressed:true,modifiers,..}if !modifiers.ctrl&&!modifiers.alt=>Some(*key),_=>None});
-            let typed=i.events.iter().find_map(|e|if let egui::Event::Text(t)=e{t.chars().next()}else{None});
-            (key,typed.filter(|_|!i.modifiers.ctrl&&!i.modifiers.alt))
-        });
         let row=&rows[at];
         let last=rows.len()-1;
         let target=match key{
@@ -506,6 +543,42 @@ mod tests {
         tree.finish(path,&token,Ok(vec!["stale".into()]));
         assert!(!tree.rows().iter().any(|r|r.name.as_ref()=="stale"));
         tree.close();assert!(tree.next_request().is_none());
+    }
+    #[test]
+    fn unchanged_remote_tree_skips_idle_scan_and_preserves_rows_on_refresh(){
+        let mut tree=RemoteTree::default();tree.sync("/",false,"server:/");
+        let names=(0..50_000).map(|n|format!("folder-{n:05}")).collect::<Vec<_>>();
+        tree.record("/".into(),Ok(names.clone()));
+        let rows=tree.rows();
+        assert!(tree.next_request().is_none());
+        assert!(!tree.request_scan_needed);
+        for _ in 0..1000 {assert!(tree.next_request().is_none());}
+        tree.width=987.0;
+        tree.invalidate();
+        let (path,token)=tree.next_request().unwrap();
+        assert_eq!(path,"/");
+        tree.finish(path,&token,Ok(names));
+        assert!(Arc::ptr_eq(&rows,&tree.rows()));
+        assert_eq!(tree.width,987.0);
+        assert!(tree.next_request().is_none());
+        assert!(!tree.request_scan_needed);
+        tree.toggle("/folder-00000");
+        let (path,token)=tree.next_request().unwrap();
+        assert_eq!(path,"/folder-00000");
+        tree.finish(path,&token,Ok(vec!["new".into()]));
+        assert!(tree.rows().iter().any(|row|row.path.as_ref()=="/folder-00000/new"));
+        assert!(tree.next_request().is_none());
+        tree.sync("folder-00000/",false,"server:/");
+        let rows=tree.rows();
+        tree.sync("/folder-00000/",false,"server:/");
+        assert!(Arc::ptr_eq(&rows,&tree.rows()));
+        tree.invalidate();
+        let (path,token)=tree.next_request().unwrap();
+        tree.cancel_pending();
+        tree.finish(path.clone(),&token,Ok(vec![]));
+        let (retry,retry_token)=tree.next_request().unwrap();
+        assert_eq!(retry,path);
+        assert!(!Arc::ptr_eq(&token,&retry_token));
     }
     #[test]
     fn remote_tree_large_branch_and_closed_cache_budget(){

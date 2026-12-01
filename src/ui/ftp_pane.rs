@@ -1096,8 +1096,12 @@ pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, c
     let mut modes=RemoteMetadata::new(&remote.path);
     let mut permissions=RemoteMetadata::new(&remote.path);
     let mut permission_values:HashMap<&str,Arc<str>>=HashMap::new();
+    let mut directories=Vec::new();
     for item in items.iter() {
         if cancelled() { return Err("Transfer cancelled".into()); }
+        // Use the same raw snapshot and traversal for both pane and tree.
+        // Tree membership includes hidden folders; presentation filters them.
+        if let Some(name)=super::remote_tree::directory_name(item){directories.push(name.to_owned());}
         if item.name == "." || item.name == ".." || (!show_hidden && item.name.starts_with('.')) { continue; }
         if let Some(mode) = item.mode { modes.insert(&item.name,mode); }
         entries.push(to_entry(remote, item));
@@ -1107,7 +1111,8 @@ pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, c
         }
     }
     if cancelled() { return Err("Transfer cancelled".into()); }
-    let directories = super::remote_tree::directory_names(&items);
+    super::remote_tree::sort_directory_names(&mut directories);
+    if cancelled() { return Err("Transfer cancelled".into()); }
     if let Ok(mut tree) = remote.tree.lock() { tree.record_listing(&remote.path, directories, cancel); }
     if let Ok(mut current) = remote.modes.lock() { *current = Arc::new(modes); }
     if let Ok(mut current) = remote.permissions.lock() { *current = Arc::new(permissions); }

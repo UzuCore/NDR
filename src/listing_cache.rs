@@ -724,9 +724,16 @@ impl ListingCache {
             let store=self.store.lock().ok()?;
             let snapshot=store.items.get(&key)?;
             if snapshot.revision!=revision||snapshot.identity!=identity||snapshot.created.elapsed()>=MAX_AGE||!snapshot.watch.still_pending(){return None}
-            let names:Vec<_>=snapshot.folder_rows.iter().map(|&i|&snapshot.entries[i as usize])
-                .filter(|e|show_hidden||e.attributes&FILE_ATTRIBUTE_HIDDEN==0)
-                .map(|e|e.name.to_string_lossy().into_owned()).collect();
+            let mut names=Vec::new();
+            for (n,&i) in snapshot.folder_rows.iter().enumerate(){
+                // Large shared folder lists can be abandoned without
+                // retaining the store lock for the remaining allocations.
+                if n%256==0&&cancel.load(Ordering::Relaxed){return None;}
+                let e=&snapshot.entries[i as usize];
+                if show_hidden||e.attributes&FILE_ATTRIBUTE_HIDDEN==0{
+                    names.push(e.name.to_string_lossy().into_owned());
+                }
+            }
             names
         };
         if cancel.load(Ordering::Relaxed)||fsops::ensure_plain_path(path).is_err()||native::folder_size_identity(path)!=Some(identity){return None}
