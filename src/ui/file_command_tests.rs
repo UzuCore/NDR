@@ -858,10 +858,20 @@ fn pick_save_target(_: &str, _: Option<&Path>, _: &str, _: &[(&str, &str)], _: &
     SAVE_TARGET.with(|t| t.borrow().clone())
 }
 
+fn wait_export(app: &mut App, ctx: &egui::Context) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.original_dialogs.last().is_some_and(|d| matches!(&d.kind, DialogKind::ListExport(form) if form.saving.is_some())) {
+        assert!(Instant::now() < deadline, "export timeout");
+        app.poll_list_export(ctx);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn localized_file_list_exports_unicode_with_custom_separator() {
+fn localized_file_list_exports_unicode_csv_and_selected_columns() {
+    use ndr::list_export::{Columns,Field,Format};
     let (root, ctx, mut app) = fixture("localized-listexport", "ja");
-    let filename = "目録.txt";
+    let filename = "\u{76ee}\u{9332}.txt";
     fs::write(root.join("left").join(filename), b"payload").unwrap();
     app.refresh(0);
     wait_listing(&mut app, &ctx);
@@ -872,70 +882,126 @@ fn localized_file_list_exports_unicode_with_custom_separator() {
     assert_eq!(app.original_dialogs[0].title, app.language_pack.primary_raw("formSaveList.Form.Caption").unwrap());
     frame(&mut app, &ctx, vec![]);
     app.edit_dialog_kind(|kind| if let DialogKind::ListExport(form) = kind {
-        form.columns = ndr::list_export::Columns { size: true, date: false, time: false, ..Default::default() };
-        form.delimiter = 2;
-        form.custom = "|".into();
-        form.rebuild();
+        form.columns = Columns { size: true, date: false, time: false, ..Default::default() };
+        form.format = Format::Csv;
+        form.columns_changed();
+        assert_eq!(form.columns.fields(), [Field::Name,Field::Size]);
+        assert_eq!(form.cell(0,Field::Name), filename);
     });
     app.submit_list_export(&ctx);
-    let bytes = fs::read(root.join("localized.txt")).unwrap();
-    assert_eq!(&bytes[..2], &[0xff, 0xfe]);
-    let units = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>();
-    let exported = String::from_utf16(&units).unwrap();
-    assert!(exported.contains(filename) && exported.contains('|'), "{exported}");
+    wait_export(&mut app,&ctx);
+    let exported = fs::read_to_string(root.join("localized.csv")).unwrap();
+    assert!(exported.starts_with('\u{feff}'));
+    assert!(exported.contains(&format!("{filename},7\r\n")), "{exported}");
+    assert!(app.original_dialogs.is_empty() && app.panes[0].selected.is_empty());
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn list_export_window_follows_the_original_savelist() {
+fn list_export_table_formats_sort_edits_and_preserves_source_files() {
+    use ndr::list_export::{Columns,Field,Format};
     let (root, ctx, mut app) = fixture("listexport", "en");
     let left = root.join("left");
     compat::set_description(&left, "beta.txt", "comma, \"quoted\"", true).unwrap();
     app.refresh(0);
     wait_listing(&mut app, &ctx);
     app.save_dialog = pick_save_target;
-    SAVE_TARGET.with(|t| *t.borrow_mut() = Some(root.join("list")));
-    // With no marks, SelectAll (including folders): all items.
-    app.dispatch("saveList", &ctx);
-    assert_eq!(app.original_dialogs[0].title, app.language_pack.text("formSaveList.Form.Caption", "?"));
-    frame(&mut app, &ctx, vec![]);
     let count = app.panes[0].entries.iter().filter(|e| !e.drive && !e.is_parent()).count();
-    app.edit_dialog_kind(|kind| if let DialogKind::ListExport(form) = kind {
-        assert_eq!(form.rows.len(), count);
-        form.columns = ndr::list_export::Columns { size: false, date: false, time: false, description: true, ..Default::default() };
-        form.delimiter = 1;
-        form.rebuild();
+    let mut expected=Vec::new();
+    // Export all rows with one identical ordering and column model in all
+    // formats, including a sparse edit that must not rename a real file.
+    for format in Format::ALL {
+        app.dispatch("saveList", &ctx);
+        assert_eq!(app.original_dialogs[0].title, app.language_pack.text("formSaveList.Form.Caption", "?"));
+        frame(&mut app, &ctx, vec![]);
+        app.edit_dialog_kind(|kind| if let DialogKind::ListExport(form) = kind {
+            assert_eq!(form.rows.len(),count);
+            form.columns = Columns { size:false,date:false,time:false,description:true,..Default::default() };
+            form.columns_changed();
+            form.format=format;
+            let beta=form.rows.iter().position(|r|r.file_name()=="beta.txt").unwrap();
+            form.edits.insert((beta,Field::Name),"renamed, \u{97d3}\u{ae00}.txt".into());
+            form.edits.insert((beta,Field::Description),"<script> & \"quoted\"\nsecond line".into());
+            form.sort_preview(0);
+            form.sort_preview(0);
+            assert_eq!(form.grid.sort,Some((0,true)));
+            let rows=form.grid.order.iter().map(|&r|form.cell(r,Field::Name)).collect::<Vec<_>>();
+            assert!(rows.windows(2).all(|p|p[0].to_lowercase()>=p[1].to_lowercase()));
+            if expected.is_empty(){expected=rows;}else{assert_eq!(expected,rows);}
+        });
+        let target=root.join(format!("report-{}",format.extension()));
+        SAVE_TARGET.with(|t|*t.borrow_mut()=Some(target.clone()));
+        app.submit_list_export(&ctx);
+        wait_export(&mut app,&ctx);
+        assert!(app.original_dialogs.is_empty() && app.msgboxes.is_empty());
+        let saved=fs::read_to_string(target.with_extension(format.extension())).unwrap();
+        assert!(saved.contains("renamed, \u{97d3}\u{ae00}.txt"));
+        assert!(!saved.contains("beta.txt"));
+        let first=match format {
+            Format::Csv=>saved.find(&expected[0]).unwrap(),
+            Format::Xml=>saved.find(&format!("<name>{}</name>",expected[0])).unwrap(),
+            Format::Html=>saved.find(&format!("<td class=\"name\">{}</td>",expected[0])).unwrap(),
+        };
+        assert!(first<saved.rfind(expected.last().unwrap()).unwrap());
+        if format==Format::Csv{
+            assert!(saved.starts_with('\u{feff}'));
+            assert!(saved.contains("\"renamed, \u{97d3}\u{ae00}.txt\",\"<script> & \"\"quoted\"\"\nsecond line\"\r\n"));
+        }else{
+            assert!(!saved.contains("<script>"));
+            assert!(saved.contains("&lt;script&gt; &amp; &quot;quoted&quot;"));
+        }
+        assert_eq!(fs::read(left.join("beta.txt")).unwrap(),b"beta.txt");
+        assert_eq!(app.settings.text_ref("ListExportFormat",""),format.extension());
+    }
+    // Native save cancellation retains the historical confirmation
+    // semantics, but creates no output. Empty selections stay protected.
+    app.panes[0].selected=[row(&app,0,"beta.txt")].into_iter().collect();
+    app.dispatch("saveList",&ctx);
+    app.edit_dialog_kind(|kind|if let DialogKind::ListExport(form)=kind{
+        assert_eq!(form.rows.len(),1);
+        assert_eq!(form.format,Format::Html);
     });
+    SAVE_TARGET.with(|t|*t.borrow_mut()=None);
     app.submit_list_export(&ctx);
-    assert!(app.original_dialogs.is_empty());
-    let saved = fs::read(root.join("list.txt")).unwrap();
-    assert_eq!(&saved[..2], &[0xFF, 0xFE], "TEncoding.Unicode; .txt added");
-    let units: Vec<u16> = saved[2..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    let text = String::from_utf16(&units).unwrap();
-    assert!(text.contains("beta.txt,comma, \"quoted\"\r\n"), "no quoting: {text}");
-    assert!(text.contains("folder1,\r\n"));
-    // Only marked items; confirming takes the marks. Closing the save dialog still closes the window as confirmed.
-    app.panes[0].selected = [row(&app, 0, "beta.txt")].into_iter().collect();
-    app.dispatch("saveList", &ctx);
-    app.edit_dialog_kind(|kind| if let DialogKind::ListExport(form) = kind {
-        assert_eq!(form.rows.len(), 1);
-        form.preview = "edited\n".into();
-    });
-    SAVE_TARGET.with(|t| *t.borrow_mut() = None);
-    app.submit_list_export(&ctx);
-    assert!(app.original_dialogs.is_empty() && app.panes[0].selected.is_empty(), "OK takes the marks");
-    // The edited preview is used as is. An empty preview does not open the save dialog.
-    app.dispatch("saveList", &ctx);
-    app.edit_dialog_kind(|kind| if let DialogKind::ListExport(form) = kind { form.preview = "edited".into() });
-    SAVE_TARGET.with(|t| *t.borrow_mut() = Some(root.join("edited.csv")));
-    app.submit_list_export(&ctx);
-    assert_eq!(fs::read(root.join("edited.csv")).unwrap(), b"\xFF\xFEe\0d\0i\0t\0e\0d\0\r\0\n\0");
-    app.dispatch("saveList", &ctx);
-    app.edit_dialog_kind(|kind| if let DialogKind::ListExport(form) = kind { form.preview.clear() });
-    SAVE_TARGET.with(|t| *t.borrow_mut() = Some(root.join("empty.txt")));
-    app.submit_list_export(&ctx);
-    assert!(app.original_dialogs.is_empty() && !root.join("empty.txt").exists());
+    assert!(app.original_dialogs.is_empty()&&app.panes[0].selected.is_empty());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn list_export_save_error_keeps_preview_and_existing_data() {
+    let (root,ctx,mut app)=fixture("listexport-failure","ko");
+    app.save_dialog=pick_save_target;
+    app.dispatch("saveList",&ctx);
+    let occupied=root.join("occupied.csv");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("sentinel"),b"keep").unwrap();
+    SAVE_TARGET.with(|t|*t.borrow_mut()=Some(occupied.clone()));
+    app.submit_list_export(&ctx);
+    wait_export(&mut app,&ctx);
+    assert_eq!(fs::read(occupied.join("sentinel")).unwrap(),b"keep");
+    assert_eq!(app.original_dialogs.len(),1);
+    assert_eq!(app.msgboxes.len(),1);
+    assert!(!fs::read_dir(&root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".ndr-save-")));
+    app.msgboxes.clear();
+    SAVE_TARGET.with(|t|*t.borrow_mut()=Some(root.join("retry")));
+    app.submit_list_export(&ctx);
+    wait_export(&mut app,&ctx);
+    assert!(app.original_dialogs.is_empty() && root.join("retry.csv").is_file());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn list_export_new_captions_exist_in_all_primary_catalogs() {
+    let directory=resource_dir().join("Languages");
+    let codes=compat::available_codes(&directory);
+    assert_eq!(codes.len(),40);
+    for code in codes {
+        let lang=compat::Language::load(&directory,&code);
+        for key in ["RadioGroup.rgFormat","GroupBox.gbPreview","Caption.btnEdit","Caption.lSaving"] {
+            let value=lang.primary_raw(&format!("formSaveList.{key}")).unwrap_or_else(||panic!("{code}/{key}"));
+            assert!(!value.trim().is_empty() && !value.contains('\u{fffd}'));
+        }
+    }
 }
 
 #[test]

@@ -534,6 +534,11 @@ RadioGroup.rgDelimiter=Field separator
 RadioGroupItems.rgDelimiter=Tab;Comma;Custom
 Caption.lHelp=Review or edit the list before you save.
 
+RadioGroup.rgFormat=Export format
+GroupBox.gbPreview=Contents to export
+Caption.btnEdit=Edit
+Caption.lSaving=Saving file list…
+
 [formAddToArchive]
 Form.Caption=Create an archive
 Caption.btnCancel=Cancel

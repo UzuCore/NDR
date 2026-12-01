@@ -1709,6 +1709,11 @@ Caption.chkTime=Oră(&T)
 Caption.btnSave=Salvează
 caption.btncancel=Anulează
 
+RadioGroup.rgFormat=Format de export
+GroupBox.gbPreview=Conținut de exportat
+Caption.btnEdit=Editează
+Caption.lSaving=Se salvează lista de fișiere…
+
 [formrename]
 Caption.btnOK=OK
 Form.Caption=Redenumește un element

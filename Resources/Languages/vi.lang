@@ -1709,6 +1709,11 @@ Caption.chkTime=Giờ(&T)
 Caption.btnSave=Lưu
 caption.btncancel=Hủy
 
+RadioGroup.rgFormat=Định dạng xuất
+GroupBox.gbPreview=Nội dung xuất
+Caption.btnEdit=Chỉnh sửa
+Caption.lSaving=Đang lưu danh sách tệp…
+
 [formrename]
 Form.Caption=Đổi tên mục
 caption.btncancel=Hủy

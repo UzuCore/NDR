@@ -537,6 +537,11 @@ Caption.chkFileSize=Koko(&S)
 Caption.chkSizeComma=Näytä tuhaterottimet tiedostokooissa(&C)
 Caption.chkTime=Time(&A)
 
+RadioGroup.rgFormat=Vientimuoto
+GroupBox.gbPreview=Vietävä sisältö
+Caption.btnEdit=Muokkaa
+Caption.lSaving=Tallennetaan tiedostoluetteloa…
+
 [formAddToArchive]
 caption.lsecname=Arkiston nimi
 caption.lsecformat=Muoto

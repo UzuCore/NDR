@@ -1107,6 +1107,7 @@ impl App {
     }
     pub(super) fn exclusive_io_busy(&self)->bool{
         self.external_copy_scope.is_some()
+            || self.list_export_busy()
             || self.vault_transfer.as_ref().is_some_and(|j|j.finished.is_none())
             || self.disk_copy_active()
             || self.original_dialogs.iter().any(|d|matches!(&d.kind,super::original_dialogs::DialogKind::RemoteTransfer(_)))

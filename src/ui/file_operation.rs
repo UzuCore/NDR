@@ -1220,10 +1220,13 @@ impl App {
                 let estimate=program.len()*2+target.len()*2+256+paths.iter().map(|p|p.len()*2+8).sum::<usize>();
                 estimate<30_000
             };
+            let move_evidence=clipboard_sequence.and_then(|_|external_move_snapshot(&sources));
             let result=run_external_copy(&language,runner,&program,&paths,&target,moving,kill_gui,kill_console,teracopy);
-            // Some handlers return after submitting work to another process.
-            // Never consume an outstanding cut selection on exit code alone.
-            let clipboard_sequence=clipboard_sequence.filter(|_|result.is_ok()&&external_move_paths_confirmed(&sources,&destination));
+            // A handler may return after submitting work to another process.
+            // Preserve cut marks unless the post-operation path evidence
+            // agrees with the pre-operation source metadata.
+            let clipboard_sequence=clipboard_sequence.filter(|_|result.is_ok()&&move_evidence.as_ref()
+                .is_some_and(|evidence|external_move_paths_confirmed(evidence,&destination)));
             let _=tx.send(AsyncResult::ExternalCopy{result,status:done,clipboard_sequence});
         });
         if let Err(error)=spawned {
@@ -1271,13 +1274,28 @@ fn capitalize(text: &str) -> String {
 /// This is only conservative evidence for clearing the cut clipboard.
 /// It is not a content-integrity proof or a detached-process lifecycle
 /// guarantee. Unknown provider errors must not be treated as absence.
-fn external_move_paths_confirmed(sources:&[PathBuf],destination:&Path)->bool{
+struct ExternalMoveEntry {
+    path:PathBuf,
+    directory:bool,
+    bytes:u64,
+}
+fn external_move_snapshot(sources:&[PathBuf])->Option<Vec<ExternalMoveEntry>> {
+    if sources.is_empty(){return None;}
+    sources.iter().map(|source|{
+        let metadata=fs::symlink_metadata(source).ok()?;
+        if fsops::is_reparse(&metadata)||(!metadata.is_file()&&!metadata.is_dir()){return None;}
+        Some(ExternalMoveEntry{path:source.clone(),directory:metadata.is_dir(),bytes:metadata.len()})
+    }).collect()
+}
+fn external_move_paths_confirmed(sources:&[ExternalMoveEntry],destination:&Path)->bool{
     !sources.is_empty()&&sources.iter().all(|source|{
-        let Some(name)=source.file_name() else{return false;};
+        let Some(name)=source.path.file_name() else{return false;};
         let target=destination.join(name);
-        if fsops::operation_path_key(source)==fsops::operation_path_key(&target){return false;}
-        matches!(fs::symlink_metadata(source),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
-            &&fs::symlink_metadata(&target).is_ok()
+        if fsops::operation_path_key(&source.path)==fsops::operation_path_key(&target){return false;}
+        if !matches!(fs::symlink_metadata(&source.path),Err(error) if error.kind()==std::io::ErrorKind::NotFound){return false;}
+        fs::symlink_metadata(&target).is_ok_and(|metadata|
+            !fsops::is_reparse(&metadata)&&metadata.is_dir()==source.directory
+            &&(source.directory||(metadata.is_file()&&metadata.len()==source.bytes)))
     })
 }
 
@@ -1290,15 +1308,19 @@ fn batch8461_external_exit_does_not_prove_cut_completed(){
     let a=source.join("a.txt");let b=source.join("b.txt");
     fs::write(&a,b"a").unwrap();fs::write(&b,b"b").unwrap();
     fs::write(target.join("a.txt"),b"old").unwrap();
-    let sources=vec![a.clone(),b.clone()];
-    assert!(!external_move_paths_confirmed(&sources,&target),"exit with source still present");
+    let evidence=external_move_snapshot(&[a.clone(),b.clone()]).unwrap();
+    assert!(!external_move_paths_confirmed(&evidence,&target),"exit with source still present");
     fs::remove_file(&a).unwrap();
-    assert!(!external_move_paths_confirmed(&sources,&target),"partial move");
+    assert!(!external_move_paths_confirmed(&evidence,&target),"partial move");
     fs::rename(&b,target.join("b.txt")).unwrap();
-    assert!(external_move_paths_confirmed(&sources,&target));
+    assert!(!external_move_paths_confirmed(&evidence,&target),"pre-existing wrong-length destination");
+    fs::write(target.join("a.txt"),b"a").unwrap();
+    assert!(external_move_paths_confirmed(&evidence,&target));
     fs::remove_file(target.join("a.txt")).unwrap();
-    assert!(!external_move_paths_confirmed(&sources,&target),"missing destination");
+    fs::create_dir(target.join("a.txt")).unwrap();
+    assert!(!external_move_paths_confirmed(&evidence,&target),"destination type mismatch");
     assert!(!external_move_paths_confirmed(&[],&target));
+    assert!(external_move_snapshot(&[a]).is_none());
     fs::remove_dir_all(root).unwrap();
 }
 

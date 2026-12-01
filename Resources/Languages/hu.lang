@@ -537,6 +537,11 @@ Caption.chkFileSize=Méret(&S)
 Caption.chkSizeComma=Ezreselválasztók megjelenítése a fájlméreteknél(&C)
 Caption.chkTime=T&ime
 
+RadioGroup.rgFormat=Exportálási formátum
+GroupBox.gbPreview=Exportálandó tartalom
+Caption.btnEdit=Szerkesztés
+Caption.lSaving=Fájllista mentése…
+
 [formAddToArchive]
 caption.lsecname=Archívum neve
 caption.lsecformat=Formátum

@@ -537,6 +537,11 @@ Caption.chkTime=Время(&T)
 Caption.btnSave=Сохранить
 Caption.btnCancel=Отмена
 
+RadioGroup.rgFormat=Формат экспорта
+GroupBox.gbPreview=Содержимое для экспорта
+Caption.btnEdit=Изменить
+Caption.lSaving=Сохранение списка файлов…
+
 [formAddToArchive]
 caption.lfilename=Имя архива(&F)
 caption.lsecname=Имя архива

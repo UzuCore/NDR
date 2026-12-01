@@ -372,6 +372,20 @@ pub fn folder_size_identity(path: &Path) -> Option<(u32, u64, u64)> {
     Some((info.dwVolumeSerialNumber, index, created))
 }
 
+/// Metadata-only identity of a regular file. Opening the reparse
+/// point itself prevents the revision guard from accepting a link target.
+pub(crate) fn plain_file_identity(path: &Path) -> Option<(u32,u64)> {
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    let file=std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0
+        || info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)!=0{return None;}
+    let id=(u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow);
+    (id!=0).then_some((info.dwVolumeSerialNumber,id))
+}
+
 impl FolderSizeWatch {
     pub fn identity(&self) -> (u32, u64, u64) { self.identity }
 

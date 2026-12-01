@@ -50,12 +50,10 @@ impl Drop for VaultItem { fn drop(&mut self) { self.name.zeroize(); } }
 // Already lowercase ASCII needs no extra decrypted-name allocation.
 // Other names retain Rust's exact Unicode lowercase semantics and the
 // same zeroizing temporary storage as before.
-#[cfg(test)]
 enum VaultListKey<'a> {
     Borrowed(&'a str),
     Owned(Zeroizing<String>),
 }
-#[cfg(test)]
 impl<'a> VaultListKey<'a> {
     fn new(name: &'a str) -> Self {
         if name.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
@@ -867,7 +865,7 @@ impl Vault {
     pub fn list(&mut self,parent:i64)->Result<Vec<VaultItem>,String>{
         self.folder(parent)?;
         let mut items: Vec<_> = self.index.items.values().filter(|item| item.parent == parent)
-            .map(|item| (item, Zeroizing::new(item.name.to_lowercase()))).collect();
+            .map(|item| (item, VaultListKey::new(&item.name))).collect();
         items.sort_unstable_by(|(a, a_name), (b, b_name)| {
             b.folder.cmp(&a.folder).then_with(|| a_name.as_str().cmp(b_name.as_str()))
                 .then_with(|| a.id.cmp(&b.id))

@@ -537,6 +537,11 @@ Caption.chkFileSize=Storlek(&S)
 Caption.chkSizeComma=Visa tusentalsavgränsare i filstorlekar(&C)
 Caption.chkTime=Tid(&T)
 
+RadioGroup.rgFormat=Exportformat
+GroupBox.gbPreview=Innehåll att exportera
+Caption.btnEdit=Redigera
+Caption.lSaving=Sparar fillista…
+
 [formAddToArchive]
 caption.lsecname=Arkivnamn
 caption.lsecformat=Format

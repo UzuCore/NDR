@@ -539,6 +539,11 @@ Caption.chkFileName=Име на файл(&F)
 Caption.chkFileSize=Размер(&S)
 Caption.chkTime=Час(&T)
 
+RadioGroup.rgFormat=Формат за експортиране
+GroupBox.gbPreview=Съдържание за експортиране
+Caption.btnEdit=Редактиране
+Caption.lSaving=Запазване на списъка…
+
 [formAddToArchive]
 caption.lfilename=Име на архива(&F)
 caption.lsecname=Име на архива

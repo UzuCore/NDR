@@ -539,6 +539,11 @@ Caption.chkFileName=Skráarheiti(&F)
 Caption.chkFileSize=&Stærð
 Caption.chkTime=&Tími
 
+RadioGroup.rgFormat=Útflutningssnið
+GroupBox.gbPreview=Efni til útflutnings
+Caption.btnEdit=Breyta
+Caption.lSaving=Vista skráalista…
+
 [formAddToArchive]
 caption.lfilename=Heiti safnskrár(&F)
 caption.lsecname=Heiti safnskrár

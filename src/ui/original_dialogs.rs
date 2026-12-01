@@ -584,6 +584,7 @@ impl App {
     }
 
     pub(super) fn original_dialog_ui(&mut self, ctx: &egui::Context) {
+        if self.poll_list_export(ctx) { return; }
         // If a message box is on top (e.g. a name error), this window is only drawn behind it and does not receive keys, buttons, or focus (like a Windows modal box).
         let covered = !self.msgboxes.is_empty();
         if self.original_dialogs.is_empty() {
@@ -655,7 +656,8 @@ impl App {
         let shift = ctx.input(|i| i.modifiers.shift);
         let screen = ctx.content_rect();
         // If a modal progress window (e.g. a custom cleanup search) is on top, this window is only drawn and does not receive keys or buttons.
-        let waiting = covered || self.job.as_ref().is_some_and(|j| j.modal.is_some());
+        let waiting = covered || self.job.as_ref().is_some_and(|j| j.modal.is_some())
+            || matches!(&dialog.kind, DialogKind::ListExport(form) if form.saving.is_some());
         // TfRename: forbidden characters typed in are not accepted (paste is checked at OK).
         if matches!(dialog.kind, DialogKind::Rename { .. }) {
             ctx.input_mut(|input| {

@@ -539,6 +539,11 @@ Caption.chkFileName=Nama &fail
 Caption.chkFileSize=&Saiz
 Caption.chkTime=Masa(&T)
 
+RadioGroup.rgFormat=Format eksport
+GroupBox.gbPreview=Kandungan untuk dieksport
+Caption.btnEdit=Edit
+Caption.lSaving=Menyimpan senarai fail…
+
 [formAddToArchive]
 caption.lfilename=Nama arkib(&F)
 caption.lsecname=Nama arkib

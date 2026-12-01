@@ -537,6 +537,11 @@ Caption.chkFileSize=Grootte(&S)
 Caption.chkSizeComma=Scheidingstekens voor duizendtallen in bestandsgroottes tonen(&C)
 Caption.chkTime=Tijd(&T)
 
+RadioGroup.rgFormat=Exportindeling
+GroupBox.gbPreview=Te exporteren inhoud
+Caption.btnEdit=Bewerken
+Caption.lSaving=Bestandslijst opslaan…
+
 [formAddToArchive]
 caption.lsecname=Archiefnaam
 caption.lsecformat=Indeling

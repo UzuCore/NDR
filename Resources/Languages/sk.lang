@@ -537,6 +537,11 @@ Caption.chkFileName=Názov(&F)
 Caption.chkFileSize=Veľkosť(&S)
 Caption.chkSizeComma=Zobrazovať oddeľovače tisícov vo veľkostiach súborov(&C)
 
+RadioGroup.rgFormat=Formát exportu
+GroupBox.gbPreview=Obsah na export
+Caption.btnEdit=Upraviť
+Caption.lSaving=Ukladá sa zoznam súborov…
+
 [formAddToArchive]
 caption.lsecname=Názov archívu
 caption.lsecformat=Formát

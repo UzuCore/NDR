@@ -1893,13 +1893,15 @@ struct ArchiveEditRevision {
     modified:Option<std::time::SystemTime>,
     created:Option<std::time::SystemTime>,
     readonly:bool,
+    identity:Option<(u32,u64)>,
 }
 fn archive_edit_revision(path:&Path)->Result<ArchiveEditRevision,String>{
     ensure_plain_path(path)?;
     let metadata=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
     if !metadata.is_file()||is_reparse(&metadata){return Err("Archive source is not a plain file".into());}
     Ok(ArchiveEditRevision{len:metadata.len(),modified:metadata.modified().ok(),
-        created:metadata.created().ok(),readonly:metadata.permissions().readonly()})
+        created:metadata.created().ok(),readonly:metadata.permissions().readonly(),
+        identity:crate::native::plain_file_identity(path)})
 }
 fn verify_archive_edit_revision(path:&Path,expected:&ArchiveEditRevision)->Result<(),String>{
     if archive_edit_revision(path).as_ref()==Ok(expected){Ok(())}
@@ -4222,6 +4224,44 @@ mod safety_tests {
         fs::write(&archive,b"unchanged").unwrap();
         modify_archive(&archive,&cancel,|copy|{fs::write(copy,b"edited").map_err(|e|e.to_string())}).unwrap();
         assert_eq!(fs::read(&archive).unwrap(),b"edited");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch11681_archive_edit_rejects_same_size_timestamp_replacement() {
+        use std::os::windows::fs::FileTimesExt;
+        let root=unique_path(&std::env::temp_dir(),"ndr-archive-revision-id");
+        fs::create_dir(&root).unwrap();
+        let archive=root.join("original.zip");
+        let saved=root.join("moved.zip");
+        let replacement=root.join("replacement.zip");
+        let cancel=AtomicBool::new(false);
+        fs::write(&archive,b"original").unwrap();
+        let metadata=fs::metadata(&archive).unwrap();
+        let before=archive_edit_revision(&archive).unwrap();
+        fs::write(&replacement,b"external").unwrap();
+        let handle=fs::OpenOptions::new().write(true).open(&replacement).unwrap();
+        handle.set_times(fs::FileTimes::new().set_modified(metadata.modified().unwrap())
+            .set_created(metadata.created().unwrap())).unwrap();
+        drop(handle);
+        let replacement_revision=archive_edit_revision(&replacement).unwrap();
+        assert_eq!(before.len,replacement_revision.len);
+        assert_eq!(before.modified,replacement_revision.modified);
+        assert_eq!(before.created,replacement_revision.created);
+        if before.identity.is_some() && replacement_revision.identity.is_some(){
+            assert_ne!(before.identity,replacement_revision.identity);
+            let result=modify_archive(&archive,&cancel,|copy|{
+                fs::write(copy,b"staged").unwrap();
+                fs::rename(&archive,&saved).unwrap();
+                fs::rename(&replacement,&archive).unwrap();
+                Ok(())
+            });
+            assert!(result.unwrap_err().contains("source changed"));
+            assert_eq!(fs::read(&archive).unwrap(),b"external");
+            assert_eq!(fs::read(&saved).unwrap(),b"original");
+            assert_eq!(fs::read_dir(&root).unwrap().count(),2);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

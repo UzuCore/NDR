@@ -1709,6 +1709,11 @@ Caption.chkTime=Hora(&T)
 Caption.btnSave=Guardar
 caption.btncancel=Cancelar
 
+RadioGroup.rgFormat=Formato de exportação
+GroupBox.gbPreview=Conteúdo a exportar
+Caption.btnEdit=Editar
+Caption.lSaving=A guardar lista de ficheiros…
+
 [formrename]
 Caption.btnOK=OK
 Form.Caption=Mudar o nome de um item

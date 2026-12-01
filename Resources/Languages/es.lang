@@ -537,6 +537,11 @@ Caption.chkFileSize=Tamaño(&S)
 Caption.chkSizeComma=Separar los millares del tamaño(&C)
 Caption.chkTime=Time(&H)
 
+RadioGroup.rgFormat=Formato de exportación
+GroupBox.gbPreview=Contenido para exportar
+Caption.btnEdit=Editar
+Caption.lSaving=Guardando lista de archivos…
+
 [formAddToArchive]
 caption.lsecname=Nombre del archivo
 caption.lsecformat=Formato

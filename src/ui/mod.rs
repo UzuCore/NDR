@@ -2981,7 +2981,7 @@ impl eframe::App for App {
             self.preferences_dirty = false;
         }
         if self.close_when_idle && self.job.as_ref().is_none_or(|j| j.finished)
-            && self.background_jobs.iter().all(|j| j.finished) && self.external_copy_scope.is_none() {
+            && self.background_jobs.iter().all(|j| j.finished) && self.external_copy_scope.is_none() && !self.list_export_busy() {
             self.close_when_idle = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3310,10 +3310,11 @@ impl eframe::App for App {
                     "Finish or cancel the encrypted transfer before exiting.");
             }
             let external_busy = self.external_copy_scope.is_some();
-            if external_busy {
+            let export_busy = self.list_export_busy();
+            if external_busy || export_busy {
                 self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
             }
-            if working || disk_busy || vault_busy || external_busy {
+            if working || disk_busy || vault_busy || external_busy || export_busy {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
                 // Freeze opens after handling this frame's input and navigation.

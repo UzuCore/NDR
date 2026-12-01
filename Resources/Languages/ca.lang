@@ -537,6 +537,11 @@ Caption.chkFileSize=Mida(&S)
 Caption.chkSizeComma=Agrupa les xifres de la mida(&C)
 Caption.chkTime=Time(&H)
 
+RadioGroup.rgFormat=Format d’exportació
+GroupBox.gbPreview=Contingut per exportar
+Caption.btnEdit=Edita
+Caption.lSaving=Desant la llista de fitxers…
+
 [formAddToArchive]
 caption.lsecname=Nom de l'arxiu
 caption.lsecformat=Format

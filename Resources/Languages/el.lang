@@ -539,6 +539,11 @@ Caption.chkFileName=Όνομα αρχείου(&F)
 Caption.chkFileSize=Μέγεθος(&S)
 Caption.chkTime=Ώρα(&T)
 
+RadioGroup.rgFormat=Μορφή εξαγωγής
+GroupBox.gbPreview=Περιεχόμενο προς εξαγωγή
+Caption.btnEdit=Επεξεργασία
+Caption.lSaving=Αποθήκευση λίστας αρχείων…
+
 [formAddToArchive]
 caption.lfilename=Όνομα αρχείου συμπίεσης(&F)
 caption.lsecname=Όνομα αρχείου συμπίεσης

@@ -534,6 +534,11 @@ RadioGroup.rgDelimiter=필드 구분 문자
 RadioGroupItems.rgDelimiter=탭;쉼표;직접 지정
 Caption.lHelp=저장하기 전에 목록을 확인하거나 편집할 수 있습니다.
 
+RadioGroup.rgFormat=내보낼 형식
+GroupBox.gbPreview=내보낼 내용
+Caption.btnEdit=편집
+Caption.lSaving=파일 목록 저장 중…
+
 [formAddToArchive]
 Form.Caption=압축 파일 만들기
 Caption.btnCancel=취소

@@ -539,6 +539,11 @@ Caption.chkFileName=&Filnavn
 Caption.chkFileSize=&Størrelse
 Caption.chkTime=&Tid
 
+RadioGroup.rgFormat=Eksportformat
+GroupBox.gbPreview=Indhold til eksport
+Caption.btnEdit=Rediger
+Caption.lSaving=Gemmer filliste…
+
 [formAddToArchive]
 caption.lfilename=Arkivnavn(&F)
 caption.lsecname=Arkivnavn

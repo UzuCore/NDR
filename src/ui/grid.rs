@@ -85,9 +85,14 @@ impl GridState {
     pub(super) fn toggle_sort(&mut self, column: usize, compare: impl Fn(usize, usize) -> Order) {
         let descending = matches!(self.sort, Some((current, false)) if current == column);
         self.sort = Some((column, descending));
-        let mut order: Vec<usize> = (0..self.order.len()).collect();
-        order.sort_by(|&a, &b| if descending { compare(a, b).reverse() } else { compare(a, b) });
-        self.order = order;
+        for (index,row) in self.order.iter_mut().enumerate(){*row=index;}
+        // Original stable ties are source-row order in both directions.
+        // Explicit tie-breaking lets the in-place sort avoid its scratch
+        // allocation without changing any previously visible ordering.
+        self.order.sort_unstable_by(|&a,&b|{
+            let order=if descending{compare(a,b).reverse()}else{compare(a,b)};
+            order.then_with(||a.cmp(&b))
+        });
     }
 
     pub(super) fn select_all(&mut self) {
@@ -96,14 +101,15 @@ impl GridState {
 
     /// Selected rows (display order).
     pub(super) fn selected_in_order(&self) -> Vec<usize> {
+        if self.selected.len()<=1 { return self.selected.iter().copied().filter(|&row|row<self.order.len()).collect(); }
         self.order.iter().copied().filter(|i| self.selected.contains(i)).collect()
     }
 
     /// Selects one visible row (Shift from the anchor row, Ctrl adds or removes). With single selection modifiers are ignored.
     pub(super) fn click(&mut self, display: usize, modifiers: egui::Modifiers, multi_select: bool) {
         let index = self.order[display];
-        let anchor = self.anchor.and_then(|a| self.order.iter().position(|&r| r == a));
         if multi_select && modifiers.shift {
+            let anchor = self.anchor.and_then(|a| self.order.iter().position(|&r| r == a));
             if let Some(anchor) = anchor {
                 if !modifiers.command {
                     self.selected.clear();
@@ -305,4 +311,27 @@ fn show_rows_top_down(ui: &mut egui::Ui, view: &GridView, state: &mut GridState,
         events.clicked = true;
     }
     events
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+    #[test]
+    fn batch11081_grid_reuses_large_order_and_preserves_stable_ties() {
+        let mut grid=GridState::new(100_000);
+        let storage=grid.order.as_ptr();
+        let key=|a:usize,b:usize|(a%97).cmp(&(b%97));
+        for descending in [false,true,false]{
+            grid.toggle_sort(0,key);
+            assert_eq!(grid.order.as_ptr(),storage);
+            assert!(grid.order.windows(2).all(|pair|{
+                let a=pair[0];let b=pair[1];let ordering=key(a,b);
+                if ordering==Order::Equal{a<b}else if descending{ordering==Order::Greater}else{ordering==Order::Less}
+            }));
+        }
+        grid.click(99_999,egui::Modifiers::NONE,true);
+        assert_eq!(grid.selected_in_order(),[grid.order[99_999]]);
+        grid.click(99_997,egui::Modifiers{shift:true,..Default::default()},true);
+        assert_eq!(grid.selected_in_order(),grid.order[99_997..100_000]);
+    }
 }

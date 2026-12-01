@@ -1709,6 +1709,11 @@ Caption.chkTime=Čas(&T)
 Caption.btnSave=Shrani
 caption.btncancel=Prekliči
 
+RadioGroup.rgFormat=Oblika izvoza
+GroupBox.gbPreview=Vsebina za izvoz
+Caption.btnEdit=Uredi
+Caption.lSaving=Shranjevanje seznama datotek…
+
 [formrename]
 Form.Caption=Preimenuj element
 caption.btncancel=Prekliči

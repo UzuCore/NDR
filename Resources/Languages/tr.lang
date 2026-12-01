@@ -537,6 +537,11 @@ Caption.chkFileSize=Boyut(&S)
 Caption.chkSizeComma=Dosya boyutlarında binlik ayırıcıları göster(&C)
 Caption.chkTime=Time(&Z)
 
+RadioGroup.rgFormat=Dışa aktarma biçimi
+GroupBox.gbPreview=Dışa aktarılacak içerik
+Caption.btnEdit=Düzenle
+Caption.lSaving=Dosya listesi kaydediliyor…
+
 [formAddToArchive]
 caption.lsecname=Arşiv adı
 caption.lsecformat=Biçim

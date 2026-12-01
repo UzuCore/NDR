@@ -573,9 +573,15 @@ impl Settings {
 
 /// Commit through a unique same-directory file. A failed replacement leaves the old file intact.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    atomic_write_with(path, |file| file.write_all(bytes))
+}
+
+/// Stream into the same-directory staging file. The destination is replaced
+/// only after all data has been written and flushed successfully.
+pub(crate) fn atomic_write_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), String> {
     use std::{
         fs::OpenOptions,
-        io::Write,
         sync::atomic::{AtomicU64, Ordering},
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -606,7 +612,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
     let result = (|| {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         replace_file(&temporary, path)

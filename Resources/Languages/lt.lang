@@ -539,6 +539,11 @@ Caption.chkFileName=&Failo vardas
 Caption.chkFileSize=Dydi&s
 Caption.chkTime=Laikas(&T)
 
+RadioGroup.rgFormat=Eksportavimo formatas
+GroupBox.gbPreview=Eksportuojamas turinys
+Caption.btnEdit=Redaguoti
+Caption.lSaving=Įrašomas failų sąrašas…
+
 [formAddToArchive]
 caption.lfilename=Archyvo vardas(&F)
 caption.lsecname=Archyvo vardas

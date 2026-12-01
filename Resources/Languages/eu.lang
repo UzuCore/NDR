@@ -1709,6 +1709,11 @@ Caption.chkTime=Ordua(&T)
 Caption.btnSave=Gorde
 caption.btncancel=Utzi
 
+RadioGroup.rgFormat=Esportazio-formatua
+GroupBox.gbPreview=Esportatzeko edukia
+Caption.btnEdit=Editatu
+Caption.lSaving=Fitxategi-zerrenda gordetzen…
+
 [formrename]
 Form.Caption=Aldatu elementu baten izena
 caption.btncancel=Utzi

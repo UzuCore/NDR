@@ -1709,6 +1709,11 @@ Caption.chkTime=Oras(&T)
 Caption.btnSave=I-save
 caption.btncancel=Kanselahin
 
+RadioGroup.rgFormat=Format ng pag-export
+GroupBox.gbPreview=Nilalamang ie-export
+Caption.btnEdit=I-edit
+Caption.lSaving=Sine-save ang listahan ng file…
+
 [formrename]
 Form.Caption=Palitan ang pangalan ng item
 caption.btncancel=Kanselahin

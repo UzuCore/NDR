@@ -539,6 +539,11 @@ Caption.chkFileName=Nama berkas(&F)
 Caption.chkFileSize=Ukuran(&S)
 Caption.chkTime=Wak&tu
 
+RadioGroup.rgFormat=Format ekspor
+GroupBox.gbPreview=Konten yang diekspor
+Caption.btnEdit=Sunting
+Caption.lSaving=Menyimpan daftar berkas…
+
 [formAddToArchive]
 caption.lfilename=Nama arsip(&F)
 caption.lsecname=Nama arsip

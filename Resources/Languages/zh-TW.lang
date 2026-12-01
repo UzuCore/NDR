@@ -537,6 +537,11 @@ Caption.chkFileSize=大小(&S)
 Caption.chkSizeComma=檔案大小使用千分位(&C)
 Caption.chkTime=時間(&T)
 
+RadioGroup.rgFormat=匯出格式
+GroupBox.gbPreview=匯出內容
+Caption.btnEdit=編輯
+Caption.lSaving=正在儲存檔案清單…
+
 [formAddToArchive]
 caption.lsecname=壓縮檔名稱
 caption.lsecformat=格式

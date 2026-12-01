@@ -539,6 +539,11 @@ Caption.chkFileName=&Faila nosaukums
 Caption.chkFileSize=Izmēr&s
 Caption.chkTime=Laiks(&T)
 
+RadioGroup.rgFormat=Eksporta formāts
+GroupBox.gbPreview=Eksportējamais saturs
+Caption.btnEdit=Rediģēt
+Caption.lSaving=Saglabā failu sarakstu…
+
 [formAddToArchive]
 caption.lfilename=Arhīva nosaukums(&F)
 caption.lsecname=Arhīva nosaukums

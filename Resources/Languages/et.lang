@@ -539,6 +539,11 @@ Caption.chkFileName=&Failinimi
 Caption.chkFileSize=&Suurus
 Caption.chkTime=Kellaaeg(&T)
 
+RadioGroup.rgFormat=Ekspordivorming
+GroupBox.gbPreview=Eksporditav sisu
+Caption.btnEdit=Muuda
+Caption.lSaving=Faililoendi salvestamine…
+
 [formAddToArchive]
 caption.lfilename=Arhiivi nimi(&F)
 caption.lsecname=Arhiivi nimi

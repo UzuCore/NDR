@@ -1709,6 +1709,11 @@ Caption.chkTime=Klokkeslett(&T)
 Caption.btnSave=Lagre
 caption.btncancel=Avbryt
 
+RadioGroup.rgFormat=Eksportformat
+GroupBox.gbPreview=Innhold til eksport
+Caption.btnEdit=Rediger
+Caption.lSaving=Lagrer filliste…
+
 [formrename]
 Caption.btnOK=OK
 Form.Caption=Gi et element nytt navn

@@ -537,6 +537,11 @@ Caption.chkFileSize=Velikost(&S)
 Caption.chkSizeComma=Zobrazovat oddělovače tisíců u velikostí souborů(&C)
 Caption.chkTime=Time(&a)
 
+RadioGroup.rgFormat=Formát exportu
+GroupBox.gbPreview=Obsah k exportu
+Caption.btnEdit=Upravit
+Caption.lSaving=Ukládání seznamu souborů…
+
 [formAddToArchive]
 caption.lsecname=Název archivu
 caption.lsecformat=Formát

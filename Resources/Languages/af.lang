@@ -1709,6 +1709,11 @@ Caption.chkTime=Tyd(&T)
 Caption.btnSave=Stoor
 caption.btncancel=Kanselleer
 
+RadioGroup.rgFormat=Uitvoerformaat
+GroupBox.gbPreview=Inhoud om uit te voer
+Caption.btnEdit=Wysig
+Caption.lSaving=Stoor lêerlys…
+
 [formrename]
 Form.Caption=Hernoem ’n item
 caption.btncancel=Kanselleer

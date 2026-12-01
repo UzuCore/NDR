@@ -537,6 +537,11 @@ Caption.chkFileSize=サイズ(&S)
 Caption.chkSizeComma=サイズの桁を区切る(&C)
 Caption.chkTime=時刻(&T)
 
+RadioGroup.rgFormat=出力形式
+GroupBox.gbPreview=出力内容
+Caption.btnEdit=編集
+Caption.lSaving=ファイル一覧を保存中…
+
 [formAddToArchive]
 caption.lsecname=アーカイブ名
 caption.lsecformat=形式
