@@ -186,23 +186,31 @@ impl App {
     }
 
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) {
+        let rows=self.menu_rows(ui.ctx(),ui.available_width());
+        self.menu_with_rows(ui,rows);
+    }
+
+    /// Use the same measured rows for panel sizing and painting. Return
+    /// the actual unoccupied right edge of the last row for quick find.
+    pub(super) fn menu_with_rows(&mut self,ui:&mut egui::Ui,rows:Vec<std::ops::Range<usize>>)->egui::Rect{
         let ko = self.language == "ko";
         let ctx = ui.ctx().clone();
         let access = self.menu_access.take();
         // The menu holds only original items (items the original hides stay hidden).
         let skin = self.current_skin();
         let shortcut_colors = skin.as_ref().map(super::skin_pane::skin_menu_shortcut_colors);
-        let rows=self.menu_rows(&ctx,ui.available_width());
         let bar_open_id=egui::Id::new("ndr-menubar-open");
         let bar_was_open=ui.data(|d|d.get_temp::<bool>(bar_open_id)).unwrap_or(false)&&egui::Popup::is_any_open(&ctx);
         let mut any_open=false;
+        let mut gap=egui::Rect::NOTHING;
         for row in rows{
             let includes_update=row.end>menu_data::MENUS.len();
             let mut bar=egui::MenuBar::new();
             if let Some((_,bar_style,popup_style))=super::skin_pane::prepare_menu_style(&ctx,skin.as_ref()){
                 bar=bar.style(bar_style).config(egui::containers::menu::MenuConfig::new().style(popup_style));
             }
-            bar.ui(ui,|ui|{
+            let mut row_end=ui.min_rect().left();
+            let row_rect=bar.ui(ui,|ui|{
             // Original TfMain: menu buttons tbFile ... tbHelp (text " 파일(&F) ") and their DropdownMenu pmFile ... pmHelp.
             for (title_key, ko_title, en_title, items) in menu_data::MENUS[row.start.min(menu_data::MENUS.len())..row.end.min(menu_data::MENUS.len())].iter() {
                 let raw_title = self.language_pack.raw(title_key).unwrap_or_else(|| (if ko { *ko_title } else { *en_title }).to_owned());
@@ -383,6 +391,7 @@ impl App {
                     ctx.request_repaint();
                 }
                 // Windows menu bar (original TToolBar menu buttons): while one menu is open, hovering another menu title switches to that menu.
+                row_end=row_end.max(opened.response.rect.right());
                 let popup_id = egui::Popup::default_response_id(&opened.response);
                 if opened.inner.is_some() {
                     any_open = true;
@@ -399,7 +408,9 @@ impl App {
             // Original tbNewUpdateAvailable: only show the additional text for a new version.
             if let Some(url) = self.update_available.clone().filter(|_|includes_update) {
                 let label = self.language_pack.text("ToolButton.tbNewUpdateAvailable", if ko { "새 업데이트" } else { "New Update Available" }).trim().to_owned();
-                if ui.button(label).clicked() {
+                let update_button=ui.button(label);
+                row_end=row_end.max(update_button.rect.right());
+                if update_button.clicked() {
                     if url.starts_with("https://github.com/UzuCore/NDR/releases/download/build-") {
                         self.start_update_check(false);
                     } else {
@@ -407,9 +418,11 @@ impl App {
                     }
                 }
             }
-            });
+            }).response.rect;
+            gap=egui::Rect::from_min_max(egui::pos2(row_end+8.0,row_rect.top()),egui::pos2(row_rect.right()-6.0,row_rect.bottom()));
         }
         ui.data_mut(|d|d.insert_temp(bar_open_id,any_open));
+        gap
     }
 
     /// Original item name of a menu command (MENU_CAPTIONS, else ORIGINAL_ACTIONS). None for commands only in the C# version.

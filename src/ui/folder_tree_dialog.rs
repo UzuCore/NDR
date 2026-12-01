@@ -1992,20 +1992,14 @@ impl FolderTreeForm {
         }
         if changed{self.quick_search(true);}
     }
-    /// Same right-aligned uppercase search feedback as the main menu bar.
-    /// The title-row gap is independent of the tree height or menu widths.
-    pub(super) fn paint_find_indicator(&self,ui:&egui::Ui,title_row:egui::Rect){
-        if self.find.is_empty(){return;}
-        let right=ui.min_rect().right().max(title_row.right())-title_row.height()-10.0;
-        let left=title_row.right()+4.0;
-        if right<=left{return;}
-        let rect=egui::Rect::from_min_max(egui::pos2(left,title_row.top()),egui::pos2(right,title_row.bottom()));
+    /// Right-aligned quick-find feedback in the toolbar immediately below
+    /// the close button. The rectangle excludes every clickable menu item.
+    fn paint_find_indicator(&self,ui:&egui::Ui,rect:egui::Rect){
+        if self.find.is_empty()||rect.width()<8.0{return;}
         let font=egui::FontId::proportional(super::BASE_TEXT_SIZE);
         let shown=self.find.to_ascii_uppercase();
         let galley=ui.painter().layout_no_wrap(shown,font,ui.visuals().text_color());
-        // Align the tail of a long query, keeping the newest characters in
-        // view and clipping only inside the reserved title gap.
-        ui.painter().with_clip_rect(rect).galley(egui::pos2(right-galley.size().x,rect.center().y-galley.size().y*0.5),galley,ui.visuals().text_color());
+        ui.painter().with_clip_rect(rect).galley(egui::pos2(rect.right()-galley.size().x,rect.center().y-galley.size().y*0.5),galley,ui.visuals().text_color());
     }
 
     /// Expand/Collapse (+ recursive) 0x7e4544/0x7e4498 — OneLevelExpandClick 0x42543c·RecurseExpandClick 0x42548c (Tag 1 = expand, 0 = collapse, on the
@@ -2471,7 +2465,13 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
     let (w, h) = (size.x, size.y);
-    let compact = w < 657.0 || h < 400.0;
+    let menu_font=egui::FontId::proportional(12.0);
+    let folder_w=text_width(ui,&plain("ToolButton.tbFolder","Fold&er"),&menu_font)+14.0;
+    let tree_w=text_width(ui,&plain("ToolButton.tbTree","&Tree"),&menu_font)+14.0;
+    let favorites_w=text_width(ui,&plain("ToolButton.tbFavorites","Fa&vorites"),&menu_font)+22.0;
+    let search_w=text_width(ui,&plain("ToolButton.tbSearch","Search"),&menu_font)+14.0;
+    let desktop_end=344.0+((6.0+folder_w+tree_w).max(82.0)+favorites_w+8.0-166.0).max(0.0)+search_w;
+    let compact = w < 657.0 || h < 400.0 || desktop_end+96.0>w;
     let body_top = if compact { 76.0 } else { 51.0 };
     let actions = [plain("Caption.btnOk", "OK"), plain("Caption.btnCancel", "Cancel")];
     let bw = if compact { (w - 14.0) / 2.0 } else { 70.0 };
@@ -2481,15 +2481,29 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     let full_tree_input=tree_input && !preparing;
     let visuals = ui.visuals().clone();
     // tbMainMenu: menu buttons (text).
-    let menu_font = egui::FontId::proportional(12.0);
     let mut x = 2.0;
+    // Compact menu captions occupy only their measured share of the first
+    // row. Leave a stable query area at its right, even when not typing.
+    let compact_menu_width=((w-100.0)/2.0).max(40.0);
     let mut menu_action: Option<&'static str> = None;
-    for (slot, (key, fallback, id)) in [("ToolButton.tbFolder", "Fold&er", "folder"), ("ToolButton.tbTree", "&Tree", "tree")].into_iter().enumerate() {
+    for (key, fallback, id) in [("ToolButton.tbFolder", "Fold&er", "folder"), ("ToolButton.tbTree", "&Tree", "tree")] {
         let caption = plain(key, fallback);
-        let width = if compact { (w - 8.0) / 2.0 } else { text_width(ui, &caption, &menu_font) + 14.0 };
-        ui.scope_builder(egui::UiBuilder::new().max_rect(at(if compact { 2.0 + slot as f32 * (width + 4.0) } else { x }, 0.0, width, 22.0)), |ui| {
-            ui.add_enabled_ui(full_tree_input, |ui| {
-                ui.menu_button(caption.as_str(), |ui| {
+        let width = if compact { (text_width(ui,&caption,&menu_font)+14.0).min(compact_menu_width) } else { text_width(ui, &caption, &menu_font) + 14.0 };
+        let button_rect=at(x,1.0,width,20.0);
+        let response={
+            // max_rect alone is not a widget size constraint in egui.
+            // The Fluent form minimum height previously extended this
+            // menu into the next row. Use an exact, clipped hit rectangle.
+            let mut child=ui.new_child(egui::UiBuilder::new().id_salt(("f10-menu",id)).max_rect(button_rect));
+            child.set_clip_rect(child.clip_rect().intersect(button_rect));
+            child.spacing_mut().interact_size.y=18.0;
+            child.spacing_mut().button_padding=egui::vec2(4.0,1.0);
+            child.add_enabled_ui(full_tree_input,|ui|{
+                ui.put(button_rect,egui::Button::new(RichText::new(&caption).font(menu_font.clone())).truncate())
+            }).inner.on_hover_text(&caption)
+        };
+        debug_assert!(response.rect.bottom()<=button_rect.bottom()+0.5);
+        egui::Popup::menu(&response).style(egui::containers::menu::menu_style).show(|ui| {
                     // DFM items (ShortCut shown as text on the right, like VCL). "@levels" = miLevelExpand submenu, "@hidden" = miShowHiddenFolder (checkmark).
                     let items: &[(&str, &str, &str, &str)] = if id == "folder" {
                         &[
@@ -2552,8 +2566,6 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
                         }
                     }
                     if let Some(command)=choices.finish(ui){if menu_action.is_none(){menu_action=Some(command);}}
-                });
-            });
         });
         x += width + 2.0;
     }
@@ -2601,7 +2613,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
             special_click = Some(*id);
         }
     }
-    ui.painter().hline(area.min.x..=area.max.x, area.min.y + if compact { 44.0 } else { 22.0 }, visuals.widgets.noninteractive.bg_stroke);
+    ui.painter().hline(area.min.x..=area.max.x, area.min.y + if compact { 66.0 } else { 22.0 }, visuals.widgets.noninteractive.bg_stroke);
     // pTop: path field and buttons.
     let address_caption = plain("Caption.lAddress", "Path:");
     let address_left = (text_width(ui, &address_caption, &menu_font) + 16.0).max(49.0).min(if compact { w * 0.60 } else { w - 270.0 });
@@ -3085,6 +3097,12 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         action = Some(FolderTreeAction::Cancel);
     }
     if input&&action.is_none()&&form.search.is_none(){form.advance_quick_find(ui.ctx(),Instant::now());}
+    // Draw after processing input so the new characters appear this frame.
+    let left=if compact{area.left()+x+6.0}else{search_button.right()+8.0};
+    let right=area.right()-8.0;
+    if right>left{
+        form.paint_find_indicator(ui,egui::Rect::from_min_max(egui::pos2(left,area.top()),egui::pos2(right,area.top()+22.0)));
+    }
     form.first_frame = false;
     action
 }
@@ -3635,7 +3653,7 @@ mod tests {
     }
 
     #[test]
-    fn batch45084_f10_quick_find_real_input_keeps_tree_geometry_and_paints_top_right_text(){
+    fn batch54084_f10_quick_find_real_input_keeps_tree_geometry_and_paints_below_close(){
         let owned=owned_root("find-input");let ctx=egui::Context::default();let mut form=new_form(&owned,&owned);
         form.tree=Tree::from_owned_lines(vec![(true,0,"D:\\".into()),(false,1,"alpha".into()),(false,1,"alphabet".into()),(false,1,"beta".into())]).unwrap();
         form.drive="D:\\".into();form.focus(form.tree.root,0);
@@ -3657,7 +3675,6 @@ mod tests {
                     title=super::super::modal_title_start(ui,"Folder Tree");
                     action=folder_tree_ui(ui,form,&lang,&colors,egui::vec2(850.,620.),true,&[]);
                     right=ui.min_rect().right().max(title.right())-title.height();
-                    form.paint_find_indicator(ui,title);
                 });
             });
             let mut texts=Vec::new();for shape in &output.shapes{collect(&shape.shape,&mut texts);}
@@ -3671,8 +3688,12 @@ mod tests {
         let (action,texts,title,right)=frame(&mut form,vec![egui::Event::Text("al".into())]);
         assert!(action.is_none());assert_eq!(form.find,"al");assert_eq!(form.address,"D:\\alpha");
         assert!(form.scan.is_some());assert!(form.tree.find_path("D:\\other").is_none());assert_eq!(form.rows_visible,rows);
+        for caption in ["Folder","Tree"]{
+            let (_,menu)=texts.iter().find(|(text,_)|text==caption).expect("menu title painted");
+            assert!(menu.top()>=title.bottom()&&menu.bottom()<=title.bottom()+28.0,"{caption}: {menu:?} title={title:?}");
+        }
         let (_,rect)=texts.iter().find(|(s,_)|s=="AL").expect("typed text appears in same frame");
-        assert!(rect.left()>=title.right()&&rect.right()<=right&&rect.top()>=title.top()-1.0&&rect.bottom()<=title.bottom()+1.0,"{rect:?} {title:?} {right}");
+        assert!(rect.right()<=right+title.height()&&rect.top()>=title.bottom()&&rect.bottom()<=title.bottom()+32.0,"{rect:?} {title:?} {right}");
         // Keep accepting keys even when the worker is already finished.
         frame(&mut form,vec![egui::Event::Text("pha".into())]);assert_eq!(form.find,"alpha");assert!(form.scan.is_some());
         let back=egui::Event::Key{key:egui::Key::Backspace,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()};

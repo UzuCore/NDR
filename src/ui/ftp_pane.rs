@@ -752,6 +752,52 @@ pub(super) fn ftp_quick_ui(ui: &mut egui::Ui, form: &mut FtpQuickForm, language:
     let button_width = (measure(&ok).max(measure(&cancel)) + 22.0).max(75.0);
     let width = (field + 226.0 + port_width + 60.0).max(13.0 + measure(&passive) + 44.0)
         .max(13.0 + measure(&add) + 36.0 + 2.0 * button_width + 32.0).max(424.0);
+    let screen=ui.ctx().content_rect();
+    if width+40.0>screen.width()||screen.height()<280.0{
+        use super::original_dialogs::{flowing_label,flowing_option,responsive_scroll_form};
+        let labels=[ok,cancel];
+        let (_,choice)=responsive_scroll_form(ui,"ftp-quick-responsive",egui::vec2(width.min(540.0),460.0),&labels,|ui|{
+            let host_id=egui::Id::new("ftp-quick-host");
+            flowing_label(ui,&address,host_id);
+            let mut address_changed=false;
+            ui.horizontal(|ui|{
+                let width=(ui.available_width()-28.0-ui.spacing().item_spacing.x).max(1.0);
+                let host=ui.add_sized([width,23.0],super::form_widgets::text_edit(&mut form.host).id(host_id));
+                if first_frame{host.request_focus();}
+                address_changed=host.changed();
+                ui.menu_button("▼",|ui|{for host in &form.recent_hosts{if ui.button(host).clicked(){form.host=host.clone();address_changed=true;ui.close();}}});
+            });
+            if address_changed{
+                if let Some((scheme,_))=form.host.trim().split_once("://"){
+                    let scheme=scheme.to_ascii_uppercase();
+                    if matches!(scheme.as_str(),"FTP"|"FTPS"|"SFTP")&&scheme!=form.protocol{
+                        let default=if form.protocol=="SFTP"{"22"}else{"21"};
+                        if form.port.trim().is_empty()||form.port.trim()==default{form.port=if scheme=="SFTP"{"22".into()}else{"21".into()};}
+                        form.protocol=scheme;
+                    }
+                }
+            }
+            for (caption,value,id,secret) in [(&port,&mut form.port,"ftp-quick-port",false),(&user,&mut form.user,"ftp-quick-user",false),(&password,&mut form.password,"ftp-quick-password",true)]{
+                let id=egui::Id::new(id);flowing_label(ui,caption,id);
+                ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(value).id(id).password(secret));
+            }
+            let protocol_id=egui::Id::new("ftp-quick-protocol");
+            flowing_label(ui,&protocol,protocol_id);
+            let old=form.protocol.clone();
+            egui::ComboBox::from_id_salt(protocol_id).width((ui.available_width()-8.0).max(40.0)).selected_text(&form.protocol).show_ui(ui,|ui|{
+                for value in ["FTP","FTPS","SFTP"]{ui.selectable_value(&mut form.protocol,value.to_owned(),value);}
+            });
+            if old!=form.protocol{
+                let default=if old=="SFTP"{"22"}else{"21"};
+                if form.port.trim().is_empty()||form.port.trim()==default{form.port=if form.protocol=="SFTP"{"22".into()}else{"21".into()};}
+            }
+            ui.add_enabled_ui(form.protocol!="SFTP",|ui|{
+                if flowing_option(ui,&passive,form.passive,false){form.passive=!form.passive;}
+            });
+            if flowing_option(ui,&add,form.add_to_sites,false){form.add_to_sites=!form.add_to_sites;}
+        });
+        return choice.map(|i|i==0).or_else(||enter.then_some(true));
+    }
     let mut result = None;
     let (area, _) = ui.allocate_exact_size(egui::vec2(width, 220.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));

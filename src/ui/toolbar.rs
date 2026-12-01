@@ -373,13 +373,18 @@ impl App {
         if needed>rect.width() {
             // Oversized customized toolbars scroll instead of overlapping
             // or silently changing the selected icon size.
-            egui::ScrollArea::horizontal().id_salt("ndr-toolbar-overflow")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .auto_shrink([false,false]).show(ui, |ui| {
-                    let area=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(needed,rect.height()));
-                    ui.allocate_space(area.size());
-                    self.draw_toolbar_items(ui,ctx,items,area,icon_size);
-                });
+            ui.scope(|ui|{
+                // A floating thumb makes overflow discoverable and draggable
+                // without changing the chosen icon size or normal toolbar.
+                ui.spacing_mut().scroll.floating=true;
+                egui::ScrollArea::horizontal().id_salt("ndr-toolbar-overflow")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false,false]).show(ui, |ui| {
+                        let area=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(needed,rect.height()));
+                        ui.allocate_space(area.size());
+                        self.draw_toolbar_items(ui,ctx,items,area,icon_size);
+                    });
+            });
         } else {
             self.draw_toolbar_items(ui,ctx,items,rect,icon_size);
         }
@@ -405,7 +410,11 @@ impl App {
                 self.favorites_button = Some(slot.left_bottom());
             }
             let before = clicked.is_some();
-            self.skin_toolbar_item(ui, ctx, item, slot, icon_size, &mut clicked);
+            // Avoid laying out hidden command icons on a scrolled custom
+            // toolbar. Keep the text field alive to preserve keyboard focus.
+            if ui.is_rect_visible(slot)||item.kind==ToolbarKind::QuickSearch{
+                self.skin_toolbar_item(ui, ctx, item, slot, icon_size, &mut clicked);
+            }
             if !before && clicked.as_deref() == Some("favorites") {
                 favorites_at = Some(slot.left_bottom());
             }

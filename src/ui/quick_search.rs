@@ -168,18 +168,17 @@ impl App {
 
     /// Original tbMainMenuAdvancedCustomDraw (0x430e74): when the current pane has search text, draws it at the right end of the menu bar (right - text width - 10)
     /// in upper case (FUN_00514870, a-z only), vertically centered, in the skin [Menu] mtext color.
-    pub(super) fn paint_original_search_text(&mut self, ui: &egui::Ui) {
+    pub(super) fn paint_original_search_text(&mut self, ui: &egui::Ui,rect:egui::Rect) {
         let Some(skin) = self.current_skin() else { return };
         let text = &self.typed_search[self.active].query;
-        if text.is_empty() {
+        if text.is_empty()||rect.width()<8.0 {
             return;
         }
-        let rect = ui.max_rect();
         let color = skin.color("Menu", "mtext").map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(Color32::from_gray(0xB4));
         let font = egui::FontId::proportional(super::BASE_TEXT_SIZE);
         let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_ascii_uppercase(), font, color));
-        let at = egui::pos2(rect.right() - galley.size().x - 10.0, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(at, galley, color);
+        let at = egui::pos2(rect.right() - galley.size().x, rect.center().y - galley.size().y / 2.0);
+        ui.painter().with_clip_rect(rect).galley(at, galley, color);
     }
 }
 

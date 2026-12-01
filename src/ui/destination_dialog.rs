@@ -408,7 +408,7 @@ pub(super) fn destination_ui_original(ui: &mut egui::Ui, form: &mut DestinationF
             }
             let path = item.path();
             // Original: text shortened to the row width (left + 24 to right) with DT_PATH_ELLIPSIS | DT_MODIFYSTRING, split into parent path and name.
-            let shown = super::original_dialogs::path_ellipsis(ui, path, (content.right() - content.left() - 24.0).max(0.0), &font);
+            let shown = super::original_dialogs::path_ellipsis(ui, path, (content.right() - content.left() - 30.0).max(0.0), &font);
             let trimmed = shown.trim_end_matches('\\');
             let (parent, name) = match trimmed.rfind('\\') {
                 Some(cut) => (&shown[..=cut], &trimmed[cut + 1..]),

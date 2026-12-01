@@ -210,6 +210,62 @@ pub(super) fn function_key_edit_ui(ui: &mut egui::Ui, form: &mut FunctionKeyEdit
     let label_width = [text("Caption.lName", "Display Name:"), text("Caption.lCommand", "Command:"), text("Caption.lParams", "Parameter(s):")]
         .iter().map(|s| super::original_dialogs::caption_width(ui, s) + 8.0).fold(92.0_f32, f32::max);
     let delta = label_width - 92.0;
+    let screen=ui.ctx().content_rect();
+    let labels=[text("Caption.btnOk","OK"),text("Caption.btnCancel","Cancel")];
+    let types=[raw("Caption.rbUserCommand","User Defined Command"),raw("Caption.rbInternalCommand","Internal Command")];
+    if screen.width()<502.0+delta||screen.height()<310.0||
+        labels.iter().any(|s|super::original_dialogs::caption_width(ui,s)+24.0>75.0)||
+        types.iter().any(|s|super::original_dialogs::caption_width(ui,&ndr::msgbox::display_caption(s).0)+30.0>188.0){
+        use super::original_dialogs::{flowing_option,responsive_scroll_form};
+        let (_,choice)=responsive_scroll_form(ui,"function-key-responsive",egui::vec2(462.0+delta,400.0),&labels,|ui|{
+            for (internal,label) in [false,true].into_iter().zip(types.iter()){
+                if flowing_option(ui,label,form.internal==internal,true){form.set_internal(internal);}
+            }
+            ui.separator();
+            ui.add(egui::Label::new(text("Caption.lName","Display Name:")).wrap());
+            ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(&mut form.name));
+            ui.add(egui::Label::new(text("Caption.lCommand","Command:")).wrap());
+            if form.internal{
+                let names:Vec<_>=INTERNAL_COMMANDS.iter().map(|(id,name)|internal_command_caption(language,id,name)).collect();
+                egui::ComboBox::from_id_salt("function-key-command").width((ui.available_width()-8.0).max(40.0)).selected_text(names[form.internal_command].as_str()).show_opaque(ui,|ui|{
+                    for (index,name) in names.iter().enumerate(){ui.selectable_value(&mut form.internal_command,index,name.as_str());}
+                });
+            }else{
+                ui.horizontal(|ui|{
+                    let width=(ui.available_width()-34.0-ui.spacing().item_spacing.x).max(1.0);
+                    if ui.add_sized([width,23.0],super::form_widgets::text_edit(&mut form.command).id(egui::Id::new("ndr-function-key-command"))).changed(){form.name=form.command.clone();}
+                    if ui.add_sized([34.0,23.0],egui::Button::new("...")).clicked(){
+                        let title=text("Form.Caption","Edit Function Key");
+                        let current=form.command.trim().trim_matches('"');
+                        let initial=Path::new(current).parent().filter(|p|p.is_dir()).map(Path::to_path_buf);
+                        let file_name=Path::new(current).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let filters=super::original_dialogs::program_filter(language);
+                        let filters:Vec<(&str,&str)>=filters.iter().map(|(n,p)|(n.as_str(),p.as_str())).collect();
+                        if let Some(path)=ndr::file_dialogs::open_file(&title,initial.as_deref(),&file_name,&filters){form.command=path.to_string_lossy().into_owned();form.name=form.command.clone();}
+                    }
+                });
+                ui.add(egui::Label::new(text("Caption.lParams","Parameter(s):")).wrap());
+                let id=ui.make_persistent_id("function-key-parameters");
+                ui.horizontal(|ui|{
+                    let width=(ui.available_width()-34.0-ui.spacing().item_spacing.x).max(1.0);
+                    ui.add_sized([width,23.0],super::form_widgets::text_edit(&mut form.parameters).id(id));
+                    ui.menu_button("...",|ui|{
+                        for caption in PARAMETER_MENU{
+                            if ui.button(caption).clicked(){
+                                let mut state=egui::TextEdit::load_state(ui.ctx(),id).unwrap_or_default();
+                                let caret=state.cursor.char_range().map_or(form.parameters.chars().count(),|r|r.primary.index);
+                                let after=insert_parameter(&mut form.parameters,caret,caption);
+                                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(after))));
+                                state.store(ui.ctx(),id);ui.close();
+                            }
+                        }
+                    });
+                });
+                ui.add(egui::Label::new(text("Caption.lParamTip","* $(???) : Active Pane, $(???1) : Left Pane, $(???2) : Right Pane")).wrap());
+            }
+        });
+        return choice.map(|i|i==0).or_else(||enter.then_some(true));
+    }
     let mut result = None;
     let (area, _) = ui.allocate_exact_size(egui::vec2(462.0 + delta, 223.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| {

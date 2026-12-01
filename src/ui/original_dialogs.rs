@@ -1031,7 +1031,6 @@ impl App {
                     };
                     let colors = tree_colors.unwrap_or_else(|| super::folder_tree_dialog::TreeColors::read(&self.settings));
                     folder_tree_action = super::folder_tree_dialog::folder_tree_ui(ui, form, &self.language_pack, &colors, size, !waiting, &tree_icons);
-                    form.paint_find_indicator(ui,title_row);
                     folder_tree_changed=std::mem::take(&mut form.changed_branches);
                 }
                 DialogKind::Comparison(form) => {
@@ -1567,6 +1566,16 @@ pub(super) fn flowing_label(ui:&mut egui::Ui,caption:&str,target:egui::Id){
     job.wrap.break_anywhere=true;
     ui.add(egui::Label::new(job).wrap());
     if ui.is_enabled()&&take_dialog_char(ui.ctx(),access){ui.memory_mut(|m|m.request_focus(target));}
+}
+
+/// A content-measured option retains its access key and theme-specific
+/// check/radio glyph even when its caption needs several lines.
+pub(super) fn flowing_option(ui:&mut egui::Ui,caption:&str,checked:bool,radio:bool)->bool{
+    let text=ndr::msgbox::display_caption(caption).0;
+    let width=ui.available_width().max(1.0);
+    let height=(super::form_widgets::wrap_height(ui,&text,(width-30.0).max(1.0))+4.0).max(22.0);
+    let rect=egui::Rect::from_min_size(ui.cursor().min,egui::vec2(width,height));
+    super::form_widgets::wrapped_mnemonic_option(ui,rect,caption,checked,radio)
 }
 
 /// Wrap ordinary action captions rather than letting a long translation

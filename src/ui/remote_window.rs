@@ -1033,6 +1033,31 @@ pub(super) fn permission_ui(ui: &mut egui::Ui, form: &mut PermissionForm, langua
     let button_width = [("Caption.btnAll", "All"), ("Caption.btnSkip", "Skip"), ("Caption.btnOk", "OK"), ("Caption.btnCancel", "Cancel")]
         .iter().map(|(key, fallback)| measure(&text(key, fallback)) + 20.0).fold(75.0_f32, f32::max);
     let width = (group_width * 3.0 + 25.0).max(button_width * 4.0 + 55.0).max(edit_width + 88.0).max(355.0);
+    let screen=ui.ctx().content_rect();
+    if width+40.0>screen.width()||screen.height()<302.0{
+        let labels=[text("Caption.btnAll","All"),text("Caption.btnSkip","Skip"),text("Caption.btnOk","OK"),text("Caption.btnCancel","Cancel")];
+        let (end,choice)=super::original_dialogs::responsive_scroll_form(ui,"ftp-permission-responsive",egui::vec2(width,440.0),&labels,|ui|{
+            ui.add(egui::Label::new(RichText::new(&form.name).strong()).truncate()).on_hover_text(if form.path.trim().is_empty(){&form.name}else{&form.path});
+            let mut changed=false;
+            let draw_group=|ui:&mut egui::Ui,group:usize,bits:&mut [[bool;3];3],changed:&mut bool|{
+                let (_,_,key,fallback)=groups[group];
+                ui.add(egui::Label::new(RichText::new(text(key,fallback)).strong()).wrap());
+                for (permission,(key,fallback)) in names[group].iter().enumerate(){
+                    if super::original_dialogs::flowing_option(ui,&text(key,fallback),bits[group][permission],false){
+                        bits[group][permission]=!bits[group][permission];*changed=true;
+                    }
+                }
+            };
+            if ui.available_width()>=390.0{ui.columns(3,|cols|{for (group,col) in cols.iter_mut().enumerate(){draw_group(col,group,&mut form.bits,&mut changed);}});}
+            else{for group in 0..3{draw_group(ui,group,&mut form.bits,&mut changed);}}
+            if changed{form.mode_text=numeric_value(form.mode()).to_string();}
+            ui.separator();ui.add(egui::Label::new(edit_label).wrap());
+            let attr=ui.add_sized([ui.available_width().min(80.0),23.0],super::form_widgets::text_edit(&mut form.mode_text).char_limit(3));
+            if attr.changed(){form.text_changed();}
+            !attr.has_focus()&&ui.input(|i|i.key_pressed(egui::Key::End))
+        });
+        return choice.map(|i|match i{0=>Some(PermissionAction::ApplyAllRemaining),1=>Some(PermissionAction::SkipCurrent),2=>Some(PermissionAction::ApplyCurrent),_=>None}).or_else(||if escape{Some(Some(PermissionAction::SkipCurrent))}else if shift_enter||end{Some(Some(PermissionAction::ApplyAllRemaining))}else if enter{Some(Some(PermissionAction::ApplyCurrent))}else{None});
+    }
     let (area, _) = ui.allocate_exact_size(egui::vec2(width, 242.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
     super::original_dialogs::put_left(ui, at(8.0, 12.0, width - 16.0, 15.0), egui::Label::new(RichText::new(&form.name).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()))).truncate()).on_hover_text(if form.path.trim().is_empty() { &form.name } else { &form.path });

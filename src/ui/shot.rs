@@ -665,7 +665,7 @@ fn all_locale_dialog_layout_sweep() {
             continue;
         }
         if std::env::var_os("NDR_LAYOUT_QA_FORMS_ONLY").is_some(){
-            let cases=["archive","search","destination","sites","siteeditor","credentials","attributes","vaultcreate","vaultunlock","delwarning","delconfirm","conflict","conflict-resume","conflict-folder"];
+            let cases=["archive","search","destination","sites","siteeditor","credentials","attributes","vaultcreate","vaultunlock","delwarning","delconfirm","conflict","conflict-resume","conflict-folder","favorites","funckey","ftpquick","ftpattr","editshortcut","savelist","split","join","checksum","foldertree-quickfind"];
             let sizes=[(1400.,850.,1.0),(960.,720.,1.0),(944.,681.,1.25),(768.,576.,1.25),(640.,480.,1.5),(480.,360.,2.0)];
             for (w,h,scale) in sizes{
                 for kind in cases{
@@ -681,6 +681,19 @@ fn all_locale_dialog_layout_sweep() {
                     };
                     let area=ctx.memory(|m|m.area_rect(id)).unwrap();
                     assert!(area.width()<=w+1.0&&area.height()<=h+1.0,"{locale}:{kind}:{w}x{h}:{area:?}");
+                    if kind=="foldertree-quickfind"{
+                        let audit:Vec<serde_json::Value>=serde_json::from_slice(&std::fs::read(dir.join(format!("{kind}-{w}x{h}-{scale}.layout.json"))).unwrap()).unwrap();
+                        let query=audit.iter().find(|r|r["text"]=="DOWN").expect("quick-find feedback");
+                        let address_caption=super::favorites_dialog::access_key(&app.language_pack.raw("formFolderTree.Caption.lAddress").unwrap_or_else(||"Path:".into())).0;
+                        let address=audit.iter().find(|r|r["text"].as_str()==Some(address_caption.as_str())).expect("address label");
+                        let qy=query["bounds"][3].as_f64().unwrap();
+                        assert!(qy<=address["bounds"][1].as_f64().unwrap(),"{locale}:{w}x{h}: search overlaps address");
+                        for (key,fallback) in [("formFolderTree.ToolButton.tbFolder","Fold&er"),("formFolderTree.ToolButton.tbTree","&Tree")]{
+                            let caption=super::favorites_dialog::access_key(&app.language_pack.raw(key).unwrap_or_else(||fallback.into())).0;
+                            let menu=audit.iter().find(|r|r["text"].as_str()==Some(caption.as_str())&&r["rows"]==1&&r["clipped"]==false&&r["elided"]==false).unwrap_or_else(||panic!("{locale}:{w}x{h}:{caption} wrapped or clipped"));
+                            assert!(menu["bounds"][3].as_f64().unwrap()<=address["bounds"][1].as_f64().unwrap()&&menu["bounds"][2].as_f64().unwrap()<=query["clip"][0].as_f64().unwrap(),"{locale}:{w}x{h}:{caption} overlaps address/query");
+                        }
+                    }
                 }
             }
             app.original_dialogs.clear();app.msgboxes.clear();app.vault_dialog=None;

@@ -100,6 +100,48 @@ pub(super) enum FavoritesAction {
 /// There is no Default button (Enter does nothing).
 pub(super) fn favorites_ui(ui: &mut egui::Ui, form: &mut FavoritesForm, language: &compat::Language) -> Option<FavoritesAction> {
     let caption = |key: &str, fallback: &str| language.raw(&format!("formOrgFavorites.Caption.{key}")).unwrap_or_else(|| fallback.to_owned());
+    let labels=[caption("btnRename","&Rename"),caption("btnModifyPath","&Edit"),caption("btnUp","&Up"),caption("btnDown","Do&wn"),caption("btnDelete","&Delete"),caption("btnSave","&Save"),caption("btnCancel","&Cancel")];
+    let screen=ui.ctx().content_rect();
+    let compact=screen.width()<527.0||screen.height()<568.0||labels.iter().any(|label|super::original_dialogs::caption_width(ui,&ndr::msgbox::display_caption(label).0)+2.0*ui.spacing().button_padding.x+4.0>75.0);
+    if compact {
+        let (double,choice)=super::original_dialogs::responsive_scroll_form(ui,"favorites-responsive",egui::vec2(487.0,390.0),&labels,|ui|{
+            let mut double=false;
+            let available=(ui.ctx().content_rect().height()-190.0).clamp(52.0,350.0);
+            let row_height=36.0;
+            egui::Frame::new().fill(ui.visuals().extreme_bg_color).stroke(ui.visuals().widgets.noninteractive.bg_stroke).inner_margin(3).show(ui,|ui|{
+                ui.spacing_mut().item_spacing.y=0.0;
+                egui::ScrollArea::vertical().id_salt("favorites-responsive-list").max_height(available).min_scrolled_height(0.0).auto_shrink([false,true]).show_rows(ui,row_height,form.rows.len(),|ui,range|{
+                    for index in range{
+                        let row=&form.rows[index];
+                        let gesture=window_gesture(index);
+                        let name=row.first().map(String::as_str).unwrap_or("");
+                        let path=row.get(1).map(String::as_str).unwrap_or("");
+                        let (rect,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),row_height),egui::Sense::click());
+                        let selected=form.selected==Some(index);
+                        if selected||response.hovered(){
+                            let fill=if selected{ui.visuals().selection.bg_fill}else{ui.visuals().widgets.hovered.weak_bg_fill};
+                            ui.painter().rect_filled(rect,2.0,fill);
+                        }
+                        let color=if selected{ui.visuals().selection.stroke.color}else{ui.visuals().text_color()};
+                        let font=egui::TextStyle::Body.resolve(ui.style());
+                        for (line,text) in [format!("{gesture}  {name}"),path.to_owned()].into_iter().enumerate(){
+                            let mut job=egui::text::LayoutJob::simple(text,font.clone(),color,(rect.width()-12.0).max(1.0));
+                            job.wrap.max_rows=1;job.wrap.break_anywhere=true;
+                            let galley=ui.painter().layout_job(job);
+                            ui.painter().galley(rect.min+egui::vec2(5.0,2.0+line as f32*17.0),galley,color);
+                        }
+                        let response=response.on_hover_text(format!("{gesture}  {name}
+{path}"));
+                        if response.clicked(){form.selected=Some(index);}
+                        if super::panes::windows_double_clicked(&response){form.selected=Some(index);double=true;}
+                    }
+                });
+            });
+            double
+        });
+        if double{return Some(FavoritesAction::ModifyPath);}
+        return choice.map(|i|match i{0=>FavoritesAction::Rename,1=>FavoritesAction::ModifyPath,2=>FavoritesAction::Up,3=>FavoritesAction::Down,4=>FavoritesAction::Delete,5=>FavoritesAction::Save,_=>FavoritesAction::Cancel});
+    }
     let mut action = None;
     let (area, _) = ui.allocate_exact_size(egui::vec2(487.0, 512.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));

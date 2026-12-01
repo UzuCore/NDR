@@ -131,7 +131,8 @@ impl App {
         // Preserve the original equal cells when they fit. Longer translations
         // can borrow space from shorter neighbors without reducing the font.
         // On narrow windows, the full action remains available as a tooltip.
-        let adaptive = desired.iter().any(|&w| w > item_width) && self.language != "ko" && self.language != "en";
+        let adaptive = desired.iter().any(|&w| w > item_width) && ((self.language != "ko" && self.language != "en")||
+            cells.iter().any(|(key,_)|ndr::commands::resolve_function_key(&self.settings,key).is_some_and(|binding|!binding.legacy&&!binding.name.trim().is_empty())));
         let widths: Vec<f32> = if adaptive && natural <= available {
             desired.iter().map(|w| w + (available - natural) / count as f32).collect()
         } else if adaptive {
