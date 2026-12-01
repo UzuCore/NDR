@@ -2275,6 +2275,12 @@ fn compact_folder_tree_search_selects_and_accepts_real_folder() {
     }
     let search = app.language_pack.text("formFolderTree.ToolButton.tbSearch", "Search");
     flow.click(&mut app, &search);
+    let until=Instant::now()+Duration::from_secs(15);
+    while matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.scan.is_some()){
+        assert!(Instant::now()<until,"explicit search index timeout");
+        flow.frame(&mut app,vec![],egui::Modifiers::NONE);
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(matches!(app.original_dialogs.last().map(|d| &d.kind), Some(DialogKind::FolderTree(form)) if form.search.is_some()));
     flow.settled(&mut app);
     flow.frame(&mut app, vec![egui::Event::Text("needle".into())], egui::Modifiers::NONE);
@@ -2475,6 +2481,13 @@ fn compact_tree_search_scroll_does_not_select_or_accept_stale_results() {
     }
     let search = compact_caption(&app, "formFolderTree.ToolButton.tbSearch");
     flow.click(&mut app, &search);
+    let until=Instant::now()+Duration::from_secs(15);
+    while matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.scan.is_some()){
+        assert!(Instant::now()<until,"explicit search index timeout");
+        flow.frame(&mut app,vec![],egui::Modifiers::NONE);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.search.is_some()));
     flow.settled(&mut app);
     flow.frame(&mut app, vec![egui::Event::Text("needle".into())], egui::Modifiers::NONE);
     let button = compact_caption(&app, "formSearchFolder.Caption.btnSearch");
@@ -2833,6 +2846,12 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
     assert_eq!(form(&app).1.as_deref(), Some("y"), "Shift+F1 = favorite 0");
     // tbSearchClick (Ctrl+F) -> TfSearchFolder: Enter = StrStrIW search (all items), Enter in the list = SetPath to that path.
     frame(&mut app, &ctx, vec![with(egui::Key::F, egui::Modifiers::CTRL)]);
+    let until=Instant::now()+Duration::from_secs(20);
+    while matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.scan.is_some()){
+        assert!(Instant::now()<until,"explicit search index timeout");
+        frame(&mut app,&ctx,vec![]);
+        thread::sleep(Duration::from_millis(5));
+    }
     frame(&mut app, &ctx, vec![]);
     app.edit_dialog_kind(|kind| if let DialogKind::FolderTree(form) = kind { form.search.as_mut().unwrap().query = "A2".into() });
     frame(&mut app, &ctx, vec![key(egui::Key::Enter)]);

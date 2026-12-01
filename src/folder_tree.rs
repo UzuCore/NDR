@@ -923,10 +923,17 @@ fn build_from_read(root:&Path,read:fs::ReadDir,options:&ScanOptions,cancel:&Atom
 /// First useful cold view: the root, target's ancestor chain and direct
 /// children. The complete configured-depth scan continues separately.
 pub fn preview_path(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<Tree>{
+    preview_path_coverage(root,target,options,cancel,cache).map(|(tree,_)|tree)
+}
+/// A partial model is distinct from a complete configured-depth scan:
+/// only parents whose entire direct child list was verified are known.
+pub fn preview_path_coverage(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<(Tree,std::collections::HashSet<usize>)>{
     let mut tree=Tree::with_root(&root.to_string_lossy());
+    let mut known=std::collections::HashSet::new();
     let names=read_child_names(root,options,cancel,cache)?;
     let parent=tree.root?;
     tree.reconcile_children(parent,names)?;
+    known.insert(parent);
     let mut chain=Vec::new();
     let mut reached=false;
     for path in target.ancestors(){
@@ -939,12 +946,13 @@ pub fn preview_path(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicB
             let Some(i)=tree.find_path(&path.to_string_lossy())else{break;};
             let Some(names)=read_child_names(path,options,cancel,cache)else{break;};
             if tree.reconcile_children(i,names).is_none(){break;}
+            known.insert(i);
         }
     }
     if cancel.load(Ordering::Relaxed){return None;}
-    for item in &mut tree.items{item.expanded=item.level<=3;}
+    for (i,item) in tree.items.iter_mut().enumerate(){item.expanded=known.contains(&i)&&item.level<=3;}
     tree.assign_rows();
-    Some(tree)
+    Some((tree,known))
 }
 
 /// Explicit full refresh retains the original configured depth.
