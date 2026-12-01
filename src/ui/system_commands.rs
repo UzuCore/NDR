@@ -215,8 +215,8 @@ impl MenuCapabilities {
             // These existing handlers address the cursor, not a marked
             // entry elsewhere in the list. Do not offer an action that
             // would silently operate on the wrong file or a mixed selection.
-            "textView" | "textEdit" | "contextView" | "contextEdit" | "openWith" |
-            "@checksum" | "checksum" => self.ready && single && (local || in_archive),
+            "textView" | "textEdit" | "contextView" | "contextEdit" | "openWith" => self.ready && single && (local || in_archive),
+            "@checksum" | "checksum" => self.ready && t.files > 0 && (local || in_archive),
             "openWithParameters" => self.ready && (local || in_archive)
                 && t.count == 1 && t.focus_is_target,
             "split" => self.ready && self.idle && local && single,
@@ -262,7 +262,7 @@ impl MenuCapabilities {
             "refresh" if remote => self.remote_ready,
             "ftpUpload" => self.upload,
             "ftpUploadFiles" | "ftpUploadFolder" => self.upload_target,
-            _ if command.starts_with("checksum:") => self.ready && single && (local || in_archive),
+            _ if command.starts_with("checksum:") => self.ready && t.files > 0 && (local || in_archive),
             _ => true,
         }
     }

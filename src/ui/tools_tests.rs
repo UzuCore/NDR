@@ -239,60 +239,101 @@ fn copied_checksum(text: &str) -> Result<(), String> {
 }
 
 #[test]
+fn unified_checksum_copy_buttons_and_escape(){
+    let (root,ctx,mut app)=fixture("checksum-buttons","en");
+    app.panes[0].cursor=row(&app,"alpha.txt");
+    app.clipboard_writer=copied_checksum;
+    app.dispatch("checksum",&ctx);
+    wait_until(&mut app,&ctx,|app|matches!(&app.original_dialogs[0].kind,DialogKind::Checksum(form) if form.hash(3).is_some()));
+    let expected=ndr::tools::checksums(&root.join("left/alpha.txt"),&AtomicBool::new(false)).unwrap();
+    let copy=app.language_pack.text("RES.COPY","Copy").replace('&',"").trim().to_owned();
+    let paint=|app:&mut App,events:Vec<egui::Event>|{
+        let raw=egui::RawInput{events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0))),..Default::default()};
+        ctx.run(raw,|ctx|app.original_dialog_ui(ctx))
+    };
+    fn labels(shape:&egui::Shape,copy:&str,out:&mut Vec<egui::Pos2>){
+        match shape{
+            egui::Shape::Text(t) if t.galley.text()==copy=>out.push(t.pos+t.galley.size()/2.0),
+            egui::Shape::Vec(shapes)=>for s in shapes{labels(s,copy,out)},
+            _=>{}
+        }
+    }
+    for _ in 0..3{paint(&mut app,vec![]);}
+    let out=paint(&mut app,vec![]);
+    let mut positions=Vec::new();
+    for s in &out.shapes{labels(&s.shape,&copy,&mut positions);}
+    positions.sort_by(|a,b|a.y.total_cmp(&b.y));positions.dedup_by(|a,b|a.distance(*b)<1.0);
+    assert_eq!(positions.len(),4,"all four copy buttons are present");
+    for (slot,at) in positions.into_iter().enumerate(){
+        let button=|pressed|egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        paint(&mut app,vec![egui::Event::PointerMoved(at)]);
+        paint(&mut app,vec![button(true)]);
+        paint(&mut app,vec![button(false)]);
+        assert_eq!(COPIED.with(|c|c.borrow().clone()),[&expected.crc32,&expected.md5,&expected.sha1,&expected.sha256][slot].as_str());
+        assert_eq!(app.original_dialogs.len(),1);
+    }
+    let cancel=match &app.original_dialogs[0].kind{DialogKind::Checksum(form)=>form.cancel.clone(),_=>unreachable!()};
+    paint(&mut app,vec![egui::Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}]);
+    assert!(app.original_dialogs.is_empty()&&cancel.load(Ordering::Relaxed));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn checksum_merge_and_destination_follow_the_csharp_flows() {
     let (root, ctx, mut app) = fixture("checksum", "en");
     let (left, right) = (root.join("left"), root.join("right"));
-    // Original TfChecksum (submenu MD5): one focused file, title "MD5", CALCULATING at first, then a lower-case hash and an enabled copy button.
-    app.panes[0].cursor = row(&app, "alpha.txt");
-    app.dispatch("checksum:Md5", &ctx);
-    assert_eq!(app.original_dialogs[0].title, "MD5");
-    let calculating = app.language_pack.text("RES.CALCULATING", "?");
-    assert!(matches!(&app.original_dialogs[0].kind, DialogKind::Checksum { value, ready: false } if *value == calculating));
-    frame(&mut app, &ctx, vec![]);
-    wait_until(&mut app, &ctx, |app| matches!(&app.original_dialogs[0].kind, DialogKind::Checksum { ready: true, .. }));
-    let md5 = ndr::tools::checksum(&left.join("alpha.txt"), "md5").unwrap().to_ascii_lowercase();
-    assert!(matches!(&app.original_dialogs[0].kind, DialogKind::Checksum { value, .. } if *value == md5));
-    app.clipboard_writer = copied_checksum;
-    frame(&mut app, &ctx, vec![]);
-    // Enter = the focused copy button.
-    frame(&mut app, &ctx, vec![enter()]);
-    assert_eq!(COPIED.with(|c| c.borrow().clone()), md5);
-    assert_eq!(app.original_dialogs.len(), 1, "copying keeps the window open");
-    COPIED.with(|c| c.borrow_mut().clear());
-    app.copy_checksum();
-    assert_eq!(COPIED.with(|c| c.borrow().clone()), md5);
-    app.clipboard_writer = |_| Ok(());
-    app.answer_dialog(DialogResult::Checksum, &ctx);
-    assert!(app.original_dialogs.is_empty() && app.text.is_none());
-    // CRC is IntToHex(8 chars, upper case). With focus on a folder nothing happens.
-    app.dispatch("checksum:Crc32", &ctx);
-    wait_until(&mut app, &ctx, |app| matches!(&app.original_dialogs[0].kind, DialogKind::Checksum { ready: true, .. }));
-    let crc32 = ndr::tools::checksum(&left.join("alpha.txt"), "crc32").unwrap();
-    assert!(matches!(&app.original_dialogs[0].kind, DialogKind::Checksum { value, .. } if *value == crc32 && value.len() == 8));
-    app.answer_dialog(DialogResult::Checksum, &ctx);
-    app.panes[0].cursor = row(&app, "folder1");
-    app.dispatch("checksum:Sha1", &ctx);
-    assert!(app.original_dialogs.is_empty());
-    // SHA-256 of the C# version keeps the text window.
-    app.panes[0].cursor = row(&app, "alpha.txt");
-    app.dispatch("checksum:Sha256", &ctx);
-    wait_until(&mut app, &ctx, |app| app.text.is_some());
-    let sha256 = ndr::tools::checksum(&left.join("alpha.txt"), "sha256").unwrap();
-    assert_eq!(app.text.as_ref().map(|t| (t.title.clone(), t.text.clone())), Some(("SHA-256 Checksum".to_owned(), format!("alpha.txt\r\nSHA-256 {sha256}"))));
-    app.text = None;
-    app.panes[0].selected = [row(&app, "alpha.txt"), row(&app, "folder1"), row(&app, "beta.txt")].into_iter().collect();
-    app.dispatch("checksum", &ctx);
-    wait_until(&mut app, &ctx, |app| app.text.is_some());
-    let text = app.text.take().unwrap();
-    assert_eq!(text.title, "Checksum");
-    let crc = ndr::tools::checksum(&left.join("beta.txt"), "crc32").unwrap();
-    assert!(text.text.starts_with("alpha.txt\r\nCRC32   ") && text.text.contains(&format!("\r\n\r\nbeta.txt\r\nCRC32   {crc}\r\nMD5     ")), "{}", text.text);
-    assert!(!text.text.contains("folder1"), "folders are left out");
+    app.panes[0].cursor=row(&app,"alpha.txt");
+    let expected=ndr::tools::checksums(&left.join("alpha.txt"),&AtomicBool::new(false)).unwrap();
+    let values=[&expected.crc32,&expected.md5,&expected.sha1,&expected.sha256];
+    app.clipboard_writer=copied_checksum;
+    for id in ["checksum","checksum:Crc32","checksum:Md5","checksum:Sha1","checksum:Sha256"]{
+        app.dispatch(id,&ctx);
+        let dialog=&app.original_dialogs[0];
+        assert_eq!(dialog.title,"Checksum");
+        let DialogKind::Checksum(form)=&dialog.kind else{panic!("unified dialog")};
+        assert_eq!(form.files.len(),1);assert_eq!(form.files[0].name,"alpha.txt");
+        assert!(form.files[0].result.is_none());
+        let serial=dialog.serial;let cancel=form.cancel.clone();
+        COPIED.with(|c|c.borrow_mut().clear());
+        app.copy_checksum(0);
+        assert!(COPIED.with(|c|c.borrow().is_empty()),"pending values are not copyable");
+        wait_until(&mut app,&ctx,|app|matches!(&app.original_dialogs[0].kind,DialogKind::Checksum(form) if form.hash(3).is_some()));
+        for (slot,value) in values.iter().enumerate(){
+            app.copy_checksum(slot);
+            assert_eq!(&COPIED.with(|c|c.borrow().clone()),*value);
+            assert_eq!(app.original_dialogs.len(),1);
+        }
+        frame(&mut app,&ctx,vec![]);
+        app.answer_dialog(DialogResult::Checksum,&ctx);
+        assert!(cancel.load(Ordering::Relaxed));
+        app.checksum_done(serial,0,Ok(expected.clone()));
+        assert!(app.original_dialogs.is_empty()&&app.text.is_none());
+    }
+    app.panes[0].selected=[row(&app,"alpha.txt"),row(&app,"folder1"),row(&app,"beta.txt")].into_iter().collect();
+    app.dispatch("checksum",&ctx);
+    wait_until(&mut app,&ctx,|app|matches!(&app.original_dialogs[0].kind,DialogKind::Checksum(form) if form.files.iter().all(|file|file.result.is_some())));
+    let DialogKind::Checksum(form)=&mut app.original_dialogs[0].kind else{panic!("unified dialog")};
+    assert_eq!(form.files.iter().map(|f|f.name.as_str()).collect::<Vec<_>>(),["alpha.txt","beta.txt"]);
+    form.selected=1;
+    app.copy_checksum(0);
+    assert_eq!(COPIED.with(|c|c.borrow().clone()),ndr::tools::checksum(&left.join("beta.txt"),"crc32").unwrap());
+    app.answer_dialog(DialogResult::Checksum,&ctx);
+    // A failure does not expose a stale value from a previous operation.
     app.panes[0].selected.clear();
-    app.panes[0].cursor = row(&app, "folder1");
-    app.dispatch("checksum", &ctx);
-    assert_eq!(boxed(&app).1, "Select the files to checksum.");
-    app.answer_message_box(1, &ctx);
+    app.panes[0].cursor=row(&app,"beta.txt");
+    let original=fs::read(left.join("beta.txt")).unwrap();
+    fs::remove_file(left.join("beta.txt")).unwrap();
+    app.dispatch("checksum",&ctx);
+    wait_until(&mut app,&ctx,|app|matches!(&app.original_dialogs[0].kind,DialogKind::Checksum(form) if matches!(&form.files[0].result,Some(Err(_)))));
+    COPIED.with(|c|c.borrow_mut().clear());app.copy_checksum(3);
+    assert!(COPIED.with(|c|c.borrow().is_empty()));
+    app.answer_dialog(DialogResult::Checksum,&ctx);
+    fs::write(left.join("beta.txt"),original).unwrap();
+    app.panes[0].cursor=row(&app,"folder1");
+    app.dispatch("checksum",&ctx);
+    assert_eq!(boxed(&app).1,"Select the files to checksum.");
+    app.answer_message_box(1,&ctx);
+    app.clipboard_writer=|_|Ok(());
     // Merge text files: two or more, save path, same path check, choose a separator.
     app.panes[0].selected = [row(&app, "alpha.txt")].into_iter().collect();
     app.dispatch("merge", &ctx);
@@ -2512,7 +2553,7 @@ fn responsive_menu_uses_marks_or_cursor_and_never_operates_on_unselected_files()
     let second=row(&app,"beta.txt");
     let folder=row(&app,"folder1");
     let parent=app.panes[0].entries.iter().position(|e|e.is_parent()).unwrap();
-    let single=["textView","textEdit","split","@checksum","openWithParameters"];
+    let single=["textView","textEdit","split","openWithParameters"];
     let item=|app:&App,id:&str|app.archive_menu_state().item(id).1;
     for theme in ["GitHub","Nexus","Classic"]{
         app.settings.set_text("Theme",theme);
@@ -2531,6 +2572,8 @@ fn responsive_menu_uses_marks_or_cursor_and_never_operates_on_unselected_files()
         app.panes[0].selected=[file,second].into_iter().collect();
         for id in single{assert!(!item(&app,id),"{theme}: multi-file cannot run single-target {id}");}
         assert!(item(&app,"join")&&item(&app,"copy")&&item(&app,"archiveAdd"));
+        assert!(item(&app,"checksum")&&item(&app,"@checksum"));
+        assert!(item(&app,"checksum:Md5"),"legacy command supports the same selection");
         app.panes[0].selected=[file,folder].into_iter().collect();
         assert!(!item(&app,"join")&&!item(&app,"split"));
         assert!(item(&app,"calculateFolderSize")&&item(&app,"copy")&&item(&app,"archiveAdd"));
@@ -2543,6 +2586,7 @@ fn responsive_menu_uses_marks_or_cursor_and_never_operates_on_unselected_files()
         }
         app.panes[0].selected=[second].into_iter().collect();
         assert!(!item(&app,"split"),"the handler addresses the cursor, not this mark");
+        assert!(item(&app,"checksum"),"checksum uses the mark, not the cursor");
         assert!(item(&app,"join"));
         app.panes[0].selected.clear();
         app.panes[0].cursor=parent;

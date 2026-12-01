@@ -35,7 +35,7 @@ pub const MENUS: &[(&str,&str,&str,&[(&str,&str,&str)])] = &[
 ("newEmpty","새 빈 파일","Create an empty file..."),
 ("shortcut","바탕 화면 바로 가기","Create shortcut(s) on Desktop"),
 ("-","",""),
-("@checksum","",""),
+("checksum","체크섬","Checksum"),
 ("-","",""),
 ("exit","종료","Exit"),
 ]),

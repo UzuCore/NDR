@@ -61,7 +61,8 @@ impl App {
             }
         }
         // The pane folder tree reads the shell namespace separately, so the shot waits until expanded items are read.
-        let tree_waiting = kind == "panetree" && !self.tree_requests.is_empty();
+        let tree_waiting = (kind == "panetree" && !self.tree_requests.is_empty())
+            || (kind=="crumbmenu"&&self.crumb_cache.reading());
         // About is live, so capture its first measured CPU sample rather
         // than the initial not-yet-sampled placeholder.
         let about_waiting = self.msgboxes.iter().any(|b| b.program_icon && !b.text.lines().any(|l| l.starts_with("CPU: ") && l.ends_with('%'))) && self.started.elapsed() < Duration::from_secs(3);
@@ -330,7 +331,13 @@ impl App {
                 self.push_original_dialog(text(self, "formFTPAttributes.Form.Caption"), DialogKind::RemotePermissions(Box::new(form)), |_, _, _| {});
             }
             "checksum" => {
-                self.push_original_dialog("MD5".into(), DialogKind::Checksum { value: "d41d8cd98f00b204e9800998ecf8427e".into(), ready: true }, |_, _, _| {});
+                let mut form=super::tools_dialog::ChecksumForm::new(["document.txt".to_owned()]);
+                form.files[0].result=Some(Ok(ndr::tools::Checksums{
+                    crc32:"00000000".into(),md5:"D41D8CD98F00B204E9800998ECF8427E".into(),
+                    sha1:"DA39A3EE5E6B4B0D3255BFEF95601890AFD80709".into(),
+                    sha256:"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855".into()
+                }));
+                self.push_original_dialog(text(self,"NDR.UI_TOOLS_CHECKSUM_TITLE"),DialogKind::Checksum(Box::new(form)),|_,_,_|{});
             }
             "attributes" => {
                 let form = super::original_dialogs::AttributeForm::new("D:\\data\\document.txt");

@@ -495,24 +495,6 @@ impl App {
     fn original_submenu(&mut self, name: &str, ui: &mut egui::Ui, ctx: &egui::Context, ko: bool) {
         let shortcuts=self.shortcut_map();
         match name {
-            "checksum" => {
-                let raw = self.raw_menu("miChecksum", if ko { "&H. 체크섬" } else { "&H. Checksum" });
-                let mut chosen = None;
-                self.access_submenu(ui, &raw, |app, ui| {
-                    // Original miCRC, miMD5, miSHA1.
-                    for (key, fallback, algorithm) in [("miCRC", "&C. CRC", "Crc32"), ("miMD5", "&M. MD5", "Md5"), ("miSHA1", "&S. SHA1", "Sha1")] {
-                        let raw = app.raw_menu(key, fallback);
-                        let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&raw).0).shortcut_text(shortcuts.effective_menu_text(key)));
-                if response.clicked() || app.take_menu_letter(&raw, &response) {
-                            chosen = Some(algorithm);
-                            ui.close();
-                        }
-                    }
-                });
-                if let Some(algorithm) = chosen {
-                    self.dispatch(&format!("checksum:{algorithm}"), ctx);
-                }
-            }
             "workFolders" => self.work_folder_menus(ui, ctx),
             "skin" => {
                 // Original FUN_0043e580: one item per folder under skin\, the current skin checked. Clicking runs FUN_0043e510 (apply that skin).
@@ -792,8 +774,9 @@ impl App {
             _ => {}
         }
         // C# AddChecksumSubmenu: "checksum:Crc32|Md5|Sha1|Sha256".
-        if let Some(algorithm) = id.strip_prefix("checksum:").and_then(super::tools_dialog::ChecksumAlgorithm::parse) {
-            return self.checksum_command(Some(algorithm));
+        if matches!(id, "checksum:Crc32" | "checksum:Md5" | "checksum:Sha1" | "checksum:Sha256")
+            || id.strip_prefix("checksum:").is_some_and(|name|["crc32","md5","sha1","sha256"].iter().any(|a|a.eq_ignore_ascii_case(name))) {
+            return self.checksum_command();
         }
         // C# ExecuteMenuCommandAsync: favoriteOpen:/workOpen:/workSet:/column:.
         if self.prefixed_command(id) {
@@ -974,7 +957,7 @@ impl App {
             "description"=>self.edit_descriptions(),
             "clearDescriptions"=>self.clear_descriptions_confirmed(i),
             "calculateFolderSize"=>self.calculate_folder_size(),
-            "checksum"=>self.checksum_command(None),
+            "checksum"=>self.checksum_command(),
             "search"=>self.search_command(),
             "compare"=>self.compare_command(),"synchronize"=>self.synchronize_command(),
             "saveList"=>self.save_list_command(),

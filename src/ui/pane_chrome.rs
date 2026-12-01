@@ -64,7 +64,7 @@ struct CrumbCacheEntry {
 }
 struct CrumbRead {
     key: CrumbKey,
-    owner: CrumbOwner,
+    owner: Option<CrumbOwner>,
     cancel: Arc<AtomicBool>,
     result: std::sync::mpsc::Receiver<Result<Vec<(PathBuf,String)>,String>>,
 }
@@ -75,41 +75,64 @@ impl Drop for CrumbRead {
 pub(super) struct CrumbCache {
     entries: HashMap<CrumbKey, CrumbCacheEntry>,
     bytes: usize,
-    // A cancelled protocol operation still occupies the single worker slot
-    // until it has drained. Opening and closing menus cannot spawn a queue.
-    pending: Option<CrumbRead>,
+    // Local/UNC and remote protocols each own one bounded lane. Cancelled
+    // calls retain their slot until the provider returns.
+    pending: [Option<CrumbRead>;2],
 }
 impl CrumbCache {
     const MAX_ENTRIES:usize=64;
     const MAX_BYTES:usize=8*1024*1024;
-    pub(super) fn cancel_read(&mut self) {
-        if let Some(read)=&self.pending { read.cancel.store(true,Ordering::Relaxed); }
-        // Retire the channel only after completion (or worker exit).
-        if self.pending.as_ref().is_some_and(|read| !matches!(read.result.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty))) {
-            self.pending=None;
-        }
+    fn cancel_lane(&mut self,lane:usize){
+        let slot=&mut self.pending[lane];
+        if let Some(read)=slot.as_ref(){read.cancel.store(true,Ordering::Relaxed);}
+        if slot.as_ref().is_some_and(|read|!matches!(read.result.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty))){*slot=None;}
     }
+    pub(super) fn cancel_read(&mut self){for lane in 0..2{self.cancel_lane(lane);}}
+    pub(super) fn reading(&self)->bool{self.pending.iter().any(Option::is_some)}
     pub(super) fn clear(&mut self){self.cancel_read();self.entries.clear();self.bytes=0;}
-    fn poll_remote(&mut self,key:CrumbKey,remote:&ftp_pane::PaneRemote,ctx:&egui::Context)->Option<Arc<CrumbListing>>{
-        use std::sync::{TryLockError,mpsc::{self,TryRecvError}};
-        let owner=Arc::downgrade(&remote.fs);
-        if let Some(read)=&self.pending{
-            let same=read.key==key&&read.owner.ptr_eq(&owner)&&!read.cancel.load(Ordering::Relaxed);
+    // Outer None means the lane is available for a new read; Some(None)
+    // means a worker is still draining and the menu must remain pending.
+    fn poll_existing(&mut self,lane:usize,key:&CrumbKey,owner:Option<&CrumbOwner>)->Option<Option<Arc<CrumbListing>>>{
+        use std::sync::mpsc::TryRecvError;
+        self.cancel_lane(1-lane);
+        if let Some(read)=&self.pending[lane]{
+            let same_owner=match (read.owner.as_ref(),owner){
+                (None,None)=>true,(Some(a),Some(b))=>a.ptr_eq(b),_=>false,
+            };
+            let same=read.key==*key&&same_owner&&!read.cancel.load(Ordering::Relaxed);
             if !same{read.cancel.store(true,Ordering::Relaxed);}
             match read.result.try_recv(){
                 Ok(result)=>{
-                    self.pending=None;
-                    if same{return Some(match result{Ok(rows)=>self.insert(key,Some(owner),rows),Err(_)=>Arc::new(CrumbListing::default())});}
+                    self.pending[lane]=None;
+                    if same{return Some(Some(match result{Ok(rows)=>self.insert(key.clone(),owner.cloned(),rows),Err(_)=>Arc::new(CrumbListing::default())}));}
                 }
-                Err(TryRecvError::Disconnected)=>{self.pending=None;if same{return Some(Arc::new(CrumbListing::default()));}}
-                Err(TryRecvError::Empty)=>{
-                    // A warm snapshot can be displayed while an obsolete
-                    // read drains, but no additional worker is created.
-                    return self.get(&key,Some(&owner));
-                }
+                Err(TryRecvError::Disconnected)=>{self.pending[lane]=None;if same{return Some(Some(Arc::new(CrumbListing::default())));}}
+                Err(TryRecvError::Empty)=>return Some(self.get(key,owner)),
             }
         }
-        if let Some(rows)=self.get(&key,Some(&owner)){return Some(rows);}
+        self.get(key,owner).map(Some)
+    }
+    fn poll_local(&mut self,key:CrumbKey,ctx:&egui::Context)->Option<Arc<CrumbListing>>{
+        self.poll_local_with(key,ctx,read_local_crumb_children)
+    }
+    fn poll_local_with(&mut self,key:CrumbKey,ctx:&egui::Context,read:fn(&Path,bool,bool,&AtomicBool)->Result<Vec<(PathBuf,String)>,String>)->Option<Arc<CrumbListing>>{
+        if let Some(result)=self.poll_existing(0,&key,None){return result;}
+        let CrumbPath::Local(path)=&key.0 else{return Some(Arc::new(CrumbListing::default()));};
+        let (path,drives,hidden)=(path.clone(),key.1,key.2);
+        let (tx,result)=std::sync::mpsc::channel();
+        let cancel=Arc::new(AtomicBool::new(false));let stop=cancel.clone();let ctx=ctx.clone();
+        let worker=thread::Builder::new().name("ndr-local-crumb".into()).spawn(move||{
+            let rows=read(&path,drives,hidden,&stop);
+            let _=tx.send(rows);ctx.request_repaint();
+        });
+        if worker.is_err(){return Some(Arc::new(CrumbListing::default()));}
+        self.pending[0]=Some(CrumbRead{key,owner:None,cancel,result});
+        None
+    }
+    fn poll_remote(&mut self,key:CrumbKey,remote:&ftp_pane::PaneRemote,ctx:&egui::Context)->Option<Arc<CrumbListing>>{
+        use std::sync::{TryLockError,mpsc};
+        let owner=Arc::downgrade(&remote.fs);
+        if let Some(result)=self.poll_existing(1,&key,Some(&owner)){return result;}
         if remote.busy.load(Ordering::Acquire){return Some(Arc::new(CrumbListing::default()));}
         let (tx,result)=mpsc::channel();
         let cancel=Arc::new(AtomicBool::new(false));
@@ -150,7 +173,7 @@ impl CrumbCache {
             ctx.request_repaint();
         });
         if worker.is_err(){return Some(Arc::new(CrumbListing::default()));}
-        self.pending=Some(CrumbRead{key,owner,cancel,result});
+        self.pending[1]=Some(CrumbRead{key,owner:Some(owner),cancel,result});
         None
     }
     pub(super) fn is_empty(&self)->bool{self.entries.is_empty()}
@@ -183,6 +206,67 @@ impl CrumbCache {
         self.entries.insert(key,CrumbCacheEntry{rows:rows.clone(),owner,bytes,last_used:Instant::now()});
         rows
     }
+}
+
+fn read_local_crumb_children(path:&Path,drives:bool,hidden:bool,cancel:&AtomicBool)->Result<Vec<(PathBuf,String)>,String>{
+    let mut children=Vec::new();
+    let check=||if cancel.load(Ordering::Relaxed){Err("Operation cancelled".to_owned())}else{Ok(())};
+    check()?;
+    if drives{
+        for root in native::drives(){
+            check()?;
+            let name=root.to_string_lossy().trim_end_matches(['\\','/']).to_owned();
+            let header=match native::volume_label(&root).filter(|l|!l.trim().is_empty()){
+                Some(label)=>format!("{label} ({name})"),None=>name,
+            };
+            children.push((root,header));
+        }
+    }else if let Ok(items)=fs::read_dir(path){
+        use std::os::windows::fs::MetadataExt;
+        for item in items{
+            check()?;
+            let Ok(item)=item else{continue;};
+            if !item.file_type().is_ok_and(|t|t.is_dir()){continue;}
+            if !hidden&&item.metadata().is_ok_and(|m|m.file_attributes()&0x2!=0){continue;}
+            children.push((item.path(),item.file_name().to_string_lossy().into_owned()));
+        }
+        children.sort_by_cached_key(|child|child.1.to_uppercase());
+    }
+    check()?;
+    Ok(children)
+}
+
+#[test]
+fn local_crumb_worker_is_bounded_and_discards_cancelled_reads(){
+    static ENTERED:AtomicBool=AtomicBool::new(false);
+    static RELEASE:AtomicBool=AtomicBool::new(false);
+    fn delayed(path:&Path,_:bool,_:bool,_:&AtomicBool)->Result<Vec<(PathBuf,String)>,String>{
+        if path==Path::new("slow"){
+            ENTERED.store(true,Ordering::Release);
+            let deadline=Instant::now()+Duration::from_secs(4);
+            while !RELEASE.load(Ordering::Acquire){
+                if Instant::now()>deadline{return Err("fixture timeout".into());}
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(vec![(path.to_path_buf(),path.to_string_lossy().into_owned())])
+    }
+    let ctx=egui::Context::default();let mut cache=CrumbCache::default();
+    let a=(CrumbPath::Local("slow".into()),false,false,None);
+    let b=(CrumbPath::Local("next".into()),false,false,None);
+    let start=Instant::now();
+    assert!(cache.poll_local_with(a.clone(),&ctx,delayed).is_none());
+    assert!(start.elapsed()<Duration::from_millis(250));
+    let deadline=Instant::now()+Duration::from_secs(3);
+    while !ENTERED.load(Ordering::Acquire){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));}
+    cache.cancel_read();
+    for _ in 0..100{assert!(cache.poll_local_with(b.clone(),&ctx,delayed).is_none());}
+    RELEASE.store(true,Ordering::Release);
+    loop{
+        if let Some(rows)=cache.poll_local_with(b.clone(),&ctx,delayed){assert_eq!(rows[0].1,"next");break;}
+        assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));
+    }
+    assert!(cache.get(&a,None).is_none());
 }
 
 #[test]
@@ -838,12 +922,15 @@ impl App {
             let drive_root = i == 0 && count == 1 && label.len() == 3 && label.as_bytes()[1] == b':';
             let tip = pane_text(&self.language_pack, "NDR.UI_PANE_SUBFOLDERS", "Subfolders", "하위 폴더");
             ui.menu_button(RichText::new("▼").size(10.0).weak(), |ui| {
-                let children = self.crumb_children(index, &path, drive_root);
+                let Some(children)=self.poll_crumb_children(index,&path,drive_root)else{
+                    ui.spinner();return;
+                };
                 if children.is_empty() {
                     ui.add_enabled(false, egui::Button::new(pane_text(&self.language_pack, "NDR.UI_PANE_NO_SUBFOLDERS", "No subfolders", "하위 폴더 없음")));
                 }
-                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                    for (child, header) in children.iter() {
+                let row_height=ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().max_height(400.0).show_rows(ui,row_height,children.len(),|ui,range| {
+                    for (child, header) in &children[range] {
                         if ui.button(header).clicked() {
                             chosen = Some(AddressAction::Navigate(CrumbTarget::Local(child.clone())));
                             ui.close();
@@ -875,51 +962,20 @@ impl App {
             let key=(CrumbPath::Remote(path.to_string_lossy().into_owned()),drives,pane.show_hidden,Some(index));
             return self.crumb_cache.poll_remote(key,remote,&self.egui_ctx);
         }
-        self.crumb_cache.cancel_read();
-        Some(self.crumb_children(index,path,drives))
-    }
-    // Only local callers use this synchronous helper. Remote LIST always
-    // goes through poll_crumb_children on a bounded worker lane.
-    pub(super) fn crumb_children(&mut self, index: usize, path: &Path, drives: bool) -> Arc<CrumbListing> {
-        let pane=&self.panes[index];
-        if pane.archive.is_some()||pane.remote.is_some(){return Arc::new(CrumbListing::default());}
+        if pane.archive.is_some(){self.crumb_cache.cancel_read();return Some(Arc::new(CrumbListing::default()));}
         let key=(CrumbPath::Local(path.to_path_buf()),drives,pane.show_hidden,None);
-        if let Some(cached)=self.crumb_cache.get(&key,None){return cached;}
-        let children: Vec<(PathBuf, String)> = if drives {
-            native::drives()
-                .into_iter()
-                .map(|root| {
-                    let name = root.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
-                    let header = match native::volume_label(&root).filter(|l| !l.trim().is_empty()) {
-                        Some(label) => format!("{label} ({name})"),
-                        None => name,
-                    };
-                    (root, header)
-                })
-                .collect()
-        } else {
-            let hidden = self.panes[index].show_hidden;
-            fs::read_dir(path)
-                .map(|items| {
-                    items
-                        .filter_map(Result::ok)
-                        .filter(|item| item.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                        .filter(|item| {
-                            use std::os::windows::fs::MetadataExt;
-                            hidden || item.metadata().map(|m| m.file_attributes() & 0x2 == 0).unwrap_or(true)
-                        })
-                        .map(|item| (item.path(), item.file_name().to_string_lossy().into_owned()))
-                        .collect::<Vec<_>>()
-                })
-                .map(|mut children| {
-                    // Original FUN_0048c548 uses FindFirstFileW/FindNextFileW order (NTFS = upper-cased name order). Fixed: read_dir order
-                    // is unspecified and could differ from name order.
-                    children.sort_by_cached_key(|child| child.1.to_uppercase());
-                    children
-                })
-                .unwrap_or_default()
-        };
-        self.crumb_cache.insert(key,None,children)
+        self.crumb_cache.poll_local(key,&self.egui_ctx)
+    }
+
+    // Tests wait for exactly the same asynchronous path used by the UI.
+    #[cfg(test)]
+    pub(super) fn crumb_children(&mut self,index:usize,path:&Path,drives:bool)->Arc<CrumbListing>{
+        let end=Instant::now()+Duration::from_secs(20);
+        loop{
+            if let Some(rows)=self.poll_crumb_children(index,path,drives){return rows;}
+            assert!(Instant::now()<end,"breadcrumb read timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub(super) fn go_crumb(&mut self, index: usize, target: CrumbTarget) {

@@ -500,12 +500,56 @@ pub fn sort_pane_entries(
     category_mode: &str,
     group_descending: bool,
 ) {
+    if group_mode=="None"&&options.file_mode=="None"&&effective_folder_sort(options).0=="None"{
+        return sort_unsorted_pane(entries);
+    }
     let parents = stable_partition_prefix(entries, Entry::is_parent);
     let rows = &mut entries[parents..];
     sort_entries(rows, options, color);
     sort_groups(rows, group_mode, category_mode, group_descending);
     let drives = stable_partition_prefix(rows, |e| !e.drive);
     rows[drives..].sort_by(|a, b| a.path.cmp(&b.path));
+}
+
+// No grouping or explicit sort: compose the three stable partitions
+// and file priority into a single small permutation. Drives keep the
+// same intermediate folder/file priority for equal drive paths.
+fn unsorted_pane_rank(e:&Entry)->usize{
+    if e.is_parent(){0}
+    else if e.drive{if e.is_dir{5}else{priority_rank(e) as usize+4}}
+    else if e.is_dir{1}
+    else{priority_rank(e) as usize}
+}
+fn sort_unsorted_pane(entries:&mut [Entry]){
+    let mut counts=[0usize;9];
+    let mut ordered=true;
+    let mut previous=0;
+    for entry in entries.iter(){
+        let rank=unsorted_pane_rank(entry);
+        ordered &= rank>=previous;
+        previous=rank;
+        counts[rank]+=1;
+    }
+    let drive_start=counts[..5].iter().sum::<usize>();
+    if !ordered{
+        let mut next=counts;
+        let mut offset=0;
+        for count in &mut next{let len=*count;*count=offset;offset+=len;}
+        if let Ok(n)=u32::try_from(entries.len()){
+            let mut order=vec![0u32;n as usize];
+            for (i,row) in entries.iter().enumerate(){
+                let at=&mut next[unsorted_pane_rank(row)];order[*at]=i as u32;*at+=1;
+            }
+            apply_small_order(entries,&mut order);
+        }else{
+            let mut order=vec![0usize;entries.len()];
+            for (i,row) in entries.iter().enumerate(){
+                let at=&mut next[unsorted_pane_rank(row)];order[*at]=i;*at+=1;
+            }
+            apply_order(entries,&mut order);
+        }
+    }
+    entries[drive_start..].sort_by(|a,b|a.path.cmp(&b.path));
 }
 
 /// Folder sort "Auto" = original foldersort 0 (the default). TNXFileList sort FUN_007d3350: with folder type 0 the folders take the file
@@ -1161,6 +1205,26 @@ mod tests {
         for (a, b) in expected.iter().zip(actual) {
             assert_eq!((&a.path, &a.name, a.is_dir, a.size, a.modified, a.hidden, a.attributes, a.drive),
                 (&b.path, &b.name, b.is_dir, b.size, b.modified, b.hidden, b.attributes, b.drive));
+        }
+    }
+
+    #[test]
+    fn unsorted_pane_combined_buckets_match_legacy_with_equal_drive_paths(){
+        let opts=options("None","None",false);
+        for seed in 0..64usize{
+            let mut rows=(0..513).map(|i|{
+                let n=(i*7919+seed*71)%513;
+                let mut e=entry(&format!("item-{i}"),n%5==0, i as u64,match n%3{
+                    0=>0,1=>FILE_ATTRIBUTE_PINNED, _=>FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                });
+                if n%13==0{e=Entry::parent_item(PathBuf::from(format!("parent-{i}")),None);}
+                else if n%7==0{e.drive=true;e.path=PathBuf::from(format!("drive-{}",n%3));}
+                e
+            }).collect::<Vec<_>>();
+            let mut expected=rows.clone();
+            partitioned_pane_reference(&mut expected,&opts,&|_|0,"None","Auto",false);
+            sort_pane_entries(&mut rows,&opts,&|_|0,"None","Auto",false);
+            assert_same_rows(&expected,&rows);
         }
     }
 

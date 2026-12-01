@@ -224,51 +224,82 @@ impl Default for SystemHooks {
     }
 }
 
-/// C# ChecksumAlgorithm (submenu checksum:Crc32 etc.). None means all four.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ChecksumAlgorithm {
-    Crc32,
-    Md5,
-    Sha1,
-    Sha256,
+/// One modal owns all four hashes per selected file. The cancellation
+/// token belongs to this dialog, not to a later opening of the same tool.
+pub(super) struct ChecksumFile {
+    pub name: String,
+    pub result: Option<Result<ndr::tools::Checksums,String>>,
 }
-
-impl ChecksumAlgorithm {
-    pub(super) fn parse(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "crc32" => Some(Self::Crc32),
-            "md5" => Some(Self::Md5),
-            "sha1" => Some(Self::Sha1),
-            "sha256" => Some(Self::Sha256),
-            _ => None,
-        }
+pub(super) struct ChecksumForm {
+    pub files: Vec<ChecksumFile>,
+    pub selected: usize,
+    pub cancel: Arc<AtomicBool>,
+}
+impl ChecksumForm {
+    pub(super) fn new(names:impl IntoIterator<Item=String>)->Self{
+        Self{files:names.into_iter().map(|name|ChecksumFile{name,result:None}).collect(),selected:0,cancel:Arc::new(AtomicBool::new(false))}
     }
-    fn label(self) -> &'static str {
-        match self {
-            Self::Crc32 => "CRC",
-            Self::Md5 => "MD5",
-            Self::Sha1 => "SHA-1",
-            Self::Sha256 => "SHA-256",
-        }
+    pub(super) fn hash(&self,slot:usize)->Option<&str>{
+        let hash=self.files.get(self.selected)?.result.as_ref()?.as_ref().ok()?;
+        match slot{0=>Some(&hash.crc32),1=>Some(&hash.md5),2=>Some(&hash.sha1),3=>Some(&hash.sha256),_=>None}
     }
 }
+impl Drop for ChecksumForm {
+    fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed);}
+}
 
-/// Checksum window text: "name\r\nresult" entries joined by blank lines.
-pub(super) fn checksum_text(items: &[(String, ndr::tools::Checksums)], algorithm: Option<ChecksumAlgorithm>) -> String {
-    items
-        .iter()
-        .map(|(name, hash)| {
-            let result = match algorithm {
-                Some(ChecksumAlgorithm::Crc32) => format!("CRC {}", hash.crc32),
-                Some(ChecksumAlgorithm::Md5) => format!("MD5 {}", hash.md5),
-                Some(ChecksumAlgorithm::Sha1) => format!("SHA-1 {}", hash.sha1),
-                Some(ChecksumAlgorithm::Sha256) => format!("SHA-256 {}", hash.sha256),
-                None => format!("CRC32   {}\r\nMD5     {}\r\nSHA-1   {}\r\nSHA-256 {}", hash.crc32, hash.md5, hash.sha1, hash.sha256),
-            };
-            format!("{name}\r\n{result}")
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n\r\n")
+/// The existing localized Copy/Close/Calculating/Error captions are reused
+/// in every language. Read-only values stay selectable and wrap on narrow
+/// viewports instead of forcing the entire modal beyond the viewport.
+pub(super) fn checksum_ui(ui:&mut egui::Ui,form:&mut ChecksumForm,language:&compat::Language,screen:egui::Rect)->Option<usize>{
+    let width=(screen.width()-48.0).clamp(140.0,620.0);
+    ui.set_width(width);ui.set_max_width(width);
+    let copy=language.text("RES.COPY","Copy").replace('&',"").trim().to_owned();
+    let close=language.text("formCleanup.Caption.btnClose","Close").replace('&',"");
+    let calculating=language.text("RES.CALCULATING","Calculating...");
+    let error=language.text("RES.ERROR","ERROR");
+    let mut choice=None;
+    if form.files.len()>1{
+        ui.horizontal(|ui|{
+            if ui.add_enabled(form.selected>0,egui::Button::new("<")).clicked(){form.selected-=1;}
+            ui.label(format!("{} / {}",form.selected+1,form.files.len()));
+            if ui.add_enabled(form.selected+1<form.files.len(),egui::Button::new(">")).clicked(){form.selected+=1;}
+        });
+    }
+    let Some(file)=form.files.get(form.selected)else{return Some(4)};
+    ui.add(egui::Label::new(RichText::new(&file.name).strong()).truncate()).on_hover_text(&file.name);
+    ui.add_space(6.0);
+    let max_height=(screen.height()-170.0).clamp(65.0,330.0);
+    egui::ScrollArea::vertical().id_salt("checksum-values").max_height(max_height).auto_shrink([false,true]).show(ui,|ui|{
+        ui.set_max_width(width-12.0);
+        for (slot,name) in ["CRC32","MD5","SHA-1","SHA-256"].into_iter().enumerate(){
+            let value=form.hash(slot);
+            ui.push_id(slot,|ui|{
+                ui.horizontal(|ui|{
+                    ui.label(RichText::new(name).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                        let button=egui::Button::new(&copy).wrap().min_size(egui::vec2(76.0,24.0));
+                        if ui.add_enabled(value.is_some(),button).clicked(){choice=Some(slot);}
+                    });
+                });
+                if let Some(value)=value{
+                    ui.add(egui::Label::new(RichText::new(value).monospace()).selectable(true).wrap());
+                }else{
+                    ui.label(if file.result.is_none(){calculating.as_str()}else{error.as_str()});
+                }
+            });
+            ui.add_space(3.0);
+            if slot!=3{ui.separator();}
+        }
+        if let Some(Err(message))=&file.result{
+            ui.add_space(3.0);ui.add(egui::Label::new(message.as_str()).wrap().selectable(true));
+        }
+    });
+    ui.add_space(8.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+        if ui.add_sized([90.0,25.0],egui::Button::new(close)).clicked(){choice=Some(4);}
+    });
+    choice
 }
 
 /// Target files (item keys inside an archive): (shown name, path or key).
@@ -339,83 +370,52 @@ impl App {
         SourceFiles { archive: pane.archive.clone(), files }
     }
 
-    /// C# ChecksumAsync: computes all four (or the chosen one) per file into a text window ("checksum" or "CRC checksum" etc.).
-    /// CRC, MD5 and SHA1 from the original submenu use the original TfChecksum (`original_checksum`); SHA-256 and all four use the C# text window.
-    pub(super) fn checksum_command(&mut self, algorithm: Option<ChecksumAlgorithm>) {
-        if let Some(algorithm) = algorithm.filter(|a| *a != ChecksumAlgorithm::Sha256) {
-            return self.original_checksum(algorithm);
+    /// Unified checksum: selected files, one sequential read per file,
+    /// all four digests. A closed dialog cancels its own worker and cannot
+    /// publish late results into a subsequently opened modal.
+    pub(super) fn checksum_command(&mut self) {
+        let pane=&self.panes[self.active];
+        if pane.loading||pane.remote.is_some()||super::panes::is_drives(&pane.path)
+            || (pane.vault.is_some()&&!self.vault_has_filesystem(self.active)){return;}
+        let sources=self.selected_files();
+        if sources.files.is_empty(){
+            return self.system_box("",&self.language_pack.text("NDR.UI_TOOLS_CHECKSUM_SELECT","Select the files to checksum."),MB_OK,|_,_,_|{});
         }
-        let sources = self.selected_files();
-        if sources.files.is_empty() {
-            return self.system_box("", &self.language_pack.text("NDR.UI_TOOLS_CHECKSUM_SELECT", "Select the files to checksum."), MB_OK, |_, _, _| {});
-        }
-        let base = self.language_pack.text("NDR.UI_TOOLS_CHECKSUM_TITLE", "Checksum");
-        let title = match algorithm {
-            Some(a) => format!("{} {base}", a.label()),
-            None => base,
-        };
-        let tx = self.async_tx.clone();
-        thread::spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let outcome = sources.resolve(&cancel).and_then(|paths| {
-                sources.files.iter().zip(paths).map(|((name, _), path)| ndr::tools::checksums(&path, &cancel).map(|hash| (name.clone(), hash))).collect::<Result<Vec<_>, _>>()
-            });
-            let _ = tx.send(match outcome {
-                Ok(items) => AsyncResult::Text { title, text: checksum_text(&items, algorithm) },
-                Err(error) => AsyncResult::Warning(error),
-            });
+        let form=ChecksumForm::new(sources.files.iter().map(|(name,_)|name.clone()));
+        let cancel=form.cancel.clone();
+        let title=self.language_pack.text("NDR.UI_TOOLS_CHECKSUM_TITLE","Checksum");
+        self.push_original_dialog(title,DialogKind::Checksum(Box::new(form)),|_,_,_|{});
+        let serial=self.msgbox_serial;
+        let tx=self.async_tx.clone();
+        thread::spawn(move||{
+            for (index,(_,source)) in sources.files.iter().enumerate(){
+                if cancel.load(Ordering::Relaxed){break;}
+                // Extract only the current archive member, not the whole
+                // selection in advance. Preview-cache ownership stays with
+                // the existing archive extraction/maintenance policy.
+                let path=match &sources.archive{
+                    None=>Ok(source.clone()),
+                    Some(location)=>ndr::archive::extract_entry_to_temp(&location.file,(!location.password.is_empty()).then_some(location.password.as_str()),&source.to_string_lossy(),&cancel),
+                };
+                let result=path.and_then(|path|ndr::tools::checksums(&path,&cancel));
+                if cancel.load(Ordering::Relaxed){break;}
+                if tx.send(AsyncResult::ChecksumDone{serial,index,result}).is_err(){break;}
+            }
         });
     }
-
-    /// Original ChecksumClick (0x445bbc) + TfChecksum (FormShow 0x41af0c, end 0x41b164): only when the focused item is a file on a local or archive pane.
-    /// Title = "CRC"/"MD5"/"SHA1"; the text starts as CALCULATING and when the worker ends becomes the result (CRC = IntToHex(8 chars, upper case),
-    /// MD5/SHA1 = CryptoAPI hash in "0123456789abcdef" lower case) or ERROR. Archive items are extracted temporarily for the computation.
-    /// Worker (FUN_0041ac48 by +0x2c): 0 = CRC32 (FUN_0041a900 → FUN_0041a506, 64 KB ReadFile chunks, result ~crc), 1 = MD5 (FUN_0041a9c8, CALG 0x8003),
-    /// 2 = SHA1 (FUN_0041ab08, CALG 0x8004), both through FUN_0041a5c4.
-    fn original_checksum(&mut self, algorithm: ChecksumAlgorithm) {
-        let pane = &self.panes[self.active];
-        if super::panes::is_drives(&pane.path) {
-            return;
-        }
-        let Some(entry) = pane.entries.get(pane.cursor).filter(|e| !e.is_dir) else { return };
-        let actual = if pane.vault.is_some() {
-            self.command_directory(self.active).join(&entry.name)
-        } else { entry.path.clone() };
-        let sources = SourceFiles { archive: pane.archive.clone(), files: vec![(entry.name.clone(), actual)] };
-        let (caption, name) = match algorithm {
-            ChecksumAlgorithm::Crc32 => ("CRC", "crc32"),
-            ChecksumAlgorithm::Md5 => ("MD5", "md5"),
-            _ => ("SHA1", "sha1"),
-        };
-        let calculating = self.language_pack.text("RES.CALCULATING", "Calculating...");
-        self.push_original_dialog(caption.into(), DialogKind::Checksum { value: calculating, ready: false }, |_, _, _| {});
-        let serial = self.msgbox_serial;
-        let tx = self.async_tx.clone();
-        thread::spawn(move || {
-            let cancel = AtomicBool::new(false);
-            let path = sources.resolve(&cancel).ok().and_then(|paths| paths.into_iter().next());
-            let value = path.and_then(|path| ndr::tools::checksum(&path, name).ok()).map(|hash| if name == "crc32" { hash } else { hash.to_ascii_lowercase() });
-            let _ = tx.send(AsyncResult::ChecksumDone { serial, value });
-        });
-    }
-
-    /// Original FUN_0041b164: an empty result shows ERROR with a disabled copy button, otherwise the result with an enabled copy button. Dropped when the window is already closed.
-    pub(super) fn checksum_done(&mut self, serial: u64, value: Option<String>) {
-        let error = self.language_pack.text("RES.ERROR", "ERROR");
-        let Some(dialog) = self.original_dialogs.iter_mut().find(|d| d.serial == serial) else { return };
-        if let DialogKind::Checksum { value: shown, ready } = &mut dialog.kind {
-            *ready = value.as_ref().is_some_and(|v| !v.is_empty());
-            *shown = value.filter(|v| !v.is_empty()).unwrap_or(error);
+    pub(super) fn checksum_done(&mut self,serial:u64,index:usize,result:Result<ndr::tools::Checksums,String>){
+        let Some(dialog)=self.original_dialogs.iter_mut().find(|d|d.serial==serial)else{return};
+        if let DialogKind::Checksum(form)=&mut dialog.kind{
+            if !form.cancel.load(Ordering::Relaxed){
+                if let Some(file)=form.files.get_mut(index){file.result=Some(result);}
+            }
         }
     }
-
-    /// Original btnCopyClick (0x41b0ec): copies the text of the top checksum window to the clipboard.
-    pub(super) fn copy_checksum(&mut self) {
-        let Some(DialogKind::Checksum { value, ready: true }) = self.original_dialogs.last().map(|d| &d.kind) else { return };
-        let text = value.clone();
-        if let Err(error) = (self.clipboard_writer)(&text) {
-            self.status = error;
-        }
+    /// Copy the raw value, without algorithm labels or line breaks.
+    pub(super) fn copy_checksum(&mut self,slot:usize){
+        let Some(DialogKind::Checksum(form))=self.original_dialogs.last().map(|d|&d.kind)else{return};
+        let Some(value)=form.hash(slot)else{return};
+        if let Err(error)=(self.clipboard_writer)(value){self.status=error;}
     }
 
     /// C# MergeTextFilesAsync: two or more files -> save dialog -> (extract temporarily inside an archive) -> same path check -> choose a separator -> concatenate.

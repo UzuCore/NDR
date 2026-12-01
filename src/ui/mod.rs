@@ -883,8 +883,8 @@ enum AsyncResult {
     UpdatePhase(ndr::update::UpdatePhase),
     /// Info bar disk data (panel, listing generation, (drive letter, free, total)).
     DiskCapacity { pane: usize, serial: u64, disk: Option<(String, u64, u64)> },
-    /// Original TfChecksum computation finished (dialog number, result text; None on failure).
-    ChecksumDone { serial: u64, value: Option<String> },
+    /// A complete set of digests for one file, owned by one checksum dialog.
+    ChecksumDone { serial: u64, index:usize, result:Result<ndr::tools::Checksums,String> },
     /// Read a shell overlay icon (C# ProcessShellOverlayIcons). None means use the extension icon.
     OverlayIcon { path: PathBuf, image: Option<(usize, usize, Vec<u8>)> },
     /// Original FUN_004408f8: panel FTP connection succeeded / failed.
@@ -1727,7 +1727,7 @@ impl App {
             // waiting on a connection performing network I/O.
             let now=Instant::now();
             self.prune_remote_browse_caches(now);
-            if self.skin_crumb_menu.is_none(){self.crumb_cache.prune_idle(now);}
+            if self.skin_crumb_menu.is_none()&&!egui::Popup::is_any_open(ctx){self.crumb_cache.prune_idle(now);}
             self.folder_size_prune_at = now;
         }
         if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||!self.crumb_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
@@ -2426,7 +2426,7 @@ impl App {
                     if let Some(progress) = self.update_progress.as_mut() { progress.phase = phase; }
                 }
                 AsyncResult::DiskCapacity{pane,serial,disk}=>self.finish_disk_capacity(pane,serial,disk),
-                AsyncResult::ChecksumDone { serial, value } => self.checksum_done(serial, value),
+                AsyncResult::ChecksumDone { serial,index,result } => self.checksum_done(serial,index,result),
                 AsyncResult::FtpConnectFinished { pane, serial, request, result } => self.ftp_connect_finished(pane, serial, *request, result),
                 AsyncResult::FtpEdited { pane, session, focus, error } => self.ftp_edited(pane, session, focus, error),
                 AsyncResult::FtpReply { pane, session, result } => self.ftp_reply(pane, session, result),
@@ -2960,7 +2960,7 @@ impl eframe::App for App {
         } else {
             self.poll_shell_menu(ctx, ndr::shell_menu::show);
         }
-        if self.skin_crumb_menu.is_none(){self.crumb_cache.cancel_read();}
+        if self.skin_crumb_menu.is_none()&&!egui::Popup::is_any_open(ctx){self.crumb_cache.cancel_read();}
         // Count left button presses by the Windows double-click rule (so presses in frames that do not draw the list are not missed).
         let _ = panes::windows_double_press(ctx);
         // Fixed (user report: flicker when starting maximized): winit with_maximized showed an empty window with ShowWindow(SW_MAXIMIZE) before the first frame.

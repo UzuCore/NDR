@@ -20,12 +20,19 @@ pub struct Checksums {
 }
 pub fn checksums(path: &Path, cancel: &AtomicBool) -> Result<Checksums, String> {
     use md5::Digest;
-    let mut input = open_read(path)?;
+    check_cancel(cancel)?;
+    ensure_plain_path(path)?;
+    let input=fsops::open_read_sequential(path,1024*1024)?;
+    let mut input=input;
+    check_cancel(cancel)?;
     let (mut md5, mut sha1, mut sha256, mut crc) = (md5::Md5::new(), sha1::Sha1::new(), sha2::Sha256::new(), crc32fast::Hasher::new());
     let mut buffer = vec![0; 1024 * 1024];
     loop {
         check_cancel(cancel)?;
-        let n = input.read(&mut buffer).map_err(|e| e.to_string())?;
+        let n = match input.read(&mut buffer) {
+            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+            other=>other.map_err(|e|e.to_string())?,
+        };
         if n == 0 {
             break;
         }
@@ -35,6 +42,7 @@ pub fn checksums(path: &Path, cancel: &AtomicBool) -> Result<Checksums, String> 
         sha256.update(data);
         crc.update(data);
     }
+    check_cancel(cancel)?;
     Ok(Checksums { crc32: format!("{:08X}", crc.finalize()), md5: format!("{:X}", md5.finalize()), sha1: format!("{:X}", sha1.finalize()), sha256: format!("{:X}", sha256.finalize()) })
 }pub fn checksum(path: &Path, algorithm: &str) -> Result<String, String> {
     ensure_plain_path(path)?;
@@ -1314,6 +1322,18 @@ mod tests {
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
         );
         assert_eq!(checksum(&p.join("a"), "crc32").unwrap(), "352441C2");
+        let all=checksums(&p.join("a"),&AtomicBool::new(false)).unwrap();
+        assert_eq!(all.crc32,"352441C2");
+        assert_eq!(all.md5,"900150983CD24FB0D6963F7D28E17F72");
+        assert_eq!(all.sha1,"A9993E364706816ABA3E25717850C26C9CD0D89D");
+        assert_eq!(all.sha256,"BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD");
+        assert!(checksums(&p.join("a"),&AtomicBool::new(true)).is_err());
+        fs::write(p.join("empty"),[]).unwrap();
+        let empty=checksums(&p.join("empty"),&AtomicBool::new(false)).unwrap();
+        assert_eq!(empty.crc32,"00000000");
+        assert_eq!(empty.md5,"D41D8CD98F00B204E9800998ECF8427E");
+        assert_eq!(empty.sha1,"DA39A3EE5E6B4B0D3255BFEF95601890AFD80709");
+        assert_eq!(empty.sha256,"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855");
         assert!(checksum(&p.join("a"), "unknown").is_err());
         fs::remove_dir_all(p).unwrap();
     }

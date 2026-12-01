@@ -76,8 +76,8 @@ pub(super) enum DialogKind {
 
     /// C# FileConflictWindow.
     FileConflict(Box<super::file_operation::ConflictForm>),
-    /// Original TfChecksum (title CRC/MD5/SHA1): result text (initially CALCULATING, ERROR on failure) and a Copy button that becomes enabled once the result is ready.
-    Checksum { value: String, ready: bool },
+    /// Unified checksum results, independently copyable for each algorithm.
+    Checksum(Box<super::tools_dialog::ChecksumForm>),
 }
 
 /// C# ChoiceDialog: instruction text, a selection box (initial choice is `selected`), OK/Cancel.
@@ -1005,21 +1005,9 @@ impl App {
                         outcome = if ok { Outcome::Ok } else { Outcome::Cancel };
                     }
                 }
-                DialogKind::Checksum { value, ready } => {
-                    // Original TfChecksum DFM (client 288×92): centered borderless read-only eChecksum (20,24, 249×17),
-                    // btnCopy (48,56, 193×25) becomes enabled and takes focus once the result is ready (Enter = copy). Esc = close (FormKeyDown).
-                    let (area, _) = ui.allocate_exact_size(egui::vec2(288.0, 92.0), egui::Sense::hover());
-                    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(at(20.0, 24.0, 249.0, 17.0)).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
-                        ui.add(egui::Label::new(RichText::new(value.as_str()).color(text_color)).selectable(true).truncate());
-                    });
-                    let copy = self.language_pack.text("formChecksum.Caption.btnCopy", "Copy to Clipboard(&C)").replace('&', "");
-                    let clicked = put_enabled(ui, at(48.0, 56.0, 193.0, 25.0), *ready, egui::Button::new(copy)).clicked();
-                    if clicked {
-                        outcome = Outcome::Choice(0);
-                    }
-                    if enter && *ready {
-                        outcome = Outcome::Choice(0);
+                DialogKind::Checksum(form) => {
+                    if let Some(slot)=super::tools_dialog::checksum_ui(ui,form,&self.language_pack,screen){
+                        outcome=if slot==4{Outcome::Cancel}else{Outcome::Choice(slot)};
                     }
                 }
                 DialogKind::Favorites(form) => {
@@ -1297,8 +1285,8 @@ impl App {
 
             (_, DialogKind::FileConflict(_)) => DialogResult::FileConflict(None),
             // Original btnCopyClick: copy the result text to the clipboard (window stays open).
-            (Outcome::Choice(0), DialogKind::Checksum { .. }) => return self.copy_checksum(),
-            (_, DialogKind::Checksum { .. }) => DialogResult::Checksum,
+            (Outcome::Choice(slot), DialogKind::Checksum(_)) => return self.copy_checksum(slot),
+            (_, DialogKind::Checksum(_)) => DialogResult::Checksum,
             (Outcome::Ok, DialogKind::Prompt { value, .. }) => DialogResult::Text(Some(value.clone())),
             (Outcome::Cancel, DialogKind::Prompt { .. }) => DialogResult::Text(None),
             (_, DialogKind::Rename { .. }) => DialogResult::Rename(None),
