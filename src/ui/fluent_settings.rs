@@ -210,7 +210,7 @@ use super::super::original_dialogs::{put_left_centered, take_dialog_char};
 // Settings-only Fluent metrics: draw within the exact legacy slots rather than
 // allowing widget minimum sizes to enlarge or misalign neighbouring controls.
 const FIELD_HEIGHT: f32 = 30.0;
-use super::super::form_widgets::{mix, ink, accent, outline, panel, muted_ink, contrast_ink, text_width, wrap_height, wrapped_job, wrapped_option, flow_buttons};
+use super::super::form_widgets::{mix, ink, accent, outline, panel, muted_ink, contrast_ink, text_width, wrap_height, wrapped_job, wrapped_option};
 
 #[cfg(test)]
 use super::super::form_widgets::option;
@@ -218,35 +218,109 @@ use super::super::form_widgets::option;
 fn centered_height(rect:egui::Rect,h:f32)->egui::Rect {
     egui::Rect::from_center_size(rect.center(),egui::vec2(rect.width(),rect.height().min(h)))
 }
-/// Keep the full tab strip within normal-size dialogs. Long translations
-/// share available space proportionally; compact screens still scroll.
-#[cfg(test)]
-fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
-    if measured.is_empty(){return Vec::new();}
-    let min=42.0_f32;
-    let available=(width.max(560.0)-4.0-2.0*(measured.len()-1) as f32).max(min*measured.len() as f32);
-    let desired:Vec<_>=measured.iter().map(|w|(w+22.0).max(min)).collect();
-    let total: f32=desired.iter().sum();
-    // A compact dialog already scrolls its tabs horizontally. Do not
-    // truncate translated names merely to fit an invisible 560px strip.
-    if width<560.0{
-        // A selected tab must fit inside the horizontal viewport even at
-        // extreme widths. Its existing hover tooltip retains the full name.
-        let max=(width-12.0).max(min);
-        return desired.into_iter().map(|w|w.min(max)).collect();
+const TAB_GAP:f32=1.0;
+const TAB_MIN_WIDTH:f32=44.0;
+struct TabStrip{slots:Vec<egui::Rect>,width:f32,height:f32,scroll:bool}
+fn tab_caption_job(ui:&egui::Ui,text:&str,width:f32,color:egui::Color32)->egui::text::LayoutJob{
+    let mut job=wrapped_job(ui,text,(width-14.0).max(1.0),color);
+    job.wrap.break_anywhere=false;job
+}
+fn tab_caption_height(ui:&egui::Ui,text:&str,width:f32)->f32{
+    let job=tab_caption_job(ui,text,width,egui::Color32::WHITE);
+    ui.fonts_mut(|f|f.layout_job(job).size().y.ceil())+10.0
+}
+fn tab_word_width(ui:&egui::Ui,text:&str)->f32{
+    (text.split_whitespace().map(|word|text_width(ui,word)).fold(0.0_f32,f32::max)+18.0).ceil().max(TAB_MIN_WIDTH)
+}
+
+/// Tabs are navigation, not an ordinary wrapping button group. Keep them
+/// on one continuous strip. Distribute the available width between tabs
+/// rather than leaving gaps or wrapping an orphaned tab to another row.
+/// At normal sizes permit two lines within a tab when needed; at compact
+/// sizes prefer horizontal scrolling to squeezed or truncated labels.
+fn tab_strip(ui:&egui::Ui,captions:&[String],width:f32)->TabStrip{
+    let width=width.max(1.0);
+    if captions.is_empty(){return TabStrip{slots:Vec::new(),width,height:0.0,scroll:false};}
+    let n=captions.len() as f32;
+    let gaps=TAB_GAP*(n-1.0);
+    let available=(width-gaps).max(0.0);
+    let compact:Vec<_>=captions.iter().map(|s|(text_width(ui,s)+18.0).ceil().max(TAB_MIN_WIDTH)).collect();
+    let desired:Vec<_>=compact.iter().map(|w|w+4.0).collect();
+    let total=compact.iter().sum::<f32>();
+    let height_for=|label:&str,w:f32|tab_caption_height(ui,label,w);
+    let line_limit=ui.text_style_height(&egui::TextStyle::Body)*2.0+12.0;
+    let fitted=if total<=available{
+        // All labels fit on one line. Share surplus width evenly so the
+        // outer edges of the strip line up with the page frame.
+        let extra=(available-total)/n;
+        Some(compact.iter().map(|w|w+extra).collect::<Vec<_>>())
+    }else if width>=620.0&&available>=n*TAB_MIN_WIDTH{
+        // Reserve the widest complete word. Binary-search the smallest
+        // additional width that allows the caption to occupy two lines.
+        // This prevents an orphaned final letter on an otherwise short tab.
+        let floors:Vec<_>=captions.iter().zip(&compact).map(|(s,full)|{
+            let mut lo=tab_word_width(ui,s).min(*full);
+            if height_for(s,lo)<=line_limit{return lo;}
+            let mut hi=*full;
+            while hi-lo>0.5{
+                let mid=(lo+hi)*0.5;
+                if height_for(s,mid)<=line_limit{hi=mid;}else{lo=mid;}
+            }
+            hi.ceil().min(*full)
+        }).collect();
+        let minimum=floors.iter().sum::<f32>();
+        if minimum>available{None}else{
+            let room=(available-minimum).max(0.0);
+            let ratio=(room/(total-minimum).max(1.0)).clamp(0.0,1.0);
+            let widths:Vec<_>=compact.iter().zip(floors).map(|(full,low)|low+(full-low)*ratio).collect();
+            captions.iter().zip(&widths).all(|(s,w)|height_for(s,*w)<=line_limit).then_some(widths)
+        }
+    }else{None};
+    let scroll=fitted.is_none();
+    let widths=fitted.unwrap_or_else(||desired.into_iter().map(|w|w.min(width)).collect());
+    let mut x=0.0;
+    let mut slots=Vec::with_capacity(widths.len());
+    let mut height=30.0_f32;
+    for (i,w) in widths.into_iter().enumerate(){
+        let w=if !scroll&&i+1==captions.len(){(width-x).max(1.0)}else{w};
+        height=height.max(height_for(&captions[i],w));
+        slots.push(egui::Rect::from_min_size(egui::pos2(x,0.0),egui::vec2(w,0.0)));
+        x+=w+TAB_GAP;
     }
-    if total<=available{return desired;}
-    // First remove surplus padding, then truncate only when the full
-    // translated labels cannot fit. Every label retains its tooltip.
-    let compact:Vec<_>=measured.iter().map(|w|(w+14.0).max(min)).collect();
-    let compact_total:f32=compact.iter().sum();
-    if compact_total<=available {
-        let t=((available-compact_total)/(total-compact_total).max(1.0)).clamp(0.0,1.0);
-        return compact.iter().zip(desired).map(|(c,d)|c+(d-c)*t).collect();
-    }
-    let room=(available-min*measured.len() as f32).max(0.0);
-    let excess=(compact_total-min*measured.len() as f32).max(1.0);
-    compact.iter().map(|w|min+(w-min)*room/excess).collect()
+    for r in &mut slots{r.max.y=height;}
+    let strip_width=slots.last().map_or(0.0,|r|r.right());
+    TabStrip{slots,width:strip_width,height,scroll}
+}
+
+/// Allocate the strip exactly once. push_id/scope also reserves layout
+/// space, even when its contents only paint/interact at absolute rects.
+/// Using it for each tab used to add nine phantom rows beneath the strip.
+fn draw_settings_tabs(ui:&mut egui::Ui,captions:&[String],width:f32,selected:&mut usize)->f32{
+    let plan=tab_strip(ui,captions,width);
+    let ids:Vec<_>=(0..captions.len()).map(|i|ui.make_persistent_id(("settings-tab",i))).collect();
+    let reveal_id=ui.id().with("settings-selected-tab-v3");
+    let previous=*selected;
+    let reveal=ui.ctx().data_mut(|d|{
+        let current=(previous,width.to_bits(),plan.width.to_bits());
+        let old=d.get_temp::<(usize,u32,u32)>(reveal_id);d.insert_temp(reveal_id,current);old!=Some(current)
+    });
+    let start=ui.cursor().min.y;
+    let mut draw_row=|ui:&mut egui::Ui|{
+        let (area,_)=ui.allocate_exact_size(egui::vec2(plan.width,plan.height),egui::Sense::hover());
+        for (i,slot) in plan.slots.iter().enumerate(){
+            let r=slot.translate(area.min.to_vec2());
+            let response=button_with_id(ui,r,&captions[i],i==previous,ids[i],true);
+            if plan.scroll&&((reveal&&i==previous)||response.gained_focus()){
+                response.scroll_to_me(Some(egui::Align::Center));
+            }
+            if response.clicked(){*selected=i;}
+        }
+    };
+    if plan.scroll{
+        egui::ScrollArea::horizontal().id_salt("fluent-tabs").max_width(width).max_height(plan.height+4.0).auto_shrink([false,true]).animated(false).show(ui,draw_row);
+    }else{draw_row(ui);}
+    // Account for the actual scrollbar, but never reserve one row per tab.
+    (ui.cursor().min.y-start-ui.spacing().item_spacing.y).max(plan.height)
 }
 
 /// Keep the standard footer width when it fits. On narrow screens share
@@ -296,7 +370,11 @@ fn centered_label(ui:&mut egui::Ui,rect:egui::Rect,text:egui::RichText,wrap:bool
     ui.put(rect,widget.halign(egui::Align::Center))
 }
 fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egui::Response {
-    let r=ui.interact(rect,ui.make_persistent_id(("settings-button",text)),egui::Sense::click());
+    let id=ui.make_persistent_id(("settings-button",text));
+    button_with_id(ui,rect,text,primary,id,false)
+}
+fn button_with_id(ui:&mut egui::Ui,rect:egui::Rect,text:&str,primary:bool,id:egui::Id,tab:bool)->egui::Response{
+    let r=ui.interact(rect,id,egui::Sense::click());
     r.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),text));
     let enabled=ui.is_enabled();
     let a=accent(ui);
@@ -306,7 +384,7 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egu
     let border=if enabled&&(r.has_focus()||primary){a}else{outline(ui)};
     ui.painter().rect(rect,4,fill,egui::Stroke::new(1.0_f32,border),egui::StrokeKind::Inside);
     let fg=if primary&&enabled{contrast_ink(fill)}else{muted_ink(ui)};
-    let job=wrapped_job(ui,text,(rect.width()-14.0).max(1.0),fg);let galley=ui.fonts_mut(|f|f.layout_job(job));
+    let job=if tab{tab_caption_job(ui,text,rect.width(),fg)}else{wrapped_job(ui,text,(rect.width()-14.0).max(1.0),fg)};let galley=ui.fonts_mut(|f|f.layout_job(job));
     ui.painter_at(rect).galley(rect.center()-galley.size()*0.5,galley,fg);
     r.on_hover_text(text)
 }
@@ -810,37 +888,11 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     for (text,act) in [(&ok,SettingsAction::Ok),(&cancel,SettingsAction::Cancel),(&apply,SettingsAction::Apply)] {
         if interactive&&!popup_at_start&&take_dialog_char(ui.ctx(),Item::label(6,text).mnemonic){action=Some(act);}
     }
-    for (i,title) in form.tab_titles.iter().enumerate(){
+    for (i,title) in form.tab_titles.iter().take(count).enumerate(){
         if interactive&&!popup_at_start&&take_dialog_char(ui.ctx(),Item::label(6,title).mnemonic){form.tab=i;}
     }
-    let reveal_id=ui.id().with("settings-selected-tab-v2");
-    let selected=form.tab;
-    let reveal=ui.ctx().data_mut(|d|{
-        let current=(selected,width.to_bits());
-        let old=d.get_temp::<(usize,u32)>(reveal_id);
-        d.insert_temp(reveal_id,current);
-        old!=Some(current)
-    });
-    let captions:Vec<_>=form.tab_titles.iter().map(|s|caption(s)).collect();
-    let measured:Vec<_>=captions.iter().map(|s|text_width(ui,s)).collect();
-    let tabs_height;
-    if width>=620.0{
-        let (slots,h)=flow_buttons(ui,&captions,width,42.0,30.0,3.0);tabs_height=h;
-        let (area,_)=ui.allocate_exact_size(egui::vec2(width,h),egui::Sense::hover());
-        for (i,r) in slots.into_iter().enumerate(){let r=r.translate(area.min.to_vec2());if ui.push_id(("tab",i),|ui|button(ui,r,&captions[i],i==form.tab)).inner.clicked(){form.tab=i;}}
-    }else{
-        let widths:Vec<_>=measured.iter().map(|w|(w+22.0).max(42.0).min((width-12.0).max(42.0))).collect();
-        tabs_height=captions.iter().zip(&widths).map(|(s,w)|(wrap_height(ui,s,*w-14.0)+8.0).max(30.0)).fold(30.0,f32::max);
-        egui::ScrollArea::horizontal().id_salt("fluent-tabs").max_width(width).max_height(tabs_height+4.0).auto_shrink([false,true]).animated(false).show(ui,|ui|{
-            ui.horizontal(|ui|{ui.spacing_mut().item_spacing.x=2.0;
-                for (i,text) in captions.iter().enumerate(){
-                    let (rect,_)=ui.allocate_exact_size(egui::vec2(widths[i],tabs_height),egui::Sense::hover());
-                    let r=ui.push_id(("tab",i),|ui|button(ui,rect,text,i==form.tab)).inner;
-                    if (reveal&&i==selected)||r.gained_focus(){r.scroll_to_me(Some(egui::Align::Center));}if r.clicked(){form.tab=i;}
-                }
-            });
-        });
-    }
+    let captions:Vec<_>=form.tab_titles.iter().take(count).map(|s|caption(s)).collect();
+    let tabs_height=draw_settings_tabs(ui,&captions,width,&mut form.tab);
     let footer_captions=[caption(&cancel),caption(&ok),caption(&apply)];
     let footer_measured=std::array::from_fn(|i|text_width(ui,&footer_captions[i]));
     let footer_sizes=footer_widths(footer_measured,width);
@@ -1065,11 +1117,8 @@ mod tests { use super::*;
             let x=page_scale(width);
             assert!(553.0*x<=width-6.0,"width={width}, scale={x}");
             assert!((145.0-62.0)*x>=83.0);
-            assert!(tab_widths(&[110.;9],width).iter().sum::<f32>()+16.0<=width);
         }
         assert_eq!(page_scale(300.0),1.0);
-        assert_eq!(tab_widths(&[50.,150.,200.],300.),vec![72.,172.,222.]);
-        assert_eq!(tab_widths(&[50.,150.,200.],120.),vec![72.,108.,108.]);
         assert_eq!(footer_widths([20.,30.,40.],560.),[96.;3]);
         assert_eq!(footer_widths([20.,30.,150.],560.),[96.,96.,168.]);
         let compact=footer_widths([20.,30.,150.],250.);
@@ -1102,8 +1151,17 @@ mod tests { use super::*;
                     super::super::super::form_widgets::apply_style(ui,true);
                     let captions:Vec<_>=form.tab_titles.iter().map(|s|caption(s)).collect();
                     for width in [272.0,420.0,576.0,704.0,816.0]{
-                        let (tabs,h)=flow_buttons(ui,&captions,width,42.0,30.0,3.0);
-                        for (i,r) in tabs.iter().enumerate(){assert!(r.left()>=0.0&&r.right()<=width+0.1&&r.bottom()<=h+0.1);assert!(r.height()+0.1>=wrap_height(ui,&captions[i],r.width()-14.0)+4.0);for q in &tabs[..i]{assert!(!q.intersect(*r).is_positive());}}
+                        let plan=tab_strip(ui,&captions,width);
+                        assert_eq!(plan.slots.len(),captions.len());
+                        assert_eq!(plan.scroll,plan.width>width+0.1,"{locale}:{width}");
+                        if !plan.scroll{assert!((plan.width-width).abs()<0.1,"{locale}:{width}");}
+                        for (i,r) in plan.slots.iter().enumerate(){
+                            assert_eq!(r.top(),0.0);assert_eq!(r.bottom(),plan.height);
+                            assert!(r.width()<=width+0.1&&r.width()>=TAB_MIN_WIDTH-0.1);
+                            assert!(r.height()+0.1>=tab_caption_height(ui,&captions[i],r.width()));
+                            if !plan.scroll||tab_word_width(ui,&captions[i])<=width{assert!(r.width()+0.1>=tab_word_width(ui,&captions[i]),"{locale}:{width} word split: {}",captions[i]);}
+                            if i>0{assert!((r.left()-plan.slots[i-1].right()-TAB_GAP).abs()<0.1);}
+                        }
                         for page in 0..form.tabs.len(){
                             let mut items=project_page(&form,page,&form.tabs[page]);let (slots,height)=responsive_page_for_view(ui,&mut items,width,page,550.0);
                             for (i,item) in items.iter().enumerate(){
@@ -1128,6 +1186,49 @@ mod tests { use super::*;
     }
 
     #[test]
+    fn settings_tab_strip_has_no_phantom_rows_and_keeps_selection_visible(){
+        let ctx=egui::Context::default();
+        let form=form("ru");
+        super::super::super::set_app_fonts(&ctx,None,false,1.0,"ru");
+        let captions:Vec<_>=form.tab_titles.iter().map(|s|caption(s)).collect();
+        let mut selected=0;
+        let mut last_id=egui::Id::NULL;
+        let mut frame=|width:f32,selection:&mut usize,events:Vec<egui::Event>|{
+            let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width+20.0,480.0))),events,..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    super::super::super::form_widgets::apply_style(ui,true);ui.set_width(width);ui.set_max_width(width);
+                    last_id=ui.make_persistent_id(("settings-tab",captions.len()-1));
+                    let plan=tab_strip(ui,&captions,width);let before=ui.cursor().min.y;
+                    let h=draw_settings_tabs(ui,&captions,width,selection);
+                    let consumed=ui.cursor().min.y-before;
+                    let gutter=if plan.scroll{ui.spacing().scroll.bar_width+ui.spacing().scroll.bar_inner_margin+ui.spacing().scroll.bar_outer_margin+6.0}else{0.0};
+                    assert!(consumed<=plan.height+gutter+ui.spacing().item_spacing.y+1.0,"width={width}, consumed={consumed}, planned={}",plan.height);
+                    assert!(h>=plan.height-0.1);
+                });
+            });
+            ctx.read_response(last_id).expect("last tab keeps stable response identity")
+        };
+        for _ in 0..3{frame(840.0,&mut selected,vec![]);}
+        selected=captions.len()-1;
+        let mut last=frame(444.0,&mut selected,vec![]);
+        for _ in 0..4{last=frame(444.0,&mut selected,vec![]);}
+        assert!(last.interact_rect.contains_rect(last.rect),"selected tab not revealed: {:?} {:?}",last.rect,last.interact_rect);
+        // The selected tab stays intact when expanding. Clicking it from a
+        // different selection must still change the actual selected index.
+        selected=0;
+        // Egui hit-testing uses the preceding completed frame. Settle the
+        // expanded strip before using its new on-screen coordinates.
+        let mut last=frame(840.0,&mut selected,vec![]);
+        for _ in 0..3{last=frame(840.0,&mut selected,vec![]);}
+        assert!(last.rect.right()>800.0&&last.interact_rect.contains_rect(last.rect),"expanded last tab: {:?} {:?}",last.rect,last.interact_rect);
+        let point=last.rect.center();
+        let pointer=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        frame(840.0,&mut selected,vec![egui::Event::PointerMoved(point),pointer(true)]);
+        frame(840.0,&mut selected,vec![pointer(false)]);
+        assert_eq!(selected,captions.len()-1);
+    }
+
+    #[test]
     fn settings_control_geometry_is_balanced() {
         let form=form("en");
         let items=project_page(&form,0,&form.tabs[0]);
@@ -1148,10 +1249,6 @@ mod tests { use super::*;
         assert!(row.contains_rect(control));
         assert_eq!(contrast_ink(egui::Color32::from_rgb(0x58,0xa6,0xff)),egui::Color32::from_gray(12));
         assert_eq!(contrast_ink(egui::Color32::from_rgb(0x24,0x5f,0xad)),egui::Color32::WHITE);
-        let widths=tab_widths(&[100.0,118.0,150.0,85.0,85.0,100.0,85.0,80.0,105.0],840.0);
-        assert_eq!(widths.len(),9);
-        assert!(widths.iter().all(|w|*w>=42.0));
-        assert!(widths.iter().sum::<f32>()+16.0<=840.0);
 
     }
 
