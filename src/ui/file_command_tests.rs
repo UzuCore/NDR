@@ -2422,6 +2422,45 @@ fn compact_caption(app: &App, key: &str) -> String {
 }
 
 #[test]
+fn f10_main_dialog_fills_client_even_with_legacy_fixed_size_setting(){
+    let (root,ctx,mut app)=fixture("f10-main-client","ko");
+    let drive=root.join("drive");let target=drive.join("parent").join("child").join("needle");
+    fs::create_dir_all(&target).unwrap();
+    TREE_ROOT.with(|r|*r.borrow_mut()=drive.clone());
+    app.system.tree_root=fake_tree_root;
+    app.settings.set_flag("TreeWindowMatchesMainSize",false);
+    app.settings.set_flag("TreeWindowMaximized",false);
+    app.settings.set_flag("SaveFolderTreeState",false);
+    app.navigate(0,drive.clone(),false);wait_listing(&mut app,&ctx);
+    app.active=0;app.dispatch("folderTree",&ctx);
+    let mut flow=CompactFlow::new(&ctx,960.0,720.0);
+    flow.settled(&mut app);
+    let deadline=Instant::now()+Duration::from_secs(15);
+    while matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.scan.is_some()){
+        assert!(Instant::now()<deadline);
+        flow.frame(&mut app,vec![],egui::Modifiers::NONE);
+        thread::sleep(Duration::from_millis(5));
+    }
+    flow.settled(&mut app);
+    let dialog=app.original_dialogs.last().unwrap();
+    let area=ctx.memory(|m|m.area_rect(egui::Id::new(("ndr-original-dialog",dialog.serial)))).unwrap();
+    assert!(area.width()>=950.0&&area.width()<=961.0&&area.height()>=704.0&&area.height()<=721.0,"{area:?}");
+    assert!(matches!(&dialog.kind,DialogKind::FolderTree(form) if form.main_window&&form.tree.find_path(&target.to_string_lossy()).is_some_and(|i|form.tree.is_visible(i))));
+    assert_eq!(compact_caption(&app,"formFolderTree.ToolButton.tbSearch"),"\u{d3f4}\u{b354} \u{cc3e}\u{ae30}");
+    flow.click(&mut app,"\u{d3f4}\u{b354} \u{cc3e}\u{ae30}");
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(form)) if form.search.is_some()));
+    flow.settled(&mut app);
+    flow.frame(&mut app,vec![egui::Event::Text("needle".into())],egui::Modifiers::NONE);
+    flow.press(&mut app,egui::Key::Enter,egui::Modifiers::NONE);
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(form)) if form.search.as_ref().is_some_and(|s|s.results==[target.to_string_lossy().into_owned()])));
+    flow.press(&mut app,egui::Key::Enter,egui::Modifiers::NONE);
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(form)) if form.search.is_none()&&Path::new(&form.address)==target));
+    flow.press(&mut app,egui::Key::Enter,egui::Modifiers::NONE);
+    wait_listing(&mut app,&ctx);assert_eq!(app.panes[0].path,target);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn compact_folder_tree_search_selects_and_accepts_real_folder() {
     let (root, ctx, mut app) = fixture("compact-tree", "ko");
     let drive = root.join("drive");

@@ -709,7 +709,11 @@ impl App {
             ctx.data_mut(|d| d.remove::<egui::Vec2>(modal_id.with("ndr-drag-offset")));
         }
         super::keep_opaque(ctx, modal_id);
-        let modal = if settings_dialog {
+        let full_tree_dialog=matches!(&dialog.kind,DialogKind::FolderTree(form) if form.main_window||self.settings.flag("TreeWindowMatchesMainSize",true)||self.settings.flag("TreeWindowMaximized",false));
+        let modal = if full_tree_dialog{
+            egui::Modal::new(modal_id).area(egui::Modal::default_area(modal_id).fade_in(false))
+                .frame(egui::Frame::popup(&ctx.style()).inner_margin(4.0).outer_margin(0.0))
+        }else if settings_dialog {
             let offset=ctx.data(|d|d.get_temp::<egui::Vec2>(modal_id.with("ndr-drag-offset"))).unwrap_or_default();
             egui::Modal::new(modal_id).area(egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_CENTER,offset).fade_in(false))
         } else { super::movable_modal(ctx, modal_id) };
@@ -1018,12 +1022,16 @@ impl App {
                 }
                 DialogKind::FolderTree(form) => {
                     // FUN_00423e00: if tmainwndsize, use the file list window size; otherwise if tmaximized, maximize; otherwise twidth×theight (outer size).
-                    let full = if screen.width() < 697.0 || screen.height() < 464.0 {
+                    let full = if full_tree_dialog{
+                        // Match the main client area instead of a fixed
+                        // 800x600 dialog; reserve the actual title and frame.
+                        egui::vec2((screen.width()-10.0).max(180.0),(screen.height()-title_row.height()-ui.spacing().item_spacing.y-22.0).max(180.0))
+                    }else if screen.width() < 697.0 || screen.height() < 464.0 {
                         egui::vec2((screen.width() - 40.0).max(180.0), (screen.height() - 54.0).max(180.0))
                     } else {
                         egui::vec2(screen.width() - 24.0, screen.height() - 64.0)
                     };
-                    let size = if full.x < 657.0 || full.y < 400.0 || self.settings.flag("TreeWindowMatchesMainSize", true) || self.settings.flag("TreeWindowMaximized", false) {
+                    let size = if full_tree_dialog || full.x < 657.0 || full.y < 400.0 {
                         full
                     } else {
                         let number = |key: &str, default: f64| self.settings.values.get(key).and_then(|v| v.as_f64()).unwrap_or(default) as f32;

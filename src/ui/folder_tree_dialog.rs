@@ -38,6 +38,7 @@ pub(super) struct TreeScan {
     then_path: Option<String>,
     preview_ready:bool,
     incremental_refresh:bool,
+    initial_load:bool,
     work:Option<Box<dyn FnOnce()+Send>>,
 }
 impl TreeScan {
@@ -568,6 +569,8 @@ pub(super) struct FolderTreeForm {
     partial:Option<HashSet<usize>>,
     persistent:PersistentState,
     defer_cold_scan:bool,
+    expand_on_open:bool,
+    pub(super) main_window:bool,
     after_full:Option<AfterFullScan>,
     pub(super) changed_branches: Vec<PathBuf>,
     wake: Option<egui::Context>,
@@ -814,6 +817,8 @@ impl FolderTreeForm {
             partial:None,
             persistent:PersistentState::default(),
             defer_cold_scan:true,
+            expand_on_open:false,
+            main_window:false,
             after_full:None,
             changed_branches: Vec::new(),
             wake: None,
@@ -1051,7 +1056,8 @@ impl FolderTreeForm {
             if !flag.load(Ordering::Relaxed){let _=tx.send(result);}
             if let Some(ctx)=wake{ctx.request_repaint();}
         });
-        let mut scan=TreeScan{cancel,count,current,receiver:rx,part,then_path,preview_ready:false,incremental_refresh:false,work:Some(work)};
+        let initial_load=load_cached&&part.is_none();
+        let mut scan=TreeScan{cancel,count,current,receiver:rx,part,then_path,preview_ready:false,incremental_refresh:false,initial_load,work:Some(work)};
         scan.launch();
         self.scan=Some(scan);
     }
@@ -1124,7 +1130,7 @@ impl FolderTreeForm {
             }
             if let Some(ctx)=wake{ctx.request_repaint();}
         });
-        let mut scan=TreeScan{cancel,count,current,receiver:rx,part:None,then_path,preview_ready:true,incremental_refresh:true,work:Some(work)};
+        let mut scan=TreeScan{cancel,count,current,receiver:rx,part:None,then_path,preview_ready:true,incremental_refresh:true,initial_load:false,work:Some(work)};
         scan.launch();self.scan=Some(scan);
     }
 
@@ -1134,8 +1140,8 @@ impl FolderTreeForm {
             return false;
         }
         if self.scan.as_ref().is_some_and(|s|s.cancel.load(Ordering::Relaxed)){
-            self.scan=None;self.after_full=None;
-            if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=self.defer_cold_scan.then(HashSet::new);self.focus(self.tree.root,0);}
+            self.scan=None;if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
+            if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=Some(HashSet::new());self.focus(self.tree.root,0);}
             return true;
         }
         let Some(scan) = &mut self.scan else { return false };
@@ -1144,8 +1150,8 @@ impl FolderTreeForm {
             Ok(value)=>value,
             Err(mpsc::TryRecvError::Empty)=>return false,
             Err(mpsc::TryRecvError::Disconnected)=>{
-                self.scan=None;self.after_full=None;
-                if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=self.defer_cold_scan.then(HashSet::new);self.focus(self.tree.root,0);}
+                self.scan=None;if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
+                if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=Some(HashSet::new());self.focus(self.tree.root,0);}
                 return true;
             }
         };
@@ -1171,7 +1177,7 @@ impl FolderTreeForm {
                     else if !self.find_active(){self.start_validation(target);}
                 }
             }
-            self.recheck_quick_find();
+            if let Some(action)=self.after_full.take(){self.continue_full_action(action);}else{self.recheck_quick_find();}
             return true;
         }
         let refresh_view=scan.incremental_refresh.then(||(self.top_row,self.reveal_focus));
@@ -1184,8 +1190,8 @@ impl FolderTreeForm {
         }else{None};
         // Cancellation never replaces a valid tree or publishes partial data.
         if scan.cancel.load(Ordering::Relaxed){
-            self.after_full=None;
-            if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=self.defer_cold_scan.then(HashSet::new);self.focus(self.tree.root,0);}
+            if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
+            if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=Some(HashSet::new());self.focus(self.tree.root,0);}
             return true;
         }
         match scan.part.take() {
@@ -1243,7 +1249,7 @@ impl FolderTreeForm {
             if exact.is_none()&&!self.find_active()&&requested.as_ref().is_some_and(|p|Some(p)!=selected.as_ref()){
                 self.start_validation(requested.unwrap());
             }
-            self.recheck_quick_find();
+            if let Some(action)=self.after_full.take(){self.continue_full_action(action);}else{self.recheck_quick_find();}
             return true;
         }
         if let Some(item)=requested.as_ref().and_then(|path|self.tree.find_path(path)){
@@ -1270,9 +1276,20 @@ impl FolderTreeForm {
             self.start_validation(target);
         }
         if self.find_active()&&self.selected_matches_find(){self.reveal_focus=prior_reveal;}
-        if let Some(action)=self.after_full.take(){self.finish_full_action(action);}
-        else{self.recheck_quick_find();}
+        if let Some(action)=self.after_full.take(){self.continue_full_action(action);}
+        else if scan.initial_load&&self.expand_on_open&&!self.save_state{
+            if self.partial.is_some(){
+                self.request_full(AfterFullScan::ExpandAll);
+                if let Some(next)=self.scan.as_mut(){next.initial_load=true;}
+            }else{self.expand_all(true);}
+        }else{self.recheck_quick_find();}
         true
+    }
+
+    fn continue_full_action(&mut self,action:AfterFullScan){
+        if matches!(&action,AfterFullScan::Search)&&self.partial.is_some(){
+            self.request_full(action);
+        }else{self.finish_full_action(action);}
     }
 
     fn request_full(&mut self,action:AfterFullScan){
@@ -1326,14 +1343,17 @@ impl FolderTreeForm {
             }
             if let Some(ctx)=wake{ctx.request_repaint();}
         });
-        let mut scan=TreeScan{cancel,count,current,receiver:rx,part:None,then_path,preview_ready:true,incremental_refresh:false,work:Some(work)};
+        let mut scan=TreeScan{cancel,count,current,receiver:rx,part:None,then_path,preview_ready:true,incremental_refresh:false,initial_load:false,work:Some(work)};
         scan.launch();self.scan=Some(scan);self.after_full=Some(action);
     }
     fn finish_full_action(&mut self,action:AfterFullScan){
         match action{
             AfterFullScan::Search=>{
                 self.favorites_open=false;
-                self.search=Some(SearchFolder{first_frame:true,..Default::default()});
+                // The original search navigates the fully expanded tree.
+                // Keep the query and focus typed while the worker was busy.
+                self.expand_all(true);
+                if self.search.is_none(){self.search=Some(SearchFolder{first_frame:true,..Default::default()});}
             }
             AfterFullScan::Expand(path)=>{
                 if let Some(i)=self.tree.find_path(&path){self.tree.set_expanded(i,true,true);self.dirty=true;self.auto.invalidate_view();}
@@ -1351,7 +1371,21 @@ impl FolderTreeForm {
             }
         }
     }
-    fn open_search(&mut self){self.request_full(AfterFullScan::Search);}
+    fn open_search(&mut self){
+        self.clear_quick_find();
+        self.favorites_open=false;
+        if self.search.is_none(){self.search=Some(SearchFolder{first_frame:true,..Default::default()});}
+        if self.scan.is_some(){self.after_full=Some(AfterFullScan::Search);}
+        else{self.request_full(AfterFullScan::Search);}
+    }
+    fn close_search(&mut self){
+        self.search=None;
+        if matches!(self.after_full,Some(AfterFullScan::Search)){
+            self.after_full=None;
+            // Closing the search never discards an initial cache load.
+            if self.scan.as_ref().is_some_and(|s|!s.initial_load){self.scan=None;}
+        }
+    }
     fn unknown_children(&self,i:usize)->bool{
         self.partial.as_ref().is_some_and(|known|!known.contains(&i))
             &&self.tree.is_live(i)&&self.tree.items[i].level<99
@@ -2029,10 +2063,8 @@ impl FolderTreeForm {
         if expanded&&self.partial.is_some(){self.request_full(AfterFullScan::ExpandAll);return;}
         self.auto.invalidate_view();
         let Some(root) = self.tree.root else { return };
-        if self.tree.count() < 3 {
-            return;
-        }
-        self.tree.set_children_expanded(root,expanded);
+        if expanded{self.tree.set_expanded(root,true,true);}
+        else{self.tree.set_children_expanded(root,false);}
         if expanded { self.align(1) } else { self.focus(Some(root), 0) }
         self.dirty = true;
     }
@@ -2460,7 +2492,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     if form.scan.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
-    let preparing=form.scan.as_ref().is_some_and(|s|s.preview_ready)&&!form.find_scan();
+    let preparing=form.scan.as_ref().is_some_and(|s|s.preview_ready&&!s.initial_load)&&!form.find_scan()&&form.search.is_none();
     let scanning = form.scan.as_ref().is_some_and(|s|!s.preview_ready);
     let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
@@ -2469,7 +2501,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     let folder_w=text_width(ui,&plain("ToolButton.tbFolder","Fold&er"),&menu_font)+14.0;
     let tree_w=text_width(ui,&plain("ToolButton.tbTree","&Tree"),&menu_font)+14.0;
     let favorites_w=text_width(ui,&plain("ToolButton.tbFavorites","Fa&vorites"),&menu_font)+22.0;
-    let search_w=text_width(ui,&plain("ToolButton.tbSearch","Search"),&menu_font)+14.0;
+    let search_w=text_width(ui,&plain("ToolButton.tbSearch","Find Folder"),&menu_font)+14.0;
     let desktop_end=344.0+((6.0+folder_w+tree_w).max(82.0)+favorites_w+8.0-166.0).max(0.0)+search_w;
     let compact = w < 657.0 || h < 400.0 || desktop_end+96.0>w;
     let body_top = if compact { 76.0 } else { 51.0 };
@@ -2584,14 +2616,14 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         form.favorites_open = !form.favorites_open;
     }
     // tbSearch(344, Hint Ctrl+F): tbSearchClick.
-    let search_caption = plain("ToolButton.tbSearch", "Search");
+    let search_caption = plain("ToolButton.tbSearch", "Find Folder");
     let search_button = if compact { at(w / 2.0 + 2.0, 22.0, (w - 8.0) / 2.0, 22.0) } else { at(344.0 + shift, 0.0, text_width(ui, &search_caption, &menu_font) + 14.0, 22.0) };
     let search_response = ui.interact(search_button, egui::Id::new("ndr-tree-search"), egui::Sense::click()).on_hover_text("Ctrl+F");
     if search_response.hovered() {
         ui.painter().rect_filled(search_button, 2.0, visuals.widgets.hovered.weak_bg_fill);
     }
     ui.painter().text(search_button.center(), egui::Align2::CENTER_CENTER, &search_caption, menu_font.clone(), visuals.text_color());
-    let mut open_search = search_response.clicked() && full_tree_input;
+    let mut open_search = search_response.clicked() && input && form.search.is_none() && !form.favorites_open;
     // tbDesktop·tbMyDoc·tbMyPic·tbMyMusic·tbMyVideo (Left 166~302, 34 spacing): SpecialFolderClick.
     let special = [("Hint.tbDesktop", "Desktop (Ctrl+D)", "desktop"), ("Hint.tbMyDoc", "Documents (Ctrl+G)", "documents"), ("Hint.tbMyPic", "Pictures (Ctrl+Q)", "pictures"), ("Hint.tbMyMusic", "Music (Ctrl+S)", "music"), ("Hint.tbMyVideo", "Videos (Ctrl+O)", "videos")];
     let mut special_click = None;
@@ -2750,10 +2782,10 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let status=language.raw("formTreeScan.Form.Caption").unwrap_or_else(||"Scanning...".into());
         ui.painter().with_clip_rect(egui::Rect::from_min_max(rect.min,egui::pos2(button.left()-3.0,rect.bottom())))
             .text(rect.left_center()+egui::vec2(6.0,0.0),egui::Align2::LEFT_CENTER,
-                format!("{status} {}",scan.count.load(Ordering::Relaxed)),menu_font.clone(),visuals.text_color());
+                {let count=scan.count.load(Ordering::Relaxed);if count>0{format!("{status} {count}")}else{status}},menu_font.clone(),visuals.text_color());
         if ui.add_enabled_ui(input,|ui|ui.put(button,egui::Button::new(caption))).inner.clicked(){scan_cancel=true;}
     }
-    if let Some(scan) = form.scan.as_ref().filter(|s|!s.preview_ready) {
+    if let Some(scan) = form.scan.as_ref().filter(|s|!s.preview_ready&&form.search.is_none()&&(!s.initial_load||s.count.load(Ordering::Relaxed)>0)) {
         let sw = 547.0_f32.min(w - 8.0);
         let window = egui::Rect::from_center_size(if compact { area.center() } else { tree_rect.center() }, egui::vec2(sw, 128.0));
         ui.painter().rect(window, 2.0, visuals.window_fill(), visuals.window_stroke(), egui::StrokeKind::Inside);
@@ -2763,7 +2795,8 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let current = scan.current.lock().map(|c| c.clone()).unwrap_or_default();
         let shown = super::original_dialogs::path_ellipsis(ui, &current, sw - 16.0, &font);
         ui.painter().text(body.min + egui::vec2(8.0, 19.0), egui::Align2::LEFT_TOP, shown, font.clone(), visuals.text_color());
-        ui.painter().text(body.min + egui::vec2(8.0, 43.0), egui::Align2::LEFT_TOP, scan.count.load(Ordering::Relaxed).to_string(), font.clone(), visuals.text_color());
+        let count=scan.count.load(Ordering::Relaxed);
+        if count>0{ui.painter().text(body.min + egui::vec2(8.0, 43.0), egui::Align2::LEFT_TOP, count.to_string(), font.clone(), visuals.text_color());}
         let cancel_caption = super::favorites_dialog::access_key(&language.raw("formTreeScan.Caption.btnCancel").unwrap_or_else(|| "Cancel".into())).0;
         let cancel_width = if compact { (super::original_dialogs::caption_width(ui, &cancel_caption) + 16.0).clamp(75.0, sw - 16.0) } else { 75.0 };
         if ui.put(egui::Rect::from_min_size(body.min + egui::vec2((sw - cancel_width) / 2.0, 70.0), egui::vec2(cancel_width, 25.0)), egui::Button::new(cancel_caption)).clicked() {
@@ -2809,6 +2842,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     }
     // TfSearchFolder window (on top of the tree window).
     let mut search_accept = None;
+    let index_pending=form.scan.is_some();
     if let Some(search) = form.search.as_mut() {
         let sw = 545.0_f32.min(w - 8.0);
         let sh = 250.0_f32.min(h - 8.0);
@@ -2822,9 +2856,9 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let put = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(body.min + egui::vec2(x, y), egui::vec2(w, h));
         let edit_id = egui::Id::new("ndr-tree-search-text");
         let search_label = super::favorites_dialog::access_key(&language.raw("formSearchFolder.Caption.btnSearch").unwrap_or_else(|| "Search".into())).0;
-        let search_bw = if compact { (super::original_dialogs::caption_width(ui, &search_label) + 16.0).clamp(75.0, sw * 0.52) } else { 75.0 };
-        let search_bh = if compact { super::original_dialogs::compact_button_height(ui, std::slice::from_ref(&search_label), search_bw) } else { 25.0 };
-        let edit = ui.put(put(4.0, 8.0, if compact { sw - search_bw - 16.0 } else { 441.0 }, 21.0), super::form_widgets::text_edit(&mut search.query).id(edit_id));
+        let search_bw = (super::original_dialogs::caption_width(ui, &search_label) + 16.0).clamp(75.0, sw * 0.52);
+        let search_bh = super::original_dialogs::compact_button_height(ui, std::slice::from_ref(&search_label), search_bw).max(25.0);
+        let edit = ui.put(put(4.0, 8.0, (sw - search_bw - 16.0).max(40.0), 21.0), super::form_widgets::text_edit(&mut search.query).id(edit_id));
         if search.first_frame {
             edit.request_focus();
             search.first_frame = false;
@@ -2848,9 +2882,13 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
                 }
             }
         }
-        if input{
+        if input&&index_pending{
+            // Enter while indexing is remembered; the query remains editable.
+            search.focus_when_ready|=run;
+        }
+        if input&&!index_pending{
             let now=Instant::now();
-            search.schedule(&form.tree,now,run);
+            search.schedule(&form.tree,now,run||search.focus_when_ready);
             search.advance(&form.tree,now,SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);
             if search.focus_when_ready{
                 if !search.results.is_empty(){
@@ -2876,6 +2914,10 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let first = scroll_list_top(ui, list, ui.id().with("ndr-tree-search-scroll"), &mut search.top_result, search.results.len(), visible, 3, input, colors.back);
         let list_body = if search.results.len() > visible { egui::Rect::from_min_max(list.min, egui::pos2(list.right() - 8.0, list.bottom())) } else { list };
         let painter = ui.painter().with_clip_rect(list_body.shrink(1.0));
+        if index_pending{
+            let status=language.raw("formTreeScan.Form.Caption").unwrap_or_else(||"Reading folders".into());
+            painter.text(list.left_top()+egui::vec2(6.0,5.0),egui::Align2::LEFT_TOP,status,menu_font.clone(),super::views::tree_glyph_color(colors.back,true));
+        }
         for (n, path) in search.results.iter().enumerate().skip(first) {
             let top = list.top() + 1.0 + (n - first) as f32 * row_height;
             if n >= first + visible {
@@ -2894,7 +2936,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
             let strong=super::views::tree_glyph_color(background,true);
             let dim=strong.lerp_to_gamma(background,0.24);
             let name_width = text_width(ui, name, &font);
-            let folder = if compact { super::original_dialogs::path_ellipsis(ui, folder, (row.width() - name_width - 12.0).max(0.0), &font) } else { folder.to_owned() };
+            let folder = super::original_dialogs::path_ellipsis(ui, folder, (row.width() - name_width - 18.0).max(0.0), &font);
             let drawn = painter.text(row.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, folder, font.clone(), dim);
             painter.text(egui::pos2(drawn.right() + 2.0, row.center().y), egui::Align2::LEFT_CENTER, name, font.clone(), strong);
         }
@@ -2941,7 +2983,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         // FormKeyDown 0x4523a0: Esc = close.
         let close = close_search || keys.iter().any(|(k, _)| *k == egui::Key::Escape);
         if close || search_accept.is_some() {
-            form.search = None;
+            form.close_search();
         }
         if let Some(path) = search_accept {
             form.set_path(&path);
@@ -2949,6 +2991,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         return None;
     }
     if scanning {
+        if open_search||keys.iter().any(|(k,m)|*k==egui::Key::F&&m.ctrl&&!m.alt){form.open_search();return None;}
         if scan_cancel || keys.iter().any(|(k, _)| *k == egui::Key::Escape) {
             form.scan=None;form.after_full=None;
             if form.tree.is_empty(){form.tree=Tree::with_root(&form.drive);form.tree.assign_rows();form.partial=form.defer_cold_scan.then(HashSet::new);form.focus(form.tree.root,0);}
@@ -3037,7 +3080,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     }
     if tree_keys&&form.tree_focus&&!form.favorites_open{form.apply_find_events(&find_events);}
     if accept_tree&&(!tree_keys||(form.find_work.is_none()&&form.selected_matches_find())){action=Some(FolderTreeAction::Accept(form.address.clone()));}
-    if open_search&&(form.scan.is_none()||form.find_scan()){form.open_search();}
+    if open_search{form.open_search();}
     if let Some(n) = bar_click {
         // bbFunctionsClick 0x4258a0: 0 rename, 1 find next, 2 incremental refresh, 3 part refresh, 4 new folder, 5 properties.
         menu_action = match n { 0 => Some("rename"), 1 => Some("findNext"), 2 => Some("treeRefresh"), 3 => Some("subRefresh"), 4 => Some("newFolder"), 5 => Some("properties"), _ => None };
@@ -3124,6 +3167,14 @@ impl App {
     }
 
     pub(super) fn folder_tree_dialog(&mut self, initial: &Path, caption: Option<String>, on_result: impl FnOnce(&mut App, Option<PathBuf>, &egui::Context) + 'static) {
+        self.folder_tree_dialog_mode(initial,caption,false,on_result);
+    }
+
+    pub(super) fn folder_tree_main_dialog(&mut self,initial:&Path,on_result:impl FnOnce(&mut App,Option<PathBuf>,&egui::Context)+'static){
+        self.folder_tree_dialog_mode(initial,None,true,on_result);
+    }
+
+    fn folder_tree_dialog_mode(&mut self, initial: &Path, caption: Option<String>, main_window:bool, on_result: impl FnOnce(&mut App, Option<PathBuf>, &egui::Context) + 'static) {
         let drives:Vec<(PathBuf,String)>=if cfg!(test){
             (self.system.ready_drives)().into_iter().map(|root|{let label=ndr::native::drive_name(&root);(root,label)}).collect()
         }else{
@@ -3142,6 +3193,11 @@ impl App {
         }
         let mut form = FolderTreeForm::new(&self.settings, &self.profile, drives, opened);
         form.root_of=self.system.tree_root;
+        // Real F10 opens a complete, expanded browse tree. Cold starts
+        // retain the existing asynchronous path preview and disk cache.
+        form.main_window=main_window;
+        form.expand_on_open=main_window;
+        form.defer_cold_scan=!main_window;
         form.warm=std::mem::take(&mut self.folder_browse_cache);
         if !cfg!(test){
             if self.folder_tree_writer.is_none(){self.folder_tree_writer=TreeWriter::start();}
@@ -3683,7 +3739,7 @@ mod tests {
         frame(&mut form,vec![]);frame(&mut form,vec![]);let rows=form.rows_visible;
         let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
         let result=Tree::from_owned_lines(vec![(true,0,"D:\\".into()),(false,1,"alpha".into()),(false,1,"alphabet".into()),(false,1,"beta".into()),(false,1,"other".into())]).unwrap();
-        form.partial=Some(HashSet::new());form.scan=Some(TreeScan{cancel:flag.clone(),count:Arc::new(AtomicUsize::new(0)),current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:Some(form.address.clone()),preview_ready:true,incremental_refresh:false,work:None});form.after_full=Some(AfterFullScan::Find);form.find_attempted=true;
+        form.partial=Some(HashSet::new());form.scan=Some(TreeScan{cancel:flag.clone(),count:Arc::new(AtomicUsize::new(0)),current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:Some(form.address.clone()),preview_ready:true,incremental_refresh:false,initial_load:false,work:None});form.after_full=Some(AfterFullScan::Find);form.find_attempted=true;
         tx.send(TreeLoad{tree:result,refresh_unchanged:false,file:None,dirty:false,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None,persistent:PersistentState::default()}).unwrap();
         let (action,texts,title,right)=frame(&mut form,vec![egui::Event::Text("al".into())]);
         assert!(action.is_none());assert_eq!(form.find,"al");assert_eq!(form.address,"D:\\alpha");
@@ -3992,11 +4048,12 @@ mod tests {
         assert!(reopened.tree.find_path(&drive.join("b/sub/deep").to_string_lossy()).is_none());
         wait_validation(&mut reopened);
         let start=Instant::now();
-        reopened.open_search();assert!(reopened.search.is_none()&&reopened.scan.is_some());
+        reopened.open_search();assert!(reopened.search.is_some()&&reopened.scan.is_some());
         wait_scan(&mut reopened);let full=start.elapsed();
         assert!(reopened.partial.is_none()&&reopened.scan.is_none());
         let count=reopened.tree.count();
-        let mut search=reopened.search.take().expect("search opens after complete scan");
+        assert!(reopened.tree.items.iter().enumerate().all(|(i,item)|!reopened.tree.is_live(i)||item.expanded));
+        let mut search=reopened.search.take().expect("search remains open after complete scan");
         search.query="needle".into();search.run(&reopened.tree);
         assert_eq!(search.results.len(),1);
         assert_eq!(Path::new(&search.results[0]),drive.join("b/sub/deep/needle"));
@@ -4209,6 +4266,32 @@ mod tests {
         search.advance(&tree,later,1,Duration::MAX);
         search.query="".into();search.schedule(&tree,later,false);
         assert!(!search.pending()&&search.results.is_empty()&&search.selected.is_none());
+    }
+
+    #[test]
+    fn f10_search_opens_during_initial_load_and_retains_typed_query(){
+        let root=owned_root("initial-search");let drive=root.join("drive");
+        fs::create_dir_all(drive.join("parent").join("child").join("needle")).unwrap();
+        let mut form=new_form(&drive,&root.join("profile"));form.save_state=false;
+        // Hold the initial cache response so the popup is guaranteed to
+        // receive real input before the filesystem model is available.
+        let (tx,rx)=mpsc::channel();
+        form.scan=Some(TreeScan{cancel:Arc::new(AtomicBool::new(false)),count:Arc::new(AtomicUsize::new(0)),current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:None,preview_ready:false,incremental_refresh:false,initial_load:true,work:None});
+        form.open_search();
+        assert!(form.scan.is_some()&&form.search.is_some());
+        form.search.as_mut().unwrap().query="needle".into();
+        form.search.as_mut().unwrap().focus_when_ready=true;
+        let mut tree=Tree::with_root(&drive.to_string_lossy());
+        let parent=tree.add_child(tree.root.unwrap(),"parent").unwrap();let child=tree.add_child(parent,"child").unwrap();let needle=tree.add_child(child,"needle").unwrap();
+        tree.assign_rows();
+        tx.send(TreeLoad{tree,refresh_unchanged:false,file:None,dirty:false,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None,persistent:PersistentState::default()}).unwrap();
+        assert!(form.poll_scan());
+        assert!(form.scan.is_none()&&form.tree.is_visible(needle));
+        let search=form.search.as_mut().unwrap();
+        assert_eq!(search.query,"needle");assert!(search.focus_when_ready);
+        search.schedule(&form.tree,Instant::now(),true);search.advance(&form.tree,Instant::now(),4096,Duration::MAX);
+        assert_eq!(search.results,[drive.join("parent").join("child").join("needle").to_string_lossy().into_owned()]);
+        drop(form);fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4438,7 +4521,7 @@ mod tests {
         let (tx,rx)=mpsc::channel();
         let flag=Arc::new(AtomicBool::new(false));
         form.scan=Some(TreeScan{cancel:flag.clone(),count:Arc::new(AtomicUsize::new(1)),current:Arc::new(Mutex::new(String::new())),
-            receiver:rx,part:None,then_path:Some(form.address.clone()),preview_ready:true,incremental_refresh:false,work:None});
+            receiver:rx,part:None,then_path:Some(form.address.clone()),preview_ready:true,incremental_refresh:false,initial_load:false,work:None});
         let ctx=egui::Context::default();
         let mut fonts=egui::FontDefinitions::default();
         let proportional=fonts.families[&egui::FontFamily::Proportional].clone();
@@ -4855,7 +4938,7 @@ mod tests {
             let result=form.tree.clone();let target=form.tree.full_path(a);
             let (tx,rx)=mpsc::channel();
             form.scan=Some(TreeScan{cancel:Arc::new(AtomicBool::new(false)),count:Arc::new(AtomicUsize::new(0)),
-                current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:Some(target.clone()),preview_ready:true,incremental_refresh:false,work:None});
+                current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:Some(target.clone()),preview_ready:true,incremental_refresh:false,initial_load:false,work:None});
             form.after_full=Some(AfterFullScan::Levels(target,1));
             // The user moves while a previously requested level expansion
             // is in flight; completion must not take the selection back.

@@ -366,6 +366,7 @@ impl App {
                 }
                 let drives = vec![(PathBuf::from("C:\\"), "Local Disk".to_owned()), (PathBuf::from("D:\\"), "Data".to_owned())];
                 let mut form = super::folder_tree_dialog::FolderTreeForm::new(&self.settings, &self.profile, drives, vec!["C:\\Users\\user\\Downloads".into()]);
+                form.main_window=true;
                 form.tree = ndr::folder_tree::Tree::from_lines(&lines).unwrap_or_default();
                 form.drive = "C:\\".into();
                 let target = form.tree.find_path("C:\\Users\\user\\Pictures");

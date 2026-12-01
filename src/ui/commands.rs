@@ -985,7 +985,7 @@ impl App {
             "folderTree"|"browseFolder"=>{
                 if self.panes[i].archive.is_none()&&self.panes[i].remote.is_none(){
                     let start=self.panes[i].path.clone();
-                    self.folder_tree_dialog(&start,None,move|app,path,_|{
+                    self.folder_tree_main_dialog(&start,move|app,path,_|{
                         if let Some(path)=path.filter(|p|!p.as_os_str().is_empty()){app.navigate(i,path,true);}
                     });
                 }

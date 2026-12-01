@@ -629,7 +629,7 @@ impl SettingsForm {
             check("UseExplorerMenu", language.localized("NDR.UI_SETTINGS_RIGHT_CLICK_USE_THE_7BFB18", "오른쪽버튼 클릭: 탐색기 메뉴 사용하기", "Right-click: use the Explorer menu"), false),
             text("LeftFolderTreeWidth", language.localized("NDR.UI_SETTINGS_LEFT_FOLDER_TREE_WIDTH_536287", "왼쪽 폴더 트리 너비", "Left folder tree width"), number_text(&draft, "LeftFolderTreeWidth")),
             text("RightFolderTreeWidth", language.localized("NDR.UI_SETTINGS_RIGHT_FOLDER_TREE_WIDTH_F7D983", "오른쪽 폴더 트리 너비", "Right folder tree width"), number_text(&draft, "RightFolderTreeWidth")),
-            check("TreeWindowMatchesMainSize", language.localized("NDR.UI_SETTINGS_OPEN_THE_SEPARATE_FOLDER_9BFA18", "별도 폴더 트리 창을 메인 창 크기로 열기", "Open the separate folder tree window at the main window size"), false),
+            check("TreeWindowMatchesMainSize", language.localized("NDR.UI_SETTINGS_OPEN_THE_SEPARATE_FOLDER_9BFA18", "별도 폴더 트리 창을 메인 창 크기로 열기", "Open the separate folder tree window at the main window size"), true),
             check("LeftStartPathEnabled", language.localized("NDR.UI_SETTINGS_USE_A_FIXED_LEFT_99CCC9", "왼쪽 고정 시작 경로 사용", "Use a fixed left start path"), false),
             text("LeftStartPath", language.localized("NDR.UI_SETTINGS_FIXED_LEFT_START_PATH_23E79E", "왼쪽 고정 시작 경로", "Fixed left start path"), text_of(&draft, "LeftStartPath")),
             check("RightStartPathEnabled", language.localized("NDR.UI_SETTINGS_USE_A_FIXED_RIGHT_D7DEC1", "오른쪽 고정 시작 경로 사용", "Use a fixed right start path"), false),

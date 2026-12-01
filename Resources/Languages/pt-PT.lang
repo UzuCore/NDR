@@ -1821,7 +1821,7 @@ hint.tbmydoc=Documentos
 hint.tbmymusic=Música
 hint.tbmypic=Imagens
 hint.tbmyvideo=Vídeos
-toolbutton.tbsearch=Pesquisar
+toolbutton.tbsearch=Localizar uma pasta
 
 Menu.miShowHiddenFolder=&H. Mostrar pastas ocultas
 Menu.miSubRefresh=&S. Atualizar este ramo
