@@ -21,6 +21,7 @@ mod file_commands;
 mod file_operation;
 mod vault_transfer_ui;
 mod ftp_pane;
+mod remote_tree;
 mod grid;
 mod keyboard;
 mod job_scheduler;

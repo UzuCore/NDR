@@ -129,6 +129,7 @@ impl App {
         pane.cancel_automatic_folder_jobs();
         pane.cancel_manual_folder_jobs();
         if let Some(remote) = pane.remote.take() {
+            if let Ok(mut tree)=remote.tree.lock(){tree.cancel_pending();}
             let focus = pane.entries.get(pane.cursor).map(|e| e.name.clone());
             if let Some(slot) = pane.remote_tabs.get_mut(&pane.tabs[pane.tab]) {
                 slot.endpoint = remote.address();
@@ -147,6 +148,9 @@ impl App {
         pane.archive = None;
         pane.ftp_log_snapshot = None;
         pane.address_editing = false;
+        pane.tree_label_click = None;
+        pane.tree_edit = None;
+        self.tree_focus = None;
         pane.entries.clear();
         pane.selected.clear();
         pane.cursor = 0;

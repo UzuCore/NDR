@@ -1531,7 +1531,6 @@ fn skin_tab_set_follows_the_original_tnxtabset() {
     let (root, ctx, mut app) = fixture("skin-tabs", "en");
     app.settings.set_text("Theme", "Black");
     let skin = app.current_skin().expect("the Black skin");
-    let tab = app.toolbar_icon(&ctx, "tab.png").expect("tab.png");
     let run = |app: &mut App| {
         let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0))), ..Default::default() };
         ctx.run(raw, |ctx| {
@@ -1550,8 +1549,21 @@ fn skin_tab_set_follows_the_original_tnxtabset() {
     app.panes[0].tab = 1;
     let output = run(&mut app);
     assert!(after(&output).is_some_and(|y| y >= 24.0), "the tab set takes 24");
-    let pieces: Vec<egui::Rect> = output.shapes.iter().filter_map(|c| match &c.shape { egui::Shape::Mesh(m) if m.texture_id == tab.id() => Some(m.calc_bounds()), _ => None }).collect();
-    assert!(pieces.first().is_some_and(|r| r.left() == 16.0 && r.width() == 5.0 && r.height() == 24.0), "left part at 16: {pieces:?}");
+    let frame=app.skin_frame_stroke(&skin,0);
+    let outline=output.shapes.iter().find_map(|c|match &c.shape{
+        egui::Shape::Path(p) if p.points.len()==4 && p.stroke.color==egui::epaint::ColorMode::Solid(frame.color)=>Some(p),
+        _=>None,
+    }).expect("selected tab outline");
+    assert!(!outline.closed && outline.points[0].y==outline.points[3].y);
+    assert_eq!(outline.points[0].y,24.0);
+    let tab=super::skin_pane::TabConnection{outline:egui::Rect::from_min_max(outline.points[1],outline.points[3]),fill:Color32::BLACK};
+    let panel=egui::Rect::from_min_max(egui::pos2(0.0,24.0),egui::pos2(600.0,300.0));
+    let points=super::skin_pane::connected_frame_outline(panel,tab,frame);
+    assert_eq!(points.first().unwrap(),&tab.outline.right_bottom());
+    assert_eq!(points.last().unwrap(),&tab.outline.left_bottom());
+    let top=panel.top()+frame.width*0.5;
+    assert!(!points.windows(2).any(|p|p[0].y==top&&p[1].y==top&&p[0].x.min(p[1].x)<tab.outline.center().x&&p[0].x.max(p[1].x)>tab.outline.center().x),"no border crosses the selected tab");
+
     let texts: Vec<(String, Color32)> = output.shapes.iter().filter_map(|c| match &c.shape { egui::Shape::Text(t) if t.galley.text() != "after" => Some((t.galley.text().to_owned(), t.fallback_color)), _ => None }).collect();
     assert_eq!(texts, [("alpha".to_owned(), Color32::from_rgb(0xA1, 0xA2, 0xA5)), ("beta".to_owned(), Color32::from_rgb(0xF1, 0xF2, 0xF3))], "tabtext, tabactive");
     // The tab list button (left end 12 x 24) shows "1. alpha" and "2. beta". Typing "1" while the menu is open goes to the first tab (original "&1. ").

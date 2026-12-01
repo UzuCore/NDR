@@ -540,6 +540,7 @@ pub(super) struct PaneRemote {
     pub protocol: String,
     pub port: u16,
     pub path: String,
+    pub tree: Arc<Mutex<super::remote_tree::RemoteTree>>,
     /// Original [+0xd6c]+0x14 (FTP engine transferring).
     pub busy: Arc<AtomicBool>,
     /// Permission bits from the last listing (remote path → mode). Original item +0x74 (the value passed to TfFTPAttributes).
@@ -1106,6 +1107,8 @@ pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, c
         }
     }
     if cancelled() { return Err("Transfer cancelled".into()); }
+    let directories = super::remote_tree::directory_names(&items);
+    if let Ok(mut tree) = remote.tree.lock() { tree.record_listing(&remote.path, directories, cancel); }
     if let Ok(mut current) = remote.modes.lock() { *current = Arc::new(modes); }
     if let Ok(mut current) = remote.permissions.lock() { *current = Arc::new(permissions); }
     Ok(entries)
@@ -1261,7 +1264,7 @@ impl App {
                     if initial.trim().is_empty() { Ok(home) } else { fs.change_directory(&home, initial.trim()).map(|p| p.0) }
                 })();
                 let path = match opened { Ok(path) => path, Err(error) => { fs.close(); return Err(error); } };
-                Ok(PaneRemote { fs: Arc::new(Mutex::new(Box::new(CachedPaneFs::new(fs)))), host, protocol, port, path, busy: Arc::new(AtomicBool::new(false)), modes: Arc::default(), permissions: Arc::default(), log })
+                Ok(PaneRemote { fs: Arc::new(Mutex::new(Box::new(CachedPaneFs::new(fs)))), host, protocol, port, path, tree: Arc::default(), busy: Arc::new(AtomicBool::new(false)), modes: Arc::default(), permissions: Arc::default(), log })
             });
             if let Err(error) = tx.send(AsyncResult::FtpConnectFinished { pane: index, serial, request: Box::new(request), result }) {
                 if let AsyncResult::FtpConnectFinished { result: Ok(remote), .. } = error.0 { close_later(remote); }
@@ -1548,6 +1551,7 @@ impl App {
         let title = self.language_pack.text("RES.FTPGET", "FTP Download");
         let busy = remote.busy.clone();
         busy.store(true, Ordering::Relaxed);
+        if let Ok(mut tree)=remote.tree.lock(){tree.cancel_pending();}
         let started = self.start_task(title, move |events, cancel| {
             let outcome = (|| {
                 let mut fs = remote.fs.lock().map_err(|_| "FTP connection is unavailable".to_owned())?;
@@ -1650,6 +1654,7 @@ impl App {
         let title = self.language_pack.text("NDR.NET_FTP_UPLOAD", "FTP Upload");
         let busy = remote.busy.clone();
         busy.store(true, Ordering::Relaxed);
+        if let Ok(mut tree)=remote.tree.lock(){tree.cancel_pending();}
         let started = self.start_task(title, move |events, cancel| {
             let outcome = (|| {
                 let mut fs = remote.fs.lock().map_err(|_| "FTP connection is unavailable".to_owned())?;
@@ -2092,6 +2097,7 @@ impl App {
             let title = app.language_pack.text("formDelWarning.Form.Caption", "Delete");
             let busy = remote.busy.clone();
             busy.store(true, Ordering::Relaxed);
+            if let Ok(mut tree)=remote.tree.lock(){tree.cancel_pending();}
             let started = app.start_task(title, move |events, cancel| {
                 let outcome = (|| {
                     let mut fs = remote.fs.lock().map_err(|_| "FTP connection is unavailable".to_owned())?;
@@ -2176,6 +2182,7 @@ impl App {
     /// Runs short FTP actions (new folder, rename) on a separate thread and rereads with AsyncResult::FtpEdited when done.
     fn ftp_edit(&mut self, index: usize, remote: PaneRemote, focus: Option<String>, work: impl FnOnce(&mut dyn PaneFs) -> Result<(), String> + Send + 'static) {
         remote.busy.store(true, Ordering::Relaxed);
+        if let Ok(mut tree)=remote.tree.lock(){tree.cancel_pending();}
         let tx = self.async_tx.clone();
         thread::spawn(move || {
             let result = match remote.fs.lock() {
@@ -2208,6 +2215,7 @@ impl App {
             return self.ftp_box("FTPENGINE_BUSY", "Other files are still being transferred.");
         }
         remote.busy.store(true, Ordering::Relaxed);
+        if let Ok(mut tree)=remote.tree.lock(){tree.cancel_pending();}
         let tx = self.async_tx.clone();
         thread::spawn(move || {
             let result = match remote.fs.lock() {
@@ -2251,6 +2259,7 @@ impl App {
 
 /// Closes the connection on a separate thread (so a slow server reply does not freeze the screen).
 pub(super) fn close_later(remote: PaneRemote) {
+    if let Ok(mut tree) = remote.tree.lock() { tree.close(); }
     thread::spawn(move || {
         if let Ok(mut fs) = remote.fs.lock() {
             fs.close();

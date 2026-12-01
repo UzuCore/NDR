@@ -17,7 +17,10 @@ impl super::ftp_pane::PaneFs for ShotFtp {
     fn change_directory(&mut self, _current: &str, path: &str) -> Result<(String, Option<String>), String> {
         Ok((path.to_owned(), None))
     }
-    fn list(&mut self, _path: &str) -> Result<Vec<ndr::remote::RemoteEntry>, String> {
+    fn list(&mut self, path: &str) -> Result<Vec<ndr::remote::RemoteEntry>, String> {
+        if path == "/" {
+            return Ok(["pub","archive","home"].into_iter().map(|name|ndr::remote::RemoteEntry{name:name.into(),is_dir:true,..Default::default()}).collect());
+        }
         Ok(vec![
             ndr::remote::RemoteEntry { name: "incoming".into(), is_dir: true, mode: Some(0o755), ..Default::default() },
             ndr::remote::RemoteEntry { name: "readme.txt".into(), size: 1234, mode: Some(0o644), ..Default::default() },
@@ -306,7 +309,7 @@ impl App {
                     log.received("227 Entering Passive Mode (127,0,0,1,195,80).");
                     log.sent("LIST");
                 }
-                let remote = super::ftp_pane::PaneRemote { fs: std::sync::Arc::new(std::sync::Mutex::new(Box::new(ShotFtp) as Box<dyn super::ftp_pane::PaneFs>)), host: "ftp.example.com".into(), protocol: "FTP".into(), port: 21, path: "/pub".into(), busy: Default::default(), modes: Default::default(), permissions: Default::default(), log: Some(log) };
+                let remote = super::ftp_pane::PaneRemote { fs: std::sync::Arc::new(std::sync::Mutex::new(Box::new(ShotFtp) as Box<dyn super::ftp_pane::PaneFs>)), host: "ftp.example.com".into(), protocol: "FTP".into(), port: 21, path: "/pub".into(), tree: Default::default(), busy: Default::default(), modes: Default::default(), permissions: Default::default(), log: Some(log) };
                 self.ftp_connected(1, remote);
             }
             // Opening the menu bar (same path as Alt+F): for checking skin menu colors and button cells by eye.

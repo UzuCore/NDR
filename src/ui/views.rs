@@ -1075,6 +1075,7 @@ impl App {
 
     /// When selected (FUN_0048e320), Control Panel opens control.exe, the Recycle Bin opens via the shell (FUN_00432fe4), virtual folders open via the shell, and a folder navigates that pane.
     pub(super) fn pane_tree_ui(&mut self, ui: &mut egui::Ui, index: usize, rect: egui::Rect) {
+        if self.panes[index].remote.is_some() { return self.remote_tree_ui(ui,index,rect); }
         use ndr::shell_tree::{ShellNode, same_key};
         // FUN_0048e1ac: background = list Color (NXBACK), text = GetBasic(1) (NXFORE).
         // Selected row: VCL TCustomTreeView drawing sets the selected item's (CDIS_SELECTED) brush to clHighlight, and FUN_006c9388(tree, 0) =
@@ -1474,9 +1475,10 @@ impl App {
     pub(super) fn tree_keys(&mut self, ctx: &egui::Context) -> bool {
         use ndr::shell_tree::same_key;
         let index = self.active;
-        if self.tree_focus != Some(index) || !self.settings.flag(if index == 0 { "ShowLeftFolderTree" } else { "ShowRightFolderTree" }, false) {
+        if self.tree_focus != Some(index) || !self.pane_tree_shown(index) {
             return false;
         }
+        if self.panes[index].remote.is_some() { return self.remote_tree_keys(ctx,index); }
         // A single arrow press should not clone the whole expanded folder
         // tree (including every ShellNode and PathBuf). Only the selected
         // node/key is cloned when a navigation action actually needs it.

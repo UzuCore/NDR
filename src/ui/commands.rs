@@ -859,10 +859,7 @@ impl App {
             "sortDescending"=>{self.sort_command(id);},
             // Original miShowFoldersClick (0x445258): toggles the current pane's (+0xe08) tree and stores it in that pane's setting (+0x50 + pane index).
             "toggleFolders"|"toggleFolderTree"=>{
-                let key=if self.active==0{"ShowLeftFolderTree"}else{"ShowRightFolderTree"};
-                let shown=!self.settings.flag(key,false);
-                self.settings.set_flag(key,shown);
-                self.save();
+                self.toggle_pane_tree(self.active);
             },
             "toggleToolBar"|"toggleFunctionBar"|"toggleVerticalBar"|"toggleDriveButtons"=>{let (key,default)=match id{"toggleToolBar"=>("ShowToolBar",true),"toggleFunctionBar"=>("ShowFunctionBar",true),"toggleVerticalBar"=>("ShowVerticalBar",true),_=>("ShowDriveButtons",false)};let old=self.settings.flag(key,default);self.settings.set_flag(key,!old);self.save();},
             "exit"=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),

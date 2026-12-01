@@ -695,6 +695,26 @@ pub(super) fn tab_set_layout(text_widths: &[i32], width: i32) -> TabSetLayout {
 }
 
 /// Original SetTabIndex (0x7d13b4) and TabsChanged first-tab alignment: keep the current tab visible and leave no empty space at the end.
+/// Geometry shared by the selected tab and the panel frame. The panel's
+/// top edge has an open span exactly between the selected tab's sides.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TabConnection {
+    pub outline: egui::Rect,
+    pub fill: Color32,
+}
+
+pub(super) fn connected_frame_outline(rect:egui::Rect,tab:TabConnection,stroke:egui::Stroke)->Vec<egui::Pos2>{
+    let ring=rect.shrink(stroke.width*0.5);
+    let left=tab.outline.left().clamp(ring.left(),ring.right());
+    let right=tab.outline.right().clamp(left,ring.right());
+    vec![
+        egui::pos2(right,tab.outline.bottom()),
+        egui::pos2(right,ring.top()),ring.right_top(),ring.right_bottom(),
+        ring.left_bottom(),ring.left_top(),egui::pos2(left,ring.top()),
+        egui::pos2(left,tab.outline.bottom()),
+    ]
+}
+
 /// The scroll buttons follow SetFirstIndex (0x7d1514): left enabled when first > 0, right when first < count − visible.
 pub(super) fn tab_first_index(first: usize, active: usize, visible: usize, count: usize) -> usize {
     let visible = visible.max(1);
@@ -1088,11 +1108,11 @@ impl App {
     /// A left click goes to that tab (MouseDown), hovering shows a balloon tooltip with the full path, the right button opens pmTab (FUN_0048a534).
     /// Constructor 0x7d02c0: height 0x18, four 12-pixel TNXPngButtons (close = CloseTabClick, the ≡ list with the MenuPopup drop-down menu,
     /// LeftScroll, RightScroll), TabsChanged on the tab list; the destructor 0x7d0664 only frees them.
-    pub(super) fn skin_tab_set(&mut self, ui: &mut egui::Ui, index: usize, ctx: &egui::Context, skin: &Skin) {
+    pub(super) fn skin_tab_set(&mut self, ui: &mut egui::Ui, index: usize, ctx: &egui::Context, skin: &Skin) -> Option<TabConnection> {
         let count = self.panes[index].tabs.len();
         let network_tabs = !self.panes[index].remote_tabs.is_empty();
         if (!self.settings.flag("UseTabs", true) && !network_tabs) || (count < 2 && !network_tabs) {
-            return;
+            return None;
         }
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), TAB_SET_HEIGHT), egui::Sense::click());
         let painter = ui.painter().with_clip_rect(rect);
@@ -1182,7 +1202,16 @@ impl App {
         };
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let hot = pointer.filter(|_| !over_button && response.hovered()).and_then(tab_at);
-        let texture = skin.values.get("list.tabimgs").cloned().and_then(|file| self.toolbar_icon(ctx, &file));
+        let frame = self.skin_frame_stroke(skin,index);
+        let panel_fill = if self.settings.flag("ShowDriveButtons",false) {
+            skin_color(skin,"ldrivesback",Color32::from_gray(0x20))
+        } else if self.settings.flag("ShowAddressBar",true) {
+            skin_color(skin,"laback",Color32::from_gray(0x14))
+        } else if self.settings.flag("ShowFolderDiskInfoBar",true) {
+            skin_color(skin,"lfolderback",Color32::BLACK)
+        } else { self.basic_list_color("NXBACK") };
+        let base=skin_color(skin,"tabback",Color32::BLACK);
+        let mut connection=None;
         let (text, hot_text, active_text) = (
             skin_color(skin, "tabtext", Color32::from_gray(0x66)),
             skin_color(skin, "tabhot", Color32::from_gray(0xCC)),
@@ -1192,22 +1221,20 @@ impl App {
             let t = first + offset;
             let x = rect.left() + lead + offset as f32 * tab_width;
             let right = x + tab_width;
-            let (row, color) = if t == active { (0.0, active_text) } else if Some(t) == hot { (2.0, hot_text) } else { (1.0, text) };
-            if let Some(texture) = &texture {
-                let size = texture.size_vec2();
-                let h = size.y / 3.0;
-                let blit = |src: f32, width: f32, at: f32| {
-                    let uv = egui::Rect::from_min_max(egui::pos2(src / size.x, row * h / size.y), egui::pos2((src + width) / size.x, (row + 1.0) * h / size.y));
-                    painter.image(texture.id(), egui::Rect::from_min_size(egui::pos2(at, rect.top()), egui::vec2(width, h)), uv, Color32::WHITE);
-                };
-                blit(0.0, 5.0, x);
-                let mut middle = x + 5.0;
-                while middle < right - 10.0 {
-                    blit(5.0, 10.0, middle);
-                    middle += 10.0;
+            let color = if t == active { active_text } else if Some(t) == hot { hot_text } else { text };
+            let half=frame.width*0.5;
+            let outline=egui::Rect::from_min_max(
+                egui::pos2(x+1.0+half,rect.top()+half+if t==active{0.0}else{3.0}),
+                egui::pos2(right-1.0-half,rect.bottom()));
+            let fill=if t==active {panel_fill} else {base.lerp_to_gamma(panel_fill,if Some(t)==hot{0.8}else{0.4})};
+            let edge=if t==active {frame.color} else {base.lerp_to_gamma(text,if Some(t)==hot{0.6}else{0.35})};
+            if outline.width()>2.0 {
+                painter.rect_filled(outline,0.0,fill);
+                // Open bottom: the pane itself supplies the one baseline.
+                painter.add(egui::Shape::line(vec![outline.left_bottom(),outline.left_top(),outline.right_top(),outline.right_bottom()],egui::Stroke::new(frame.width,edge)));
+                if t==active {
+                    connection=Some(TabConnection{outline,fill});
                 }
-                blit(5.0, 10.0, right - 15.0);
-                blit(size.x - 5.0, 5.0, right - 5.0);
             }
             let has_close = t == active || self.panes[index].remote_tabs.contains_key(&self.panes[index].tabs[t]);
             let top = rect.top() + if t == active { 0.0 } else { 3.0 };
@@ -1252,6 +1279,7 @@ impl App {
             self.active = index;
             self.tab_command(index, &command, ctx);
         }
+        connection
     }
 
     /// Original folder info bar (skin theme, FUN_00482700 + colors FUN_00489b24 + drawing FUN_0048bb74). Height 20, below the address bar (right above the list),

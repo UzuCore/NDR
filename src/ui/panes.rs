@@ -1471,6 +1471,11 @@ impl App {
 
     fn refresh_inner(&mut self, index: usize, foreground: bool, from_watch: bool, remote_navigation: bool,navigation:Option<LocalNavigation>) {
         self.panes[index].listing_cancel.store(true, Ordering::Relaxed);
+        if let Some(remote)=&self.panes[index].remote {
+            if let Ok(mut tree)=remote.tree.lock() {
+                if remote_navigation {tree.cancel_pending();} else {tree.invalidate();}
+            }
+        }
         self.panes[index].pending_local_navigation=None;
         self.listing_lanes[index].cancel_pending();
         self.network_navigation_lanes[index].cancel_pending();
@@ -1550,7 +1555,7 @@ impl App {
         let twin_eligible=self.panes[1-index].path==current&&self.panes[1-index].vault.is_none()
             &&self.panes[1-index].archive.is_none()&&self.panes[1-index].remote.is_none();
         let twin=self.listing_twin.clone();
-        if navigation.is_none(){self.refresh_tree_children(&current);}
+        if navigation.is_none() && self.panes[index].remote.is_none(){self.refresh_tree_children(&current);}
         // The original refresh resets the selection to the name (apply_listing), so keep the current selection until the new listing arrives.
         let pane = &mut self.panes[index];
         pane.generation += 1;
@@ -2346,12 +2351,14 @@ impl App {
         let frame = egui::Frame::new();
         // The original tab bar (TNXTabSet) sits outside the frame panel (+0x330), attached right above the pane (FUN_00481fb8 SetParent(pane)).
         let outer_spacing = ui.spacing().item_spacing.y;
-        if let Some(skin) = &skin {
+        let connection = if let Some(skin) = &skin {
             ui.spacing_mut().item_spacing.y = 0.0;
-            self.skin_tab_set(ui, index, ctx, skin);
-        }
+            self.skin_tab_set(ui, index, ctx, skin)
+        } else { None };
+        // Retain the original frame's layout reservation. Paint its open
+        // top edge separately so the active tab joins it without a line.
         let shown = frame
-            .stroke(stroke)
+            .stroke(if connection.is_some(){egui::Stroke::new(stroke.width,Color32::TRANSPARENT)}else{stroke})
             .show(ui, |ui| {
                 // The original frame's inner controls (address bar, info bar, list, file info bar) stick together with Align, no gaps. Fix: previously egui's default gap (3 pixels)
                 // slipped in between the folder info bar and the list, and between the list and the file info bar.
@@ -2376,7 +2383,7 @@ impl App {
                 // FUN_0048e2c0 keeps the width). The list takes the rest to the right.
                 let outer: &mut egui::Ui = ui;
                 let full = outer.available_rect_before_wrap();
-                let tree_shown = self.settings.flag(if index == 0 { "ShowLeftFolderTree" } else { "ShowRightFolderTree" }, false);
+                let tree_shown = self.pane_tree_shown(index);
                 let tree_key = if index == 0 { "LeftFolderTreeWidth" } else { "RightFolderTreeWidth" };
                 let tree_width = if tree_shown { (self.settings.values.get(tree_key).and_then(|v| v.as_f64()).unwrap_or(120.0) as f32).clamp(50.0, (full.width() - 53.0).max(50.0)) } else { 0.0 };
                 let splitter = if tree_shown { 3.0 } else { 0.0 };
@@ -2910,6 +2917,14 @@ impl App {
                     self.dispatch(command, ctx);
                 }
             });
+        if let Some(tab)=connection {
+            let rect=shown.response.rect;
+            let seam=egui::Rect::from_min_max(
+                egui::pos2(tab.outline.left()+stroke.width*0.5,tab.outline.bottom()),
+                egui::pos2(tab.outline.right()-stroke.width*0.5,rect.top()+stroke.width));
+            if seam.is_positive(){ui.painter().rect_filled(seam,0.0,tab.fill);}
+            ui.painter().add(egui::Shape::line(super::skin_pane::connected_frame_outline(rect,tab,stroke),stroke));
+        }
         ui.spacing_mut().item_spacing.y = outer_spacing;
         self.pane_rects[index] = shown.response.rect;
     }

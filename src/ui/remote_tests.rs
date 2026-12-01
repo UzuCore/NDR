@@ -623,7 +623,7 @@ fn ftp_clipboard_fixture(label: &str) -> (PathBuf, egui::Context, App) {
     app.panes[1].remote = Some(super::ftp_pane::PaneRemote {
         fs: Arc::new(Mutex::new(Box::new(FakeFtp))),
         host: "ftp.example.invalid".into(), protocol: "SFTP".into(), port: 22, path: "/pub".into(),
-        busy: Default::default(), modes: Default::default(), permissions: Default::default(), log: None,
+        tree: Default::default(), busy: Default::default(), modes: Default::default(), permissions: Default::default(), log: None,
     });
     (root, ctx, app)
 }
@@ -1114,6 +1114,16 @@ impl super::ftp_pane::PaneFs for TabTestFs {
     fn change_directory(&mut self, _: &str, path: &str) -> Result<(String,Option<String>),String> { Ok((path.into(),None)) }
     fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>,String> {
         TAB_EVENTS.lock().unwrap().push(format!("list:{}:{path}",self.name));
+        if self.name.starts_with("tree-") {
+            let mut dirs=match (self.name.as_str(),path) {
+                ("tree-one","/")=>vec!["Docs","docs",".hidden"],
+                ("tree-one","/Docs")=>vec!["a\\b","leaf"],
+                ("tree-two","/")=>vec!["other"],
+                _=>vec![],
+            }.into_iter().map(|name|RemoteEntry{name:name.into(),is_dir:true,..Default::default()}).collect::<Vec<_>>();
+            dirs.push(RemoteEntry{name:format!("{}.txt",self.name),size:7,..Default::default()});
+            return Ok(dirs);
+        }
         Ok(vec![
             RemoteEntry { name:"next".into(), is_dir:true, ..Default::default() },
             RemoteEntry { name:format!("{}.txt",self.name), size:7, ..Default::default() },
@@ -1402,4 +1412,84 @@ s.serve_forever()
     drop(app);
     fs::remove_dir_all(root).unwrap();
     if let Err(panic)=result{std::panic::resume_unwind(panic);}
+}
+
+
+fn paint_network_tree(app:&mut App,ctx:&egui::Context,events:Vec<egui::Event>)->egui::FullOutput {
+    let raw=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(600.0,400.0))),events,..Default::default()};
+    let output=ctx.run(raw,|ctx|{
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx,|ui|{
+            let rect=egui::Rect::from_min_size(ui.min_rect().min,egui::vec2(360.0,320.0));
+            app.pane_tree_ui(ui,0,rect);
+        });
+    });
+    app.poll(ctx);
+    output
+}
+fn click_network_tree(app:&mut App,ctx:&egui::Context,at:egui::Pos2) {
+    let event=|pressed|egui::Event::PointerButton{pos:at,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+    paint_network_tree(app,ctx,vec![egui::Event::PointerMoved(at)]);
+    paint_network_tree(app,ctx,vec![event(true)]);
+    paint_network_tree(app,ctx,vec![event(false)]);
+}
+fn tree_paths(app:&App)->Vec<String>{
+    let remote=app.panes[0].remote.as_ref().unwrap();
+    let mut tree=remote.tree.lock().unwrap();
+    tree.sync(&remote.path,app.panes[0].show_hidden,&format!("{}:/",remote.host));
+    tree.rows().iter().map(|r|r.path.to_string()).collect()
+}
+fn tree_label_at(output:&egui::FullOutput,label:&str)->egui::Pos2 {
+    output.shapes.iter().find_map(|c|match &c.shape {
+        egui::Shape::Text(t)if t.galley.text()==label=>Some(t.pos+egui::vec2(2.0,t.galley.size().y/2.0)),
+        _=>None,
+    }).unwrap_or_else(||panic!("missing tree label {label}"))
+}
+
+#[test]
+fn remote_tree_mouse_navigation_keeps_case_and_session_isolation() {
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("network-tree-mouse");
+    app.settings.set_flag("ShowLeftFolderTree",false);
+    app.panes[0].show_hidden=false;
+    let local_open=app.panes[0].tree_open.clone();
+    app.ftp_connect(0,tab_site("tree-one","FTP"),"pw".into());
+    wait_tab_active(&mut app,&ctx,0,"tree-one");
+    assert!(app.pane_tree_shown(0));
+    assert_eq!(tree_paths(&app),["/","/Docs","/docs"]);
+    let first=app.panes[0].remote.as_ref().unwrap().tree.clone();
+    let output=paint_network_tree(&mut app,&ctx,vec![]);
+    assert_eq!(TAB_EVENTS.lock().unwrap().iter().filter(|s|s.as_str()=="list:tree-one:/").count(),1);
+    assert!(app.tree_drop_rows.is_empty(),"remote paths must not become shell drop targets");
+    let docs=tree_label_at(&output,"Docs");
+    click_network_tree(&mut app,&ctx,docs-egui::vec2(33.0,0.0));
+    wait_until(&mut app,&ctx,|a|tree_paths(a).iter().any(|p|p=="/Docs/a\\b"));
+    assert_eq!(app.panes[0].remote.as_ref().unwrap().path,"/","expand is not navigation");
+    assert!(!tab_event("list:tree-one:/docs"));
+    let output=paint_network_tree(&mut app,&ctx,vec![]);
+    click_network_tree(&mut app,&ctx,tree_label_at(&output,"a\\b"));
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading&&a.panes[0].remote.as_ref().unwrap().path=="/Docs/a\\b");
+    assert!(tab_event("list:tree-one:/Docs/a\\b"));
+    assert_eq!(app.panes[0].tree_open,local_open);
+    app.ftp_connect(0,tab_site("tree-two","SFTP"),"pw".into());
+    wait_tab_active(&mut app,&ctx,0,"tree-two");
+    assert_eq!(tree_paths(&app),["/","/other"]);
+    assert!(!Arc::ptr_eq(&first,&app.panes[0].remote.as_ref().unwrap().tree));
+    app.toggle_pane_tree(0);
+    assert!(!app.pane_tree_shown(0));
+    app.select_tab(0,network_tab_index(&app,0,"tree-one"));
+    wait_tab_active(&mut app,&ctx,0,"tree-one");
+    assert!(app.pane_tree_shown(0));
+    assert!(Arc::ptr_eq(&first,&app.panes[0].remote.as_ref().unwrap().tree));
+    assert_eq!(app.panes[0].remote.as_ref().unwrap().path,"/Docs/a\\b");
+    assert!(tree_paths(&app).iter().any(|p|p=="/Docs/leaf"));
+    app.select_tab(0,0);
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+    assert!(!app.pane_tree_shown(0));
+    assert!(!app.settings.flag("ShowLeftFolderTree",true));
+    assert_eq!(app.panes[0].tree_open,local_open);
+    app.tab_command(0,"closeTab:2",&ctx);
+    app.tab_command(0,"closeTab:1",&ctx);
+    wait_until(&mut app,&ctx,|_|tab_event("close:tree-one")&&tab_event("close:tree-two"));
+    assert_eq!(app.panes[0].tabs.len(),1);
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
