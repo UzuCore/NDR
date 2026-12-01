@@ -182,6 +182,10 @@ impl Tree {
     /// FUN_007e4d30/FUN_007e4ba4: builds the tree from lines. The first line is the root. The same level makes a sibling of the previous item, deeper a child of it,
     /// shallower climbs that many parents and makes a sibling. On a bad line or failed insert it stops there with None (the original shows an error box).
     pub fn from_lines(lines: &[Line]) -> Option<Tree> {
+        Self::from_owned_lines(lines.to_vec())
+    }
+
+    pub fn from_owned_lines(lines:Vec<Line>)->Option<Tree>{
         let mut tree = Tree::default();
         let base = lines.first()?.1;
         // Link siblings in input order, then sort each sibling set once.
@@ -193,7 +197,9 @@ impl Tree {
         for (expanded, level, name) in lines {
             let relative = level.checked_sub(base)?;
             if relative > parents.len() || (relative == 0 && tree.root.is_some()) { return None; }
-            let item = tree.push(name, *level, *expanded);
+            let item=tree.items.len();
+            tree.items.push(Item{name,level,expanded,parent:None,child:None,next:None,row:0});
+            tree.removed.push(false);
             tails.push(None);
             if relative == 0 { tree.root = Some(item); }
             else {
@@ -452,7 +458,32 @@ impl Tree {
         if changed{self.assign_rows();}
     }
 
-    /// Bounded estimate including tombstones, for the one-entry warm cache.
+    /// Copy expansion state only for common nodes of a partial and a
+    /// complete tree. Linear sibling merges avoid constructing full paths
+    /// or repeating wide sibling searches when the cold scan finishes.
+    pub fn inherit_expansion(&mut self, previous:&Tree) {
+        let (Some(root),Some(old_root))=(self.root,previous.root)else{return;};
+        if !same_name(&self.items[root].name,&previous.items[old_root].name){return;}
+        let mut stack=vec![(root,old_root)];
+        let mut changed=false;
+        while let Some((i,j))=stack.pop(){
+            changed|=self.items[i].expanded!=previous.items[j].expanded;
+            self.items[i].expanded=previous.items[j].expanded;
+            let(mut child,mut old)=(self.items[i].child,previous.items[j].child);
+            while let (Some(c),Some(o))=(child,old){
+                match name_order(&self.items[c].name,&previous.items[o].name){
+                    std::cmp::Ordering::Less=>child=self.items[c].next,
+                    std::cmp::Ordering::Greater=>old=previous.items[o].next,
+                    std::cmp::Ordering::Equal=>{
+                        stack.push((c,o));child=self.items[c].next;old=previous.items[o].next;
+                    }
+                }
+            }
+        }
+        if changed{self.assign_rows();}
+    }
+
+    /// Bounded estimate including tombstones, for the warm cache.
     pub fn estimated_bytes(&self) -> usize {
         self.items.capacity().saturating_mul(std::mem::size_of::<Item>())
             .saturating_add(self.items.iter().map(|i|i.name.capacity()).sum::<usize>())
@@ -601,7 +632,7 @@ impl Tree {
     pub fn compact_retired(&mut self){
         let dead=self.removed.iter().filter(|r|**r).count();
         if dead<256||dead<self.items.len()/4{return}
-        if let Some(compact)=Self::from_lines(&self.to_lines()){*self=compact;}
+        if let Some(compact)=Self::from_owned_lines(self.to_lines()){*self=compact;}
     }
 
     /// FUN_007e4a24 (focus handling is the caller's): removes it from the sibling chain and deletes its descendants.
@@ -719,18 +750,22 @@ fn checked_child_folder_names(folder:&Path,options:&ScanOptions)->Option<Vec<Str
 /// Fall back to fresh filesystem data when a pane snapshot is unavailable.
 pub fn read_child_names(folder:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<Vec<String>>{
     if cancel.load(Ordering::Relaxed){return None;}
-    // plain_metadata already validated and returned the root attributes.
-    // Avoid opening a second remote handle immediately before enumeration.
-    let meta=crate::fsops::plain_metadata(folder).ok()??;
-    if !meta.is_dir()||meta.file_attributes()&0x400!=0{return None;}
     let excluded=excluded_keys(options);
     let mut names=if let Some(names)=cache.and_then(|c|c.current_folder_names(folder,options.show_hidden,cancel)){
+        // The listing cache already checks current access, plain path,
+        // volume identity and notification revision. Avoid a second
+        // metadata walk on a proven cache hit.
         names
     }else{
+        let meta=crate::fsops::plain_metadata(folder).ok()??;
+        if !meta.is_dir()||meta.file_attributes()&0x400!=0{return None;}
         let mut names=Vec::new();
         for entry in fs::read_dir(folder).ok()?{
         if cancel.load(Ordering::Relaxed){return None;}
-        let entry=entry.ok()?;let meta=entry.metadata().ok()?;
+        let entry=entry.ok()?;
+        let kind=entry.file_type().ok()?;
+        if !kind.is_dir()||kind.is_symlink(){continue;}
+        let meta=entry.metadata().ok()?;
         if !meta.is_dir()||meta.file_attributes()&0x400!=0||(!options.show_hidden&&hidden(&meta)){continue;}
         names.push(entry.file_name().to_string_lossy().into_owned());
         }
@@ -808,21 +843,18 @@ pub fn is_hidden_folder(path: &Path) -> bool {
 
 /// ScanDirectory 0x7e988c + ScanDir 0x7e9634: folders only, from `path`, as lines. First line = `path` (the root path at level 0, otherwise the name, expanded 1).
 /// Child line expanded = (level - (start level + 1) < 2). Stops when `cancel` is set (+0x390). `progress` fires for each folder entered (OnScan).
+fn scan_root_line(path:&Path)->Line{
+    let text=path.to_string_lossy();
+    let level=path_level(&text);
+    let name=if level==0{root_of(&text)}else{path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()};
+    (true,level,name)
+}
+
 pub fn scan(path: &Path, options: &ScanOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> Vec<Line> {
-    let text = path.to_string_lossy().into_owned();
-    let level = path_level(&text);
-    let mut lines = vec![];
-    if level == 0 {
-        let root = root_of(&text);
-        lines.push((true, 0, root));
-    } else {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        lines.push((true, level, name));
-    }
-    let base = level + 1;
-    let excluded = excluded_keys(options);
-    if let Ok(read) = fs::read_dir(path) {
-        scan_dir(read, base, base, options, &excluded, cancel, progress, &mut lines);
+    let mut lines=vec![scan_root_line(path)];
+    let base=lines[0].1+1;
+    if let Ok(read)=fs::read_dir(path){
+        scan_dir(read,base,base,options,&excluded_keys(options),cancel,progress,&mut lines,false);
     }
     lines
 }
@@ -839,50 +871,98 @@ fn excluded_keys(options: &ScanOptions) -> std::collections::HashSet<String> {
     options.excluded.iter().map(|s| s.trim_end_matches('\\').to_lowercase()).collect()
 }
 
-fn scan_dir(read: fs::ReadDir, level: usize, base: usize, options: &ScanOptions, excluded: &std::collections::HashSet<String>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path), out: &mut Vec<Line>) {
+/// A complete result can be published or saved. In checked mode an
+/// interrupted provider enumeration must not masquerade as an empty tree.
+/// Access-denied and concurrently removed children keep the legacy skip
+/// semantics; other errors preserve the preceding valid snapshot.
+fn scan_dir(read: fs::ReadDir, level: usize, base: usize, options: &ScanOptions, excluded: &std::collections::HashSet<String>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path), out: &mut Vec<Line>, checked:bool)->bool {
+    let skippable=|e:&std::io::Error|matches!(e.kind(),std::io::ErrorKind::PermissionDenied|std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory);
     let mut names: Vec<(String, PathBuf)> = vec![];
-    for entry in read.flatten() {
-        if cancel.load(Ordering::Relaxed) {
-            return;
+    for entry in read {
+        if cancel.load(Ordering::Relaxed) {return false;}
+        let entry=match entry{Ok(entry)=>entry,Err(_error)if !checked=>continue,Err(_)=>return false};
+        // DirEntry already knows the type on Windows. Do not request
+        // metadata for ordinary files while building a directory-only tree.
+        match entry.file_type(){
+            Ok(kind)if !kind.is_dir()||kind.is_symlink()=>continue,
+            Ok(_)=>{},
+            Err(error)if !checked||skippable(&error)=>continue,
+            Err(_)=>return false,
         }
-        let Ok(meta) = entry.metadata() else { continue };
-        // Fixed: junctions and shortcut folders (reparse points) are not followed (the original enters them and can scan the same folder repeatedly).
-        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-            continue;
-        }
-        if !options.show_hidden && hidden(&meta) {
-            continue;
-        }
+        let meta=match entry.metadata(){Ok(meta)=>meta,Err(error)if !checked||skippable(&error)=>continue,Err(_)=>return false};
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {continue;}
+        if !options.show_hidden && hidden(&meta) {continue;}
         let path = entry.path();
-        if !excluded.is_empty() && excluded.contains(&path.to_string_lossy().to_lowercase()) {
-            continue;
-        }
+        if !excluded.is_empty() && excluded.contains(&path.to_string_lossy().to_lowercase()) {continue;}
         names.push((entry.file_name().to_string_lossy().into_owned(), path));
     }
     for (name, path) in names {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        // Only folders that SetCurrentDirectoryW can enter.
-        let Ok(children) = fs::read_dir(&path) else { continue };
+        if cancel.load(Ordering::Relaxed) {return false;}
+        let children=match fs::read_dir(&path){
+            Ok(children)=>children,
+            Err(error)if !checked||skippable(&error)=>continue,
+            Err(_)=>return false,
+        };
         progress(&path);
         out.push((level.saturating_sub(base) < 2, level, name));
-        if options.max_level.is_none_or(|max| max == 0 || level < max) {
-            scan_dir(children, level + 1, base, options, excluded, cancel, progress, out);
+        if options.max_level.is_none_or(|max| max == 0 || level < max)
+            && !scan_dir(children, level + 1, base, options, excluded, cancel, progress, out,checked) {
+            return false;
         }
     }
+    !cancel.load(Ordering::Relaxed)
 }
 
-/// Refresh 0x7e9d94: root (`root`, expanded) + RefreshFirstLevel (first-level folders) + Refresh(item) for each first-level folder (scans from that folder and attaches).
-pub fn build(root: &Path, options: &ScanOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> Tree {
-    let root_text = root.to_string_lossy().into_owned();
-    let mut lines = vec![(true, 0, root_text.clone())];
-    if let Ok(read) = fs::read_dir(root) {
-        // Build all links once rather than grafting and recounting the
-        // whole tree separately for each first-level folder.
-        scan_dir(read, 1, 2, options, &excluded_keys(options), cancel, progress, &mut lines);
+fn build_from_read(root:&Path,read:fs::ReadDir,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),checked:bool)->Option<Tree>{
+    let mut lines=vec![(true,0,root.to_string_lossy().into_owned())];
+    let complete=scan_dir(read,1,2,options,&excluded_keys(options),cancel,progress,&mut lines,checked);
+    if checked&&!complete{return None;}
+    Tree::from_owned_lines(lines)
+}
+
+/// First useful cold view: the root, target's ancestor chain and direct
+/// children. The complete configured-depth scan continues separately.
+pub fn preview_path(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<Tree>{
+    let mut tree=Tree::with_root(&root.to_string_lossy());
+    let names=read_child_names(root,options,cancel,cache)?;
+    let parent=tree.root?;
+    tree.reconcile_children(parent,names)?;
+    let mut chain=Vec::new();
+    let mut reached=false;
+    for path in target.ancestors(){
+        if same_name(path.to_string_lossy().trim_end_matches('\\'),root.to_string_lossy().trim_end_matches('\\')){reached=true;break;}
+        chain.push(path);
     }
-    Tree::from_lines(&lines).unwrap_or_else(|| Tree::with_root(&root_text))
+    if reached{
+        for path in chain.into_iter().rev(){
+            if cancel.load(Ordering::Relaxed){return None;}
+            let Some(i)=tree.find_path(&path.to_string_lossy())else{break;};
+            let Some(names)=read_child_names(path,options,cancel,cache)else{break;};
+            if tree.reconcile_children(i,names).is_none(){break;}
+        }
+    }
+    if cancel.load(Ordering::Relaxed){return None;}
+    for item in &mut tree.items{item.expanded=item.level<=3;}
+    tree.assign_rows();
+    Some(tree)
+}
+
+/// Explicit full refresh retains the original configured depth.
+pub fn build(root: &Path, options: &ScanOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> Tree {
+    fs::read_dir(root).ok().and_then(|read|build_from_read(root,read,options,cancel,progress,false))
+        .unwrap_or_else(||Tree::with_root(&root.to_string_lossy()))
+}
+pub fn build_checked(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Tree>{
+    if cancel.load(Ordering::Relaxed){return None;}
+    build_from_read(root,fs::read_dir(root).ok()?,options,cancel,progress,true)
+}
+pub fn scan_checked(path:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Tree>{
+    if cancel.load(Ordering::Relaxed){return None;}
+    let read=fs::read_dir(path).ok()?;
+    let mut lines=vec![scan_root_line(path)];
+    let base=lines[0].1+1;
+    if !scan_dir(read,base,base,options,&excluded_keys(options),cancel,progress,&mut lines,true){return None;}
+    Tree::from_owned_lines(lines)
 }
 
 /// FUN_007e3e7c: the tree file. With tfileinroot and not CD or removable, "root\treeinfo.xcd", otherwise `folder`\<volume serial>.xcd.
@@ -923,7 +1003,7 @@ pub fn load_file(path: &Path) -> Option<Tree> {
         if !lines.is_empty() && (parsed.2 == "." || parsed.2 == ".." || parsed.2.contains(['\\','/',':','\0'])) { return None; }
         lines.push(parsed);
     }
-    Tree::from_lines(&lines)
+    Tree::from_owned_lines(lines)
 }
 
 /// FUN_007e5330: writes a tree file (UTF-16LE, no BOM, "%d%2d%s\r\n" per line).

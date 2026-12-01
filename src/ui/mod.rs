@@ -1059,7 +1059,7 @@ pub struct App {
     tree_cache: HashMap<(PathBuf, bool), Vec<ndr::shell_tree::ShellNode>>,
     tree_cache_revision: u64,
     tree_cache_fetched: HashMap<(PathBuf,bool),Instant>,
-    folder_browse_cache: Option<folder_tree_dialog::WarmTree>,
+    folder_browse_cache: folder_tree_dialog::WarmTrees,
     folder_tree_writer: Option<folder_tree_dialog::TreeWriter>,
     /// Desktop root of the panel folder tree (read on first paint).
     shell_desktop: Option<ndr::shell_tree::ShellNode>,
@@ -1452,7 +1452,7 @@ impl App {
             tree_cache: HashMap::new(),
             tree_cache_revision: 0,
             tree_cache_fetched: HashMap::new(),
-            folder_browse_cache: None,
+            folder_browse_cache: Default::default(),
             folder_tree_writer: None,
             shell_desktop: None,
             tree_focus: None,
@@ -1699,8 +1699,10 @@ impl App {
         });
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.folder_browse_cache.as_ref().is_some_and(|c|c.expired()){self.folder_browse_cache=None;}
-        if self.folder_browse_cache.is_some(){ctx.request_repaint_after(Duration::from_secs(30));}
+        if !self.folder_browse_cache.is_empty(){
+            self.folder_browse_cache.prune();
+            ctx.request_repaint_after(Duration::from_secs(30));
+        }
         // Observe a newly-started foreground job before consuming its
         // completion event, even for very short copy/move operations.
         self.sync_folder_size_activity();
