@@ -7,6 +7,7 @@
 use super::original_dialogs::{DialogKind,DialogResult,DeleteWarningMode,DeleteWarningChoice};
 use super::*;
 use ndr::folder_tree::{self, ScanOptions, Tree};
+use ndr::folder_snapshot::{self,State as PersistentState};
 use ndr::msgbox::MB_ICONASTERISK;
 use std::fs;
 use std::sync::{
@@ -62,6 +63,7 @@ struct TreeLoad {
     view: Option<(String,usize,f32)>,
     parked:Option<ParkedRefresh>,
     partial:Option<HashSet<usize>>,
+    persistent:PersistentState,
 }
 
 /// A bounded in-process cache. On-disk snapshots remain under the
@@ -78,6 +80,8 @@ pub(super) struct WarmTree {
     view: (String,usize,f32),
     parked:Option<ParkedRefresh>,
     partial:Option<HashSet<usize>>,
+    persistent:PersistentState,
+    options:ScanOptions,
 }
 impl WarmTree {
     pub(super) fn expired(&self)->bool{self.at.elapsed()>Duration::from_secs(300)}
@@ -140,6 +144,32 @@ impl WarmTrees {
         let index=self.entries.iter().position(|t|t.key==key)?;
         Some(self.entries.remove(index))
     }
+    fn flush_unsaved(&mut self,writer:&TreeWriter,deadline:Instant){
+        // A full queue may have rejected the latest close/drive-switch
+        // snapshot. Drain accepted writes before retrying retained data.
+        if !writer.flush(deadline.saturating_duration_since(Instant::now())){return;}
+        let mut order:Vec<_>=(0..self.entries.len()).collect();
+        order.sort_unstable_by_key(|&i|std::cmp::Reverse(self.entries[i].at));
+        let mut seen=HashSet::new();
+        for index in order{
+            let snapshot=&mut self.entries[index];
+            // Select the newest snapshot even when it was already saved.
+            // Retrying an older same-file entry could otherwise overwrite it.
+            if !seen.insert(snapshot.file.clone())||!snapshot.dirty
+                ||snapshot.saved.as_ref().is_some_and(|saved|saved.load(Ordering::Acquire)){continue;}
+            if Instant::now()>=deadline{return;}
+            let saved=snapshot.saved.get_or_insert_with(||Arc::new(AtomicBool::new(false))).clone();
+            let Some(folder)=snapshot.file.parent().map(Path::to_path_buf)else{continue;};
+            let job=TreeWrite{folder,
+                file:snapshot.file.clone(),tree:Arc::clone(&snapshot.tree),saved:saved.clone(),bytes:snapshot.bytes,
+                partial:snapshot.partial.clone(),options:snapshot.options.clone(),persistent:snapshot.persistent.clone()};
+            if Instant::now()>=deadline||!writer.enqueue(job){return;}
+            // One shared deadline covers every retry. Cache I/O remains
+            // on the ordered worker, including the final shutdown write.
+            if !writer.flush(deadline.saturating_duration_since(Instant::now())){return;}
+            if saved.load(Ordering::Acquire){snapshot.dirty=false;}
+        }
+    }
 }
 fn observation_ttl(path:&Path)->Duration{
     if native::direct_disk_hint(path){return Duration::from_secs(5);}
@@ -162,6 +192,7 @@ struct BranchObservation {
     path:PathBuf,
     names:Vec<String>,
     at:Instant,
+    stamp:Option<folder_snapshot::Stamp>,
 }
 struct PathValidation {
     cancel:Arc<AtomicBool>,
@@ -210,41 +241,48 @@ fn path_queries(root:&Path,target:&Path,observed:&Observations)->Vec<PathBuf>{
     Vec::new()
 }
 
-/// One ordered bounded queue per app. A disposable cache write may be
-/// skipped under pressure; it must never block a dialog or publish out of order.
-#[derive(Clone)]
-pub(super) struct TreeWriter{
-    tx:mpsc::SyncSender<(PathBuf,PathBuf,Arc<Tree>,Arc<AtomicBool>,usize)>,
-    pending:Arc<AtomicUsize>,
+/// One ordered bounded queue per app; partial and complete coverage share
+/// the same writer so a slower earlier save cannot overwrite a newer one.
+struct TreeWrite{
+    folder:PathBuf,file:PathBuf,tree:Arc<Tree>,saved:Arc<AtomicBool>,bytes:usize,
+    partial:Option<HashSet<usize>>,options:ScanOptions,persistent:PersistentState,
 }
+fn write_tree_cache(tree:&Tree,partial:Option<&HashSet<usize>>,persistent:&PersistentState,options:&ScanOptions,folder:&Path,file:&Path)->bool{
+    let complete=partial.is_some()||folder_tree::save_file(tree,file).is_ok();
+    let coverage=folder_snapshot::save(tree,partial,persistent,options,file).is_ok();
+    if complete&&coverage{
+        folder_tree::prune_cache(folder,file);
+        folder_snapshot::prune(folder,&folder_snapshot::file(file));
+    }
+    complete&&coverage
+}
+#[derive(Clone)]
+pub(super) struct TreeWriter{tx:mpsc::SyncSender<TreeWrite>,pending:Arc<AtomicUsize>}
 impl TreeWriter{
     pub(super) fn start()->Option<Self>{
-        let (tx,rx)=mpsc::sync_channel::<(PathBuf,PathBuf,Arc<Tree>,Arc<AtomicBool>,usize)>(2);
-        let pending=Arc::new(AtomicUsize::new(0));
-        let worker_pending=pending.clone();
+        let (tx,rx)=mpsc::sync_channel::<TreeWrite>(2);
+        let pending=Arc::new(AtomicUsize::new(0));let worker_pending=pending.clone();
         thread::Builder::new().name("ndr-f10-cache-writer".into()).spawn(move||{
-            while let Ok((folder,file,tree,saved,bytes))=rx.recv(){
-                if folder_tree::save_file(&tree,&file).is_ok(){
-                    saved.store(true,Ordering::Release);
-                    folder_tree::prune_cache(&folder,&file);
-                }
-                drop(tree);
-                worker_pending.fetch_sub(bytes,Ordering::AcqRel);
+            while let Ok(job)=rx.recv(){
+                if write_tree_cache(&job.tree,job.partial.as_ref(),&job.persistent,&job.options,&job.folder,&job.file){job.saved.store(true,Ordering::Release);}
+                worker_pending.fetch_sub(job.bytes,Ordering::AcqRel);
             }
-        }).ok()?;
-        Some(Self{tx,pending})
+        }).ok()?;Some(Self{tx,pending})
     }
-    fn enqueue(&self,folder:PathBuf,file:PathBuf,tree:Arc<Tree>,saved:Arc<AtomicBool>,bytes:usize){
-        // A single large tree is allowed, but multiple pending trees
-        // must not accumulate beyond a small aggregate memory budget.
-        let bytes=bytes.max(1);
-        if self.pending.fetch_update(Ordering::AcqRel,Ordering::Acquire,|old|{
-            let total=old.checked_add(bytes)?;
-            (old==0||total<=32*1024*1024).then_some(total)
-        }).is_err(){return}
-        if self.tx.try_send((folder,file,tree,saved,bytes)).is_err(){
-            self.pending.fetch_sub(bytes,Ordering::AcqRel);
+    fn flush(&self,timeout:Duration)->bool{
+        let until=Instant::now()+timeout;
+        while self.pending.load(Ordering::Acquire)>0{
+            if Instant::now()>=until{return false;}
+            thread::sleep(Duration::from_millis(5));
         }
+        true
+    }
+    fn enqueue(&self,mut job:TreeWrite)->bool{
+        job.bytes=job.bytes.max(1);let bytes=job.bytes;
+        if self.pending.fetch_update(Ordering::AcqRel,Ordering::Acquire,|old|{
+            let total=old.checked_add(bytes)?;(old==0||total<=32*1024*1024).then_some(total)
+        }).is_err(){return false;}
+        if self.tx.try_send(job).is_err(){self.pending.fetch_sub(bytes,Ordering::AcqRel);false}else{true}
     }
 }
 
@@ -348,6 +386,8 @@ impl Drop for AutoRead{
 struct AutoRefresh{
     monitor:Option<BranchWatch>,
     read:Option<AutoRead>,
+    recursive:HashSet<PathBuf>,
+    finishing_complete:bool,
     // One bounded dirty queue, plus a replaceable viewport queue. Rapid
     // scrolling never queues a recursive disk traversal.
     dirty:std::collections::VecDeque<PathBuf>,
@@ -516,6 +556,7 @@ pub(super) struct FolderTreeForm {
     // enumerated parents in a demand-loaded tree. Item IDs remain stable
     // until a complete replacement (partial snapshots are not compacted).
     partial:Option<HashSet<usize>>,
+    persistent:PersistentState,
     defer_cold_scan:bool,
     after_full:Option<AfterFullScan>,
     pub(super) changed_branches: Vec<PathBuf>,
@@ -758,6 +799,7 @@ impl FolderTreeForm {
             listing_cache: None,
             auto: AutoRefresh::default(),
             partial:None,
+            persistent:PersistentState::default(),
             defer_cold_scan:true,
             after_full:None,
             changed_branches: Vec::new(),
@@ -778,15 +820,12 @@ impl FolderTreeForm {
         }
     }
 
-    /// Persist only a complete, versioned snapshot inside the profile.
+    /// Persist exact versioned coverage inside the profile cache.
     #[cfg(test)]
     pub(super) fn save(&mut self) {
-        if self.tree.is_empty() || !self.dirty || self.scan.is_some() || self.partial.is_some() { return; }
+        if self.tree.is_empty() || !self.dirty || self.scan.is_some() { return; }
         let Some(file)=self.cache_file.as_ref() else { return; };
-        if folder_tree::save_file(&self.tree,file).is_ok(){
-            self.dirty=false;
-            folder_tree::prune_cache(&self.tree_folder,file);
-        }
+        if write_tree_cache(&self.tree,self.partial.as_ref(),&self.persistent,&self.options,&self.tree_folder,file){self.dirty=false;}
     }
 
     fn warm_key(&self)->PathBuf{
@@ -797,11 +836,11 @@ impl FolderTreeForm {
         let parked=self.auto.park();
         self.auto=AutoRefresh::default();
         Some(WarmTree{file,key:self.warm_key(),tree,dirty:self.dirty,saved,at:Instant::now(),bytes,
-            observed:std::mem::take(&mut self.observed),view:(self.address.clone(),self.top_row,self.scroll_x),parked:Some(parked),partial:self.partial.take()})
+            observed:std::mem::take(&mut self.observed),view:(self.address.clone(),self.top_row,self.scroll_x),parked:Some(parked),partial:self.partial.take(),persistent:std::mem::take(&mut self.persistent),options:self.options.clone()})
     }
     #[cfg(test)]
     pub(super) fn take_warm(&mut self)->Option<WarmTree>{
-        let bytes=self.tree.estimated_bytes().saturating_add(self.partial.as_ref().map_or(0,|set|set.capacity().saturating_mul(2*std::mem::size_of::<usize>())));
+        let bytes=self.tree.estimated_bytes().saturating_add(self.persistent.estimated_bytes()).saturating_add(self.partial.as_ref().map_or(0,|set|set.capacity().saturating_mul(2*std::mem::size_of::<usize>())));
         if self.scan.is_some()||self.tree.is_empty()||bytes>WARM_TREE_BYTES||self.cache_file.is_none(){return None;}
         let tree=Arc::new(std::mem::take(&mut self.tree));
         self.make_warm(None,tree,bytes)
@@ -814,16 +853,14 @@ impl FolderTreeForm {
         self.scan=None;self.after_full=None;
         if self.tree.is_empty()||self.cache_file.is_none(){self.auto=AutoRefresh::default();return None;}
         let file=self.cache_file.clone()?;
-        let bytes=self.tree.estimated_bytes().saturating_add(self.partial.as_ref().map_or(0,|set|set.capacity().saturating_mul(2*std::mem::size_of::<usize>())));
+        let bytes=self.tree.estimated_bytes().saturating_add(self.persistent.estimated_bytes()).saturating_add(self.partial.as_ref().map_or(0,|set|set.capacity().saturating_mul(2*std::mem::size_of::<usize>())));
         let tree=Arc::new(std::mem::take(&mut self.tree));
         let saved=Arc::new(AtomicBool::new(!self.dirty));
-        if self.dirty&&self.partial.is_none() {
+        if self.dirty {
             if let Some(writer)=self.writer.as_ref(){
-                writer.enqueue(self.tree_folder.clone(),file.clone(),Arc::clone(&tree),saved.clone(),bytes);
-            }else if folder_tree::save_file(&tree,&file).is_ok(){
-                saved.store(true,Ordering::Release);
-                folder_tree::prune_cache(&self.tree_folder,&file);
-            }
+                writer.enqueue(TreeWrite{folder:self.tree_folder.clone(),file:file.clone(),tree:Arc::clone(&tree),saved:saved.clone(),bytes,
+                    partial:self.partial.clone(),options:self.options.clone(),persistent:self.persistent.clone()});
+            }else if write_tree_cache(&tree,self.partial.as_ref(),&self.persistent,&self.options,&self.tree_folder,&file){saved.store(true,Ordering::Release);}
         }
         if bytes>WARM_TREE_BYTES{self.auto=AutoRefresh::default();return None;}
         self.make_warm(Some(saved),tree,bytes)
@@ -875,6 +912,7 @@ impl FolderTreeForm {
         self.find.clear();
         self.cache_file=None;
         self.partial=None;
+        self.persistent=PersistentState::default();
         self.dirty=false;
         self.start_scan_cached(None,then_path.or_else(||self.opened_path()),true);
     }
@@ -927,12 +965,29 @@ impl FolderTreeForm {
                     let file=folder_tree::cache_file(&cache_folder,&root,serial,&options);
                     let memory=warm.filter(|m|!m.expired()&&m.file==file);
                     let loaded=if let Some(m)=memory{
-                        Some((Arc::try_unwrap(m.tree).unwrap_or_else(|tree|(*tree).clone()),m.dirty&&!m.saved.as_ref().is_some_and(|s|s.load(Ordering::Acquire)),m.observed,Some(m.view),m.parked,m.partial))
+                        Some((Arc::try_unwrap(m.tree).unwrap_or_else(|tree|(*tree).clone()),m.dirty&&!m.saved.as_ref().is_some_and(|s|s.load(Ordering::Acquire)),m.observed,Some(m.view),m.parked,m.partial,m.persistent))
                     }else{
-                        load_cached.then(||folder_tree::load_file(&file)).flatten().map(|t|(t,false,Observations::new(),None,None,None))
+                        if load_cached{
+                            if let Some(restored)=folder_snapshot::load(&file,&root,&options,&flag){
+                                let mut observed=Observations::new();let now=Instant::now();
+                                for path in restored.state.stamps.keys(){observe(&mut observed,path.clone(),now);}
+                                Some((restored.tree,true,observed,None,None,restored.partial,restored.state))
+                            }else{
+                                // A rejected newer snapshot must never resurrect an older
+                                // complete cache. Legacy data migrates as unverified coverage.
+                                if folder_snapshot::file(&file).exists(){None}else{
+                                    folder_tree::load_file(&file).and_then(|mut tree|{
+                                        let mut partial=Some((0..tree.items.len()).filter(|&i|tree.is_live(i)&&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d)).collect());
+                                        let mut persistent=PersistentState::begin(&root,&flag);
+                                        folder_snapshot::reconcile(&mut tree,&mut partial,&mut persistent,&root,&options,&flag)?;
+                                        Some((tree,true,Observations::new(),None,None,partial,persistent))
+                                    })
+                                }
+                            }
+                        }else{None}
                     };
                     let loaded=loaded.filter(|(t,..)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
-                    if let Some((mut tree,dirty,observed,view,parked,partial))=loaded{
+                    if let Some((mut tree,dirty,observed,view,parked,partial,persistent))=loaded{
                         if !save_state{
                             let mut changed=false;
                             for (i,item) in tree.items.iter_mut().enumerate(){
@@ -943,38 +998,39 @@ impl FolderTreeForm {
                             if changed{tree.assign_rows();}
                         }
                         if partial.is_none(){tree.compact_retired();}
-                        // A memory-only partial snapshot never becomes a
-                        // complete disk snapshot simply by reopening it.
-                        TreeLoad{tree,file:Some(file),dirty,cached:true,preview:false,observed,view:if save_state{view}else{None},parked,partial}
+                        // Persisted coverage remains partial after restart.
+                        TreeLoad{tree,file:Some(file),dirty,cached:true,preview:false,observed,view:if save_state{view}else{None},parked,partial,persistent}
                     }else if load_cached&&defer_cold{
                         let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
                         let at=Instant::now();
-                        let (tree,known)=folder_tree::preview_path_coverage(&root,target,&options,&flag,listing_cache.as_deref())
+                        let mut persistent=PersistentState::begin(&root,&flag);
+                        let (tree,known)=folder_snapshot::preview(&root,target,&options,&flag,&mut persistent)
                             .unwrap_or_else(||{let mut tree=Tree::with_root(&root.to_string_lossy());tree.assign_rows();(tree,HashSet::new())});
                         let mut observed=Observations::new();
                         for &i in &known{observe(&mut observed,PathBuf::from(tree.full_path(i)),at);}
-                        TreeLoad{tree,file:Some(file),dirty:false,cached:false,preview:false,observed,view:None,parked:None,partial:Some(known)}
+                        TreeLoad{tree,file:Some(file),dirty:!known.is_empty(),cached:false,preview:false,observed,view:None,parked:None,partial:Some(known),persistent}
                     }else{
                         if load_cached {
                             let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
                             if let Some(tree)=folder_tree::preview_path(&root,target,&options,&flag,listing_cache.as_deref()){
-                                if tx.send(TreeLoad{tree,file:None,dirty:false,cached:false,preview:true,observed:Observations::new(),view:None,parked:None,partial:None}).is_err(){return;}
+                                if tx.send(TreeLoad{tree,file:None,dirty:false,cached:false,preview:true,observed:Observations::new(),view:None,parked:None,partial:None,persistent:PersistentState::default()}).is_err(){return;}
                                 if let Some(ctx)=&wake{ctx.request_repaint();}
                             }
                         }
-                        let Some(mut tree)=folder_tree::build_checked(&root,&options,&flag,&mut progress)else{return;};
+                        let Some((mut tree,persistent))=folder_snapshot::build_fresh(&root,&options,&flag,&mut progress)else{return;};
                         if let Some(path)=refresh_path.as_deref(){
                             // A complete scan already enumerated the chosen
                             // branch, unless it lies outside the depth limit.
                             let covered=tree.find_path(path).is_some_and(|i|options.max_level.is_none_or(|d|d==0||tree.items[i].level<d));
                             if !covered{tree.refresh_path_with_cache(&root,Path::new(path),&options,&flag,listing_cache.as_deref());}
                         }
-                        TreeLoad{tree,file:Some(file),dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None}
+                        TreeLoad{tree,file:Some(file),dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None,persistent}
                     }
                 }
                 Some(path)=>{
-                    let Some(tree)=folder_tree::scan_checked(Path::new(&path),&options,&flag,&mut progress)else{return;};
-                    TreeLoad{tree,file:None,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None}
+                    let Some((mut tree,persistent))=folder_snapshot::build_fresh(Path::new(&path),&options,&flag,&mut progress)else{return;};
+                    if let Some(root)=tree.root{tree.items[root].name=Path::new(&path).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or(path);}
+                    TreeLoad{tree,file:None,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None,persistent}
                 },
             };
             if !flag.load(Ordering::Relaxed){let _=tx.send(result);}
@@ -994,7 +1050,7 @@ impl FolderTreeForm {
         }
         let Some(scan) = &mut self.scan else { return false };
         scan.launch();
-        let TreeLoad{tree:mut result,file,dirty,cached,preview,observed,view,parked,partial}=match scan.receiver.try_recv(){
+        let TreeLoad{tree:mut result,file,dirty,cached,preview,observed,view,parked,partial,persistent}=match scan.receiver.try_recv(){
             Ok(value)=>value,
             Err(mpsc::TryRecvError::Empty)=>return false,
             Err(mpsc::TryRecvError::Disconnected)=>{
@@ -1031,12 +1087,14 @@ impl FolderTreeForm {
                 self.cache_file=file;
                 self.observed=observed;
                 self.partial=partial;
+                self.persistent=persistent;
                 if let Some(parked)=parked{self.auto.restore(parked,&mut self.observed);}
                 if self.tree.is_empty() {
                     self.tree = Tree::with_root(&self.drive);
                 }
             }
             Some(path) => {
+                for (path,stamp) in persistent.stamps{self.persistent.record(path,Some(stamp));}
                 // Refresh(item) 0x7ea140: remove the item and graft the scanned tree under its parent.
                 if let Some(item) = self.tree.find_path(&path).filter(|i| Some(*i) != self.tree.root) {
                     let parent = self.tree.items[item].parent;
@@ -1085,21 +1143,58 @@ impl FolderTreeForm {
             let target=requested.unwrap_or_else(||self.address.clone());
             self.start_validation(target);
         }
-        if self.partial.is_none(){
-            if let Some(action)=self.after_full.take(){self.finish_full_action(action);}
-        }
+        if let Some(action)=self.after_full.take(){self.finish_full_action(action);}
         true
     }
 
     fn request_full(&mut self,action:AfterFullScan){
+        if matches!(&action,AfterFullScan::Levels(_,0)){self.finish_full_action(action);return;}
         if self.partial.is_none(){self.finish_full_action(action);return;}
         if self.scan.is_some(){return;}
-        let then=self.focused.map(|i|self.tree.full_path(i));
-        self.start_scan(None,then);
-        // Existing tree remains usable while an explicitly requested
-        // complete index is assembled; cancellation keeps the partial.
-        if let Some(scan)=&mut self.scan{scan.preview_ready=true;}
-        self.after_full=Some(action);
+        self.cancel_validation();self.auto=AutoRefresh::default();
+        let root=PathBuf::from(&self.drive);
+        let (scope,level_limit)=match &action{
+            AfterFullScan::Expand(path)=>(PathBuf::from(path),None),
+            AfterFullScan::Levels(path,levels)=>{
+                let level=self.tree.find_path(path).map(|i|self.tree.items[i].level.saturating_add(*levels));
+                (PathBuf::from(path),level)
+            },
+            _=>(root.clone(),None),
+        };
+        let whole=scope==root&&level_limit.is_none();
+        let mut tree=self.tree.clone();let mut partial=self.partial.clone();let mut persistent=self.persistent.clone();
+        let mut options=self.options.clone();
+        let original_options=options.clone();
+        if let Some(level)=level_limit{options.max_level=Some(options.max_level.filter(|&d|d>0).map_or(level,|d|d.min(level)));}
+        let file=self.cache_file.clone();let then_path=self.focused.map(|i|self.tree.full_path(i));
+        let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();
+        let count=Arc::new(AtomicUsize::new(0));let counter=count.clone();
+        let current=Arc::new(Mutex::new(String::new()));let shown=current.clone();
+        let wake=self.wake.clone();let (tx,rx)=mpsc::channel();
+        let work=Box::new(move||{
+            let mut last=Instant::now()-Duration::from_secs(1);
+            let mut progress=|path:&Path|{
+                counter.fetch_add(1,Ordering::Relaxed);
+                if last.elapsed()>=Duration::from_millis(50){if let Ok(mut text)=shown.try_lock(){*text=path.to_string_lossy().into_owned();last=Instant::now();}}
+            };
+            if folder_snapshot::reconcile(&mut tree,&mut partial,&mut persistent,&root,&original_options,&flag).is_none(){
+                if flag.load(Ordering::Relaxed){return;}
+                // Persistent proof limits must not disable an explicit
+                // search on a larger tree. Keep the cancelable fresh path.
+                let Some((fresh,state))=folder_snapshot::build_fresh(&root,&original_options,&flag,&mut progress)else{return;};
+                tree=fresh;persistent=state;partial=None;
+            }
+            let mut known=partial.unwrap_or_else(||(0..tree.items.len()).filter(|&i|tree.is_live(i)).collect());
+            if folder_snapshot::extend(&mut tree,&mut known,&mut persistent,&scope,&options,&flag,&mut progress).is_none(){return;}
+            let complete=whole||(0..tree.items.len()).all(|i|!tree.is_live(i)||original_options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d)||known.contains(&i));
+            if !flag.load(Ordering::Relaxed){
+                let _=tx.send(TreeLoad{tree,file,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,
+                    partial:(!complete).then_some(known),persistent});
+            }
+            if let Some(ctx)=wake{ctx.request_repaint();}
+        });
+        let mut scan=TreeScan{cancel,count,current,receiver:rx,part:None,then_path,preview_ready:true,work:Some(work)};
+        scan.launch();self.scan=Some(scan);self.after_full=Some(action);
     }
     fn finish_full_action(&mut self,action:AfterFullScan){
         match action{
@@ -1108,11 +1203,15 @@ impl FolderTreeForm {
                 self.search=Some(SearchFolder{first_frame:true,..Default::default()});
             }
             AfterFullScan::Expand(path)=>{
-                if let Some(i)=self.tree.find_path(&path){self.expand(i,true,true);}
+                if let Some(i)=self.tree.find_path(&path){self.tree.set_expanded(i,true,true);self.dirty=true;self.auto.invalidate_view();}
             }
             AfterFullScan::ExpandAll=>self.expand_all(true),
             AfterFullScan::Levels(path,levels)=>{
-                if let Some(i)=self.tree.find_path(&path){self.focus(Some(i),1);self.expand_levels(levels);}
+                if let Some(i)=self.tree.find_path(&path){
+                    self.focus(Some(i),1);let base=self.tree.items[i].level;let mut at=Some(i);
+                    while let Some(n)=at{self.tree.items[n].expanded=self.tree.items[n].level<base+levels;at=self.tree.next_any(n).filter(|&n|self.tree.items[n].level>base);}
+                    self.tree.assign_rows();self.dirty=true;self.auto.invalidate_view();
+                }
             }
             AfterFullScan::Find(query,include)=>{
                 if !self.find.is_empty(){self.quick_search(include||self.find!=query);}
@@ -1129,6 +1228,9 @@ impl FolderTreeForm {
     fn reconcile_observed(&mut self,parent:usize,names:Vec<String>)->Option<(bool,bool)>{
         let before=self.tree.items.len();
         let updated=self.tree.reconcile_children(parent,names)?;
+        if self.partial.is_none()&&(before..self.tree.items.len()).any(|i|self.options.max_level.is_none_or(|d|d==0||self.tree.items[i].level<d)){
+            self.partial=Some((0..before).filter(|&i|self.tree.is_live(i)&&self.options.max_level.is_none_or(|d|d==0||self.tree.items[i].level<d)).collect());
+        }
         let discovered=if let Some(known)=&mut self.partial{
             // Newly discovered siblings are not recursively scheduled.
             // Their own direct child lists are read on demand.
@@ -1166,15 +1268,14 @@ impl FolderTreeForm {
         let flag=cancel.clone();
         let (tx,rx)=mpsc::channel();
         let options=self.options.clone();
-        let cache=self.listing_cache.clone();
         let wake=self.wake.clone();
         if thread::Builder::new().name("ndr-f10-path-check".into()).spawn(move||{
             let _slot=slot;
             let mut results=Vec::with_capacity(paths.len());
             for path in paths {
                 if flag.load(Ordering::Relaxed){return;}
-                let Some(names)=folder_tree::read_child_names(&path,&options,&flag,cache.as_deref())else{break;};
-                results.push(BranchObservation{path,names,at:Instant::now()});
+                let Some((names,stamp))=folder_snapshot::read_branch(&path,&options,&flag,false)else{break;};
+                results.push(BranchObservation{path,names,at:Instant::now(),stamp});
             }
             if !flag.load(Ordering::Relaxed){let _=tx.send(results);}
             if let Some(ctx)=wake{ctx.request_repaint();}
@@ -1204,6 +1305,8 @@ impl FolderTreeForm {
             if let Some(parent)=self.tree.find_path(&observation.path.to_string_lossy()){
                 if let Some((updated,discovered))=self.reconcile_observed(parent,observation.names){
                     observe(&mut self.observed,observation.path.clone(),observation.at);
+                    self.persistent.record(observation.path.clone(),observation.stamp);
+                    self.dirty=true;
                     changed|=updated||discovered;
                     if updated{self.changed_branches.push(observation.path);}
                 }
@@ -1261,8 +1364,14 @@ impl FolderTreeForm {
             if self.observed.get(&observation.path).is_some_and(|at|*at>observation.at){continue;}
             let Some(parent)=self.auto_parent(&observation.path)else{continue;};
             let before=self.tree.items.len();
+            let was_complete=self.partial.is_none();
+            let queued_recursive=self.auto.recursive.remove(&observation.path);
+            let recursive=was_complete||self.auto.finishing_complete||queued_recursive;
             let Some((updated,discovered))=self.reconcile_observed(parent,observation.names)else{continue;};
+            if was_complete&&self.partial.is_some(){self.auto.finishing_complete=true;}
             observe(&mut self.observed,observation.path.clone(),observation.at);
+            self.persistent.record(observation.path.clone(),observation.stamp);
+            self.dirty=true;
             changed|=updated||discovered;
             if updated{
                 self.changed_branches.push(observation.path);
@@ -1271,8 +1380,9 @@ impl FolderTreeForm {
                 // within the configured tree depth.
                 for i in before..self.tree.items.len(){
                     let item=&self.tree.items[i];
-                    if self.partial.is_none()&&item.parent==Some(parent)&&self.options.max_level.is_none_or(|d|d==0||item.level<d){
-                        self.auto.queue_dirty(PathBuf::from(self.tree.full_path(i)));
+                    if recursive&&item.parent==Some(parent)&&self.options.max_level.is_none_or(|d|d==0||item.level<d){
+                        let path=PathBuf::from(self.tree.full_path(i));
+                        if self.auto.recursive.len()<AUTO_DIRTY_LIMIT{self.auto.recursive.insert(path.clone());self.auto.queue_dirty(path);}
                     }
                 }
             }
@@ -1294,6 +1404,11 @@ impl FolderTreeForm {
                 }
             }
             self.top_row=self.top_row.min(self.tree.row_starts.len().saturating_sub(self.rows_visible.max(1)));
+        }
+        if self.auto.finishing_complete&&self.auto.recursive.is_empty()&&self.auto.dirty.is_empty(){
+            if self.partial.as_ref().is_some_and(|known|(0..self.tree.items.len()).all(|i|!self.tree.is_live(i)
+                ||self.options.max_level.is_some_and(|d|d!=0&&self.tree.items[i].level>=d)||known.contains(&i))){self.partial=None;}
+            self.auto.finishing_complete=false;
         }
         changed
     }
@@ -1385,7 +1500,7 @@ impl FolderTreeForm {
         self.auto.dirty.retain(|p|!paths.contains(p));
         let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();
         let (tx,rx)=mpsc::channel();
-        let options=self.options.clone();let wake=ctx.clone();let cache=self.listing_cache.clone();
+        let options=self.options.clone();let wake=ctx.clone();
         let worker=thread::Builder::new().name("ndr-f10-auto-refresh".into()).spawn(move||{
             let _slot=slot;
             let mut observations=Vec::with_capacity(work.len());
@@ -1396,9 +1511,8 @@ impl FolderTreeForm {
                 // Ordinary viewport demand can reuse the main listing's
                 // exact identity/access/revision-checked observation.
                 // Remote and unsupported providers fall back to fresh I/O.
-                let shared=if dirty{None}else{cache.as_deref()};
-                if let Some(names)=folder_tree::read_child_names(&path,&options,&flag,shared){
-                    observations.push(BranchObservation{path,names,at});
+                if let Some((names,stamp))=folder_snapshot::read_branch(&path,&options,&flag,dirty){
+                    observations.push(BranchObservation{path,names,at,stamp});
                 }
             }
             if !flag.load(Ordering::Relaxed){let _=tx.send(observations);wake.request_repaint();}
@@ -2711,6 +2825,20 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
 
 impl App {
     /// Original FUN_0040ca90(result, initial path, title): create TfFolderTree, call SetPath(initial path), then ShowModal. The selected path (None if canceled).
+    /// Normal process exit also persists a still-open F10 dialog. Bound
+    /// the drain; a slow cache device must not prevent application exit.
+    pub(super) fn flush_folder_tree_cache(&mut self){
+        let deadline=Instant::now()+Duration::from_secs(3);
+        for dialog in &mut self.original_dialogs{
+            if let DialogKind::FolderTree(form)=&mut dialog.kind{
+                self.folder_browse_cache.entries.extend(form.finish_cache().entries);
+            }
+        }
+        if let Some(writer)=&self.folder_tree_writer{
+            self.folder_browse_cache.flush_unsaved(writer,deadline);
+        }
+    }
+
     pub(super) fn folder_tree_dialog(&mut self, initial: &Path, caption: Option<String>, on_result: impl FnOnce(&mut App, Option<PathBuf>, &egui::Context) + 'static) {
         let drives:Vec<(PathBuf,String)>=if cfg!(test){
             (self.system.ready_drives)().into_iter().map(|root|{let label=ndr::native::drive_name(&root);(root,label)}).collect()
@@ -2733,9 +2861,9 @@ impl App {
         form.warm=std::mem::take(&mut self.folder_browse_cache);
         if !cfg!(test){
             if self.folder_tree_writer.is_none(){self.folder_tree_writer=TreeWriter::start();}
-            form.writer=self.folder_tree_writer.clone();
             form.listing_cache=Some(self.listing_cache.clone());
         }
+        form.writer=self.folder_tree_writer.clone();
         form.wake=Some(self.egui_ctx.clone());
         // FUN_004259e0: only non-empty slots (slots that have both a name and a path).
         let names = self.settings.strings("FavoriteNames");
@@ -3029,6 +3157,58 @@ mod tests {
     }
 
     #[test]
+    fn f10_shutdown_retries_latest_partial_cache_after_writer_backpressure(){
+        let (root,_ctx,mut app)=super::super::tools_tests::fixture("f10-exit-backpressure","en");
+        let drive=root.join("drive");let profile=root.join("profile");
+        fs::create_dir_all(drive.join("a/deep")).unwrap();
+        fs::create_dir_all(drive.join("b/unvisited")).unwrap();
+        let mut form=lazy_form(&drive,&profile);form.start_scan_cached(None,None,true);wait_scan(&mut form);
+        let file=form.cache_file.clone().unwrap();
+        assert!(form.partial.is_some());
+        // Hold the bounded receiver until one accepted write fills it.
+        // Two later snapshots then fail enqueue deterministically.
+        let (tx,rx)=mpsc::sync_channel::<TreeWrite>(1);
+        let pending=Arc::new(AtomicUsize::new(0));
+        let writer=TreeWriter{tx,pending:pending.clone()};form.writer=Some(writer.clone());
+        let accepted=form.finish_tree().unwrap();
+        fn restore(form:&mut FolderTreeForm,warm:&WarmTree){
+            form.tree=(*warm.tree).clone();form.partial=warm.partial.clone();
+            form.persistent=warm.persistent.clone();form.dirty=true;
+        }
+        restore(&mut form,&accepted);
+        let stale=form.finish_tree().unwrap();
+        assert!(!stale.saved.as_ref().unwrap().load(Ordering::Acquire));
+        restore(&mut form,&stale);
+        folder_snapshot::extend(&mut form.tree,form.partial.as_mut().unwrap(),&mut form.persistent,
+            &drive.join("a"),&form.options,&AtomicBool::new(false),&mut |_|{}).unwrap();
+        let newest=form.finish_tree().unwrap();
+        assert!(!newest.saved.as_ref().unwrap().load(Ordering::Acquire));
+        assert!(pending.load(Ordering::Acquire)>0);
+        // An older same-file entry deliberately follows the latest one:
+        // shutdown must not retry it later and overwrite newer coverage.
+        app.folder_browse_cache.entries=vec![newest,stale];
+        app.folder_tree_writer=Some(writer.clone());
+        let worker_pending=pending.clone();
+        let worker=thread::spawn(move||{
+            while let Ok(job)=rx.recv(){
+                if write_tree_cache(&job.tree,job.partial.as_ref(),&job.persistent,&job.options,&job.folder,&job.file){
+                    job.saved.store(true,Ordering::Release);
+                }
+                worker_pending.fetch_sub(job.bytes,Ordering::AcqRel);
+            }
+        });
+        eframe::App::on_exit(&mut app,None);
+        assert_eq!(pending.load(Ordering::Acquire),0);
+        assert!(app.folder_browse_cache.entries[0].saved.as_ref().unwrap().load(Ordering::Acquire));
+        let restored=folder_snapshot::load(&file,&drive,&form.options,&AtomicBool::new(false)).unwrap();
+        assert!(restored.partial.is_some());
+        assert!(restored.tree.find_path(&drive.join("a/deep").to_string_lossy()).is_some(),"newest partial coverage survives exit");
+        assert!(restored.tree.find_path(&drive.join("b/unvisited").to_string_lossy()).is_none(),"unknown branches stay partial");
+        drop(app);drop(form);drop(writer);drop(accepted);worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn batch1020_async_cache_reopen_and_cancel_preserve_tree(){
         let root=std::env::temp_dir().join(format!("ndr-f10-cache-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let drive=root.join("drive");let profile=root.join("profile");
@@ -3203,7 +3383,7 @@ mod tests {
         let file=form.cache_file.clone().unwrap();form.dirty=true;
         form.open_search();wait_scan(&mut form);
         assert!(form.partial.is_some()&&form.search.is_none());
-        drop(form.finish_cache());assert!(!file.exists());
+        drop(form.finish_cache());assert!(!file.exists());assert!(!folder_snapshot::file(&file).exists());
         drop(form);fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -3610,7 +3790,7 @@ mod tests {
         let (tx,rx)=mpsc::channel();
         let flag=Arc::new(AtomicBool::new(false));
         form.validation=Some(PathValidation{cancel:flag.clone(),receiver:rx,target:form.address.clone(),shown:form.address.clone()});
-        tx.send(vec![BranchObservation{path:drive.clone(),names:vec!["a".into()],at:Instant::now()}]).unwrap();
+        tx.send(vec![BranchObservation{path:drive.clone(),names:vec!["a".into()],at:Instant::now(),stamp:None}]).unwrap();
         form.focus(Some(b),1);
         assert!(flag.load(Ordering::Relaxed));assert!(!form.poll_validation());
         assert_eq!(form.focused,Some(b));assert!(form.tree.is_live(b));
@@ -3838,4 +4018,143 @@ mod tests {
         let _ = ndr::native::set_attributes(&root.join("h"), false, false);
         fs::remove_dir_all(&root).unwrap();
     }
+    #[test]
+    fn f10_persistent_partial_restart_refreshes_only_changed_known_parent(){
+        let owned=owned_root("persistent-restart");let drive=owned.join("drive");let profile=owned.join("profile");
+        fs::create_dir_all(drive.join("a/old")).unwrap();
+        fs::create_dir_all(drive.join("b/unvisited/deep")).unwrap();
+        let mut first=lazy_form(&drive,&profile);
+        first.start_scan_cached(None,Some(drive.join("a").to_string_lossy().into_owned()),true);wait_scan(&mut first);wait_validation(&mut first);
+        assert!(first.partial.is_some());
+        assert!(first.tree.find_path(&drive.join("a/old").to_string_lossy()).is_some());
+        assert!(first.tree.find_path(&drive.join("b/unvisited").to_string_lossy()).is_none());
+        // Exercise the standard-user fallback even on an elevated test host.
+        first.persistent.cursor=None;first.dirty=true;first.save();
+        let file=first.cache_file.clone().unwrap();
+        assert!(folder_snapshot::file(&file).is_file());assert!(!file.exists(),"partial data must not masquerade as legacy complete data");
+        drop(first);fs::create_dir(drive.join("a/new")).unwrap();
+        let started=Instant::now();let mut reopened=lazy_form(&drive,&profile);
+        reopened.start_scan_cached(None,Some(drive.join("a").to_string_lossy().into_owned()),true);wait_scan(&mut reopened);
+        let elapsed=started.elapsed();let stats=reopened.persistent.stats;
+        assert!(reopened.partial.is_some());
+        assert_eq!(stats.checked,2);assert_eq!(stats.enumerated,1);assert_eq!(stats.changed,1);assert!(!stats.journal);
+        assert!(reopened.tree.find_path(&drive.join("a/new").to_string_lossy()).is_some());
+        assert!(reopened.tree.find_path(&drive.join("b/unvisited").to_string_lossy()).is_none());
+        println!("F10_RESTART fallback checked={} enumerated={} changed={} reopen_ms={:.3}",stats.checked,stats.enumerated,stats.changed,elapsed.as_secs_f64()*1000.0);
+        wait_validation(&mut reopened);drop(reopened);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_recursive_expand_is_scoped_and_full_search_reuses_coverage(){
+        let owned=owned_root("scoped-index");let drive=owned.join("drive");let profile=owned.join("profile");
+        fs::create_dir_all(drive.join("a/one/deep")).unwrap();fs::create_dir_all(drive.join("a/two")).unwrap();
+        for i in 0..64{fs::create_dir_all(drive.join(format!("b/node-{i:03}/leaf"))).unwrap();}
+        let mut form=lazy_form(&drive,&profile);form.start_scan_cached(None,None,true);wait_scan(&mut form);
+        let a=form.tree.find_path(&drive.join("a").to_string_lossy()).unwrap();
+        let started=Instant::now();form.expand(a,true,true);let branch_count=form.scan.as_ref().unwrap().count.clone();wait_scan(&mut form);
+        let branch_ms=started.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(branch_count.load(Ordering::Relaxed),4);assert!(form.partial.is_some());
+        assert!(form.tree.find_path(&drive.join("a/one/deep").to_string_lossy()).is_some());
+        assert!(form.tree.find_path(&drive.join("b/node-000").to_string_lossy()).is_none());
+        let started=Instant::now();form.open_search();let search_count=form.scan.as_ref().unwrap().count.clone();wait_scan(&mut form);
+        assert!(form.partial.is_none());assert!(form.search.is_some());
+        assert!(form.tree.find_path(&drive.join("b/node-063/leaf").to_string_lossy()).is_some());
+        assert_eq!(search_count.load(Ordering::Relaxed),129,"only the previously unvisited b branch is enumerated");
+        println!("F10_SCOPE branch_reads={} branch_ms={:.3} remaining_reads={} full_ms={:.3} nodes={}",branch_count.load(Ordering::Relaxed),branch_ms,search_count.load(Ordering::Relaxed),started.elapsed().as_secs_f64()*1000.0,form.tree.count());
+        drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_two_live_parents_finish_coverage_and_failed_child_stays_partial(){
+        let owned=owned_root("complete-two-parents");let drive=owned.join("drive");let profile=owned.join("profile");
+        for branch in ["a","b"]{fs::create_dir_all(drive.join(branch).join("old")).unwrap();}
+        let mut form=lazy_form(&drive,&profile);form.start_scan(None,None);wait_scan(&mut form);
+        assert!(form.partial.is_none());
+        for branch in ["a","b"]{fs::create_dir_all(drive.join(branch).join("new/deep")).unwrap();}
+        fn read(path:PathBuf,options:&ScanOptions)->Option<BranchObservation>{
+            folder_snapshot::read_branch(&path,options,&AtomicBool::new(false),true)
+                .map(|(names,stamp)|BranchObservation{path,names,at:Instant::now(),stamp})
+        }
+        // Both observations belong to one worker batch. The first one
+        // revokes complete coverage before the second one is applied.
+        let observations=["a","b"].into_iter().map(|branch|read(drive.join(branch),&form.options).unwrap()).collect();
+        assert!(form.apply_auto_observations(observations));
+        assert!(form.partial.is_some()&&form.auto.finishing_complete);
+        for branch in ["a","b"]{
+            let path=drive.join(branch).join("new");
+            assert!(form.auto.recursive.contains(&path),"both changed parents must continue recursively: {branch}");
+            assert!(form.auto.dirty.contains(&path));
+        }
+        let paths:Vec<_>=form.auto.dirty.drain(..).collect();assert_eq!(paths.len(),2);
+        let observations=paths.into_iter().map(|path|read(path,&form.options).unwrap()).collect();
+        assert!(form.apply_auto_observations(observations));
+        assert!(form.partial.is_some());
+        // An automatic worker omits a failed branch. It must not consume
+        // that branch's recursive intent or certify a complete snapshot.
+        let failed=drive.join("b/new/deep");fs::remove_dir(&failed).unwrap();
+        let paths:Vec<_>=form.auto.dirty.drain(..).collect();assert_eq!(paths.len(),2);
+        let observations:Vec<_>=paths.into_iter().filter_map(|path|read(path,&form.options)).collect();
+        assert_eq!(observations.len(),1);
+        form.apply_auto_observations(observations);
+        assert!(form.partial.is_some()&&form.auto.finishing_complete);
+        assert!(form.auto.recursive.contains(&failed));
+        let failed_id=form.tree.find_path(&failed.to_string_lossy()).unwrap();
+        assert!(!form.partial.as_ref().unwrap().contains(&failed_id));
+        // A later explicit retry can finish the pending branch and return
+        // the formerly complete tree to complete coverage.
+        fs::create_dir(&failed).unwrap();
+        form.auto.queue_dirty(failed.clone());
+        let paths:Vec<_>=form.auto.dirty.drain(..).collect();assert_eq!(paths,vec![failed]);
+        let observations=paths.into_iter().map(|path|read(path,&form.options).unwrap()).collect();
+        form.apply_auto_observations(observations);
+        assert!(form.partial.is_none());
+        assert!(form.auto.recursive.is_empty()&&form.auto.dirty.is_empty()&&!form.auto.finishing_complete);
+        for branch in ["a","b"]{assert!(form.tree.find_path(&drive.join(branch).join("new/deep").to_string_lossy()).is_some());}
+        drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_new_live_subtree_revokes_complete_coverage_before_search(){
+        let owned=owned_root("complete-change");let drive=owned.join("drive");let profile=owned.join("profile");
+        fs::create_dir_all(drive.join("old/leaf")).unwrap();
+        let mut form=lazy_form(&drive,&profile);form.start_scan(None,None);wait_scan(&mut form);
+        assert!(form.partial.is_none());
+        fs::create_dir_all(drive.join("moved/nested/target")).unwrap();
+        assert!(form.apply_auto_observations(vec![BranchObservation{path:drive.clone(),names:vec!["moved".into(),"old".into()],at:Instant::now(),stamp:None}]));
+        assert!(form.partial.is_some(),"new descendants are unvisited until indexed");
+        assert!(form.tree.find_path(&drive.join("moved/nested").to_string_lossy()).is_none());
+        form.open_search();assert!(form.scan.is_some());wait_scan(&mut form);
+        assert!(form.partial.is_none());assert!(form.search.is_some());
+        assert!(form.tree.find_path(&drive.join("moved/nested/target").to_string_lossy()).is_some());
+        drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_rejected_new_coverage_does_not_resurrect_legacy_tree(){
+        let owned=owned_root("reject-stale-legacy");let drive=owned.join("drive");let profile=owned.join("profile");
+        fs::create_dir_all(drive.join("old/leaf")).unwrap();
+        let mut first=lazy_form(&drive,&profile);first.start_scan(None,None);wait_scan(&mut first);first.save();
+        let file=first.cache_file.clone().unwrap();assert!(file.exists());drop(first);
+        fs::write(folder_snapshot::file(&file),b"{\"version\":3}").unwrap();
+        fs::remove_dir_all(drive.join("old")).unwrap();fs::create_dir(drive.join("new")).unwrap();
+        let mut reopened=lazy_form(&drive,&profile);reopened.start_scan_cached(None,None,true);wait_scan(&mut reopened);
+        assert!(reopened.partial.is_some());
+        assert!(reopened.tree.find_path(&drive.join("old").to_string_lossy()).is_none());
+        assert!(reopened.tree.find_path(&drive.join("new").to_string_lossy()).is_some());
+        drop(reopened);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_cancel_resumed_index_preserves_persistent_partial_and_selection(){
+        let owned=owned_root("persistent-cancel");let drive=owned.join("drive");let profile=owned.join("profile");
+        fs::create_dir_all(drive.join("a/deep/leaf")).unwrap();
+        let mut form=lazy_form(&drive,&profile);form.start_scan_cached(None,None,true);wait_scan(&mut form);
+        form.save();let path=folder_snapshot::file(form.cache_file.as_ref().unwrap());let bytes=fs::read(&path).unwrap();
+        let before=form.tree.to_lines();let selected=form.focused;let partial=form.partial.clone();
+        form.open_search();form.scan.as_ref().unwrap().cancel.store(true,Ordering::Relaxed);wait_scan(&mut form);
+        assert_eq!(form.tree.to_lines(),before);assert_eq!(form.focused,selected);assert_eq!(form.partial,partial);
+        assert_eq!(fs::read(path).unwrap(),bytes);assert!(form.search.is_none());
+        drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
 }

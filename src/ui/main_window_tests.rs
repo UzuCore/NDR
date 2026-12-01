@@ -3555,6 +3555,27 @@ fn batch909_tree_refresh_preserves_rows_and_rejects_superseded_replies() {
 }
 
 #[test]
+fn failed_shell_provider_keeps_children_but_verified_empty_removes_them(){
+    let (root,ctx,mut app)=fixture("tree-provider-failure");
+    let path=app.panes[0].path.clone();let hidden=app.panes[0].show_hidden;
+    let key=(path.clone(),hidden);
+    let previous=ndr::shell_tree::children_checked(&path,hidden).unwrap();assert_eq!(previous.len(),1);
+    app.tree_cache.insert(key.clone(),previous.clone());app.tree_requests.insert(key.clone(),7001);
+    let revision=app.tree_cache_revision;
+    let offline=root.join("temporarily-unavailable");fs::rename(&path,&offline).unwrap();
+    let unavailable=ndr::shell_tree::children_checked(&path,hidden);assert!(unavailable.is_none());
+    app.apply_tree_children(path.clone(),hidden,7001,unavailable);
+    assert_eq!(app.tree_cache.get(&key),Some(&previous));assert_eq!(app.tree_cache_revision,revision);
+    assert!(!app.tree_requests.contains_key(&key));
+    fs::rename(&offline,&path).unwrap();fs::remove_dir(path.join("folder")).unwrap();
+    ndr::folder_index::shared().invalidate(&path);
+    let empty=ndr::shell_tree::children_checked(&path,hidden).unwrap();assert!(empty.is_empty());
+    app.tree_requests.insert(key.clone(),7002);app.apply_tree_children(path,hidden,7002,empty);
+    assert!(app.tree_cache[&key].is_empty());assert_ne!(app.tree_cache_revision,revision);
+    drop(app);drop(ctx);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn batch910_tree_rendered_controls_and_first_child_refresh() {
     use ndr::shell_tree::{ShellNode, Special, key_identity};
     let (root,ctx,mut app)=fixture("tree-controls");

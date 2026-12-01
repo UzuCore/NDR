@@ -759,21 +759,22 @@ pub fn read_child_names(folder:&Path,options:&ScanOptions,cancel:&AtomicBool,cac
     }else{
         let meta=crate::fsops::plain_metadata(folder).ok()??;
         if !meta.is_dir()||meta.file_attributes()&0x400!=0{return None;}
-        let mut names=Vec::new();
-        for entry in fs::read_dir(folder).ok()?{
-        if cancel.load(Ordering::Relaxed){return None;}
-        let entry=entry.ok()?;
-        let kind=entry.file_type().ok()?;
-        if !kind.is_dir()||kind.is_symlink(){continue;}
-        let meta=entry.metadata().ok()?;
-        if !meta.is_dir()||meta.file_attributes()&0x400!=0||(!options.show_hidden&&hidden(&meta)){continue;}
-        names.push(entry.file_name().to_string_lossy().into_owned());
-        }
-        names
+        let rows=crate::folder_index::shared().read(folder,cancel,cache.is_none()).ok()?;
+        if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(folder).is_err(){return None;}
+        return names_from_directories(folder,options,&rows);
     };
     if !excluded.is_empty(){names.retain(|n|!excluded.contains(&folder.join(n).to_string_lossy().to_lowercase()));}
     if !sort_unique_child_names(&mut names) { return None; }
     (!cancel.load(Ordering::Relaxed)).then_some(names)
+}
+
+/// Provider-independent filtering over the shared raw physical index.
+pub(crate) fn names_from_directories(folder:&Path,options:&ScanOptions,rows:&[crate::folder_index::Directory])->Option<Vec<String>>{
+    let excluded=excluded_keys(options);
+    let mut names:Vec<_>=rows.iter().filter(|row|row.physical()&&row.visible(options.show_hidden))
+        .filter(|row|excluded.is_empty()||!excluded.contains(&folder.join(&row.name).to_string_lossy().to_lowercase()))
+        .map(|row|row.name.to_string_lossy().into_owned()).collect();
+    sort_unique_child_names(&mut names).then_some(names)
 }
 
 // NTFS and a warm sorted listing often already return names in order. Avoid
@@ -928,9 +929,13 @@ pub fn preview_path(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicB
 /// A partial model is distinct from a complete configured-depth scan:
 /// only parents whose entire direct child list was verified are known.
 pub fn preview_path_coverage(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<(Tree,std::collections::HashSet<usize>)>{
+    preview_with_reader(root,target,options,cancel,|path|read_child_names(path,options,cancel,cache))
+}
+
+pub fn preview_with_reader(root:&Path,target:&Path,_options:&ScanOptions,cancel:&AtomicBool,mut read:impl FnMut(&Path)->Option<Vec<String>>)->Option<(Tree,std::collections::HashSet<usize>)>{
     let mut tree=Tree::with_root(&root.to_string_lossy());
     let mut known=std::collections::HashSet::new();
-    let names=read_child_names(root,options,cancel,cache)?;
+    let names=read(root)?;
     let parent=tree.root?;
     tree.reconcile_children(parent,names)?;
     known.insert(parent);
@@ -944,7 +949,7 @@ pub fn preview_path_coverage(root:&Path,target:&Path,options:&ScanOptions,cancel
         for path in chain.into_iter().rev(){
             if cancel.load(Ordering::Relaxed){return None;}
             let Some(i)=tree.find_path(&path.to_string_lossy())else{break;};
-            let Some(names)=read_child_names(path,options,cancel,cache)else{break;};
+            let Some(names)=read(path)else{break;};
             if tree.reconcile_children(i,names).is_none(){break;}
             known.insert(i);
         }

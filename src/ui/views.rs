@@ -1567,15 +1567,18 @@ impl App {
         let path = key.to_path_buf();
         let tx = self.async_tx.clone();
         thread::spawn(move || {
-            let directories = ndr::shell_tree::children(&path, show_hidden);
+            let directories = ndr::shell_tree::children_checked(&path, show_hidden);
             let _ = tx.send(AsyncResult::Tree { path, hidden: show_hidden, request, directories });
         });
     }
 
-    pub(super) fn apply_tree_children(&mut self, path: PathBuf, hidden: bool, request: u64, directories: Vec<ndr::shell_tree::ShellNode>) {
+    pub(super) fn apply_tree_children(&mut self, path: PathBuf, hidden: bool, request: u64, directories: impl Into<Option<Vec<ndr::shell_tree::ShellNode>>>) {
         let key = (path, hidden);
         if self.tree_requests.get(&key) != Some(&request) { return; }
         self.tree_requests.remove(&key);
+        // Keep visible data on a disconnected or failed provider. Only a
+        // successful empty enumeration can remove a branch's old children.
+        let Some(directories)=directories.into()else{return;};
         self.tree_cache_fetched.insert(key.clone(),Instant::now());
         if self.tree_cache.get(&key) != Some(&directories) {
             self.tree_cache.insert(key, directories);
@@ -1586,6 +1589,7 @@ impl App {
     /// Keep active/visible shell branches, but bound disposable closed
     /// observations. No changes to the Windows Shell namespace semantics.
     pub(super) fn prune_closed_tree_cache(&mut self){
+        ndr::folder_index::shared().prune(Instant::now());
         use ndr::shell_tree::key_identity;
         self.tree_cache_fetched.retain(|key,_|self.tree_cache.contains_key(key));
         if self.tree_cache.is_empty(){return}
@@ -1619,6 +1623,7 @@ impl App {
     }
 
     pub(super) fn refresh_tree_children(&mut self, path: &Path) {
+        ndr::folder_index::shared().invalidate(path);
         use ndr::shell_tree::same_key;
         let mut affected: HashSet<_> = self.tree_cache.keys().chain(self.tree_requests.keys())
             .filter(|(key, _)| same_key(key, path)).cloned().collect();

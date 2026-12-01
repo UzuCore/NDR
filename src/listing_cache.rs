@@ -198,6 +198,52 @@ fn parse_tree_changes(bytes:&[u8])->TreeChanges{
     }
 }
 
+/// Volume-root observation for the shared physical folder index. Holding a
+/// descendant directory open prevents ancestor renames on Windows even with
+/// FILE_SHARE_DELETE; root handles leave ordinary folder moves unrestricted.
+pub(crate) struct FolderIndexWatch(ChangeWatch);
+fn folder_index_guid_root(wide:&[u16])->Option<PathBuf>{
+    let end=wide.iter().position(|&c|c==0)?;
+    let text=String::from_utf16(&wide[..end]).ok()?;
+    let bytes=text.as_bytes();
+    if bytes.len()!=49||!text.starts_with(r"\\?\Volume{")||!text.ends_with("}\\"){return None;}
+    let guid=&bytes[11..47];
+    if !guid.iter().enumerate().all(|(i,c)|if matches!(i,8|13|18|23){*c==b'-'}else{c.is_ascii_hexdigit()}){return None;}
+    Some(PathBuf::from(text))
+}
+impl FolderIndexWatch {
+    pub(crate) fn volume_root(path:&Path)->Option<PathBuf>{
+        if !supported_local_path(path){return None;}
+        let Some(Component::Prefix(prefix))=path.components().next()else{return None;};
+        let letter=match prefix.kind(){Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>d,_=>return None,};
+        let mount=[u16::from(letter.to_ascii_uppercase()),58,92,0];
+        let mut name=[0u16;64];
+        if unsafe{GetVolumeNameForVolumeMountPointW(mount.as_ptr(),name.as_mut_ptr(),name.len() as u32)}==0{return None;}
+        // A drive letter can be SUBST or another DOS alias to a renameable
+        // folder. Only the mount manager's immutable volume GUID is opened.
+        folder_index_guid_root(&name)
+    }
+    pub(crate) fn open(path:&Path)->Option<Self>{
+        let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let root=folder_index_guid_root(&wide).or_else(||Self::volume_root(path))?;
+        if fsops::ensure_plain_path(&root).is_err(){return None;}
+        ChangeWatch::open_filtered(&root,true,FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES|FILE_NOTIFY_CHANGE_SECURITY).map(Self)
+    }
+    pub(crate) fn unchanged(&self)->bool{self.0.still_pending()}
+    pub(crate) fn allocated_bytes()->usize{16_384+std::mem::size_of::<OVERLAPPED>()}
+}
+
+#[test]
+fn folder_index_volume_guid_parser_rejects_aliases_and_descendant_handles(){
+    let encode=|s:&str|s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let valid=r"\\?\Volume{26a21bda-a627-11d7-9931-806e6f6e6963}\";
+    assert_eq!(folder_index_guid_root(&encode(valid)),Some(PathBuf::from(valid)));
+    for bad in [r"C:\",r"X:\",r"\??\D:\renameable",r"\\server\share\",r"\\?\Volume{26a21bda-a627-11d7-9931-806e6f6e6963}\child",r"\\?\Volume{26a21bda-a627-11d7-9931-806e6f6e6963}",r"\\?\Volume{26a21bda-a627-11d7-9931-806e6f6e696Z}\"]{
+        assert!(folder_index_guid_root(&encode(bad)).is_none(),"{bad}");
+    }
+    assert!(folder_index_guid_root(&valid.encode_utf16().collect::<Vec<_>>()).is_none());
+}
+
 pub struct TreeChangeWatch(ChangeWatch);
 impl TreeChangeWatch{
     /// Fixed local volumes only. Remote filesystems use demand polling.

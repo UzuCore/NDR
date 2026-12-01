@@ -4,6 +4,7 @@
 //! Difference (HANDOFF): tabs do not keep separate histories (one history per pane). Path segments inside archives have no ⌄ subfolder button.
 //! The "tree" button toggles the Rust folder tree area instead of the C# per-pane folder tree window (the folder tree window is on hold).
 use super::*;
+#[cfg(test)]
 use std::fs;
 
 fn pane_text(language: &compat::Language, key: &str, en: &str, ko: &str) -> String {
@@ -87,10 +88,22 @@ impl CrumbCache {
         if let Some(read)=slot.as_ref(){read.cancel.store(true,Ordering::Relaxed);}
         if slot.as_ref().is_some_and(|read|!matches!(read.result.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty))){*slot=None;}
     }
-    pub(super) fn cancel_read(&mut self){for lane in 0..2{self.cancel_lane(lane);}}
+    pub(super) fn cancel_read(&mut self){
+        for lane in 0..2{self.cancel_lane(lane);}
+        // Rendered local rows live for one popup. Reopening must validate
+        // through the shared index on the worker, especially for WSL/UNC
+        // providers that cannot supply a continuous change observation.
+        let mut retired=0usize;
+        self.entries.retain(|key,entry|{
+            let keep=!matches!(&key.0,CrumbPath::Local(_))||key.1;
+            if !keep{retired=retired.saturating_add(entry.bytes);}keep
+        });
+        self.bytes=self.bytes.saturating_sub(retired);
+    }
     pub(super) fn reading(&self)->bool{self.pending.iter().any(Option::is_some)}
     pub(super) fn clear(&mut self){self.cancel_read();self.entries.clear();self.bytes=0;}
     pub(super) fn invalidate_local_branch(&mut self,path:&Path){
+        ndr::folder_index::shared().invalidate(path);
         // A parent mutation may also retire cached descendants. Keep
         // other roots, remote sessions, and the drive-list cache intact.
         let affected=|key:&CrumbKey|matches!(&key.0,CrumbPath::Local(p) if !key.1&&(p==path||p.starts_with(path)));
@@ -115,7 +128,7 @@ impl CrumbCache {
             match read.result.try_recv(){
                 Ok(result)=>{
                     self.pending[lane]=None;
-                    if same{return Some(Some(match result{Ok(rows)=>self.insert(key.clone(),owner.cloned(),rows),Err(_)=>Arc::new(CrumbListing::default())}));}
+                    if same{return Some(Some(match result{Ok(rows)=>self.insert(key.clone(),owner.cloned(),rows),Err(_)=>self.get(key,owner).unwrap_or_default()}));}
                 }
                 Err(TryRecvError::Disconnected)=>{self.pending[lane]=None;if same{return Some(Some(Arc::new(CrumbListing::default())));}}
                 Err(TryRecvError::Empty)=>return Some(self.get(key,owner)),
@@ -189,6 +202,7 @@ impl CrumbCache {
     }
     pub(super) fn is_empty(&self)->bool{self.entries.is_empty()}
     pub(super) fn prune_idle(&mut self,now:Instant){
+        ndr::folder_index::shared().prune(now);
         self.entries.retain(|_,entry|{
             let keep=entry.bytes<=Self::MAX_BYTES
                 && now.saturating_duration_since(entry.last_used)<Duration::from_secs(120)
@@ -232,14 +246,12 @@ fn read_local_crumb_children(path:&Path,drives:bool,hidden:bool,cancel:&AtomicBo
             };
             children.push((root,header));
         }
-    }else if let Ok(items)=fs::read_dir(path){
-        use std::os::windows::fs::MetadataExt;
-        for item in items{
+    }else{
+        let items=ndr::folder_index::shared().read(path,cancel,false)?;
+        for item in items.iter(){
             check()?;
-            let Ok(item)=item else{continue;};
-            if !item.file_type().is_ok_and(|t|t.is_dir()){continue;}
-            if !hidden&&item.metadata().is_ok_and(|m|m.file_attributes()&0x2!=0){continue;}
-            children.push((item.path(),item.file_name().to_string_lossy().into_owned()));
+            if !item.is_dir||!item.visible(hidden){continue;}
+            children.push((path.join(&item.name),item.name.to_string_lossy().into_owned()));
         }
         children.sort_by_cached_key(|child|child.1.to_uppercase());
     }
@@ -322,6 +334,49 @@ fn crumb_cache_shares_large_rows_and_keeps_hidden_modes_and_owners_separate(){
     assert_eq!(cache.bytes,0);
     assert!(cache.get(&key,None).is_none());
     assert_eq!(first.len(),20_000,"a painting snapshot may outlive invalidation");
+}
+
+#[test]
+fn closing_local_and_wsl_crumbs_revalidates_next_popup_without_changing_active_rows(){
+    let mut cache=CrumbCache::default();
+    let remote=(CrumbPath::Remote("/kept".into()),false,false,Some(0));
+    let drive=(CrumbPath::Local("C:\\".into()),true,false,None);
+    cache.insert(remote.clone(),None,vec![("/kept".into(),"remote".into())]);
+    cache.insert(drive.clone(),None,vec![("C:\\".into(),"drive".into())]);
+    for path in [r"C:\owned\folder",r"\\wsl.localhost\Ubuntu\home\owned",r"\\server\share\owned"]{
+        let key=(CrumbPath::Local(path.into()),false,false,None);
+        for _ in 0..3{
+            let active=cache.insert(key.clone(),None,vec![(PathBuf::from(path).join("child"),"child".into())]);
+            for _ in 0..10{assert!(Arc::ptr_eq(&active,&cache.get(&key,None).unwrap()));}
+            cache.cancel_read();assert!(cache.get(&key,None).is_none());assert_eq!(active.len(),1);
+            assert!(cache.get(&remote,None).is_some());assert!(cache.get(&drive,None).is_some());
+        }
+    }
+    assert_eq!(cache.bytes,cache.entries.values().map(|e|e.bytes).sum::<usize>());
+}
+
+#[test]
+fn shared_physical_membership_reaches_f10_shell_and_breadcrumbs(){
+    let root=std::env::temp_dir().join(format!("ndr-shared-folder-surfaces-{}",std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup{fn drop(&mut self){ndr::folder_index::shared().invalidate(&self.0);let _=fs::remove_dir_all(&self.0);}}
+    let _cleanup=Cleanup(root.clone());
+    for name in ["Alpha","beta","한글"]{fs::create_dir(root.join(name)).unwrap();}
+    fs::write(root.join("ordinary-file"),b"owned fixture").unwrap();
+    let cancel=AtomicBool::new(false);
+    let options=ndr::folder_tree::ScanOptions::default();
+    let listing=ndr::listing_cache::ListingCache::default();
+    let f10=ndr::folder_tree::read_child_names(&root,&options,&cancel,Some(&listing)).unwrap();
+    let crumbs=read_local_crumb_children(&root,false,false,&cancel).unwrap();
+    let shell=ndr::shell_tree::children(&root,false);
+    let names=|values:Vec<String>|values.into_iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names(f10.clone()),names(crumbs.into_iter().map(|(_,n)|n).collect()));
+    assert_eq!(names(f10),names(shell.into_iter().map(|n|n.key.file_name().unwrap().to_string_lossy().into_owned()).collect()));
+    fs::rename(root.join("beta"),root.join("changed")).unwrap();
+    ndr::folder_index::shared().invalidate(&root);
+    let fresh=read_local_crumb_children(&root,false,false,&cancel).unwrap();
+    assert!(fresh.iter().any(|(_,n)|n=="changed"));assert!(!fresh.iter().any(|(_,n)|n=="beta"));
 }
 
 impl Pane {
@@ -1567,6 +1622,8 @@ impl App {
     /// cancelled operations. If a notification is unavailable or missing,
     /// force a full audit rather than treating a silent handle as proof.
     pub(super) fn invalidate_folder_mutations(&mut self, scope: &FolderMutationScope) {
+        if scope.all{ndr::folder_index::shared().clear();}
+        else{for path in &scope.roots{ndr::folder_index::shared().invalidate(path);}}
         self.folder_size_recent_reset.fetch_add(1, Ordering::Relaxed);
         for (path, observation) in &mut self.folder_size_cache {
             if scope.affects(path) {

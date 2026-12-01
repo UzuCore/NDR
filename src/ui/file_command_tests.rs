@@ -2869,7 +2869,13 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
     wait_listing(&mut app, &ctx);
     assert_eq!(app.panes[0].path, drive.join("x").join("b"));
     let saved: Vec<_> = fs::read_dir(root.join("profile").join("cache").join("folder_tree")).unwrap().flatten().collect();
-    assert_eq!(saved.len(), 1, "SaveTree on close");
+    assert_eq!(saved.len(), 2, "complete tree and verified coverage are saved on close");
+    let legacy=saved.iter().find(|e|e.path().extension().is_some_and(|ext|ext=="xcd")).unwrap().path();
+    let coverage=ndr::folder_snapshot::file(&legacy);
+    let tree=ndr::folder_tree::load_file(&legacy).expect("complete legacy snapshot remains readable");
+    let disk:serde_json::Value=serde_json::from_slice(&fs::read(coverage).unwrap()).unwrap();
+    assert_eq!(disk["version"],3);assert_eq!(disk["complete"],true);
+    assert_eq!(disk["lines"].as_array().unwrap().len(),tree.count());
     fs::remove_dir_all(root).unwrap();
 }
 

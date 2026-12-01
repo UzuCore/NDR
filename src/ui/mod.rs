@@ -845,7 +845,7 @@ enum AsyncResult {
         /// Whether hidden folders were read too (hidden view may differ per panel).
         hidden: bool,
         request: u64,
-        directories: Vec<ndr::shell_tree::ShellNode>,
+        directories: Option<Vec<ndr::shell_tree::ShellNode>>,
     },
     /// Original TNXShellChangeNotify thread notification (ThreadNotification 0x7b3830): the folder that panel was watching changed.
     FolderChanged { pane: usize, path: PathBuf, watch: Arc<native::FolderWatchStop>, queued: Arc<AtomicBool> },
@@ -3358,6 +3358,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.flush_folder_tree_cache();
         for pane in &mut self.panes {
             if let Some((_,stop))=pane.watch.take(){stop.cancel();}
             pane.listing_cancel.store(true, Ordering::Relaxed);

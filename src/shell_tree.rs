@@ -156,40 +156,53 @@ pub fn desktop() -> Option<ShellNode> {
 /// Original PopulateNode (0x7ed9fc): EnumObjects with the tree's flags (hourglass cursor, BeginUpdate), InitNode for each item, then
 /// CustomSort with the shell's CompareIDs (FUN_007ed820).
 pub fn children(key: &Path, show_hidden: bool) -> Vec<ShellNode> {
+    children_checked(key,show_hidden).unwrap_or_default()
+}
+
+/// A provider failure is unknown membership, never a verified empty folder.
+pub fn children_checked(key:&Path,show_hidden:bool)->Option<Vec<ShellNode>>{
+    children_impl(key,show_hidden,true)
+}
+
+fn children_impl(key:&Path,show_hidden:bool,use_index:bool)->Option<Vec<ShellNode>>{
+    if key.is_absolute()&&!is_virtual(key)&&!std::fs::metadata(key).ok()?.is_dir(){return None;}
     let _com = Com::init();
     // SAFETY: every identifier list is either borrowed from its owner for the duration of the call or owned by a Pidl.
     unsafe {
-        let Ok(desktop) = SHGetDesktopFolder() else { return vec![] };
-        let Some(parent) = parse(key) else { return vec![] };
+        let desktop = SHGetDesktopFolder().ok()?;
+        let parent = parse(key)?;
         let folder: IShellFolder = if parent.0.is_null() {
             desktop.clone()
         } else {
             match desktop.BindToObject(parent.0, None) {
                 Ok(folder) => folder,
-                Err(_) => return vec![],
+                Err(_) => return None,
             }
         };
-        let mut flags = SHCONTF_FOLDERS;
-        if show_hidden {
-            flags |= SHCONTF_INCLUDEHIDDEN;
-        }
-        let mut list: Option<IEnumIDList> = None;
-        if folder.EnumObjects(windows::Win32::Foundation::HWND::default(), flags, &mut list).is_err() {
-            return vec![];
-        }
-        let Some(list) = list else { return vec![] };
-        let mut items: Vec<Pidl> = Vec::new();
-        loop {
-            let mut one = [ptr::null_mut::<ITEMIDLIST>()];
-            let mut fetched = 0u32;
-            if list.Next(&mut one, Some(&mut fetched)).0 != 0 || fetched == 0 {
-                break;
-            }
-            items.push(Pidl(one[0]));
-            if items.len() > 20_000 {
-                break;
-            }
-        }
+        // Physical membership is shared with F10 and address menus. Resolve
+        // every row through this shell folder to retain localized names,
+        // child hints, virtual-folder behavior and original shell ordering.
+        // Shell namespaces and provider/parse failures keep EnumObjects.
+        let mut items = match use_index.then(||indexed_items(&folder,key,show_hidden)).flatten() {
+            Some(items)=>items,
+            None=>{
+                let mut flags=SHCONTF_FOLDERS;
+                if show_hidden{flags|=SHCONTF_INCLUDEHIDDEN;}
+                let mut list:Option<IEnumIDList>=None;
+                if folder.EnumObjects(windows::Win32::Foundation::HWND::default(),flags,&mut list).is_err(){return None;}
+                let Some(list)=list else{return Some(vec![]);};
+                let mut items=Vec::new();
+                loop{
+                    let mut one=[ptr::null_mut::<ITEMIDLIST>()];let mut fetched=0u32;
+                    let result=list.Next(&mut one,Some(&mut fetched));
+                    if result.0<0{return None;}
+                    if result.0!=0||fetched==0{break;}
+                    items.push(Pidl(one[0]));
+                    if items.len()>20_000{break;}
+                }
+                items
+            },
+        };
         items.sort_by(|a, b| {
             let result = folder.CompareIDs(LPARAM(0), a.0, b.0);
             let code = (result.0 & 0xFFFF) as u16 as i16;
@@ -200,17 +213,13 @@ pub fn children(key: &Path, show_hidden: bool) -> Vec<ShellNode> {
         let mut nodes = Vec::with_capacity(items.len());
         for item in &items {
             let mut attributes = SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_STREAM | SFGAO_GHOSTED;
-            if folder.GetAttributesOf(&[item.0.cast_const()], &mut attributes).is_err() {
-                continue;
-            }
+            folder.GetAttributesOf(&[item.0.cast_const()], &mut attributes).ok()?;
             if attributes & SFGAO_FOLDER == 0 || attributes & SFGAO_STREAM != 0 {
                 continue;
             }
             let full = Pidl(ILCombine(Some(parent.0.cast_const()).filter(|p| !p.is_null()), Some(item.0.cast_const())));
-            if full.0.is_null() {
-                continue;
-            }
-            let Some(parsing) = strret(&desktop, full.0, SHGDN_FORPARSING) else { continue };
+            if full.0.is_null() { return None; }
+            let parsing = strret(&desktop, full.0, SHGDN_FORPARSING)?;
             let name = strret(&folder, item.0, windows::Win32::UI::Shell::SHGDNF(SHGDN_INFOLDER.0 | SHGDN_NORMAL.0)).unwrap_or_else(|| parsing.clone());
             let special = if control.as_deref() == Some(parsing.as_str()) {
                 Special::ControlPanel
@@ -221,8 +230,32 @@ pub fn children(key: &Path, show_hidden: bool) -> Vec<ShellNode> {
             };
             nodes.push(ShellNode { key: PathBuf::from(&parsing), name, path: file_path(full.0), has_children: attributes & SFGAO_HASSUBFOLDER != 0, special, ghosted: attributes & SFGAO_GHOSTED != 0 });
         }
-        nodes
+        Some(nodes)
     }
+}
+
+fn indexed_items(folder:&IShellFolder,key:&Path,show_hidden:bool)->Option<Vec<Pidl>>{
+    use std::os::windows::fs::MetadataExt;
+    if !key.is_absolute()||is_virtual(key){return None;}
+    // Read-only/system directories can opt into desktop.ini namespace
+    // extensions. Their children must remain entirely shell-enumerated.
+    if std::fs::symlink_metadata(key).ok()?.file_attributes()&(0x1|0x4|0x400)!=0{return None;}
+    let cancel=std::sync::atomic::AtomicBool::new(false);
+    let rows=crate::folder_index::shared().read(key,&cancel,false).ok()?;
+    let mut items=Vec::new();
+    // SHCONTF_INCLUDEHIDDEN excludes hidden system folders; the original
+    // tree does not request SHCONTF_INCLUDESUPERHIDDEN.
+    for row in rows.iter().filter(|r|r.visible(show_hidden)&&r.attributes&0x6!=0x6).take(20_001){
+        let name:Vec<u16>=row.name.encode_wide().chain(Some(0)).collect();
+        let mut item=Pidl(ptr::null_mut());let mut attributes=0u32;
+        // A physical child name is parsed relative to exactly the same
+        // parent folder used by EnumObjects and CompareIDs below.
+        unsafe{folder.ParseDisplayName(windows::Win32::Foundation::HWND::default(),None,
+            PCWSTR(name.as_ptr()),None,&mut item.0,&mut attributes)}.ok()?;
+        if item.0.is_null(){return None;}
+        items.push(item);
+    }
+    Some(items)
 }
 
 /// Ancestor keys for SetPath (pane location): from the Desktop (empty key) to the parent of `path`. Ordinary paths go My PC -> drive -> folders,
@@ -285,6 +318,28 @@ mod tests {
             let slow = open.iter().any(|key| same_key(key, &candidate));
             let fast = expanded.contains(&key_identity(&candidate));
             assert_eq!(fast, slow, "expanded path semantics differ for {:?}", candidate);
+        }
+    }
+
+    #[test]
+    fn indexed_physical_membership_keeps_original_shell_names_hints_and_order(){
+        let root=std::env::temp_dir().join(format!("ndr-shell-shared-index-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){crate::folder_index::shared().invalidate(&self.0);let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(root.clone());
+        for name in ["item2","item10","Alpha","beta","한글"]{std::fs::create_dir(root.join(name)).unwrap();}
+        std::fs::create_dir(root.join("beta").join("child")).unwrap();
+        std::fs::write(root.join("file.txt"),b"owned fixture").unwrap();
+        for (name,attributes) in [("hidden",0x12),("system",0x14),("hidden-system",0x16)]{
+            let path=root.join(name);std::fs::create_dir(&path).unwrap();let path=wide(&path);
+            assert_ne!(unsafe{windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(path.as_ptr(),attributes)},0);
+        }
+        for hidden in [false,true]{
+            let expected=children_impl(&root,hidden,false);
+            assert!(expected.as_ref().is_some_and(|rows|rows.len()>=5),"original shell enumeration must succeed");
+            assert_eq!(children_impl(&root,hidden,true),expected);
+            assert_eq!(children_impl(&root,hidden,true),expected);
         }
     }
 

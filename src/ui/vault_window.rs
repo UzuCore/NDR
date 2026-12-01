@@ -981,6 +981,17 @@ impl App {
 
     fn vault_export_named_to_other(&mut self, source: usize,
                                   names: Vec<String>, moving: bool) {
+        let target = 1 - source;
+        // Navigation keeps the previous path until its new listing has been
+        // accepted. Never capture that old path as an export destination
+        // while a requested directory/tab or credential check is pending.
+        // A same-folder refresh is already committed and remains usable.
+        if self.panes[target].pending_local_navigation.is_some()
+            || self.navigation_auth_pending.iter().any(|(pane, generation, _)|
+                *pane == target && *generation == self.panes[target].generation) {
+            self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+            return;
+        }
         if moving {
             #[cfg(not(feature = "winfsp-vault"))]
             let has_legacy = false;
@@ -1029,7 +1040,6 @@ impl App {
             }
         }
         use super::vault_transfer_ui::VaultTransferKind;
-        let target = 1 - source;
         if self.panes[target].vault.is_some() || self.panes[target].archive.is_some()
             || self.panes[target].remote.is_some() || !self.panes[target].path.is_dir() {
             self.status = self.language_pack.text("NDRVault.ExportInvalidTarget", "Export destination must be a regular directory.");
@@ -1878,6 +1888,7 @@ mod tests {
         let exported_folder = root.join("exported-sounds");
         std::fs::create_dir(&exported_folder).unwrap();
         app.navigate(0, exported_folder.clone(), false);
+        wait_local_destination(&mut app, &ctx, &exported_folder);
         app.panes[1].cursor = app.panes[1].entries.iter()
             .position(|entry| entry.name == "alpha.txt").unwrap();
         app.vault_export_to_other(1, false);
@@ -1938,6 +1949,7 @@ mod tests {
         let out = root.join("plain-export");
         std::fs::create_dir(&out).unwrap();
         app.navigate(0, out.clone(), false);
+        wait_local_destination(&mut app, &ctx, &out);
         app.active = 1;
         app.panes[1].cursor = app.panes[1].entries.iter()
             .position(|entry| entry.name == "stream-24mb.bin").unwrap();
@@ -2016,6 +2028,18 @@ mod tests {
             vec![expected.clone(), expected.clone(), expected]);
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn wait_local_destination(app: &mut App, ctx: &egui::Context, expected: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.panes[0].loading || app.panes[0].pending_local_navigation.is_some() {
+            assert!(Instant::now() < deadline, "local destination did not finish navigation");
+            app.poll(ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app.panes[0].path, expected, "export must use the committed destination");
+        assert!(app.panes[0].vault.is_none() && app.panes[0].remote.is_none()
+            && app.panes[0].archive.is_none());
     }
 
     fn finish_transfer(app: &mut App) {
@@ -2383,6 +2407,7 @@ mod tests {
         let output = root.join("export");
         std::fs::create_dir_all(&output).unwrap();
         app.navigate(0, output.clone(), false);
+        wait_local_destination(&mut app, &ctx, &output);
         app.active = 1;
         let file_index = app.panes[1].entries.iter().position(|entry| entry.name == "alpha.txt").unwrap();
         app.panes[1].cursor = file_index;
@@ -2392,6 +2417,63 @@ mod tests {
         assert_eq!(std::fs::read(output.join("alpha.txt")).unwrap(), b"alpha.txt");
         assert!(vault_file.is_file());
         app.discard_vault(1);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vault_export_waits_for_committed_destination_during_navigation() {
+        let (root, ctx, mut app) = super::super::tools_tests::fixture("vault-pending-export", "en");
+        let vault_file = root.join("right/navigation.ndr");
+        let mut database = Vault::create(&vault_file, "navigation test password".into()).unwrap();
+        database.add_file(1, "alpha.txt", b"encrypted destination payload").unwrap();
+        app.attach_vault(1, PaneVault::new(vault_file, database));
+        app.panes[1].cursor = app.panes[1].entries.iter()
+            .position(|entry| entry.name == "alpha.txt").unwrap();
+        let previous = app.panes[0].path.clone();
+        let output = root.join("pending-output");
+        std::fs::create_dir(&output).unwrap();
+
+        // This starts real asynchronous enumeration without a foreground
+        // wait. Even if its worker has finished, the new location cannot be
+        // committed until the result is polled on this thread.
+        app.defer_test_new_tab(0, output.clone());
+        assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_some());
+        assert_eq!(app.panes[0].path, previous);
+        app.active = 1;
+        for command in ["copyToOther", "moveToOther"] {
+            app.dispatch(command, &ctx);
+            assert!(app.vault_transfer.is_none(),
+                "provisional destination must not export into the previous directory");
+            assert_eq!(std::fs::read(previous.join("alpha.txt")).unwrap(), b"alpha.txt");
+            assert!(!output.join("alpha.txt").exists());
+            assert!(app.panes[1].vault.as_ref().unwrap().database
+                .find_child(1, "alpha.txt").unwrap().is_some());
+        }
+
+        // A credential prompt temporarily removes the pending request from
+        // the pane. It is still an uncommitted destination, with no transfer
+        // authorized into the old directory while authentication is pending.
+        let request = app.panes[0].pending_local_navigation.take().unwrap();
+        let generation = app.panes[0].generation;
+        app.panes[0].loading = false;
+        app.navigation_auth_pending.push((0, generation, request));
+        app.vault_export_to_other(1, false);
+        assert!(app.vault_transfer.is_none());
+        let (_, _, request) = app.navigation_auth_pending.pop().unwrap();
+        app.panes[0].pending_local_navigation = Some(request);
+        app.panes[0].loading = true;
+        wait_local_destination(&mut app, &ctx, &output);
+
+        // A same-folder refresh is different: its destination is already
+        // committed, so it must not unnecessarily block a regular export.
+        app.refresh_after_startup(0);
+        assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_none());
+        app.vault_export_to_other(1, false);
+        assert!(app.vault_transfer.is_some());
+        finish_transfer(&mut app);
+        assert_eq!(std::fs::read(output.join("alpha.txt")).unwrap(), b"encrypted destination payload");
+        assert_eq!(std::fs::read(previous.join("alpha.txt")).unwrap(), b"alpha.txt");
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }

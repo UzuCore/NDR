@@ -993,8 +993,14 @@ fn batch2120_drive_snapshot_preserves_file_rows_marks_and_group_headers() {
 fn original_listing_is_read_in_place_with_a_parent_item() {
     let (root, ctx, mut app) = fixture("inplace", "ko");
     assert!(app.current_skin().is_some());
+    let before: Vec<_> = app.panes[0].entries.iter().map(|entry| entry.path.clone()).collect();
     app.refresh(0);
-    assert!(!app.panes[0].loading, "read in place");
+    // The foreground wait is deliberately bounded. A busy worker may finish
+    // asynchronously; in-place means the existing rows remain usable, not
+    // that enumeration must finish within the UI's 8/24 ms time budget.
+    assert_eq!(app.panes[0].entries.iter().map(|entry| entry.path.clone()).collect::<Vec<_>>(),
+        before, "in-place refresh must retain the displayed rows");
+    wait_listing(&mut app, &ctx);
     assert_eq!(app.panes[0].entries[0].name, "..");
     assert!(app.panes[0].entries[0].is_parent() && app.panes[0].cursor == 0);
     assert!(app.panes[0].targets().is_empty(), "\"..\" is never an operation target");
@@ -1007,6 +1013,63 @@ fn original_listing_is_read_in_place_with_a_parent_item() {
     assert_eq!(cursor_name(&app), "left", "the cursor is on the folder we came from (original FUN_00486694)");
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn open_f10_partial_cache_is_flushed_at_application_shutdown() {
+    let (root, _ctx, mut app) = fixture("f10-shutdown", "en");
+    let left = root.join("left");
+    let unvisited = left.join("folder1/unvisited/deeper");
+    fs::create_dir_all(&unvisited).unwrap();
+    app.system.ready_drives = Vec::new;
+    app.system.tree_root = |path| Path::new(path).ancestors()
+        .find(|candidate| candidate.file_name().is_some_and(|name|
+            name.to_string_lossy().ends_with("-f10-shutdown")))
+        .expect("F10 shutdown test must stay inside its fixture")
+        .to_string_lossy().into_owned();
+    app.folder_tree_writer = super::folder_tree_dialog::TreeWriter::start();
+    assert!(app.folder_tree_writer.is_some(), "real cache writer must start");
+    app.folder_tree_dialog(&left, None, |_, _, _| {});
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (cache, options) = loop {
+        let Some(original_dialogs::DialogKind::FolderTree(form)) =
+            app.original_dialogs.last_mut().map(|dialog| &mut dialog.kind)
+        else { panic!("F10 must remain open until application shutdown"); };
+        form.poll_scan();
+        if form.scan.is_none() {
+            assert!(form.tree.find_path(&left.to_string_lossy()).is_some());
+            assert!(form.tree.find_path(&unvisited.to_string_lossy()).is_none(),
+                "opening F10 must leave unrelated descendants unscanned");
+            let cache = ndr::folder_tree::cache_file(&form.tree_folder, &root,
+                native::volume_serial(&root), &form.options);
+            break (cache, form.options.clone());
+        }
+        assert!(Instant::now() < deadline, "initial partial F10 read did not finish");
+        thread::sleep(Duration::from_millis(1));
+    };
+    let coverage = ndr::folder_snapshot::file(&cache);
+    assert!(!coverage.exists(), "the still-open dialog has not been saved yet");
+    // This is the same finalizer called by App::on_exit. It must finish an
+    // open dialog and drain its real background writer before returning.
+    app.flush_folder_tree_cache();
+    assert!(coverage.is_file(), "shutdown must publish the partial coverage file");
+    assert!(!cache.exists(), "a partial tree must not become a legacy complete cache");
+    drop(app);
+
+    // A restart has no warm tree. Restore from disk and reconcile a change
+    // made after shutdown, retaining the distinction between known parents
+    // and descendants that have never been enumerated.
+    let added = left.join("created-after-shutdown");
+    fs::create_dir(&added).unwrap();
+    let restored = ndr::folder_snapshot::load(&cache, &root, &options, &AtomicBool::new(false))
+        .expect("restart must restore and validate the saved partial tree");
+    let known = restored.partial.as_ref().expect("partial coverage survives restart");
+    let left_id = restored.tree.find_path(&left.to_string_lossy()).unwrap();
+    assert!(known.contains(&left_id));
+    assert!(restored.tree.find_path(&added.to_string_lossy()).is_some());
+    assert!(restored.tree.find_path(&unvisited.to_string_lossy()).is_none());
+    drop(restored);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// egui-winit Copy, Cut and Paste events are turned back into the original shortcut keys (Ctrl+C, X, V). Pastes egui dropped because the clipboard has no text
 /// are added back as counted by the window subclass.
 #[test]
