@@ -205,16 +205,17 @@ pub(super) fn destination_ui_original(ui: &mut egui::Ui, form: &mut DestinationF
     let drive_width = items.iter().filter_map(|(item, _)| if let DestinationItem::Drive(d) = item { Some(measure(ui, &drive_text(d))) } else { None }).fold(0.0f32, f32::max);
     let sections = items.iter().enumerate().filter(|(i, (_, first))| *i > 0 && *first).count();
     let width = (widest.ceil() + 28.0).clamp(350.0, 800.0).min((ui.ctx().content_rect().width() - 40.0).max(120.0));
-    let compact = width < 350.0 || screen_height < 360.0;
-    let browse_width = if compact { ((width - 16.0) * 0.40).max(40.0) } else { 138.0 };
-    let action_width = if compact { ((width - 16.0 - browse_width) / 2.0).max(32.0) } else { 89.0 };
-    let button_font = egui::TextStyle::Button.resolve(ui.style());
-    let button_height = if compact {
-        [(&form.browse_label, browse_width), (&form.ok_label, action_width), (&form.cancel_label, action_width)].into_iter().map(|(s, w)| {
-            let (display, _) = ndr::msgbox::display_caption(s);
-            ui.fonts_mut(|f| f.layout(display, button_font.clone(), Color32::PLACEHOLDER, (w - 2.0 * ui.spacing().button_padding.x - 2.0).max(1.0)).size().y)
-        }).fold(25.0_f32, |h, y| h.max(y + 2.0 * ui.spacing().button_padding.y + 4.0))
-    } else { 25.0 };
+    let captions=[&form.browse_label,&form.ok_label,&form.cancel_label];
+    let natural=captions.map(|s|super::original_dialogs::caption_width(ui,s)+24.0);
+    let browse_preferred=natural[0].max(138.0);
+    let action_preferred=natural[1].max(natural[2]).max(89.0);
+    let room=width-24.0;
+    let compact=room<browse_preferred+action_preferred*2.0;
+    let browse_width=if compact{room*0.40}else{browse_preferred};
+    let action_width=if compact{(room-browse_width)/2.0}else{action_preferred};
+    let button_height=captions.into_iter().zip([browse_width,action_width,action_width])
+        .map(|(s,w)|super::original_dialogs::compact_button_height(ui,&[s.clone()],w))
+        .fold(25.0_f32,f32::max);
     let footer_height = 45.0 + button_height;
     let total_rows_height = items.len() as f32 * 18.0 + sections as f32 * 3.0;
     let height = (total_rows_height + footer_height + 12.0).max(300.0).min((screen_height - 60.0).max(footer_height + 32.0));

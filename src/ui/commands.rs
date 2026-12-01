@@ -158,6 +158,33 @@ impl App {
             self.last_find=text.to_owned();
         }
     }
+    /// Pack localized menu titles into complete rows rather than shrinking
+    /// fonts or hiding the final commands on compact logical displays.
+    pub(super) fn menu_rows(&self,ctx:&egui::Context,width:f32)->Vec<std::ops::Range<usize>>{
+        let ko=self.language=="ko";
+        let style=ctx.style();
+        let font=egui::TextStyle::Button.resolve(&style);
+        let gap=style.spacing.item_spacing.x+6.0;
+        let mut widths:Vec<f32>=menu_data::MENUS.iter().map(|(key,kt,et,_)|{
+            let title=self.language_pack.text(key,if ko{kt}else{et}).trim().replace('&',"");
+            ctx.fonts_mut(|f|f.layout_no_wrap(title,font.clone(),Color32::WHITE).size().x)+gap
+        }).collect();
+        if self.update_available.is_some(){
+            let label=self.language_pack.text("ToolButton.tbNewUpdateAvailable",if ko{"? ????"}else{"New Update Available"}).trim().to_owned();
+            widths.push(ctx.fonts_mut(|f|f.layout_no_wrap(label,font,Color32::WHITE).size().x)+gap);
+        }
+        let mut rows=Vec::new();
+        let mut start=0;let mut used=0.0;
+        for (i,w) in widths.iter().enumerate(){
+            if i>start&&used+*w>width{
+                rows.push(start..i);start=i;used=0.0;
+            }
+            used+=*w;
+        }
+        rows.push(start..widths.len());
+        rows
+    }
+
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) {
         let ko = self.language == "ko";
         let ctx = ui.ctx().clone();
@@ -165,18 +192,19 @@ impl App {
         // The menu holds only original items (items the original hides stay hidden).
         let skin = self.current_skin();
         let shortcut_colors = skin.as_ref().map(super::skin_pane::skin_menu_shortcut_colors);
-        let mut bar = egui::MenuBar::new();
-        if let Some((_,bar_style,popup_style))=super::skin_pane::prepare_menu_style(&ctx,skin.as_ref()){
-            // Original menu colors (skin [Menu]): menu bar buttons and drop-down menus.
-            bar=bar.style(bar_style).config(egui::containers::menu::MenuConfig::new().style(popup_style));
-        }
-        bar.ui(ui, |ui| {
-            // Whether a menu bar menu was open last frame (moving to another menu by mouse).
-            let bar_open_id = egui::Id::new("ndr-menubar-open");
-            let bar_was_open = ui.data(|d| d.get_temp::<bool>(bar_open_id)).unwrap_or(false) && egui::Popup::is_any_open(&ctx);
-            let mut any_open = false;
+        let rows=self.menu_rows(&ctx,ui.available_width());
+        let bar_open_id=egui::Id::new("ndr-menubar-open");
+        let bar_was_open=ui.data(|d|d.get_temp::<bool>(bar_open_id)).unwrap_or(false)&&egui::Popup::is_any_open(&ctx);
+        let mut any_open=false;
+        for row in rows{
+            let includes_update=row.end>menu_data::MENUS.len();
+            let mut bar=egui::MenuBar::new();
+            if let Some((_,bar_style,popup_style))=super::skin_pane::prepare_menu_style(&ctx,skin.as_ref()){
+                bar=bar.style(bar_style).config(egui::containers::menu::MenuConfig::new().style(popup_style));
+            }
+            bar.ui(ui,|ui|{
             // Original TfMain: menu buttons tbFile ... tbHelp (text " 파일(&F) ") and their DropdownMenu pmFile ... pmHelp.
-            for (title_key, ko_title, en_title, items) in menu_data::MENUS.iter() {
+            for (title_key, ko_title, en_title, items) in menu_data::MENUS[row.start.min(menu_data::MENUS.len())..row.end.min(menu_data::MENUS.len())].iter() {
                 let raw_title = self.language_pack.raw(title_key).unwrap_or_else(|| (if ko { *ko_title } else { *en_title }).to_owned());
                 let title = self.language_pack.text(title_key, if ko { ko_title } else { en_title }).trim().replace('&', "");
                 let opened = ui.menu_button(title, |ui| {
@@ -368,9 +396,8 @@ impl App {
                     }
                 }
             }
-            ui.data_mut(|d| d.insert_temp(bar_open_id, any_open));
             // Original tbNewUpdateAvailable: only show the additional text for a new version.
-            if let Some(url) = self.update_available.clone() {
+            if let Some(url) = self.update_available.clone().filter(|_|includes_update) {
                 let label = self.language_pack.text("ToolButton.tbNewUpdateAvailable", if ko { "새 업데이트" } else { "New Update Available" }).trim().to_owned();
                 if ui.button(label).clicked() {
                     if url.starts_with("https://github.com/UzuCore/NDR/releases/download/build-") {
@@ -380,7 +407,9 @@ impl App {
                     }
                 }
             }
-        });
+            });
+        }
+        ui.data_mut(|d|d.insert_temp(bar_open_id,any_open));
     }
 
     /// Original item name of a menu command (MENU_CAPTIONS, else ORIGINAL_ACTIONS). None for commands only in the C# version.

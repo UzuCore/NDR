@@ -250,23 +250,24 @@ impl SearchForm {
 /// Draws the window.
 /// Narrow search form: the existing criteria, validation and search
 /// commands are reused. Each group has its own bounded controls.
-fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat::Language, enter: bool) -> Option<SearchAction> {
+fn responsive_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat::Language, enter: bool) -> Option<SearchAction> {
     let t = |key, en, ko| search_text(language, key, en, ko);
     let labels = [language.text("RES.SEARCH", "Search"), language.text("RES.CANCEL", "Cancel")];
-    let (mut action, choice) = super::original_dialogs::compact_scroll_form(ui, "compact-search-body", egui::vec2(750.0, 720.0), &labels, |ui| {
+    let (mut action, choice) = super::original_dialogs::responsive_scroll_form(ui, "search-body", egui::vec2(800.0, 690.0), &labels, |ui| {
         let mut action = None;
         let field = |ui: &mut egui::Ui, label: String, value: &mut String| {
             ui.add(egui::Label::new(label).wrap());
             ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(value))
         };
+        let location_and_name = |ui: &mut egui::Ui, form: &mut SearchForm, action: &mut Option<SearchAction>| {
         field(ui, t("Caption.lRoot", "Search in", "검색 위치"), &mut form.root).on_hover_text(&form.root);
         ui.horizontal_wrapped(|ui| {
-            if ui.add(egui::Button::new(t("Caption.btnBrowse", "Browse…", "찾아보기…")).wrap()).clicked() { action=Some(SearchAction::Browse); }
-            if ui.add(egui::Button::new(t("Caption.btnAdd", "Add", "추가")).wrap()).clicked() { action=Some(SearchAction::Add); }
+            if ui.add(egui::Button::new(t("Caption.btnBrowse", "Browse…", "찾아보기…")).wrap()).clicked() { *action=Some(SearchAction::Browse); }
+            if ui.add(egui::Button::new(t("Caption.btnAdd", "Add", "추가")).wrap()).clicked() { *action=Some(SearchAction::Add); }
         });
         let presets = [language.text("NDRSearch.AllLocalDrives", "All local drives"), language.text("NDRSearch.DriveC", "C:"), language.text("NDRSearch.DriveD", "D:"), language.text("NDRSearch.DriveE", "E:"), language.text("NDRSearch.DriveF", "F:"), language.text("NDRSearch.Documents", "Documents"), language.text("NDRSearch.Custom2", "Custom 2")];
         egui::ComboBox::from_id_salt("search-presets").width((ui.available_width()-8.0).max(80.0)).selected_text("").show_opaque(ui, |ui| {
-            for (i,label) in presets.iter().enumerate() { if ui.selectable_label(false,label).clicked() { action=Some(SearchAction::Preset(i)); } }
+            for (i,label) in presets.iter().enumerate() { if ui.selectable_label(false,label).clicked() { *action=Some(SearchAction::Preset(i)); } }
         });
         egui::ScrollArea::vertical().id_salt("compact-search-locations").max_height(90.0).min_scrolled_height(0.0).auto_shrink([false,true]).show(ui,|ui| {
             for (i,location) in form.locations.iter().enumerate() {
@@ -275,7 +276,7 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
         });
         ui.horizontal_wrapped(|ui| {
             for (label,value) in [(t("Caption.btnMoveUp", "Up", "위로"), SearchAction::Up),(t("Caption.btnMoveDown", "Down", "아래로"), SearchAction::Down),(t("Caption.btnRemove", "Remove", "제거"), SearchAction::Remove),(t("Caption.btnSaveLocations", "Save locations", "위치 저장"), SearchAction::SaveLocations)] {
-                if ui.add(egui::Button::new(label).wrap()).clicked() { action=Some(value); }
+                if ui.add(egui::Button::new(label).wrap()).clicked() { *action=Some(value); }
             }
         });
         ui.separator();
@@ -292,7 +293,8 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
         });
         field(ui,t("Caption.lExtension","Extensions","확장자"),&mut form.extensions).on_hover_text(t("Hint.extension","e.g. TXT; DOC; *.PDF (empty: every extension)","예: TXT; DOC; *.PDF (비우면 모든 확장자)"));
         field(ui,t("Caption.lContent","Containing text","파일 내용 포함"),&mut form.content);
-        ui.separator();
+        };
+        let filters=|ui:&mut egui::Ui,form:&mut SearchForm| {
         ui.strong(t("Caption.lSize","Size range","크기 범위"));
         let bytes=language.text("NDR.UI_SIZE_BYTES","bytes");
         let units=[bytes.as_str(),"KiB","MiB","GiB"];
@@ -328,6 +330,17 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
             job.wrap.break_anywhere=true;
             ui.add(egui::Checkbox::new(value,job));
         }
+        };
+        if ui.available_width()>=620.0 {
+            ui.columns(2, |columns| {
+                location_and_name(&mut columns[0],form,&mut action);
+                filters(&mut columns[1],form);
+            });
+        }else{
+            location_and_name(ui,form,&mut action);
+            ui.separator();
+            filters(ui,form);
+        }
         action
     });
     if let Some(choice)=choice { action=Some(if choice==0{SearchAction::Search}else{SearchAction::Cancel}); }
@@ -336,162 +349,7 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
 }
 
 pub(super) fn search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat::Language, _ko: bool, enter: bool) -> Option<SearchAction> {
-    let screen=ui.ctx().content_rect();
-    if screen.width()<850.0 || screen.height()<690.0 { return compact_search_ui(ui,form,language,enter); }
-    let t = |key, en, ko| search_text(language, key, en, ko);
-    let mut action = None;
-    ui.set_width(750.0);
-    egui::Grid::new("search-form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-        ui.label(t("Caption.lRoot", "Search in", "검색 위치"));
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.add(super::form_widgets::text_edit(&mut form.root).desired_width(400.0))
-                    .on_hover_text(&form.root);
-                if ui.button(t("Caption.btnBrowse", "Browse…", "찾아보기…")).clicked() {
-                    action = Some(SearchAction::Browse);
-                }
-                if ui.button(t("Caption.btnAdd", "Add", "추가")).clicked() {
-                    action = Some(SearchAction::Add);
-                }
-            });
-            let presets = [
-                language.text("NDRSearch.AllLocalDrives", "All local drives"),
-                language.text("NDRSearch.DriveC", "C:"),
-                language.text("NDRSearch.DriveD", "D:"),
-                language.text("NDRSearch.DriveE", "E:"),
-                language.text("NDRSearch.DriveF", "F:"),
-                language.text("NDRSearch.Documents", "Documents"),
-                language.text("NDRSearch.Custom2", "Custom 2"),
-            ];
-            egui::ComboBox::from_id_salt("search-presets").width(300.0).selected_text("").show_opaque(ui, |ui| {
-                for (index, label) in presets.iter().enumerate() {
-                    if ui.selectable_label(false, label).clicked() {
-                        action = Some(SearchAction::Preset(index));
-                    }
-                }
-            });
-            egui::ScrollArea::vertical().id_salt("search-locations").max_height(100.0).min_scrolled_height(100.0).show(ui, |ui| {
-                ui.set_width(400.0);
-                for (index, location) in form.locations.iter().enumerate() {
-                    if ui.selectable_label(form.selected_location == Some(index), location).on_hover_text(location).clicked() {
-                        form.selected_location = Some(index);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                for (label, value) in [(t("Caption.btnMoveUp", "Up", "위로"), SearchAction::Up), (t("Caption.btnMoveDown", "Down", "아래로"), SearchAction::Down), (t("Caption.btnRemove", "Remove", "제거"), SearchAction::Remove), (t("Caption.btnSaveLocations", "Save locations", "위치 저장"), SearchAction::SaveLocations)] {
-                    if ui.button(label).clicked() {
-                        action = Some(value);
-                    }
-                }
-            });
-        });
-        ui.end_row();
-        ui.label(t("Caption.lName", "File name", "파일 이름"));
-        ui.horizontal(|ui| {
-            ui.add(super::form_widgets::text_edit(&mut form.patterns).desired_width(400.0));
-            if !form.history.is_empty() {
-                ui.menu_button("▼", |ui| {
-                    for item in form.history.clone() {
-                        if ui.button(&item).clicked() {
-                            form.patterns = item;
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        });
-        ui.end_row();
-        ui.label(t("Caption.lCategory", "Category", "범주"));
-        let categories = [
-            ("Caption.CategoryAll", "All files", "모든 파일"),
-            ("Caption.CategoryDocuments", "Documents", "문서"),
-            ("Caption.CategoryPictures", "Pictures and images", "사진 및 이미지"),
-            ("Caption.CategoryAudio", "Audio", "오디오"),
-            ("Caption.CategoryVideo", "Video", "동영상"),
-            ("Caption.CategoryArchives", "Archives", "압축 파일"),
-            ("Caption.CategoryApplications", "Programs", "프로그램 파일"),
-            ("Caption.CategoryFolders", "Folders only", "폴더만"),
-            ("Caption.CategoryOther", "Other files", "기타 파일"),
-        ].map(|(key, en, ko)| t(key, en, ko));
-        egui::ComboBox::from_id_salt("search-category").width(180.0).selected_text(&categories[form.category.min(8)]).show_opaque(ui, |ui| {
-            for (index, label) in categories.iter().enumerate() {
-                ui.selectable_value(&mut form.category, index, label);
-            }
-        });
-        ui.end_row();
-        ui.label(t("Caption.lExtension", "Extensions", "확장자"));
-        ui.add(super::form_widgets::text_edit(&mut form.extensions).desired_width(430.0)).on_hover_text(t("Hint.extension", "e.g. TXT; DOC; *.PDF (empty: every extension)", "예: TXT; DOC; *.PDF (비우면 모든 확장자)"));
-        ui.end_row();
-        ui.label(t("Caption.lContent", "Containing text", "파일 내용 포함"));
-        ui.add(super::form_widgets::text_edit(&mut form.content).desired_width(430.0));
-        ui.end_row();
-        ui.label(t("Caption.lSize", "Size range", "크기 범위"));
-        ui.horizontal(|ui| {
-            let bytes = language.text("NDR.UI_SIZE_BYTES", "bytes");
-            let units = [bytes.as_str(), "KiB", "MiB", "GiB"];
-            ui.add(super::form_widgets::text_edit(&mut form.minimum).desired_width(78.0));
-            egui::ComboBox::from_id_salt("search-min-unit").width(70.0).selected_text(units[form.minimum_unit]).show_opaque(ui, |ui| {
-                for (index, unit) in units.iter().enumerate() {
-                    ui.selectable_value(&mut form.minimum_unit, index, *unit);
-                }
-            });
-            ui.label(format!("  {}   ~   ", t("Caption.btnMinimum", "minimum", "최소")));
-            ui.add(super::form_widgets::text_edit(&mut form.maximum).desired_width(78.0));
-            egui::ComboBox::from_id_salt("search-max-unit").width(70.0).selected_text(units[form.maximum_unit]).show_opaque(ui, |ui| {
-                for (index, unit) in units.iter().enumerate() {
-                    ui.selectable_value(&mut form.maximum_unit, index, *unit);
-                }
-            });
-            ui.label(t("Caption.btnMaximum", "maximum", "최대"));
-        });
-        ui.end_row();
-        ui.label(t("Caption.lDateRange", "Date/time range", "날짜/시간 범위"));
-        ui.horizontal(|ui| {
-            ui.add(super::form_widgets::text_edit(&mut form.date_from).desired_width(100.0).hint_text("yyyy-MM-dd"));
-            ui.add(super::form_widgets::text_edit(&mut form.time_from).desired_width(70.0).hint_text("HH:mm"));
-            ui.label(format!("{}   ~   ", t("Caption.btnFrom", "from", "부터")));
-            ui.add(super::form_widgets::text_edit(&mut form.date_to).desired_width(100.0).hint_text("yyyy-MM-dd"));
-            ui.add(super::form_widgets::text_edit(&mut form.time_to).desired_width(70.0).hint_text("HH:mm"));
-            ui.label(t("Caption.btnTo", "to", "까지"));
-        });
-        ui.end_row();
-        ui.label(t("Caption.lDateKind", "Date kind", "날짜 기준"));
-        let kinds = [
-            ("Caption.TimeAll", "Any date", "모든 날짜"),
-            ("Caption.TimeModified", "Date modified", "수정한 날짜"),
-            ("Caption.TimeCreated", "Date created", "만든 날짜"),
-            ("Caption.TimeAccessed", "Date accessed", "마지막 액세스 날짜"),
-        ].map(|(key, en, ko)| t(key, en, ko));
-        egui::ComboBox::from_id_salt("search-time-kind").width(180.0).selected_text(&kinds[form.time_kind.min(3)]).show_opaque(ui, |ui| {
-            for (index, label) in kinds.iter().enumerate() {
-                ui.selectable_value(&mut form.time_kind, index, label);
-            }
-        });
-        ui.end_row();
-        ui.label(t("Caption.lOptions", "Options", "검색 옵션"));
-        ui.horizontal_wrapped(|ui| {
-            super::form_widgets::checkbox(ui, &mut form.recursive, t("Caption.chkRecursive", "Include subfolders", "하위 폴더 포함"));
-            super::form_widgets::checkbox(ui, &mut form.hidden, t("Caption.chkHidden", "Include hidden and system items", "숨김·시스템 항목 포함"));
-            super::form_widgets::checkbox(ui, &mut form.files, t("Caption.chkFiles", "Files", "파일"));
-            super::form_widgets::checkbox(ui, &mut form.folders, t("Caption.chkFolders", "Folders", "폴더"));
-            super::form_widgets::checkbox(ui, &mut form.match_case, t("Caption.chkMatchCase", "Match case", "대소문자 구분"));
-        });
-        ui.end_row();
-    });
-    ui.add_space(12.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-        if ui.add_sized([82.0, 26.0], egui::Button::new(language.text("RES.CANCEL", "Cancel"))).clicked() {
-            action = Some(SearchAction::Cancel);
-        }
-        if ui.add_sized([90.0, 26.0], egui::Button::new(language.text("RES.SEARCH", "Search"))).clicked() {
-            action = Some(SearchAction::Search);
-        }
-    });
-    if enter && action.is_none() {
-        action = Some(SearchAction::Search);
-    }
-    action
+    responsive_search_ui(ui,form,language,enter)
 }
 
 impl App {

@@ -466,6 +466,11 @@ impl App {
                 form.load(Some(0));
                 self.push_original_dialog(text(self, "formFTPSiteManager.Form.Caption"), DialogKind::RemoteSites(Box::new(form)), |_, _, _| {});
             }
+            "siteeditor" => {
+                let profile=super::remote_window::SiteProfile{name:"Backup".into(),protocol:"SFTP".into(),host:"backup.example.com".into(),port:22,known_host_fingerprint:"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),..Default::default()};
+                let form=super::remote_sites::SiteEditorForm::new(&profile,vec![],self.language_pack.clone());
+                self.push_original_dialog(self.language_pack.text("NDR.NET_REMOTE_SITE","Remote site"),DialogKind::SiteEditor(Box::new(form)),|_,_,_|{});
+            }
             "credentials" => {
                 let title = self.language_pack.text("NDR.UI_TOOLS_NETWORK_CREDENTIALS", "Network drive credentials");
                 self.credentials_dialog(&title, |_, _| {});
@@ -658,6 +663,45 @@ fn all_locale_dialog_layout_sweep() {
             }
             println!("shortcut layout sweep {locale}: {} cases",sizes.len()*2);
             continue;
+        }
+        if std::env::var_os("NDR_LAYOUT_QA_FORMS_ONLY").is_some(){
+            let cases=["archive","search","destination","sites","siteeditor","credentials","attributes","vaultcreate","vaultunlock","delwarning","delconfirm","conflict","conflict-resume","conflict-folder"];
+            let sizes=[(1400.,850.,1.0),(960.,720.,1.0),(944.,681.,1.25),(768.,576.,1.25),(640.,480.,1.5),(480.,360.,2.0)];
+            for (w,h,scale) in sizes{
+                for kind in cases{
+                    app.original_dialogs.clear();app.msgboxes.clear();app.vault_dialog=None;app.open_shot_sample(kind);
+                    for pass in 0..4{
+                        let mut input=raw(w,h);input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                        let _=ctx.run(input,|ctx|{app.vault_window_ui(ctx);app.original_dialog_ui(ctx);if pass==3{audit_shot_text(ctx,&dir.join(format!("{kind}-{w}x{h}-{scale}.png")));}});
+                    }
+                    let id=match kind{
+                        "vaultcreate"=>{assert!(app.vault_dialog.is_some());egui::Id::new("ndr-vault-create-modal")},
+                        "vaultunlock"=>{assert!(app.vault_dialog.is_some());egui::Id::new("ndr-vault-unlock-modal")},
+                        _=>{assert!(!app.original_dialogs.is_empty(),"{locale}:{kind}:{w}x{h}");egui::Id::new(("ndr-original-dialog",app.original_dialogs.last().unwrap().serial))}
+                    };
+                    let area=ctx.memory(|m|m.area_rect(id)).unwrap();
+                    assert!(area.width()<=w+1.0&&area.height()<=h+1.0,"{locale}:{kind}:{w}x{h}:{area:?}");
+                }
+            }
+            app.original_dialogs.clear();app.msgboxes.clear();app.vault_dialog=None;
+            for (w,h,scale) in sizes{
+                for pass in 0..4{
+                    let mut input=raw(w,h);input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                    let _=ctx.run(input,|ctx|{
+                        let rows=app.menu_rows(ctx,(w-16.0).max(1.0)).len();
+                        let height=21.0+(rows.saturating_sub(1) as f32)*(ctx.style().spacing.interact_size.y+ctx.style().spacing.item_spacing.y);
+                        let frame=egui::Frame::NONE.inner_margin(egui::Margin{left:8,right:8,top:2,bottom:1});
+                        egui::TopBottomPanel::top("responsive-menu-audit").frame(frame).exact_height(height).show_separator_line(false).show(ctx,|ui|app.menu(ui));
+                        if pass==3{audit_shot_text(ctx,&dir.join(format!("menubar-{w}x{h}-{scale}.png")));}
+                    });
+                }
+                let audit:Vec<serde_json::Value>=serde_json::from_slice(&std::fs::read(dir.join(format!("menubar-{w}x{h}-{scale}.layout.json"))).unwrap()).unwrap();
+                for (key,ko,en,_) in super::menu_data::MENUS.iter(){
+                    let title=app.language_pack.text(key,if locale=="ko"{ko}else{en}).trim().replace('&',"");
+                    assert!(audit.iter().any(|r|r["text"].as_str()==Some(title.as_str())&&r["clipped"]==false&&r["elided"]==false),"{locale}:menubar:{w}x{h}:{title}");
+                }
+            }
+            println!("responsive forms sweep {locale}: {} cases",(cases.len()+1)*sizes.len());continue;
         }
         if std::env::var_os("NDR_LAYOUT_QA_RESPONSIVE_ONLY").is_some(){
             assert_eq!(tabs,9,"{locale}");

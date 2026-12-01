@@ -120,6 +120,10 @@ pub(super) fn sites_ui(ui: &mut egui::Ui, form: &mut SitesForm, language: &compa
     let width = (field + 196.0).max(field + measure(&passive) + 42.0).max(button_width * 5.0 + 64.0).max(472.0);
     let advanced_width = (measure(&advanced) + 24.0).max(120.0);
     let width = width.max(field + advanced_width + 20.0);
+    let screen=ui.ctx().content_rect();
+    if width+40.0>screen.width()||screen.height()<420.0 {
+        return responsive_sites_ui(ui,form,language,enter);
+    }
     let mut action = None;
     let (area, _) = ui.allocate_exact_size(egui::vec2(width, 327.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
@@ -184,6 +188,58 @@ pub(super) fn sites_ui(ui: &mut egui::Ui, form: &mut SitesForm, language: &compa
     }
     action
 }
+/// The desktop list/editor is retained when it fits. Compact windows use
+/// the same edit model and actions in a bounded scrolling body.
+fn responsive_sites_ui(ui:&mut egui::Ui,form:&mut SitesForm,language:&compat::Language,enter:bool)->Option<SitesAction>{
+    use super::original_dialogs::{flowing_button,flowing_label,responsive_scroll_form};
+    let raw=|key:&str,fallback:&str|language.raw(&format!("formFTPSiteManager.{key}")).unwrap_or_else(||fallback.to_owned());
+    let labels=[raw("Caption.btnAdd","&Add"),raw("Caption.btnDelete","&Delete"),
+        language.text("formFTPQuickConnect.Caption.btnOk","&Connect"),raw("Caption.btnOk","OK"),raw("Caption.btnCancel","Cancel")];
+    let (mut action,choice)=responsive_scroll_form(ui,"sites-responsive",egui::vec2(640.0,540.0),&labels,|ui|{
+        let mut action=None;
+        egui::ScrollArea::vertical().id_salt("sites-responsive-list").max_height(100.0).min_scrolled_height(0.0).auto_shrink([false,true]).show(ui,|ui|{
+            for (index,site) in form.sites.iter().enumerate(){
+                if ui.add(egui::Button::selectable(form.selected==Some(index),&site.name).truncate())
+                    .on_hover_text(format!("{} : {}:{} : {}",site.protocol,site.host,site.port,site.remote_directory)).clicked()&&form.selected!=Some(index){
+                    action=Some(SitesAction::Select(index));
+                }
+            }
+        });
+        ui.separator();
+        ui.add_enabled_ui(form.editing.is_some(),|ui|{
+            for (key,fallback,name,value,secret) in [
+                ("Caption.lName","Site &Name:","name",&mut form.name,false),
+                ("Caption.lAddress","Address(&L):","host",&mut form.host,false),
+                ("Caption.lUser","&User:","user",&mut form.user,false),
+                ("Caption.lPassword","Pass&word:","password",&mut form.password,true),
+                ("Caption.lRemoteDir","&Remote Dir:","remote",&mut form.remote_directory,false),
+                ("Caption.lPort","&Port:","port",&mut form.port,false)]{
+                let id=egui::Id::new(("ftp-site",name.to_owned()));
+                flowing_label(ui,&raw(key,fallback),id);
+                ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(value).id(id).password(secret));
+            }
+            ui.add(egui::Label::new(ndr::msgbox::display_caption(&raw("Caption.lServerType","&Server Type:")).0).wrap());
+            egui::ComboBox::from_id_salt("remote-sites-protocol").width((ui.available_width()-8.0).max(80.0)).selected_text(form.protocol.clone()).show_opaque(ui,|ui|{
+                for name in MANAGER_PROTOCOLS{
+                    if ui.selectable_label(form.protocol==name,name).clicked()&&form.protocol!=name{
+                        form.protocol=name.into();form.port=if name=="SFTP"{"22"}else{"21"}.into();
+                    }
+                }
+            });
+            let passive=raw("Caption.chkPassive","Passi&ve Mode");
+            let (mut job,access)=super::original_dialogs::access_job_colored(ui,&passive,None);
+            job.wrap.max_width=(ui.available_width()-24.0).max(1.0);job.wrap.break_anywhere=true;
+            ui.add(egui::Checkbox::new(&mut form.passive,job));
+            if ui.is_enabled()&&super::original_dialogs::take_dialog_char(ui.ctx(),access){form.passive=!form.passive;}
+        });
+        if flowing_button(ui,&language.text("NDRRemoteSites.Advanced","Additional settings"))&&action.is_none(){action=Some(SitesAction::Advanced);}
+        action
+    });
+    if action.is_none(){action=choice.map(|i|match i{0=>SitesAction::Add,1=>SitesAction::Delete,2=>SitesAction::Connect,3=>SitesAction::Save,_=>SitesAction::Cancel});}
+    if enter&&action.is_none()&&!ui.ctx().wants_keyboard_input(){action=Some(SitesAction::Save);}
+    action
+}
+
 /// RemoteSiteEditorWindow.
 pub(super) struct SiteEditorForm {
     language: compat::Language,
@@ -271,17 +327,33 @@ pub(super) enum EditorAction {
 }
 
 pub(super) fn site_editor_ui(ui: &mut egui::Ui, form: &mut SiteEditorForm, language: &compat::Language, enter: bool) -> Option<EditorAction> {
-    let mut action = None;
-    ui.set_width(584.0);
-    egui::ScrollArea::vertical().id_salt("remote-site-editor").max_height(520.0).show(ui, |ui| {
+    use super::original_dialogs::{flowing_button,responsive_scroll_form};
+    let labels=[language.text("formSaveList.Caption.btnSave","Save"),language.text("formGetText.Caption.btnCancel","Cancel")];
+    let (mut action,choice)=responsive_scroll_form(ui,"remote-site-editor",egui::vec2(584.0,650.0),&labels,|ui|{
+        let mut action=None;
         let label = |ui: &mut egui::Ui, text: &str| {
-            ui.add_space(8.0);
-            ui.label(text);
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(text).wrap());
         };
-        label(ui, &language.text("NDR.NET_PROFILE_NAME", "Profile name"));
-        ui.add(super::form_widgets::text_edit(&mut form.name).desired_width(f32::INFINITY));
+        let field=|ui:&mut egui::Ui,text:&str,value:&mut String,secret:bool|{
+            let width=ui.available_width();
+            if width>=400.0 {
+                let label_width=(width*0.40).min(220.0);
+                ui.horizontal(|ui|{
+                    ui.allocate_ui_with_layout(egui::vec2(label_width,23.0),egui::Layout::top_down(egui::Align::Min),|ui|{
+                        ui.set_max_width(label_width);
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                    ui.add_sized([ui.available_width().max(1.0),23.0],super::form_widgets::text_edit(value).password(secret));
+                });
+            }else{
+                label(ui,text);
+                ui.add(super::form_widgets::text_edit(value).password(secret).desired_width(f32::INFINITY));
+            }
+        };
+        field(ui,&language.text("NDR.NET_PROFILE_NAME","Profile name"),&mut form.name,false);
         label(ui, &language.text("NDR.NET_PROTOCOL", "Protocol"));
-        egui::ComboBox::from_id_salt("remote-site-editor-protocol").width(200.0).selected_text(form.protocol.clone()).show_opaque(ui, |ui| {
+        egui::ComboBox::from_id_salt("remote-site-editor-protocol").width(ui.available_width().min(200.0)-8.0).selected_text(form.protocol.clone()).show_opaque(ui, |ui| {
             for name in EDITOR_PROTOCOLS {
                 if ui.selectable_label(form.protocol == name, name).clicked() && form.protocol != name {
                     form.protocol = name.into();
@@ -289,47 +361,34 @@ pub(super) fn site_editor_ui(ui: &mut egui::Ui, form: &mut SiteEditorForm, langu
                 }
             }
         });
-        label(ui, &language.text("NDRSFTPHostKey.HostLabel", "Host"));
-        ui.add(super::form_widgets::text_edit(&mut form.host).desired_width(f32::INFINITY));
-        label(ui, &language.text("NDR.NET_PORT", "Port"));
-        ui.add(super::form_widgets::text_edit(&mut form.port).desired_width(f32::INFINITY));
-        label(ui, &language.text("formPassword.Caption.lUser", "User name"));
-        ui.add(super::form_widgets::text_edit(&mut form.user).desired_width(f32::INFINITY));
-        label(ui, &language.text("formPassword.Caption.lPassword", "Password"));
-        ui.add(super::form_widgets::text_edit(&mut form.password).password(true).desired_width(f32::INFINITY));
-        label(ui, &language.text("NDR.NET_REMOTE_START_FOLDER", "Remote start folder"));
-        ui.add(super::form_widgets::text_edit(&mut form.remote_directory).desired_width(f32::INFINITY));
-        label(ui, &language.text("NDR.NET_LISTING_CHARACTER_ENCODING", "Listing character encoding"));
-        ui.add(super::form_widgets::text_edit(&mut form.encoding).desired_width(f32::INFINITY));
+        field(ui,&language.text("NDRSFTPHostKey.HostLabel","Host"),&mut form.host,false);
+        field(ui,&language.text("NDR.NET_PORT","Port"),&mut form.port,false);
+        field(ui,&language.text("formPassword.Caption.lUser","User name"),&mut form.user,false);
+        field(ui,&language.text("formPassword.Caption.lPassword","Password"),&mut form.password,true);
+        field(ui,&language.text("NDR.NET_REMOTE_START_FOLDER","Remote start folder"),&mut form.remote_directory,false);
+        field(ui,&language.text("NDR.NET_LISTING_CHARACTER_ENCODING","Listing character encoding"),&mut form.encoding,false);
         super::form_widgets::checkbox(ui, &mut form.passive, language.text("NDR.NET_FTP_PASSIVE_MODE", "FTP passive mode"));
         label(ui, &language.text("NDR.NET_SFTP_PRIVATE_KEY_OPTIONAL", "SFTP private key (optional)"));
-        ui.horizontal(|ui| {
-            ui.add(super::form_widgets::text_edit(&mut form.key_path).desired_width(440.0));
-            if ui.button(language.text("NDR.NET_CHOOSE_KEY_FILE", "Choose key file")).clicked() {
-                action = Some(EditorAction::BrowseKey);
-            }
-        });
-        label(ui, &language.text("NDR.NET_PRIVATE_KEY_PASSPHRASE", "Private key passphrase"));
-        ui.add(super::form_widgets::text_edit(&mut form.key_passphrase).password(true).desired_width(f32::INFINITY));
+        let browse=language.text("NDR.NET_CHOOSE_KEY_FILE","Choose key file");
+        let bw=super::form_widgets::text_width(ui,&browse)+24.0;
+        if ui.available_width()>bw+180.0{
+            ui.horizontal(|ui|{
+                ui.add_sized([(ui.available_width()-bw-ui.spacing().item_spacing.x).max(80.0),23.0],super::form_widgets::text_edit(&mut form.key_path));
+                if flowing_button(ui,&browse){action=Some(EditorAction::BrowseKey);}
+            });
+        }else{
+            ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(&mut form.key_path));
+            if flowing_button(ui,&browse){action=Some(EditorAction::BrowseKey);}
+        }
+        field(ui,&language.text("NDR.NET_PRIVATE_KEY_PASSPHRASE","Private key passphrase"),&mut form.key_passphrase,true);
         if form.protocol.eq_ignore_ascii_case("SFTP") {
             label(ui, &language.text("NDRSFTPHostKey.StoredHostFingerprint", "Stored SFTP host fingerprint (SHA-256)"));
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::multiline(&mut form.fingerprint.as_str()).desired_rows(2).desired_width(400.0));
-                if ui.button(language.text("NDRSFTPHostKey.ForgetHostKey", "Forget SFTP host key")).clicked() {
-                    form.fingerprint.clear();
-                }
-            });
+            ui.add(egui::TextEdit::multiline(&mut form.fingerprint.as_str()).desired_rows(2).desired_width(ui.available_width()));
+            if flowing_button(ui,&language.text("NDRSFTPHostKey.ForgetHostKey","Forget SFTP host key")){form.fingerprint.clear();}
         }
+        action
     });
-    ui.add_space(10.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-        if ui.add(egui::Button::new(language.text("formGetText.Caption.btnCancel", "Cancel")).min_size(egui::vec2(82.0, 26.0))).clicked() {
-            action = Some(EditorAction::Cancel);
-        }
-        if ui.add(egui::Button::new(language.text("formSaveList.Caption.btnSave", "Save")).min_size(egui::vec2(82.0, 26.0))).clicked() {
-            action = Some(EditorAction::Save);
-        }
-    });
+    if let Some(i)=choice{action=Some(if i==0{EditorAction::Save}else{EditorAction::Cancel});}
     if enter && action.is_none() && !ui.ctx().wants_keyboard_input() {
         action = Some(EditorAction::Save);
     }

@@ -846,9 +846,9 @@ impl App {
                     let natural = ui.painter().layout_job(markup_job(message, 13.0, text_color, ui.visuals().window_fill(), f32::INFINITY)).size().x;
                     // Subtracting the bsDialog border (2 × SM_CXDLGFRAME 3) from the outer width gives the inner width. (+0x50 is the Left seen via SetBounds 0x662c80.)
                     let width = ((natural + 64.0 + 20.0).min(screen.width() - 50.0).max(350.0) - 6.0).min((screen.width() - 40.0).max(120.0));
-                    let compact = width < 344.0 || screen.height() < 360.0;
                     let raw = |key: &str, fallback: &str| self.language_pack.raw(&format!("formDelWarning.{key}")).unwrap_or_else(|| fallback.to_owned());
                     let labels = [raw("Caption.btnDelete", "&Delete"), raw("Caption.btnYes", "&Yes"), raw("Caption.btnNo", "&No")];
+                    let compact=width<344.0||screen.height()<360.0||labels[if *show_delete{0}else{1}..].iter().any(|label|caption_width(ui,&ndr::msgbox::display_caption(label).0)+2.0*ui.spacing().button_padding.x+4.0>75.0);
                     let count = if *show_delete { 3.0 } else { 2.0 };
                     let bw = if compact { (width - 12.0 - 6.0 * (count - 1.0)) / count } else { 75.0 };
                     let bh = if compact { compact_button_height(ui, &labels[if *show_delete { 0 } else { 1 }..], bw) } else { 25.0 };
@@ -1069,6 +1069,56 @@ impl App {
                     // btnAll (95,255) btnSkip (176,255) btnOk (264,255) btnCancel (345,255) 75×25.
                     let text = |key: &str, fallback: &str| self.language_pack.text(&format!("formChangeAttr.{key}"), fallback).replace('_', "");
                     let raw = |key: &str, fallback: &str| self.language_pack.raw(&format!("formChangeAttr.{key}")).unwrap_or_else(|| fallback.to_owned()).replace('_', "");
+                    let narrow=screen.width()<477.0||screen.height()<348.0||
+                        [("Caption.chkArchive","&Archive"),("Caption.chkReadOnly","&Read Only"),("Caption.chkHidden","&Hidden"),("Caption.chkSystem","&System"),("Caption.chkChangeTime","Modify Date/Time (&G)"),("Caption.chkRecursive","Include Sub&folders"),("Caption.chkApplyToFolder","Apply to &Folders")].iter().any(|(key,fallback)|caption_width(ui,&ndr::msgbox::display_caption(&raw(key,fallback)).0)+30.0>130.0)||
+                        [("Caption.btnAll","A&ll"),("Caption.btnSkip","S&kip"),("Caption.btnOk","OK"),("Caption.btnCancel","Cancel")].iter().any(|(key,fallback)|caption_width(ui,&ndr::msgbox::display_caption(&raw(key,fallback)).0)+2.0*ui.spacing().button_padding.x+4.0>75.0);
+                    if narrow{
+                        if enter{ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Enter));}
+                        let labels=[raw("Caption.btnAll","A&ll"),raw("Caption.btnSkip","S&kip"),raw("Caption.btnOk","OK"),raw("Caption.btnCancel","Cancel")];
+                        let (_,choice)=responsive_scroll_form(ui,"attributes-responsive",egui::vec2(500.0,470.0),&labels,|ui|{
+                            ui.add(egui::Label::new(form.path.as_str()).truncate()).on_hover_text(form.path.as_str());
+                            let attrs=|ui:&mut egui::Ui,form:&mut AttributeForm|{
+                                ui.strong(text("GroupBox.gbAttributes","Attributes"));
+                                for (index,(state,key,fallback,color)) in [
+                                    (&mut form.archive,"Caption.chkArchive","&Archive",Some(Color32::from_rgb(0xff,0x40,0x40))),
+                                    (&mut form.read_only,"Caption.chkReadOnly","&Read Only",None),
+                                    (&mut form.hidden,"Caption.chkHidden","&Hidden",None),
+                                    (&mut form.system,"Caption.chkSystem","&System",None),
+                                ].into_iter().enumerate(){
+                                    let mut checked=*state==Some(true);
+                                    let (mut label,access)=access_job_colored(ui,&raw(key,fallback),color);
+                                    label.wrap.max_width=(ui.available_width()-30.0).max(1.0);label.wrap.break_anywhere=true;
+                                    let response=ui.add(egui::Checkbox::new(&mut checked,label).indeterminate(state.is_none()));
+                                    if first_frame&&index==0{response.request_focus();}
+                                    if response.clicked()||(ui.is_enabled()&&take_dialog_char(ui.ctx(),access)){cycle(state);}
+                                }
+                            };
+                            let options=|ui:&mut egui::Ui,value:&mut bool,caption:&str|{
+                                let (mut label,access)=access_job_colored(ui,caption,None);
+                                label.wrap.max_width=(ui.available_width()-30.0).max(1.0);label.wrap.break_anywhere=true;
+                                ui.add(egui::Checkbox::new(value,label));
+                                if ui.is_enabled()&&take_dialog_char(ui.ctx(),access){*value=!*value;}
+                            };
+                            let times=|ui:&mut egui::Ui,form:&mut AttributeForm|{
+                                ui.strong(text("GroupBox.gbTime","Time"));
+                                options(ui,&mut form.change_time,&raw("Caption.chkChangeTime","Modify Date/Time (&G)"));
+                                ui.label(text("Caption.lDate","Date"));
+                                let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width().min(145.0),21.0),egui::Sense::hover());
+                                super::date_time_picker::date_picker(ui,rect,form.change_time,"change-attr-date",&mut form.date);
+                                ui.label(text("Caption.lTime","Time"));
+                                let (rect,_)=ui.allocate_exact_size(egui::vec2(ui.available_width().min(145.0),21.0),egui::Sense::hover());
+                                super::date_time_picker::time_picker(ui,rect,form.change_time,"change-attr-time",&mut form.time);
+                            };
+                            if ui.available_width()>=400.0{ui.columns(2,|cols|{attrs(&mut cols[0],form);times(&mut cols[1],form);});}
+                            else{attrs(ui,form);ui.separator();times(ui,form);}
+                            ui.separator();
+                            options(ui,&mut form.recursive,&raw("Caption.chkRecursive","Include Sub&folders"));
+                            options(ui,&mut form.apply_to_folders,&raw("Caption.chkApplyToFolder","Apply to &Folders"));
+                        });
+                        if let Some(i)=choice{outcome=Outcome::Choice(i);}
+                        if enter{outcome=Outcome::Choice(2);}
+                        if !waiting&&ctx.input(|i|i.key_pressed(egui::Key::End)){outcome=Outcome::Choice(0);}
+                    }else{
                     let (area, _) = ui.allocate_exact_size(egui::vec2(437.0, 288.0), egui::Sense::hover());
                     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
                     put_left(ui, at(16.0, 16.0, 405.0, 22.0), egui::Label::new(form.path.as_str()).truncate()).on_hover_text(form.path.as_str());
@@ -1120,14 +1170,17 @@ impl App {
                     if !waiting && ctx.input(|i| i.key_pressed(egui::Key::End)) {
                         outcome = Outcome::Choice(0);
                     }
+                    }
                 }
                 DialogKind::DeleteConfirm { message, attributes } => {
                     // Original TfDelConfirm (434 × 138): Image1 (16,13), lMsg (80,13 337×58), lAttributes (80,80),
                     // btnAll (172,101 75×25), btnYes (256,101), btnNo (342,101).
-                    let compact = screen.width() < 490.0 || screen.height() < 240.0;
-                    let width = if compact { (screen.width() - 40.0).clamp(120.0, 434.0) } else { 434.0 };
+
                     let raw = |key: &str, fallback: &str| self.language_pack.raw(&format!("formDelConfirm.{key}")).unwrap_or_else(|| fallback.to_owned());
                     let labels = [raw("Caption.btnAll", "Yes to &All"), raw("Caption.btnYes", "&Yes"), raw("Caption.btnNo", "&No")];
+                    let compact=screen.width()<490.0||screen.height()<240.0||labels.iter().any(|label|caption_width(ui,&ndr::msgbox::display_caption(label).0)+2.0*ui.spacing().button_padding.x+4.0>75.0)
+                        ||ui.painter().layout(message.to_owned(),egui::TextStyle::Body.resolve(ui.style()),text_color,337.0).size().y>58.0;
+                    let width=if compact{(screen.width()-40.0).clamp(120.0,434.0)}else{434.0};
                     let bw = if compact { (width - 24.0) / 3.0 } else { 75.0 };
                     let bh = if compact { compact_button_height(ui, &labels, bw) } else { 25.0 };
                     let msg_height = if compact { (screen.height() - 118.0 - bh).clamp(35.0, 140.0) } else { 58.0 };
@@ -1472,31 +1525,57 @@ pub(super) fn compact_button_height(ui: &egui::Ui, labels: &[String], width: f32
     }).fold(25.0, f32::max)
 }
 
-/// Shared narrow form frame. The body scrolls independently of the two
-/// permanently visible confirmation buttons.
-pub(super) fn compact_scroll_form<R>(ui: &mut egui::Ui, id: &'static str, max_size: egui::Vec2, labels: &[String; 2], body: impl FnOnce(&mut egui::Ui) -> R) -> (R, Option<usize>) {
-    let screen = ui.ctx().content_rect();
-    let width = (screen.width() - 40.0).clamp(180.0, max_size.x);
-    let height = (screen.height() - 54.0).clamp(180.0, max_size.y);
-    let bw = (width - 14.0) / 2.0;
-    let bh = compact_button_height(ui, labels, bw);
-    let (area, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let at = |x, y, w, h| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
-    let content = at(3.0, 0.0, width - 6.0, (height - bh - 8.0).max(40.0));
-    let result = ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(content));
-        egui::ScrollArea::vertical().id_salt(id).max_height(content.height()).min_scrolled_height(0.0).max_width(content.width()).auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_width((content.width() - 12.0).max(80.0));
+/// Content-sized scrolling form with a single reserved, measured footer.
+/// Keep the confirmation actions outside the scroll viewport even when
+/// translated captions occupy more than one line or row.
+pub(super) fn responsive_scroll_form<R>(ui: &mut egui::Ui, id: &'static str, preferred: egui::Vec2, labels: &[String], body: impl FnOnce(&mut egui::Ui) -> R) -> (R, Option<usize>) {
+    let screen=ui.ctx().content_rect();
+    let width=(screen.width()-40.0).max(120.0).min(preferred.x);
+    ui.set_width(width);
+    ui.set_max_width(width);
+    let displays: Vec<String> = labels.iter().map(|s| ndr::msgbox::display_caption(s).0).collect();
+    let gap=6.0;
+    let (slots,footer_height)=super::form_widgets::flow_buttons(ui,&displays,width,84.0,26.0,gap);
+    let max_body=(screen.height()-72.0-footer_height).max(44.0).min(preferred.y);
+    let result=egui::ScrollArea::vertical().id_salt(id)
+        .max_height(max_body).min_scrolled_height(0.0).auto_shrink([false,true])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
             body(ui)
-        }).inner
-    }).inner;
-    let mut choice = None;
-    for (i, label) in labels.iter().enumerate() {
-        if vcl_wrapped_button(ui, at(3.0 + i as f32 * (bw + 8.0), height - bh - 3.0, bw, bh), true, label).1 {
-            choice = Some(i);
-        }
+        }).inner;
+    ui.add_space(6.0);
+    let (area,_)=ui.allocate_exact_size(egui::vec2(width,footer_height),egui::Sense::hover());
+    let mut choice=None;
+    for (i,(slot,label)) in slots.iter().zip(labels).enumerate(){
+        let row_right=slots.iter().filter(|r|(r.top()-slot.top()).abs()<0.1).map(|r|r.right()).fold(0.0_f32,f32::max);
+        let rect=slot.translate(area.min.to_vec2()+egui::vec2(width-row_right,0.0));
+        let mut child=ui.new_child(egui::UiBuilder::new().id_salt((id,"footer",i)).max_rect(rect)
+            .layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+        let (mut job,access)=access_job(&child,label);
+        job.wrap.max_width=(rect.width()-2.0*child.spacing().button_padding.x-2.0).max(1.0);
+        job.wrap.break_anywhere=true;
+        if child.add_sized(rect.size(),egui::Button::new(job).wrap()).clicked()
+            || (child.is_enabled()&&take_dialog_char(child.ctx(),access)){choice=Some(i);}
     }
-    (result, choice)
+    (result,choice)
+}
+
+/// Measured field label: keep mnemonic focus behavior in flowing forms.
+pub(super) fn flowing_label(ui:&mut egui::Ui,caption:&str,target:egui::Id){
+    let (mut job,access)=access_job_colored(ui,caption,None);
+    job.wrap.max_width=ui.available_width().max(1.0);
+    job.wrap.break_anywhere=true;
+    ui.add(egui::Label::new(job).wrap());
+    if ui.is_enabled()&&take_dialog_char(ui.ctx(),access){ui.memory_mut(|m|m.request_focus(target));}
+}
+
+/// Wrap ordinary action captions rather than letting a long translation
+/// force a horizontal form row beyond its available width.
+pub(super) fn flowing_button(ui:&mut egui::Ui,caption:&str)->bool{
+    let (mut job,access)=access_job(ui,caption);
+    job.wrap.max_width=(ui.available_width()-2.0*ui.spacing().button_padding.x-4.0).max(1.0);
+    job.wrap.break_anywhere=true;
+    ui.add(egui::Button::new(job).wrap()).clicked()||(ui.is_enabled()&&take_dialog_char(ui.ctx(),access))
 }
 
 pub(super) fn vcl_wrapped_button(ui: &mut egui::Ui, rect: egui::Rect, enabled: bool, caption: &str) -> (egui::Response, bool) {

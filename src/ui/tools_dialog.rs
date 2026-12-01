@@ -335,6 +335,17 @@ pub(super) fn credentials_ui(ui: &mut egui::Ui, user: &mut String, password: &mu
     let field = 12.0 + label_width;
     let button_width = (measure(&ok).max(measure(&cancel)) + 24.0).max(75.0);
     let width = (field + 169.0).max(button_width * 2.0 + 52.0);
+    let screen=ui.ctx().content_rect();
+    if width+40.0>screen.width()||screen.height()<205.0{
+        let (_,choice)=super::original_dialogs::responsive_scroll_form(ui,"credentials-responsive",egui::vec2(width,220.0),&[ok,cancel],|ui|{
+            ui.add(egui::Label::new(user_label).wrap());
+            let response=ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(user));
+            if first_frame{response.request_focus();}
+            ui.add(egui::Label::new(password_label).wrap());
+            ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(password).password(true));
+        });
+        return choice.map(|i|i==0).or_else(||enter.then_some(true)).filter(|ok|!*ok||!user.trim().is_empty());
+    }
     let mut result = None;
     let (area, _) = ui.allocate_exact_size(egui::vec2(width, 142.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));

@@ -1841,6 +1841,11 @@ fn skin_status_text_is_a_brief_overlay_not_a_status_bar() {
     app.status = "다른 글".into();
     let _ = ctx.run(raw(), |ctx| shown = app.skin_status_overlay(ctx, 20.0));
     assert!(shown.is_some());
+    app.status="Long localized file operation status / ".repeat(100);
+    let narrow=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(480.0,360.0))),..Default::default()};
+    let _=ctx.run(narrow,|ctx|shown=app.skin_status_overlay(ctx,20.0));
+    let rect=shown.unwrap();
+    assert!(rect.left()>=0.0&&rect.right()<=480.0&&rect.top()>=0.0&&rect.bottom()<=340.0,"{rect:?}");
     fs::remove_dir_all(root).unwrap();
 }
 

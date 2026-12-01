@@ -3060,7 +3060,9 @@ impl eframe::App for App {
         let menu_frame = menu_frame.inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 1 });
         // Original tbMainMenu (TfMain DFM Height 21, ButtonHeight 21; pToolbar Top 21) has no separator under it: the toolbar starts on the next
         // pixel row. Previously egui's default panel separator added a 1 px 0x303030 line and the panel was 22 px, pushing everything below down.
-        egui::TopBottomPanel::top("menu").frame(menu_frame).exact_height(21.0).show_separator_line(false).show(ctx, |ui| {
+        let menu_rows=self.menu_rows(ctx,(ctx.content_rect().width()-16.0).max(1.0)).len();
+        let menu_height=21.0+(menu_rows.saturating_sub(1) as f32)*(ctx.style().spacing.interact_size.y+ctx.style().spacing.item_spacing.y);
+        egui::TopBottomPanel::top("menu").frame(menu_frame).exact_height(menu_height).show_separator_line(false).show(ctx, |ui| {
             self.menu(ui);
             self.paint_original_search_text(ui);
         });

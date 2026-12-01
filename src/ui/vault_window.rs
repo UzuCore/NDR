@@ -2844,6 +2844,55 @@ impl VaultDialog {
     /// Same centered movable VCL-style dialog and 444px content width as
     /// New Folder / TfGetText. Only the additional password fields make it
     /// taller. No separate heading, grid, or native egui::Window chrome.
+    // Keep the original desktop form where it fits. Narrow logical
+    // viewports and long localized captions share the measured footer.
+    fn draw_responsive(&mut self,ui:&mut egui::Ui,lang:&compat::Language)->bool{
+        let creating=self.creating;
+        let labels=[lang.text("NDRVault.OK","OK"),lang.text("NDRVault.Cancel","Cancel")];
+        let (_,choice)=super::original_dialogs::responsive_scroll_form(ui,if creating{"vault-create-responsive"}else{"vault-unlock-responsive"},egui::vec2(444.0,420.0),&labels,|ui|{
+            if creating{
+                ui.add(egui::Label::new(lang.text("NDRVault.CreateHint","Enter the name of the new encrypted folder.")).wrap());
+                ui.add(egui::Label::new(lang.text("NDRVault.FolderName","Folder name")).wrap());
+                let response=ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(&mut self.folder_name).id(egui::Id::new("ndr-vault-folder-name")));
+                if ui.is_enabled()&&self.name_select_pending{
+                    response.request_focus();
+                    super::original_dialogs::select_all(ui,response.id,self.folder_name.chars().count());
+                    self.name_select_pending=false;
+                }
+            }else{
+                let name=self.path.file_stem().unwrap_or_default().to_string_lossy();
+                ui.add(egui::Label::new(name.as_ref()).truncate()).on_hover_text(name.as_ref());
+            }
+            ui.add(egui::Label::new(lang.text("NDRVault.Password","Password")).wrap());
+            let mut password=super::form_widgets::text_edit(&mut self.password).password(true);
+            if !creating{password=password.id(egui::Id::new("ndr-vault-unlock-password"));}
+            let response=ui.add_sized([ui.available_width(),23.0],password);
+            if !creating&&ui.is_enabled()&&self.name_select_pending{
+                response.request_focus();self.name_select_pending=false;
+            }
+            if creating{
+                ui.add(egui::Label::new(lang.text("NDRVault.ConfirmPassword","Confirm password")).wrap());
+                ui.add_sized([ui.available_width(),23.0],super::form_widgets::text_edit(&mut self.confirmation).password(true));
+                ui.add(egui::Label::new(egui::RichText::new(lang.text("NDRVault.CreateNote","Names and files are encrypted. Password: at least 6 characters.")).small().weak()).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(lang.text("NDRVault.NoRecovery","A forgotten password cannot be recovered.")).small().weak()).wrap());
+            }else{
+                ui.add(egui::Label::new(egui::RichText::new(lang.text("NDRVault.PasswordNotStored","The password is not saved.")).small().weak()).wrap());
+            }
+            if !self.error.is_empty(){
+                ui.add(egui::Label::new(egui::RichText::new(Self::localized_error(lang,&self.error)).small().color(ui.visuals().error_fg_color)).wrap());
+            }
+        });
+        let close=choice==Some(1)||(ui.is_enabled()&&ui.input_mut(|input|input.consume_key(egui::Modifiers::NONE,egui::Key::Escape)));
+        if ui.is_enabled()&&!close&&self.created_path.is_none()&&(choice==Some(0)||ui.input(|input|input.key_pressed(egui::Key::Enter))){self.authenticate();}
+        close||self.created_path.is_some()
+    }
+
+    fn responsive_needed(ui:&egui::Ui,lang:&compat::Language,width:f32,height:f32)->bool{
+        let screen=ui.ctx().content_rect();
+        width+40.0>screen.width()||height+60.0>screen.height()||
+            ["NDRVault.OK","NDRVault.Cancel"].iter().any(|key|super::original_dialogs::caption_width(ui,&lang.text(key,if *key=="NDRVault.OK"{"OK"}else{"Cancel"}))+2.0*ui.spacing().button_padding.x+4.0>79.0)
+    }
+
     fn draw_create(&mut self, ui: &mut egui::Ui, lang: &compat::Language) -> bool {
         let folder = lang.text("NDRVault.FolderName", "Folder name");
         let password = lang.text("NDRVault.Password", "Password");
@@ -2861,6 +2910,7 @@ impl VaultDialog {
         let recovery_height = line_height(&recovery);
         let error_height = error.as_deref().map_or(18.0, line_height);
         let extra = note_height - 19.0 + recovery_height - 19.0 + (error_height - 18.0).max(0.0);
+        if Self::responsive_needed(ui,lang,444.0+delta,250.0+extra){return self.draw_responsive(ui,lang);}
         let (area, _) = ui.allocate_exact_size(egui::vec2(444.0 + delta, 250.0 + extra), egui::Sense::hover());
         let at = |x: f32, y: f32, width: f32, height: f32| {
             egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(width, height))
@@ -2920,6 +2970,7 @@ impl VaultDialog {
         let note_height = line_height(&note).max(22.0);
         let error_height = error.as_deref().map_or(35.0, |s| line_height(s).max(35.0));
         let extra = note_height - 22.0 + error_height - 35.0;
+        if Self::responsive_needed(ui,lang,444.0+delta,178.0+extra){return self.draw_responsive(ui,lang);}
         let (area, _) = ui.allocate_exact_size(egui::vec2(444.0 + delta, 178.0 + extra), egui::Sense::hover());
         let at = |x: f32, y: f32, w: f32, h: f32| {
             egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h))

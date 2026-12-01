@@ -177,11 +177,11 @@ pub(super) fn output_conflict(sources: &[PathBuf], output: &Path, language: &com
 
 /// Scrollable form for small viewports; the desktop layout and archive engine are unchanged.
 fn compact_archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm, language: &compat::Language, enter: bool) -> Option<usize> {
-    use super::original_dialogs::{access_job_colored, compact_scroll_form, take_dialog_char};
+    use super::original_dialogs::{access_job_colored, responsive_scroll_form, take_dialog_char};
     let t = |key: &str, fallback: &str| language.text(&format!("formAddToArchive.{key}"), fallback);
     let raw = |key: &str, fallback: &str| language.raw(&format!("formAddToArchive.{key}")).unwrap_or_else(|| fallback.to_owned());
     let labels = [t("Caption.btnOk", "Compress"), t("Caption.btnCancel", "Cancel")];
-    let (_, choice) = compact_scroll_form(ui, "compact-archive-body", egui::vec2(630.0, 600.0), &labels, |ui| {
+    let (_, choice) = responsive_scroll_form(ui, "compact-archive-body", egui::vec2(560.0, 600.0), &labels, |ui| {
         let field_label = |ui: &mut egui::Ui, caption: &str, target: egui::Id| {
             let (mut job, access) = access_job_colored(ui, caption, None);
             job.wrap.max_width = ui.available_width();

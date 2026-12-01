@@ -249,8 +249,12 @@ impl App {
         ctx.request_repaint_after(life - elapsed);
         let visuals = ctx.style().visuals.clone();
         let font = egui::TextStyle::Body.resolve(&ctx.style());
-        let galley = ctx.fonts_mut(|f| f.layout_no_wrap(self.status.clone(), font, visuals.text_color()));
         let screen = ctx.content_rect();
+        let max_width=(screen.width()-24.0).max(1.0);
+        let mut job=egui::text::LayoutJob::simple(self.status.clone(),font,visuals.text_color(),max_width);
+        job.wrap.break_anywhere=true;
+        job.wrap.max_rows=3;
+        let galley=ctx.fonts_mut(|f|f.layout_job(job));
         let size = galley.size() + egui::vec2(12.0, 6.0);
         let rect = egui::Rect::from_min_size(egui::pos2(screen.left() + 6.0, (screen.bottom() - bottom_inset - size.y - 4.0).round()), egui::vec2(size.x.ceil(), size.y.ceil()));
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("ndr-skin-status")));

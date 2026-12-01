@@ -343,7 +343,13 @@ pub(super) fn conflict_ui(ui: &mut egui::Ui, form: &mut ConflictForm, language: 
     }
     let text = |key: &str, fallback: &str| language.text(&format!("formFileExists.{key}"), fallback);
     // Compound labels can be much wider than the original English buttons.
-    let button_width = (ui.ctx().content_rect().width() - 455.0).clamp(112.0, 238.0);
+    let button_width = (ui.ctx().content_rect().width() - 473.0).clamp(112.0, 238.0);
+    let max_button_caption=conflict_buttons(form).iter().map(|(button,_)|super::original_dialogs::caption_width(ui,&ndr::msgbox::display_caption(&conflict_button_label(form,language,*button)).0)).fold(0.0_f32,f32::max);
+    // The original desktop column cannot grow past the viewport or wrap
+    // into the next action. Use the established measured grid when needed.
+    if max_button_caption+2.0*ui.spacing().button_padding.x+4.0>button_width{
+        return compact_conflict_ui(ui,form,language,enter);
+    }
     let (area, _) = ui.allocate_exact_size(egui::vec2(433.0 + button_width, 253.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
     let text_color = ui.visuals().text_color();
