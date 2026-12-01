@@ -1207,11 +1207,7 @@ impl FolderTreeForm {
             }
             AfterFullScan::ExpandAll=>self.expand_all(true),
             AfterFullScan::Levels(path,levels)=>{
-                if let Some(i)=self.tree.find_path(&path){
-                    self.focus(Some(i),1);let base=self.tree.items[i].level;let mut at=Some(i);
-                    while let Some(n)=at{self.tree.items[n].expanded=self.tree.items[n].level<base+levels;at=self.tree.next_any(n).filter(|&n|self.tree.items[n].level>base);}
-                    self.tree.assign_rows();self.dirty=true;self.auto.invalidate_view();
-                }
+                if let Some(i)=self.tree.find_path(&path){self.apply_levels(i,levels);}
             }
             AfterFullScan::Find(query,include)=>{
                 if !self.find.is_empty(){self.quick_search(include||self.find!=query);}
@@ -1799,13 +1795,35 @@ impl FolderTreeForm {
         self.auto.invalidate_view();
         let Some(focused) = self.focused else { return };
         if self.partial.is_some(){self.request_full(AfterFullScan::Levels(self.tree.full_path(focused),levels));return;}
-        let base = self.tree.items[focused].level;
-        let mut at = Some(focused);
+        self.apply_levels(focused,levels);
+    }
+
+    fn apply_levels(&mut self, item:usize, levels:usize) {
+        let selected=self.focused.filter(|&i|self.tree.is_live(i));
+        let typed=selected.filter(|&i|self.tree.full_path(i)!=self.address).map(|_|self.address.clone());
+        let base = self.tree.items[item].level;
+        let end = base.saturating_add(levels);
+        let mut at = Some(item);
         while let Some(i) = at {
-            self.tree.items[i].expanded = self.tree.items[i].level < base + levels;
+            self.tree.items[i].expanded = self.tree.items[i].level < end;
             at = self.tree.next_any(i).filter(|n| self.tree.items[*n].level > base);
         }
         self.tree.assign_rows();
+        // A deferred command still applies to its original branch, while
+        // a newer user selection stays put. If the requested collapse hides
+        // that selection, use its closest visible ancestor and retain any
+        // path the user is currently editing.
+        if let Some(selected)=selected.filter(|&i|!self.tree.is_visible(i)){
+            let mut visible=self.tree.items[selected].parent;
+            while let Some(i)=visible{
+                if self.tree.is_visible(i){break;}
+                visible=self.tree.items[i].parent;
+            }
+            self.focus(visible.or(self.tree.root),1);
+            if let Some(address)=typed{self.address=address;}
+        }
+        self.top_row=self.top_row.min(self.tree.row_starts.len().saturating_sub(self.rows_visible.max(1)));
+        self.auto.invalidate_view();
         self.dirty = true;
     }
 
@@ -3630,6 +3648,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore="explicit 10k/100k/1m in-memory F10 search scaling and cancellation audit; no physical million-folder fixture"]
+    fn f10_search_million_node_scaling_and_cancellation(){
+        for count in [10_000usize,100_000,1_000_000]{
+            let build=Instant::now();let mut lines=Vec::with_capacity(count+1);
+            lines.push((true,0,"D:\\".into()));
+            for i in 0..count{lines.push((false,1,format!("{}-{i:07}",if i%1009==0{"needle"}else{"folder"})));}
+            let tree=Tree::from_owned_lines(lines).unwrap();let build_ms=build.elapsed().as_secs_f64()*1000.;
+            let mut search=SearchFolder::with_query("needle-".into());search.schedule(&tree,Instant::now(),true);
+            let begin=Instant::now();let mut visited=0;let mut frames=0;let mut worst=Duration::ZERO;
+            while search.pending(){
+                let at=Instant::now();let n=search.advance(&tree,at,SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);
+                assert!(n<=SEARCH_FRAME_NODES);assert!(n>0);visited+=n;frames+=1;worst=worst.max(at.elapsed());
+            }
+            let scan_ms=begin.elapsed().as_secs_f64()*1000.;
+            assert_eq!(visited,count+1);
+            let expected=(0..count).filter(|i|i%1009==0).map(|i|format!("D:\\needle-{i:07}")).collect::<Vec<_>>();
+            assert_eq!(search.results,expected);
+            search.query="needle-000".into();search.schedule(&tree,Instant::now(),true);let mut refined=0;
+            while search.pending(){refined+=search.advance(&tree,Instant::now(),SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);}
+            assert_eq!(refined,expected.len());
+            assert_eq!(search.results,expected.iter().filter(|p|p.contains("needle-000")).cloned().collect::<Vec<_>>());
+            search.query="no-match-after-edit".into();search.schedule(&tree,Instant::now(),true);
+            assert_eq!(search.advance(&tree,Instant::now(),512,Duration::MAX),512);assert!(search.pending());
+            search.query.clear();search.schedule(&tree,Instant::now(),false);
+            assert!(!search.pending()&&search.results.is_empty()&&search.matches.is_empty()&&search.selected.is_none());
+            println!("F10_SCALE nodes={visited} build_ms={build_ms:.3} search_ms={scan_ms:.3} frames={frames} max_slice_ms={:.3} matches={} refinement_visits={refined} cancelled_after=512",worst.as_secs_f64()*1000.,expected.len());
+        }
+    }
+
+    #[test]
     fn batch12881_f10_multi_root_cache_budget_and_provenance(){
         let root=owned_root("pool");
         let mut pool=WarmTrees::default();
@@ -4155,6 +4203,37 @@ mod tests {
         assert_eq!(form.tree.to_lines(),before);assert_eq!(form.focused,selected);assert_eq!(form.partial,partial);
         assert_eq!(fs::read(path).unwrap(),bytes);assert!(form.search.is_none());
         drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_deferred_levels_preserve_new_selection_and_typed_address(){
+        for (tag,select_leaf,typed) in [("levels-sibling",false,true),("levels-descendant",true,false),("levels-typed",true,true)]{
+            let owned=owned_root(tag);let mut form=new_form(&owned,&owned);
+            form.tree=Tree::with_root(&owned.to_string_lossy());
+            let root=form.tree.root.unwrap();let a=form.tree.add_child(root,"a").unwrap();
+            let deep=form.tree.add_child(a,"deep").unwrap();let leaf=form.tree.add_child(deep,"leaf").unwrap();
+            let b=form.tree.add_child(root,"b").unwrap();form.tree.assign_rows();form.rows_visible=30;
+            form.partial=Some([root].into_iter().collect());form.focus(Some(a),1);
+            let result=form.tree.clone();let target=form.tree.full_path(a);
+            let (tx,rx)=mpsc::channel();
+            form.scan=Some(TreeScan{cancel:Arc::new(AtomicBool::new(false)),count:Arc::new(AtomicUsize::new(0)),
+                current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:Some(target.clone()),preview_ready:true,work:None});
+            form.after_full=Some(AfterFullScan::Levels(target,1));
+            // The user moves while a previously requested level expansion
+            // is in flight; completion must not take the selection back.
+            form.focus(Some(if select_leaf{leaf}else{b}),1);form.scroll_x=17.0;
+            let typed_path=owned.join("typed-but-not-yet-opened").to_string_lossy().into_owned();
+            if typed{form.address=typed_path.clone();}
+            tx.send(TreeLoad{tree:result,file:None,dirty:false,cached:false,preview:false,observed:Observations::new(),
+                view:None,parked:None,partial:form.partial.clone(),persistent:PersistentState::default()}).unwrap();
+            assert!(form.poll_scan());assert!(form.scan.is_none());
+            let expected=if select_leaf{deep}else{b};
+            assert_eq!(form.focused,Some(expected),"{tag}: preserve current selection or its closest visible ancestor");
+            assert!(form.tree.is_visible(expected));assert_eq!(form.scroll_x,17.0);
+            assert_eq!(form.address,if typed{typed_path}else{form.tree.full_path(expected)},"{tag}: preserve an edited address");
+            assert!(form.tree.items[a].expanded);assert!(!form.tree.items[deep].expanded);
+            drop(form);fs::remove_dir_all(owned).unwrap();
+        }
     }
 
 }

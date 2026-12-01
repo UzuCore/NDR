@@ -1,7 +1,7 @@
 //! Bounded, read-only directory snapshot reuse on local Windows volumes.
 //! Never used to authorize an operation: writers still validate each path.
 use crate::{fsops::{self,Entry}, native};
-use std::{collections::{HashMap,HashSet}, ffi::{OsStr,OsString}, fs, os::windows::{ffi::{OsStrExt,OsStringExt}, fs::{MetadataExt,OpenOptionsExt}, io::AsRawHandle}, path::{Component,Path,PathBuf,Prefix}, ptr, sync::{Arc,Condvar,Mutex,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering}}, time::{Duration,Instant}};
+use std::{collections::{HashMap,HashSet}, ffi::{OsStr,OsString}, fs, os::windows::{ffi::{OsStrExt,OsStringExt}, fs::{MetadataExt,OpenOptionsExt}, io::AsRawHandle}, path::{Component,Path,PathBuf,Prefix}, ptr, sync::{Arc,Condvar,Mutex,OnceLock,Weak,atomic::{AtomicBool,AtomicU64,Ordering}}, time::{Duration,Instant}};
 use windows_sys::Win32::{Foundation::{CloseHandle,GetLastError,HANDLE,ERROR_IO_INCOMPLETE,ERROR_IO_PENDING,ERROR_NO_MORE_FILES}, Storage::FileSystem::*, System::{IO::{CancelIoEx,GetOverlappedResult,OVERLAPPED}, Threading::{CreateEventW,ResetEvent}}};
 
 const CACHE_BYTES: usize=16*1024*1024;
@@ -75,6 +75,20 @@ fn parse_changes(bytes:&[u8])->Changes {
     }
 }
 
+// Optional NTFS notification format. Load dynamically so unsupported Windows
+// versions and filesystems retain the existing broad-invalidation observer.
+type ReadChangesEx=unsafe extern "system" fn(HANDLE,*mut std::ffi::c_void,u32,i32,u32,*mut u32,
+    *mut OVERLAPPED,windows_sys::Win32::System::IO::LPOVERLAPPED_COMPLETION_ROUTINE,i32)->i32;
+fn read_changes_ex()->Option<ReadChangesEx>{
+    use windows::{core::{w,s},Win32::System::LibraryLoader::{GetModuleHandleW,GetProcAddress}};
+    static API:OnceLock<Option<ReadChangesEx>>=OnceLock::new();
+    *API.get_or_init(||unsafe{
+        let module=GetModuleHandleW(w!("kernel32.dll")).ok()?;
+        let function=GetProcAddress(module,s!("ReadDirectoryChangesExW"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn()->isize,ReadChangesEx>(function))
+    })
+}
+
 struct ChangeWatch {
     file:fs::File,
     event:HANDLE,
@@ -83,6 +97,7 @@ struct ChangeWatch {
     pending:bool,
     subtree:bool,
     filter:u32,
+    extended:Option<ReadChangesEx>,
 }
 // The kernel references the boxed allocations, whose addresses remain
 // stable when the exclusively owned watch moves between listing workers.
@@ -94,13 +109,16 @@ impl ChangeWatch {
         Self::open_filtered(path,false,NOTIFY_FILTER)
     }
     fn open_filtered(path:&Path,subtree:bool,filter:u32)->Option<Self>{
+        Self::open_filtered_mode(path,subtree,filter,None)
+    }
+    fn open_filtered_mode(path:&Path,subtree:bool,filter:u32,extended:Option<ReadChangesEx>)->Option<Self>{
         let file=fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY)
             .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OVERLAPPED)
             .open(path).ok()?;
         let event=unsafe{CreateEventW(ptr::null(),1,0,ptr::null())};
         if event.is_null(){return None}
-        let mut w=Self{file,event,overlapped:Box::new(unsafe{std::mem::zeroed()}),buffer:Box::new([0;4096]),pending:false,subtree,filter};
+        let mut w=Self{file,event,overlapped:Box::new(unsafe{std::mem::zeroed()}),buffer:Box::new([0;4096]),pending:false,subtree,filter,extended};
         w.arm().then_some(w)
     }
     fn arm(&mut self)->bool{
@@ -109,8 +127,13 @@ impl ChangeWatch {
             ResetEvent(self.event);
             *self.overlapped=std::mem::zeroed();
             self.overlapped.hEvent=self.event;
-            let result=ReadDirectoryChangesW(self.file.as_raw_handle(),self.buffer.as_mut_ptr().cast(),
-                16384,i32::from(self.subtree),self.filter,ptr::null_mut(),&mut *self.overlapped,None);
+            let result=if let Some(read)=self.extended{
+                read(self.file.as_raw_handle(),self.buffer.as_mut_ptr().cast(),16384,i32::from(self.subtree),
+                    self.filter,ptr::null_mut(),&mut *self.overlapped,None,2)
+            }else{
+                ReadDirectoryChangesW(self.file.as_raw_handle(),self.buffer.as_mut_ptr().cast(),
+                    16384,i32::from(self.subtree),self.filter,ptr::null_mut(),&mut *self.overlapped,None)
+            };
             self.pending=result!=0 || GetLastError()==ERROR_IO_PENDING;
         }
         self.pending
@@ -201,7 +224,77 @@ fn parse_tree_changes(bytes:&[u8])->TreeChanges{
 /// Volume-root observation for the shared physical folder index. Holding a
 /// descendant directory open prevents ancestor renames on Windows even with
 /// FILE_SHARE_DELETE; root handles leave ordinary folder moves unrestricted.
-pub(crate) struct FolderIndexWatch(ChangeWatch);
+const INDEX_SUBSCRIPTIONS:usize=128;
+const INDEX_NOTIFY_RECORDS:usize=128;
+const _:()={
+    assert!(std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION,FileId)==64);
+    assert!(std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION,ParentFileId)==72);
+    assert!(std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION,FileNameLength)==80);
+    assert!(std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION,FileName)==84);
+};
+
+// FILE_NOTIFY_EXTENDED_INFORMATION has an 84-byte prefix before FileName.
+// Consume the published offsets as bytes, never aligned references into a
+// variable-length buffer. Names may be long OR short aliases; stable IDs
+// avoid both alias and case-sensitive-directory ambiguity.
+// https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-file_notify_extended_information
+fn parse_index_changes(bytes:&[u8])->Option<Vec<u64>>{
+    if bytes.is_empty(){return None;}
+    let mut offset=0usize;let mut ids=Vec::new();let mut records=0usize;
+    loop{
+        let header=bytes.get(offset..offset.checked_add(84)?)?;
+        let word=|start|u32::from_le_bytes(header[start..start+4].try_into().unwrap());
+        let next=word(0) as usize;let action=word(4);let len=word(80) as usize;
+        if !matches!(action,FILE_ACTION_ADDED|FILE_ACTION_REMOVED|FILE_ACTION_MODIFIED|FILE_ACTION_RENAMED_OLD_NAME|FILE_ACTION_RENAMED_NEW_NAME)
+            ||len==0||len%2!=0{return None;}
+        let end=offset.checked_add(84)?.checked_add(len)?;
+        let name=bytes.get(offset+84..end)?;
+        if name.chunks_exact(2).any(|v|v==[0,0]){return None;}
+        let file=u64::from_le_bytes(header[64..72].try_into().unwrap());
+        let parent=u64::from_le_bytes(header[72..80].try_into().unwrap());
+        if file==0||parent==0{return None;}
+        ids.extend([file,parent]);records+=1;
+        if records>INDEX_NOTIFY_RECORDS{return None;}
+        if next==0{ids.sort_unstable();ids.dedup();return Some(ids);}
+        if next<84+len||next%4!=0{return None;}
+        offset=offset.checked_add(next)?;
+        if offset>=bytes.len(){return None;}
+    }
+}
+
+#[derive(Default)]
+struct IndexSubscriptions{items:HashMap<u64,Weak<AtomicBool>>}
+impl IndexSubscriptions{
+    fn register(&mut self,id:u64)->Option<Arc<AtomicBool>>{
+        if id==0{return None;}
+        self.items.retain(|_,ticket|ticket.strong_count()!=0);
+        if let Some(ticket)=self.items.get(&id).and_then(Weak::upgrade){
+            if ticket.load(Ordering::Relaxed){return Some(ticket);}
+        }
+        if self.items.len()>=INDEX_SUBSCRIPTIONS{return None;}
+        let ticket=Arc::new(AtomicBool::new(true));
+        self.items.insert(id,Arc::downgrade(&ticket));Some(ticket)
+    }
+    fn invalidate(&mut self,ids:Option<&[u64]>){
+        if let Some(ids)=ids{
+            for id in ids{
+                if let Some(ticket)=self.items.remove(id).and_then(|ticket|ticket.upgrade()){
+                    ticket.store(false,Ordering::Relaxed);
+                }
+            }
+        }else{
+            for (_,ticket) in self.items.drain(){
+                if let Some(ticket)=ticket.upgrade(){ticket.store(false,Ordering::Relaxed);}
+            }
+        }
+    }
+}
+
+pub(crate) struct FolderIndexWatch{
+    watch:ChangeWatch,
+    subscriptions:IndexSubscriptions,
+    healthy:bool,
+}
 fn folder_index_guid_root(wide:&[u16])->Option<PathBuf>{
     let end=wide.iter().position(|&c|c==0)?;
     let text=String::from_utf16(&wide[..end]).ok()?;
@@ -227,10 +320,52 @@ impl FolderIndexWatch {
         let wide:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
         let root=folder_index_guid_root(&wide).or_else(||Self::volume_root(path))?;
         if fsops::ensure_plain_path(&root).is_err(){return None;}
-        ChangeWatch::open_filtered(&root,true,FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES|FILE_NOTIFY_CHANGE_SECURITY).map(Self)
+        let filter=FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES|FILE_NOTIFY_CHANGE_SECURITY;
+        let wide:Vec<u16>=root.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut filesystem=[0u16;32];
+        let ntfs=unsafe{GetVolumeInformationW(wide.as_ptr(),ptr::null_mut(),0,ptr::null_mut(),
+            ptr::null_mut(),ptr::null_mut(),filesystem.as_mut_ptr(),filesystem.len() as u32)}!=0
+            &&filesystem.iter().position(|&c|c==0).is_some_and(|end|String::from_utf16_lossy(&filesystem[..end]).eq_ignore_ascii_case("NTFS"));
+        if ntfs{
+            if let Some(watch)=read_changes_ex().and_then(|api|ChangeWatch::open_filtered_mode(&root,true,filter,Some(api))){
+                let mut observer=Self{watch,subscriptions:IndexSubscriptions::default(),healthy:true};
+                if observer.refresh(){return Some(observer);}
+            }
+        }
+        ChangeWatch::open_filtered(&root,true,filter)
+            .map(|watch|Self{watch,subscriptions:IndexSubscriptions::default(),healthy:true})
     }
-    pub(crate) fn unchanged(&self)->bool{self.0.still_pending()}
-    pub(crate) fn allocated_bytes()->usize{16_384+std::mem::size_of::<OVERLAPPED>()}
+    fn refresh(&mut self)->bool{
+        if !self.healthy{return false;}
+        // Bound work even on a continuously busy volume. Overflow, malformed
+        // records or the older name-only API invalidate every live ticket.
+        for _ in 0..4{
+            let extended=self.watch.extended.is_some();
+            match self.watch.poll_with(|bytes|if extended{parse_index_changes(bytes)}else{None}){
+                Ok(None)=>return true,
+                Ok(Some(ids))=>self.subscriptions.invalidate(ids.as_deref()),
+                Err(())=>{self.subscriptions.invalidate(None);self.healthy=false;return false;},
+            }
+        }
+        self.subscriptions.invalidate(None);true
+    }
+    pub(crate) fn healthy(&mut self)->bool{self.refresh()}
+    pub(crate) fn register(&mut self,parent_id:u64)->Option<Arc<AtomicBool>>{
+        // Register BEFORE enumeration, after processing earlier notifications.
+        // Notifications queued during/between reads remain attached to the
+        // same kernel handle and invalidate the ticket at the next check.
+        if !self.refresh(){return None;}
+        self.subscriptions.register(parent_id)
+    }
+    pub(crate) fn unchanged(&mut self,ticket:&AtomicBool)->bool{
+        self.refresh()&&ticket.load(Ordering::Relaxed)
+    }
+    pub(crate) fn allocated_bytes()->usize{
+        16_384+std::mem::size_of::<OVERLAPPED>()
+            +INDEX_SUBSCRIPTIONS*(std::mem::size_of::<(u64,Weak<AtomicBool>)>()+32)
+    }
+    #[cfg(test)]
+    pub(crate) fn selective(&self)->bool{self.watch.extended.is_some()}
 }
 
 #[test]
@@ -242,6 +377,87 @@ fn folder_index_volume_guid_parser_rejects_aliases_and_descendant_handles(){
         assert!(folder_index_guid_root(&encode(bad)).is_none(),"{bad}");
     }
     assert!(folder_index_guid_root(&valid.encode_utf16().collect::<Vec<_>>()).is_none());
+}
+
+#[cfg(test)]
+mod index_notification_tests{
+    use super::*;
+    fn record(action:u32,file:u64,parent:u64,name:&str,more:bool)->Vec<u8>{
+        let wide=name.encode_utf16().collect::<Vec<_>>();
+        let size=(84+wide.len()*2+3)&!3;
+        let mut data=vec![0u8;size];
+        data[..4].copy_from_slice(&(if more{size as u32}else{0}).to_le_bytes());
+        data[4..8].copy_from_slice(&action.to_le_bytes());
+        data[64..72].copy_from_slice(&file.to_le_bytes());
+        data[72..80].copy_from_slice(&parent.to_le_bytes());
+        data[80..84].copy_from_slice(&((wide.len()*2)as u32).to_le_bytes());
+        for (part,word) in data[84..84+wide.len()*2].chunks_exact_mut(2).zip(wide){part.copy_from_slice(&word.to_le_bytes());}
+        data
+    }
+    #[test]
+    fn index_notifications_invalidate_ids_independently_of_name_aliases(){
+        let mut subscriptions=IndexSubscriptions::default();
+        let parent=subscriptions.register(100).unwrap();
+        let child=subscriptions.register(200).unwrap();
+        let unrelated=subscriptions.register(300).unwrap();
+        let long=record(FILE_ACTION_MODIFIED,200,100,r"Long Folder\MixedCase 한글",false);
+        let short=record(FILE_ACTION_MODIFIED,200,100,r"LONGFO~1\MIXEDC~1",false);
+        assert_eq!(parse_index_changes(&long),parse_index_changes(&short));
+        subscriptions.invalidate(parse_index_changes(&short).as_deref());
+        assert!(!parent.load(Ordering::Relaxed));assert!(!child.load(Ordering::Relaxed));
+        assert!(unrelated.load(Ordering::Relaxed));
+        // A fresh enumeration starts a new ticket; an older invalid snapshot
+        // stays invalid even when the same physical parent is registered again.
+        let fresh=subscriptions.register(100).unwrap();assert!(fresh.load(Ordering::Relaxed));
+        assert!(!parent.load(Ordering::Relaxed));
+        let mut moved=record(FILE_ACTION_RENAMED_OLD_NAME,200,100,"old",true);
+        moved.extend(record(FILE_ACTION_RENAMED_NEW_NAME,200,300,"new",false));
+        subscriptions.invalidate(parse_index_changes(&moved).as_deref());
+        assert!(!fresh.load(Ordering::Relaxed));assert!(!unrelated.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn index_notifications_reject_overflow_truncation_zero_ids_and_bad_offsets(){
+        let valid=record(FILE_ACTION_ADDED,2,1,"child",false);
+        for end in 0..94{assert!(parse_index_changes(&valid[..end]).is_none(),"truncation {end}");}
+        for field in [64..72,72..80]{
+            let mut bad=valid.clone();bad[field].fill(0);assert!(parse_index_changes(&bad).is_none());
+        }
+        for next in [1u32,84,95,u32::MAX]{
+            let mut bad=valid.clone();bad[..4].copy_from_slice(&next.to_le_bytes());assert!(parse_index_changes(&bad).is_none());
+        }
+        let mut bad=valid.clone();bad[80..84].copy_from_slice(&u32::MAX.to_le_bytes());assert!(parse_index_changes(&bad).is_none());
+        let mut bad=valid.clone();bad[4..8].copy_from_slice(&999u32.to_le_bytes());assert!(parse_index_changes(&bad).is_none());
+        let mut large=Vec::new();
+        for n in 0..=INDEX_NOTIFY_RECORDS{large.extend(record(FILE_ACTION_ADDED,2+n as u64,1,"x",n<INDEX_NOTIFY_RECORDS));}
+        assert!(parse_index_changes(&large).is_none());
+        let mut subscriptions=IndexSubscriptions::default();let token=subscriptions.register(1).unwrap();
+        subscriptions.invalidate(parse_index_changes(&large).as_deref());assert!(!token.load(Ordering::Relaxed));
+    }
+    #[test]
+    fn index_subscriptions_are_bounded_weak_and_reuse_same_parent(){
+        let mut subscriptions=IndexSubscriptions::default();let mut live=Vec::new();
+        for id in 1..=INDEX_SUBSCRIPTIONS as u64{live.push(subscriptions.register(id).unwrap());}
+        assert!(Arc::ptr_eq(&live[0],&subscriptions.register(1).unwrap()));
+        assert!(subscriptions.register(999).is_none());assert!(subscriptions.register(0).is_none());
+        live.clear();let new=subscriptions.register(999).unwrap();
+        assert_eq!(subscriptions.items.len(),1);assert!(new.load(Ordering::Relaxed));
+        subscriptions.invalidate(None);assert!(!new.load(Ordering::Relaxed));assert!(subscriptions.items.is_empty());
+    }
+    #[test]
+    #[ignore="bounded in-memory notification subscription stress; no filesystem tree is created"]
+    fn index_subscriptions_million_event_resource_stress(){
+        for events in [10_000u64,100_000,1_000_000]{
+            let mut subscriptions=IndexSubscriptions::default();
+            let live=(1..=64).map(|id|subscriptions.register(id).unwrap()).collect::<Vec<_>>();
+            let capacity=subscriptions.items.capacity();let start=Instant::now();
+            for event in 0..events{subscriptions.invalidate(Some(&[1000+event,999]));}
+            assert_eq!(subscriptions.items.len(),64);assert_eq!(subscriptions.items.capacity(),capacity);
+            assert!(live.iter().all(|ticket|ticket.load(Ordering::Relaxed)));
+            subscriptions.invalidate(Some(&[1]));assert!(!live[0].load(Ordering::Relaxed));
+            assert!(live[1..].iter().all(|ticket|ticket.load(Ordering::Relaxed)));
+            eprintln!("index_subscription_stress logical_events={events} live_parents=64 retained_capacity={capacity} elapsed_ms={:.3}",start.elapsed().as_secs_f64()*1000.0);
+        }
+    }
 }
 
 pub struct TreeChangeWatch(ChangeWatch);

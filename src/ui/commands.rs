@@ -648,6 +648,16 @@ impl App {
         }
     }
     pub(super) fn dispatch(&mut self, id: &str, ctx: &egui::Context) {
+        // A pending navigation still exposes the old committed path. Check
+        // before reading or clearing any clipboard state, including archive
+        // and Vault clipboard routes. A same-folder refresh remains usable.
+        if matches!(id, "paste" | "contextPaste" | "pasteShortcut")
+            && (self.panes[self.active].pending_local_navigation.is_some()
+                || self.navigation_auth_pending.iter().any(|(pane, generation, _)|
+                    *pane == self.active && *generation == self.panes[self.active].generation)) {
+            self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+            return;
+        }
         if self.shortcut_routing && self.panes[self.active].loading && super::keyboard::selection_command(id)
             && self.defer_list_command(self.active,super::keyboard::DeferredListAction::Dispatch(id.to_owned()),ctx){
             return;

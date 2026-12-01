@@ -1658,17 +1658,92 @@ fn is_drive_root(path: &Path) -> bool {
 /// for an arbitrary path, the stock SIID_FOLDER id cannot accidentally return
 /// a drive/virtual-folder icon or trigger a third-party icon handler.
 pub fn shell_stock_folder_icon() -> Option<(usize, usize, Vec<u8>)> {
-    use windows_sys::Win32::UI::Shell::{SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDER};
+    shell_stock_folder_icon_result().ok()
+}
+
+// Keep the exact failing native operation available to tests/diagnostics.
+// The public Option-based fallback contract and its callers are unchanged.
+fn shell_stock_folder_icon_result() -> Result<(usize, usize, Vec<u8>), String> {
+    shell_stock_folder_icon_result_with(|info| unsafe {
+        SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, info)
+    })
+}
+
+// Only handles created for these stock-icon requests belong to this guard;
+// shared LoadIcon handles must never be wrapped here.
+struct OwnedStockIcon(HICON);
+
+impl Drop for OwnedStockIcon {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { DestroyIcon(self.0); } }
+    }
+}
+
+fn stock_icon_with_fallback<T>(
+    primary: Result<T, String>,
+    fallback: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, Option<String>), String> {
+    match primary {
+        Ok(icon) => Ok((icon, None)),
+        Err(primary_error) => match fallback() {
+            Ok(icon) => Ok((icon, Some(primary_error))),
+            Err(error) => Err(format!("{primary_error}; stock resource fallback: {error}")),
+        },
+    }
+}
+
+fn shell_stock_folder_icon_result_with(
+    query: impl FnOnce(&mut SHSTOCKICONINFO) -> i32,
+) -> Result<(usize, usize, Vec<u8>), String> {
     let mut info: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
-    unsafe {
-        if SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &mut info) < 0 || info.hIcon.is_null() {
-            return None;
-        }
-        let pixels = icon_rgba(info.hIcon, 16).ok();
-        DestroyIcon(info.hIcon);
-        pixels
+    let result = query(&mut info);
+    let icon = OwnedStockIcon(info.hIcon);
+    let primary = if result < 0 {
+        drop(icon);
+        Err(format!("SHGetStockIconInfo(SIID_FOLDER): HRESULT {:#010x}", result as u32))
+    } else if icon.0.is_null() {
+        Err(format!("SHGetStockIconInfo(SIID_FOLDER): null HICON, HRESULT {:#010x}", result as u32))
+    } else {
+        Ok(icon)
+    };
+    // A failed Shell HICON request can occur even while the underlying stock
+    // resource is available. Resolve that same resource once; do not retry the
+    // failed request, change COM apartments, or block behind thumbnail work.
+    let (icon, primary_error) = stock_icon_with_fallback(primary, shell_stock_folder_resource_icon)?;
+    let pixels = unsafe { icon_rgba(icon.0, 16) };
+    drop(icon);
+    pixels.map_err(|error| match primary_error {
+        Some(primary) => format!("{primary}; stock resource conversion: {error}"),
+        None => error,
+    })
+}
+
+fn shell_stock_folder_resource_icon() -> Result<OwnedStockIcon, String> {
+    // Fresh location-only output is independent of any incomplete output from
+    // the failed HICON request. Preserve the signed index: negative is an ID.
+    let mut location: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
+    location.cbSize = size_of::<SHSTOCKICONINFO>() as u32;
+    let result = unsafe { SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICONLOCATION, &mut location) };
+    drop(OwnedStockIcon(location.hIcon));
+    if result < 0 {
+        return Err(format!("SHGetStockIconInfo(SIID_FOLDER, ICONLOCATION): HRESULT {:#010x}", result as u32));
     }
+    let path_length = location.szPath.iter().position(|&c| c == 0)
+        .ok_or("SHGetStockIconInfo(ICONLOCATION): unterminated resource path")?;
+    if path_length == 0 {
+        return Err("SHGetStockIconInfo(ICONLOCATION): empty resource path".into());
+    }
+    let mut small = ptr::null_mut();
+    let count = unsafe { ExtractIconExW(location.szPath.as_ptr(), location.iIcon, ptr::null_mut(), &mut small, 1) };
+    // ExtractIconEx documents GetLastError for UINT_MAX, not a zero count.
+    let error = (count == u32::MAX).then(std::io::Error::last_os_error);
+    let icon = OwnedStockIcon(small);
+    if count != 1 || icon.0.is_null() {
+        let detail = error.map(|error| format!(", {error}")).unwrap_or_default();
+        return Err(format!("ExtractIconExW(stock folder): count={count}, has_icon={}{detail}", !icon.0.is_null()));
+    }
+    Ok(icon)
 }
 
 /// The Windows default "network drive" small icon (SHGetStockIconInfo SIID_DRIVENET).
@@ -1846,10 +1921,14 @@ pub fn compact_path(path: &str, width: i32) -> String {
 /// SAFETY: icon must be a valid HICON for the duration of the call.
 unsafe fn icon_rgba(icon: HICON, side: i32) -> Result<(usize, usize, Vec<u8>), String> {
     use windows_sys::Win32::Graphics::Gdi::*;
+    if icon.is_null() { return Err("icon_rgba: null HICON".into()); }
+    let count = usize::try_from(side).ok().filter(|&n| n > 0)
+        .and_then(|n| n.checked_mul(n)).and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= isize::MAX as usize).ok_or("icon_rgba: invalid bitmap dimensions")?;
     unsafe {
         let dc = CreateCompatibleDC(ptr::null_mut());
         if dc.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(format!("CreateCompatibleDC: {}", std::io::Error::last_os_error()));
         }
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1861,20 +1940,40 @@ unsafe fn icon_rgba(icon: HICON, side: i32) -> Result<(usize, usize, Vec<u8>), S
         let mut bits: *mut core::ffi::c_void = ptr::null_mut();
         let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
         if bitmap.is_null() || bits.is_null() {
+            let error = format!("CreateDIBSection: {}", std::io::Error::last_os_error());
+            if !bitmap.is_null() { DeleteObject(bitmap); }
             DeleteDC(dc);
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(error);
         }
+        // Alpha-blended icons use AC_SRC_OVER. Give them an explicit
+        // transparent destination, independent of allocator contents.
+        ptr::write_bytes(bits.cast::<u8>(), 0, count);
         let previous = SelectObject(dc, bitmap);
+        if previous.is_null() {
+            let error = format!("SelectObject(icon bitmap): {}", std::io::Error::last_os_error());
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return Err(error);
+        }
         let drawn = DrawIconEx(dc, 0, 0, icon, side, side, 0, ptr::null_mut(), DI_NORMAL);
-        GdiFlush();
-        let count = (side * side * 4) as usize;
-        let mut pixels = std::slice::from_raw_parts(bits.cast::<u8>(), count).to_vec();
-        SelectObject(dc, previous);
+        // GetLastError belongs to the drawing call, not a later flush or
+        // cleanup. Never publish pixels from a failed/batched GDI operation.
+        let draw_error = (drawn == 0).then(|| format!("DrawIconEx: {}", std::io::Error::last_os_error()));
+        let flushed = GdiFlush();
+        let result = if let Some(error) = draw_error { Err(error) }
+            else if flushed == 0 { Err("GdiFlush: a batched GDI operation failed".into()) }
+            else { Ok(std::slice::from_raw_parts(bits.cast::<u8>(), count).to_vec()) };
+        if SelectObject(dc, previous).is_null() {
+            let error = format!("SelectObject(restore icon bitmap): {}", std::io::Error::last_os_error());
+            // Destroying the private DC releases its selection even when
+            // restoration failed, so our bitmap can still be deleted.
+            DeleteDC(dc);
+            DeleteObject(bitmap);
+            return Err(result.err().unwrap_or(error));
+        }
         DeleteObject(bitmap);
         DeleteDC(dc);
-        if drawn == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let mut pixels = result?;
         // BGRA (premultiplied by DrawIconEx) -> straight RGBA.
         for pixel in pixels.chunks_exact_mut(4) {
             pixel.swap(0, 2);
@@ -3546,10 +3645,85 @@ mod tests {
         if std::env::var_os("GITHUB_ACTIONS").is_some() {
             return;
         }
-        let (width, height, rgba) = super::shell_stock_folder_icon().expect("stock folder shell icon");
+        let (width, height, rgba) = super::shell_stock_folder_icon_result().expect("stock folder shell icon");
         assert_eq!((width, height), (16, 16));
         assert_eq!(rgba.len(), width * height * 4);
         assert!(rgba.chunks_exact(4).any(|p| p[3] >= 128), "stock icon cannot be fully transparent");
+    }
+
+    #[test]
+    fn stock_icon_fallback_is_bounded_and_preserves_both_errors() {
+        let calls = std::cell::Cell::new(0);
+        let success = super::stock_icon_with_fallback(Ok(42), || {
+            calls.set(calls.get() + 1);
+            Err("must not run after a successful primary request".to_owned())
+        });
+        assert_eq!(success, Ok((42, None)));
+        assert_eq!(calls.get(), 0);
+
+        let recovered = super::stock_icon_with_fallback(Err::<i32, _>("primary HRESULT".to_owned()), || {
+            calls.set(calls.get() + 1);
+            Ok(7)
+        });
+        assert_eq!(recovered, Ok((7, Some("primary HRESULT".to_owned()))));
+        assert_eq!(calls.get(), 1, "one alternate request after a primary failure");
+
+        let failed = super::stock_icon_with_fallback(Err::<i32, _>("primary HRESULT".to_owned()), || {
+            calls.set(calls.get() + 1);
+            Err("extraction failed".to_owned())
+        }).unwrap_err();
+        assert_eq!(calls.get(), 2, "failed extraction is not retried");
+        assert!(failed.contains("primary HRESULT") && failed.contains("extraction failed"), "{failed}");
+    }
+
+    #[test]
+    fn windows_stock_folder_icon_recovers_failed_handle_request_from_its_resource() {
+        // This bypasses only the first handle request. Both the fresh stock
+        // location query and actual resource extraction remain native calls.
+        // It also covers S_OK with a missing HICON, without a desktop skip.
+        for hresult in [0x8007000e_u32 as i32, 0] {
+            let calls = std::cell::Cell::new(0);
+            let (width, height, rgba) = super::shell_stock_folder_icon_result_with(|info| {
+                calls.set(calls.get() + 1);
+                assert!(info.hIcon.is_null());
+                hresult
+            }).unwrap_or_else(|error| panic!("forced HRESULT {:#010x}: {error}", hresult as u32));
+            assert_eq!(calls.get(), 1, "the failed handle request must not be retried");
+            assert_eq!((width, height, rgba.len()), (16, 16, 1024));
+            assert!(rgba.chunks_exact(4).any(|p| p[3] >= 128), "extracted stock icon cannot be fully transparent");
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit serial stock-icon GDI/USER resource soak; needs a normal Windows desktop"]
+    fn stock_folder_icon_resource_soak() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS};
+        let counts = || unsafe {
+            let process = GetCurrentProcess();
+            (GetGuiResources(process, GR_GDIOBJECTS), GetGuiResources(process, GR_USEROBJECTS))
+        };
+        for _ in 0..16 { super::shell_stock_folder_icon_result().expect("stock icon warmup"); }
+        for _ in 0..4 {
+            super::shell_stock_folder_icon_result_with(|_| 0x8007000e_u32 as i32).expect("stock resource warmup");
+        }
+        let before = counts();
+        for round in 0..512 {
+            let (width, height, rgba) = super::shell_stock_folder_icon_result()
+                .unwrap_or_else(|error| panic!("stock icon round {round}: {error}"));
+            assert_eq!((width, height, rgba.len()), (16, 16, 1024));
+            assert!(rgba.chunks_exact(4).any(|p| p[3] >= 128), "transparent icon at round {round}");
+        }
+        for round in 0..64 {
+            let (width, height, rgba) = super::shell_stock_folder_icon_result_with(|_| 0x8007000e_u32 as i32)
+                .unwrap_or_else(|error| panic!("forced stock resource round {round}: {error}"));
+            assert_eq!((width, height, rgba.len()), (16, 16, 1024));
+            assert!(rgba.chunks_exact(4).any(|p| p[3] >= 128), "transparent fallback icon at round {round}");
+        }
+        let after = counts();
+        println!("STOCK_ICON_SOAK primary_requests=512 forced_fallback_requests=64 gdi_before={} gdi_after={} user_before={} user_after={}",
+            before.0, after.0, before.1, after.1);
+        assert!(after.0 <= before.0.saturating_add(4) && after.1 <= before.1.saturating_add(4),
+            "stock icon resources grew across repeated owned conversions: {before:?} -> {after:?}");
     }
 
     /// Thumbnails asked from several workers at once all arrive (the shell answered E_PENDING to concurrent GetImage calls before they were serialized).

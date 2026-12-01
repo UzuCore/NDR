@@ -1,21 +1,19 @@
 //! Shared physical directory membership for F10, pane trees and breadcrumbs.
 //! Shell display names and protocol sessions are deliberately not stored here.
 //! Every reusable snapshot shares an uninterrupted volume-root observation;
+//! NTFS file/parent IDs invalidate only affected membership when supported.
 //! WSL, UNC and unobservable paths take the same strict fresh-read path.
 use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
-    os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle},
+    os::windows::fs::MetadataExt,
     path::{Component,Path,PathBuf,Prefix},
     sync::{Arc,Mutex,OnceLock,Weak,atomic::{AtomicBool,AtomicU64,Ordering}},
     time::{Duration,Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION,FILE_ATTRIBUTE_DIRECTORY,FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_REPARSE_POINT,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,
-    GetFileInformationByHandle,
+    FILE_ATTRIBUTE_DIRECTORY,FILE_ATTRIBUTE_HIDDEN,FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
 const MAX_PARENTS:usize=64;
@@ -25,7 +23,10 @@ const MAX_AGE:Duration=Duration::from_secs(30);
 type Identity=(u32,u64,u64,u64);
 type Observer=Arc<Mutex<crate::listing_cache::FolderIndexWatch>>;
 type ObserverKey=(PathBuf,(u32,u64,u64));
-fn unchanged(observer:&Observer)->bool{observer.lock().is_ok_and(|watch|watch.unchanged())}
+fn healthy(observer:&Observer)->bool{observer.lock().is_ok_and(|mut watch|watch.healthy())}
+fn unchanged(observer:&Observer,ticket:&AtomicBool)->bool{
+    ticket.load(Ordering::Relaxed)&&observer.lock().is_ok_and(|mut watch|watch.unchanged(ticket))
+}
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Directory {
@@ -42,6 +43,7 @@ struct Snapshot {
     rows:Arc<[Directory]>,
     identity:Identity,
     watch:Observer,
+    ticket:Arc<AtomicBool>,
     created:Instant,
     used:Instant,
     bytes:usize,
@@ -57,6 +59,7 @@ pub struct FolderIndex {
     store:Mutex<Store>,
     hits:AtomicU64,
     reads:AtomicU64,
+    observer_opens:AtomicU64,
 }
 pub fn shared()->&'static FolderIndex{
     static INDEX:OnceLock<FolderIndex>=OnceLock::new();
@@ -85,18 +88,11 @@ fn key(path:&Path)->Option<PathBuf>{
 /// Current access is checked on the worker for every hit. A cached folder
 /// identity cannot grant access after ACL changes or a volume replacement.
 fn identity(path:&Path)->Option<Identity>{
-    if !crate::listing_cache::supported_local_path(path)||crate::fsops::ensure_plain_path(path).is_err(){return None;}
-    let file=fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
-    let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
-    if unsafe{GetFileInformationByHandle(file.as_raw_handle(),&mut info)}==0
-        ||info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY==0
-        ||info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0{return None;}
-    Some((info.dwVolumeSerialNumber,
-        (u64::from(info.nFileIndexHigh)<<32)|u64::from(info.nFileIndexLow),
-        (u64::from(info.ftCreationTime.dwHighDateTime)<<32)|u64::from(info.ftCreationTime.dwLowDateTime),
-        (u64::from(info.ftLastWriteTime.dwHighDateTime)<<32)|u64::from(info.ftLastWriteTime.dwLowDateTime)))
+    if !crate::listing_cache::supported_local_path(path){return None;}
+    // The shared optional native path proves current LIST/READ access and
+    // rejects every reparse component in pathname queries. Unsupported or
+    // ambiguous paths keep the full physical-chain plus read-only handle path.
+    crate::folder_snapshot::current_directory_identity(path)
 }
 fn cancelled(cancel:&AtomicBool)->Result<(),String>{
     if cancel.load(Ordering::Relaxed){Err("Operation cancelled".into())}else{Ok(())}
@@ -132,13 +128,14 @@ impl FolderIndex {
         let root_identity=crate::native::folder_size_identity(&root)?;
         let key=(root.clone(),root_identity);
         let prior=self.store.lock().ok()?.observers.get(&key).and_then(Weak::upgrade);
-        if let Some(prior)=prior{if unchanged(&prior){return Some(prior);}}
+        if let Some(prior)=prior{if healthy(&prior){return Some(prior);}}
         let watch=Arc::new(Mutex::new(crate::listing_cache::FolderIndexWatch::open(&root)?));
-        if !unchanged(&watch)||crate::native::folder_size_identity(&root)!=Some(root_identity){return None;}
+        self.observer_opens.fetch_add(1,Ordering::Relaxed);
+        if !healthy(&watch)||crate::native::folder_size_identity(&root)!=Some(root_identity){return None;}
         let selected={
             let mut store=self.store.lock().ok()?;
             store.observers.retain(|_,observer|observer.strong_count()!=0);
-            if let Some(prior)=store.observers.get(&key).and_then(Weak::upgrade).filter(unchanged){prior}
+            if let Some(prior)=store.observers.get(&key).and_then(Weak::upgrade).filter(healthy){prior}
             else{
                 if store.observers.len()<MAX_PARENTS{store.observers.insert(key,Arc::downgrade(&watch));}
                 watch.clone()
@@ -151,14 +148,14 @@ impl FolderIndex {
         let (rows,expected)={
             let store=self.store.lock().ok()?;
             let entry=store.entries.get(key)?;
-            if entry.created.elapsed()>=MAX_AGE||!unchanged(&entry.watch){return None;}
+            if entry.created.elapsed()>=MAX_AGE||!unchanged(&entry.watch,&entry.ticket){return None;}
             (entry.rows.clone(),entry.identity)
         };
         if cancel.load(Ordering::Relaxed)||identity(path)!=Some(expected){return None;}
         let mut store=self.store.lock().ok()?;
         let entry=store.entries.get_mut(key)?;
         if entry.identity!=expected||!Arc::ptr_eq(&entry.rows,&rows)
-            ||entry.created.elapsed()>=MAX_AGE||!unchanged(&entry.watch)
+            ||entry.created.elapsed()>=MAX_AGE||!unchanged(&entry.watch,&entry.ticket)
             ||cancel.load(Ordering::Relaxed){return None;}
         entry.used=Instant::now();
         self.hits.fetch_add(1,Ordering::Relaxed);
@@ -173,18 +170,23 @@ impl FolderIndex {
         let cache_key=key(path);
         if !fresh{if let Some(rows)=cache_key.as_deref().and_then(|key|self.current(path,key,cancel)){return Ok(rows);}}
         let epoch=self.store.lock().map_err(|_|"Folder index unavailable")?.epoch;
-        let observed=identity(path).and_then(|id|self.observer(path).map(|watch|(id,watch)));
+        let observed=identity(path).and_then(|id|{
+            let watch=self.observer(path)?;
+            let ticket=watch.lock().ok()?.register(id.1)?;
+            Some((id,watch,ticket))
+        });
         self.reads.fetch_add(1,Ordering::Relaxed);
         let rows=enumerate(path,cancel)?;
-        if let (Some(cache_key),Some((expected,watch)))=(cache_key,observed){
-            if rows.len()<=MAX_ROWS&&!cancel.load(Ordering::Relaxed)&&unchanged(&watch)&&identity(path)==Some(expected){
+        if let (Some(cache_key),Some((expected,watch,ticket)))=(cache_key,observed){
+            if rows.len()<=MAX_ROWS&&!cancel.load(Ordering::Relaxed)&&unchanged(&watch,&ticket)&&identity(path)==Some(expected){
                 // Charge the shared watch to every snapshot conservatively;
                 // accounting remains bounded even during observer rollover.
                 let bytes=std::mem::size_of::<Snapshot>()+cache_key.capacity()+crate::listing_cache::FolderIndexWatch::allocated_bytes()
+                    +2*std::mem::size_of::<usize>()+std::mem::size_of::<AtomicBool>()
                     +rows.len()*std::mem::size_of::<Directory>()+rows.iter().map(|r|r.name.capacity()).sum::<usize>();
                 if bytes<=MAX_BYTES{
                     let now=Instant::now();
-                    self.put(cache_key,Snapshot{rows:rows.clone(),identity:expected,watch,created:now,used:now,bytes},epoch);
+                    self.put(cache_key,Snapshot{rows:rows.clone(),identity:expected,watch,ticket,created:now,used:now,bytes},epoch);
                 }
             }
         }
@@ -194,7 +196,7 @@ impl FolderIndex {
     fn put(&self,key:PathBuf,snapshot:Snapshot,epoch:u64){
         let mut retired=Vec::new();
         if let Ok(mut store)=self.store.lock(){
-            if store.epoch!=epoch||!unchanged(&snapshot.watch){return;}
+            if store.epoch!=epoch||!unchanged(&snapshot.watch,&snapshot.ticket){return;}
             for (_,old) in store.entries.extract_if(|_,s|s.created.elapsed()>=MAX_AGE){retired.push(old);}
             let removed:usize=retired.iter().map(|s|s.bytes).sum();
             store.bytes=store.bytes.saturating_sub(removed);
@@ -236,7 +238,9 @@ impl FolderIndex {
     pub fn report(&self)->serde_json::Value{
         let store=self.store.lock().unwrap_or_else(|e|e.into_inner());
         serde_json::json!({"parents":store.entries.len(),"bytes":store.bytes,
-            "hits":self.hits.load(Ordering::Relaxed),"reads":self.reads.load(Ordering::Relaxed)})
+            "hits":self.hits.load(Ordering::Relaxed),"reads":self.reads.load(Ordering::Relaxed),
+            "observers":store.observers.values().filter(|watch|watch.strong_count()!=0).count(),
+            "observer_opens":self.observer_opens.load(Ordering::Relaxed)})
     }
 }
 
@@ -295,6 +299,58 @@ mod tests {
         }
         index.prune(Instant::now()+MAX_AGE);
         let store=index.store.lock().unwrap();assert!(store.entries.is_empty());assert_eq!(store.bytes,0);
+    }
+
+    #[test]
+    fn child_attribute_change_invalidates_shared_membership(){
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let fixture=Fixture::new();let index=FolderIndex::default();let cancel=AtomicBool::new(false);
+        let child=fixture.0.join("child");fs::create_dir(&child).unwrap();
+        let first=index.read(&fixture.0,&cancel,false).unwrap();assert!(first[0].visible(false));
+        let path=child.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        let old=fs::metadata(&child).unwrap().file_attributes();
+        assert_ne!(unsafe{SetFileAttributesW(path.as_ptr(),old|FILE_ATTRIBUTE_HIDDEN)},0);
+        let deadline=Instant::now()+Duration::from_secs(2);
+        loop{
+            let next=index.read(&fixture.0,&cancel,false).unwrap();
+            if !next[0].visible(false){break;}
+            assert!(Instant::now()<deadline,"child-only attributes must invalidate the parent list");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_ne!(unsafe{SetFileAttributesW(path.as_ptr(),old)},0);
+    }
+
+    #[test]
+    #[ignore="owned shared-index churn and handle-lifetime stress; run alone for process metrics"]
+    fn shared_directory_index_churn_and_handles(){
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess,GetProcessHandleCount};
+        fn handles()->u32{
+            let mut count=0;assert_ne!(unsafe{GetProcessHandleCount(GetCurrentProcess(),&mut count)},0);count
+        }
+        let fixture=Fixture::new();let cancel=AtomicBool::new(false);
+        let paths=(0..32).map(|n|fixture.0.join(format!("cached-{n:02}"))).collect::<Vec<_>>();
+        for path in &paths{fs::create_dir(path).unwrap();fs::create_dir(path.join("child")).unwrap();}
+        let noise=fixture.0.join("unrelated");fs::create_dir(&noise).unwrap();
+        let before=handles();let index=FolderIndex::default();let start=Instant::now();
+        for path in &paths{assert_eq!(index.read(path,&cancel,false).unwrap().len(),1);}
+        let selective=index.store.lock().unwrap().entries.values().next()
+            .is_some_and(|entry|entry.watch.lock().unwrap().selective());
+        let mut peak=handles();
+        for round in 0..96{
+            let changed=noise.join(format!("event-{round}"));fs::create_dir(&changed).unwrap();
+            let renamed=noise.join(format!("moved-{round}"));fs::rename(&changed,&renamed).unwrap();fs::remove_dir(&renamed).unwrap();
+            for path in &paths{
+                let rows=index.read(path,&cancel,false).unwrap();assert_eq!(rows.len(),1);assert_eq!(rows[0].name,"child");
+            }
+            peak=peak.max(handles());
+        }
+        let report=index.report();let live=handles();
+        index.clear();assert_eq!(index.report()["parents"],0);assert_eq!(index.report()["bytes"],0);assert_eq!(index.report()["observers"],0);
+        let after=handles();
+        assert!(peak<=before+8,"bounded observer handles: before={before} peak={peak}");
+        assert!(after<=before+2,"cleared observer handles: before={before} after={after}");
+        eprintln!("shared_index_churn rounds=96 reads=3072 parents=32 selective={selective} elapsed_ms={:.3} handles_before={before} handles_live={live} handles_peak={peak} handles_after={after} report={report}",start.elapsed().as_secs_f64()*1000.0);
     }
 
     #[test]

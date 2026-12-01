@@ -646,6 +646,53 @@ fn wait_ftp_clipboard(app: &mut App, ctx: &egui::Context) {
     for _ in 0..4 { app.poll(ctx); }
 }
 
+#[test]
+fn ftp_copy_waits_for_committed_local_destination() {
+    let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, ctx, mut app) = ftp_clipboard_fixture("pending-download-destination");
+    FAKE_FTP.lock().unwrap().insert("/pub/remote-proof.txt".into(),
+        (false, b"committed destination only".to_vec()));
+    app.refresh(1);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    app.panes[1].cursor = app.panes[1].entries.iter()
+        .position(|entry| entry.name == "remote-proof.txt").unwrap();
+    let previous = app.panes[0].path.clone();
+    let output = root.join("pending-output");
+    fs::create_dir(&output).unwrap();
+    app.defer_test_new_tab(0, output.clone());
+    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_some());
+    assert_eq!(app.panes[0].path, previous);
+    app.active = 1;
+    for command in ["copyToOther", "moveToOther"] {
+        app.dispatch(command, &ctx);
+        assert!(app.job.is_none(), "uncommitted destination cannot start a download");
+        assert!(!previous.join("remote-proof.txt").exists());
+        assert!(!output.join("remote-proof.txt").exists());
+        assert!(!app.panes[1].remote.as_ref().unwrap().busy.load(Ordering::Relaxed));
+    }
+    let request = app.panes[0].pending_local_navigation.take().unwrap();
+    let generation = app.panes[0].generation;
+    app.panes[0].loading = false;
+    app.navigation_auth_pending.push((0, generation, request));
+    assert!(app.ftp_route_copy(1));
+    assert!(app.job.is_none(), "credential-pending destination is not committed");
+    let (_, _, request) = app.navigation_auth_pending.pop().unwrap();
+    app.panes[0].pending_local_navigation = Some(request);
+    app.panes[0].loading = true;
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading && app.panes[0].path == output);
+
+    app.refresh_after_startup(0);
+    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_none());
+    assert!(app.ftp_route_copy(1));
+    assert!(app.job.is_some(), "same-folder refresh keeps its committed destination");
+    wait_ftp_clipboard(&mut app, &ctx);
+    assert_eq!(fs::read(output.join("remote-proof.txt")).unwrap(), b"committed destination only");
+    assert!(!previous.join("remote-proof.txt").exists());
+    assert!(FAKE_FTP.lock().unwrap().contains_key("/pub/remote-proof.txt"));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 
 #[test]
 fn responsive_menu_remote_targets_and_busy_state(){

@@ -40,6 +40,13 @@ impl MetadataStamp {
     }
 }
 
+/// A current physical-directory and list-access proof shared with the small
+/// interactive index. Nothing from this observation is cached by this helper.
+pub(crate) fn current_directory_identity(path:&Path)->Option<(u32,u64,u64,u64)>{
+    let stamp=MetadataStamp::read(path)?;
+    Some((stamp.identity.0,stamp.identity.1,stamp.identity.2,stamp.modified))
+}
+
 // Localized optional fast path. OBJ_DONT_REPARSE checks the entire pathname
 // during each query; no previously checked ancestor is trusted or cached.
 // The fallback above preserves support for older Windows/filesystem providers.
@@ -155,16 +162,26 @@ pub struct Stamp {
     // previously hidden child need not change its parent's last-write time.
     children:Vec<(String,u32)>,
 }
+type CurrentStamps<'a>=HashMap<&'a Path,Option<MetadataStamp>>;
 impl Stamp {
-    fn unchanged(&self,path:&Path,cancel:&AtomicBool,journal_proven:bool,metadata_checks:&mut usize)->bool{
+    fn unchanged(&self,path:&Path,cancel:&AtomicBool,journal_proven:bool,metadata_checks:&mut usize,observed:Option<&CurrentStamps<'_>>)->bool{
         if !crate::listing_cache::supported_local_path(path)||cancel.load(Ordering::Relaxed){return false;}
-        *metadata_checks=metadata_checks.saturating_add(1);
-        if MetadataStamp::read(path).as_ref()!=Some(&self.parent){return false;}
+        let current=if let Some(stamp)=observed.and_then(|all|all.get(path)){stamp.clone()}
+        else{*metadata_checks=metadata_checks.saturating_add(1);MetadataStamp::read(path)};
+        if current.as_ref()!=Some(&self.parent){return false;}
         if journal_proven{return true;}
         for (name,attributes) in &self.children{
             if cancel.load(Ordering::Relaxed){return false;}
+            let child=path.join(name);
+            if let Some(Some(stamp))=observed.and_then(|all|all.get(child.as_path())){
+                // This child is itself a covered parent and was freshly
+                // checked for list access, identity and every path component
+                // in this reconciliation. Reuse that same attribute result.
+                if stamp.attributes!=*attributes{return false;}
+                continue;
+            }
             *metadata_checks=metadata_checks.saturating_add(1);
-            let Ok(meta)=fs::symlink_metadata(path.join(name))else{return false;};
+            let Ok(meta)=fs::symlink_metadata(child)else{return false;};
             if !meta.is_dir()||meta.file_attributes()!=*attributes{return false;}
         }
         true
@@ -350,6 +367,23 @@ pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut S
     let dirty:HashSet<_>=replay.as_ref().map(|r|r.dirty_paths.iter().cloned().collect()).unwrap_or_default();
     let next_cursor=replay.as_ref().map(|r|r.cursor.clone()).or_else(||folder_journal::snapshot(root,cancel).ok());
     let mut stats=Revalidation{journal,..Default::default()};let mut failed=false;
+    // A fallback audit used to read a covered child's attributes once from
+    // its parent and then read its full stamp again. Gather each current
+    // covered-parent proof once instead. References borrow the bounded path
+    // list, so no extra copies of potentially long paths are retained.
+    // No proof survives this operation; UNC and missing/failed observations
+    // keep their existing fresh checks and never receive a cached shortcut.
+    let observed=if !journal&&crate::listing_cache::supported_local_path(root){
+        let mut current=CurrentStamps::with_capacity(paths.len());
+        for (_,path) in &paths{
+            if cancel.load(Ordering::Relaxed){return None;}
+            if state.stamps.contains_key(path){
+                stats.metadata_checks+=1;
+                current.insert(path.as_path(),MetadataStamp::read(path));
+            }
+        }
+        Some(current)
+    }else{None};
     for (i,old_path) in &paths{
         if cancel.load(Ordering::Relaxed){return None;}
         let i=*i;
@@ -360,7 +394,7 @@ pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut S
         let renamed=path!=*old_path;
         if renamed{state.forget(old_path);}
         stats.checked+=1;
-        if !renamed&&!dirty.contains(old_path)&&state.stamps.get(&path).is_some_and(|s|s.unchanged(&path,cancel,journal,&mut stats.metadata_checks)){continue;}
+        if !renamed&&!dirty.contains(old_path)&&state.stamps.get(&path).is_some_and(|s|s.unchanged(&path,cancel,journal,&mut stats.metadata_checks,observed.as_ref())){continue;}
         stats.enumerated+=1;
         if let Some((names,stamp))=read_branch(&path,options,cancel,true){
             let before=tree.items.len();
@@ -414,15 +448,38 @@ pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&
 }
 
 fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool)->Option<()>{
+    // Remote metadata round trips dominate small branch reads. Keep every
+    // before/after physical-path guard, but overlap independent frontier
+    // branches. Local disks retain their single-worker traversal.
+    let width=if fresh&&!crate::listing_cache::supported_local_path(scope){4}else{1};
+    extend_frontier(tree,known,state,scope,options,cancel,progress,fresh,width)
+}
+
+fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize)->Option<()>{
     let start=tree.find_path(&scope.to_string_lossy())?;
     let mut stack=vec![start];
-    while let Some(i)=stack.pop(){
+    while !stack.is_empty(){
         if cancel.load(Ordering::Relaxed){return None;}
-        if !tree.is_live(i)||options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d){continue;}
-        let path=PathBuf::from(tree.full_path(i));
-        if !known.contains(&i){
+        let mut batch=Vec::with_capacity(width.clamp(1,4));
+        while batch.len()<width.clamp(1,4){
+            let Some(i)=stack.pop()else{break;};
+            if cancel.load(Ordering::Relaxed){return None;}
+            if !tree.is_live(i)||options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d){continue;}
+            if known.contains(&i){stack.extend(tree.children(i));continue;}
+            let path=PathBuf::from(tree.full_path(i));
             progress(&path);
-            match read_branch(&path,options,cancel,fresh){
+            if cancel.load(Ordering::Relaxed){return None;}
+            // Children enter the frontier only after this parent's result
+            // is applied, so simultaneous paths cannot be ancestors of one
+            // another. A batch contains at most four independent branches.
+            batch.push((i,path));
+        }
+        if batch.is_empty(){continue;}
+        let results=read_frontier(&batch,options,cancel,fresh)?;
+        for ((i,path),result) in batch.into_iter().zip(results){
+            if cancel.load(Ordering::Relaxed){return None;}
+            if !tree.is_live(i)||Path::new(&tree.full_path(i))!=path{return None;}
+            match result{
                 Some((names,stamp))=>{tree.reconcile_children(i,names)?;state.record(path,stamp);known.insert(i);}
                 None=>{
                     if cancel.load(Ordering::Relaxed){return None;}
@@ -431,10 +488,35 @@ fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&
                     return None;
                 }
             }
+            stack.extend(tree.children(i));
         }
-        stack.extend(tree.children(i));
     }
     tree.assign_rows();Some(())
+}
+
+type Branch=(Vec<String>,Option<Stamp>);
+fn read_frontier(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool)->Option<Vec<Option<Branch>>>{
+    if batch.is_empty()||batch.len()>4||cancel.load(Ordering::Relaxed){return None;}
+    if batch.len()==1{return Some(vec![read_branch(&batch[0].1,options,cancel,fresh)]);}
+    std::thread::scope(|scope|{
+        let mut readers=Vec::with_capacity(batch.len()-1);
+        let mut results:Vec<_>=(0..batch.len()).map(|_|None).collect();
+        for (index,(_,path)) in batch.iter().enumerate().skip(1){
+            match std::thread::Builder::new().name("ndr-folder-branch".into())
+                .spawn_scoped(scope,move||read_branch(path,options,cancel,fresh)){
+                Ok(reader)=>readers.push((index,reader)),
+                // Resource pressure must not make an otherwise readable
+                // branch fail merely because parallel work is unavailable.
+                Err(_)=>results[index]=read_branch(path,options,cancel,fresh),
+            }
+        }
+        results[0]=read_branch(&batch[0].1,options,cancel,fresh);
+        // Join every scoped helper even after one panic; scope would otherwise
+        // propagate an unjoined panic. A failed worker cannot publish a proof.
+        let mut failed=false;
+        for (index,reader) in readers{match reader.join(){Ok(result)=>results[index]=result,Err(_)=>failed=true}}
+        (!failed&&!cancel.load(Ordering::Relaxed)).then_some(results)
+    })
 }
 
 pub fn prune(folder:&Path,keep:&Path){
@@ -514,7 +596,7 @@ mod tests{
             assert!(branch_stamp(path,false).is_none(),"provider guard followed a junction");
             assert!(read_branch(path,&options,&cancel,true).is_none());
         }
-        assert!(!proof.unchanged(&leaf,&cancel,true,&mut 0));
+        assert!(!proof.unchanged(&leaf,&cancel,true,&mut 0,None));
         fs::remove_dir(&branch).unwrap();
         match std::os::windows::fs::symlink_dir(&relocated,&branch){
             Ok(())=>{
@@ -576,6 +658,108 @@ mod tests{
         assert!(changed.tree.find_path(&root.join("untouched").join("stable").to_string_lossy()).is_some());
         eprintln!("NDR persisted partial fallback: {} known parents checked, {} enumerated, {:.3} ms",
             changed.state.stats.checked,changed.state.stats.enumerated,started.elapsed().as_secs_f64()*1000.0);
+    }
+
+    fn restore_directory_modified(path:&Path,modified:std::time::SystemTime){
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_WRITE_ATTRIBUTES,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
+        let file=fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+    }
+
+    #[test]
+    fn fallback_reuses_each_current_covered_parent_observation_once(){
+        let fixture=Fixture::new();let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        for branch in 0..8{for leaf in 0..3{fs::create_dir_all(fixture.root.join(format!("b{branch}")).join(format!("l{leaf}"))).unwrap();}}
+        let (mut tree,mut state)=build_fresh(&fixture.root,&options,&cancel,&mut |_|{}).unwrap();
+        state.cursor=None;let mut complete=None;let count=tree.count();
+        let stats=reconcile(&mut tree,&mut complete,&mut state,&fixture.root,&options,&cancel).unwrap();
+        assert!(!stats.journal);assert_eq!(stats.checked,count);assert_eq!(stats.enumerated,0);
+        assert_eq!(stats.metadata_checks,count,"covered child metadata was read again from its parent");
+        assert!(complete.is_none());
+        let root=&fixture.root;let proof=state.stamps.get(root).unwrap();
+        let failed=HashMap::from([(root.as_path(),None)]);let mut checks=0;
+        assert!(!proof.unchanged(root,&cancel,false,&mut checks,Some(&failed)),"failed current access/identity observation reused old proof");
+        assert_eq!(checks,0,"failed current observation was silently replaced");
+    }
+
+    #[test]
+    fn fallback_detects_child_attributes_and_identity_with_unchanged_parent_time(){
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW,FILE_ATTRIBUTE_HIDDEN};
+        let fixture=Fixture::new();let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        let child=fixture.root.join("child");fs::create_dir_all(child.join("old")).unwrap();
+        let (mut tree,mut state)=build_fresh(&fixture.root,&options,&cancel,&mut |_|{}).unwrap();
+        state.cursor=None;let mut complete=None;
+        let modified=fs::symlink_metadata(&fixture.root).unwrap().modified().unwrap();
+        let retired=fixture.base.join("retired");fs::rename(&child,&retired).unwrap();
+        fs::create_dir_all(child.join("replacement")).unwrap();
+        restore_directory_modified(&fixture.root,modified);
+        let stats=reconcile(&mut tree,&mut complete,&mut state,&fixture.root,&options,&cancel).unwrap();
+        assert_eq!(stats.enumerated,1,"identity replacement must refresh the child even when parent time matches");
+        assert!(tree.find_path(&child.join("old").to_string_lossy()).is_none());
+        assert!(tree.find_path(&child.join("replacement").to_string_lossy()).is_some());
+        assert!(retired.join("old").is_dir());
+        let mut known=complete.take().unwrap();
+        extend(&mut tree,&mut known,&mut state,&fixture.root,&options,&cancel,&mut |_|{}).unwrap();
+        state.cursor=None;complete=None;
+        let modified=fs::symlink_metadata(&fixture.root).unwrap().modified().unwrap();
+        let original=fs::symlink_metadata(&child).unwrap().file_attributes();
+        let wide:Vec<u16>=child.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_ne!(unsafe{SetFileAttributesW(wide.as_ptr(),original|FILE_ATTRIBUTE_HIDDEN)},0);
+        restore_directory_modified(&fixture.root,modified);
+        let stats=reconcile(&mut tree,&mut complete,&mut state,&fixture.root,&options,&cancel).unwrap();
+        assert_eq!(stats.enumerated,1,"parent must be refreshed when its covered child becomes hidden");
+        assert!(tree.find_path(&child.to_string_lossy()).is_none());
+        assert_ne!(unsafe{SetFileAttributesW(wide.as_ptr(),original)},0);
+        assert!(child.join("replacement").is_dir());
+    }
+
+    #[test]
+    fn fallback_and_parallel_frontier_reject_replaced_reparse_children(){
+        let fixture=Fixture::new();let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        let child=fixture.root.join("child");let good=fixture.root.join("good");
+        fs::create_dir_all(child.join("original")).unwrap();fs::create_dir(&good).unwrap();
+        let (mut tree,mut state)=build_fresh(&fixture.root,&options,&cancel,&mut |_|{}).unwrap();
+        state.cursor=None;let mut complete=None;
+        let modified=fs::symlink_metadata(&fixture.root).unwrap().modified().unwrap();
+        let target=fixture.base.join("retired");fs::rename(&child,&target).unwrap();
+        fs::write(target.join("untouched.txt"),b"owned target remains unchanged").unwrap();
+        let junction=std::process::Command::new("cmd").args(["/d","/c","mklink","/J"]).arg(&child).arg(&target).output().unwrap();
+        assert!(junction.status.success());restore_directory_modified(&fixture.root,modified);
+        let results=read_frontier(&[(0,child.clone()),(1,good)],&options,&cancel,true).unwrap();
+        assert!(results[0].is_none());assert!(results[1].is_some());
+        let stats=reconcile(&mut tree,&mut complete,&mut state,&fixture.root,&options,&cancel).unwrap();
+        assert_eq!(stats.enumerated,1);assert!(tree.find_path(&child.to_string_lossy()).is_none());
+        fs::remove_dir(&child).unwrap();
+        assert_eq!(fs::read(target.join("untouched.txt")).unwrap(),b"owned target remains unchanged");
+        assert!(target.join("original").is_dir());
+    }
+
+    #[test]
+    fn bounded_frontier_preserves_scope_depth_membership_and_cancellation(){
+        let fixture=Fixture::new();let options=ScanOptions{max_level:Some(3),..Default::default()};let cancel=AtomicBool::new(false);
+        for branch in 0..9{for leaf in 0..3{
+            fs::create_dir_all(fixture.root.join("requested").join(format!("b{branch}")).join(format!("l{leaf}")).join("beyond-depth")).unwrap();
+        }}
+        fs::create_dir_all(fixture.root.join("unrequested").join("later")).unwrap();
+        let (tree,known,state)=fixture.seed();let requested=fixture.root.join("requested");
+        let mut expected=tree.clone();let mut expected_known=known.clone();let mut expected_state=state.clone();let mut serial_reads=Vec::new();
+        extend_frontier(&mut expected,&mut expected_known,&mut expected_state,&requested,&options,&cancel,&mut |p|serial_reads.push(p.to_owned()),true,1).unwrap();
+        let mut parallel=tree.clone();let mut parallel_known=known.clone();let mut parallel_state=state.clone();let mut parallel_reads=Vec::new();
+        extend_frontier(&mut parallel,&mut parallel_known,&mut parallel_state,&requested,&options,&cancel,&mut |p|parallel_reads.push(p.to_owned()),true,4).unwrap();
+        assert_eq!(parallel.to_lines(),expected.to_lines());
+        serial_reads.sort();parallel_reads.sort();assert_eq!(parallel_reads,serial_reads);
+        assert_eq!(parallel_reads.len(),10);assert!(parallel_reads.iter().all(|p|p.starts_with(&requested)));
+        assert!(parallel.find_path(&fixture.root.join("unrequested/later").to_string_lossy()).is_none());
+        assert!(parallel.to_lines().iter().all(|(_,_,name)|name!="beyond-depth"));
+        let coverage=|tree:&Tree,set:&HashSet<usize>|set.iter().filter(|&&i|tree.is_live(i)).map(|&i|tree.full_path(i)).collect::<HashSet<_>>();
+        assert_eq!(coverage(&parallel,&parallel_known),coverage(&expected,&expected_known));
+        let mut cancelled_tree=tree;let mut cancelled_known=known.clone();let mut cancelled_state=state;
+        let before=cancelled_tree.to_lines();let stamps=cancelled_state.stamps.len();
+        assert!(extend_frontier(&mut cancelled_tree,&mut cancelled_known,&mut cancelled_state,&requested,&options,&cancel,&mut |_|cancel.store(true,Ordering::Relaxed),true,4).is_none());
+        assert_eq!(cancelled_tree.to_lines(),before);assert_eq!(cancelled_known,known);assert_eq!(cancelled_state.stamps.len(),stamps);
     }
 
     #[test]
@@ -726,6 +910,51 @@ mod tests{
         assert!(restored.partial.is_none());
         assert_eq!(restored.tree.to_lines(),tree.to_lines());
         assert_eq!(restored.state.stats.enumerated,0);
+    }
+
+    #[test]
+    #[ignore = "Owned 10101 physical directories: full proof build, cache storage/parse costs, exact changed-branch fallback and fresh-reference comparison"]
+    fn persistent_ten_thousand_directory_scale_and_storage(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        for branch in 0..100{for leaf in 0..100{
+            fs::create_dir_all(root.join(format!("branch-{branch:03}")).join(format!("leaf-{leaf:03}"))).unwrap();
+        }}
+        let mut reads=0usize;let started=Instant::now();
+        let (tree,mut state)=build_fresh(root,&options,&cancel,&mut |_|reads+=1).unwrap();
+        let build_ms=started.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(tree.count(),10_101);assert_eq!(reads,10_101);assert_eq!(state.stamps.len(),10_101);
+        let proof_bytes=state.estimated_bytes();assert!(proof_bytes<=MAX_PROOF_BYTES);
+        // Deliberately exercise the standard-user/no-journal fallback on any
+        // local test volume. No journal or volume configuration is modified.
+        state.cursor=None;
+        let started=Instant::now();save(&tree,None,&state,&options,&fixture.legacy).unwrap();
+        let save_ms=started.elapsed().as_secs_f64()*1000.0;
+        drop((tree,state));
+        let bytes=fs::read(file(&fixture.legacy)).unwrap();let serialized_bytes=bytes.len();
+        assert!(serialized_bytes<=MAX_BYTES);
+        let started=Instant::now();let parsed:Disk=serde_json::from_slice(&bytes).unwrap();
+        let parse_ms=started.elapsed().as_secs_f64()*1000.0;
+        assert_eq!(parsed.lines.len(),10_101);assert_eq!(parsed.known.len(),10_101);assert_eq!(parsed.stamps.len(),10_101);
+        drop((parsed,bytes));
+        for branch in (0..100).step_by(10){fs::create_dir(root.join(format!("branch-{branch:03}")).join("new-child")).unwrap();}
+        let started=Instant::now();let restored=load(&fixture.legacy,root,&options,&cancel).unwrap();
+        let restart_ms=started.elapsed().as_secs_f64()*1000.0;
+        assert!(!restored.state.stats.journal);assert_eq!(restored.state.stats.checked,10_101);
+        assert_eq!(restored.state.stats.enumerated,10);assert_eq!(restored.state.stats.changed,10);
+        assert_eq!(restored.state.stats.metadata_checks,10_101);assert_eq!(restored.tree.count(),10_111);
+        assert!(restored.partial.is_some());
+        let mut reference_reads=1usize;let started=Instant::now();
+        let reference=folder_tree::build_checked(root,&options,&cancel,&mut |_|reference_reads+=1).unwrap();
+        let reference_ms=started.elapsed().as_secs_f64()*1000.0;
+        let membership=|tree:&Tree|tree.to_lines().into_iter().map(|(_,level,name)|(level,name)).collect::<Vec<_>>();
+        assert_eq!(membership(&restored.tree),membership(&reference));assert_eq!(reference_reads,10_111);
+        eprintln!("NDR 10101-directory physical scale/storage: {}",serde_json::json!({
+            "initial_directories":reads,"full_proof_build_ms":build_ms,"proof_memory_estimate_bytes":proof_bytes,
+            "serialized_bytes":serialized_bytes,"save_ms":save_ms,"parse_only_ms":parse_ms,
+            "fallback_restart_ms":restart_ms,"metadata_observations":restored.state.stats.metadata_checks,
+            "changed_parent_enumerations":restored.state.stats.enumerated,"final_directories":restored.tree.count(),
+            "reference_reads":reference_reads,"reference_ms":reference_ms,"exact_membership_match":true,
+            "note":"Single owned debug fixture; parse measurement warms the cache file. Explicit full reference omits durable proof collection."}));
     }
 
     #[test]

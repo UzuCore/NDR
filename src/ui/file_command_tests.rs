@@ -8,6 +8,8 @@ use std::{cell::RefCell, fs};
 
 thread_local! {
     static LAUNCHED: RefCell<Vec<(PathBuf, String, PathBuf)>> = const { RefCell::new(Vec::new()) };
+    static PASTE_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    static PASTE_SHORTCUTS: RefCell<Vec<(PathBuf, PathBuf)>> = const { RefCell::new(Vec::new()) };
 }
 fn capture_launch(path: &Path, parameters: &str, directory: &Path) -> Result<(), String> {
     LAUNCHED.with(|l| l.borrow_mut().push((path.to_path_buf(), parameters.to_owned(), directory.to_path_buf())));
@@ -100,6 +102,165 @@ fn answer_warning(app: &mut App, ctx: &egui::Context, choice: DeleteWarningChoic
 }
 fn system_error_text(error: u32) -> String {
     ndr::names::system_message(error).unwrap()
+}
+
+fn paste_pending_destination_case(archive: bool) {
+    let label = if archive { "archive-paste-pending-destination" } else { "paste-pending-destination" };
+    let (root, ctx, mut app) = fixture(label, "en");
+    let name = "clipboard-proof.txt";
+    let source = root.join(name);
+    let payload = b"paste into the committed destination only";
+    fs::write(&source, payload).unwrap();
+    let previous = app.panes[0].path.clone();
+    let output = root.join("pending-output");
+    fs::create_dir(&output).unwrap();
+    let zip = root.join("clipboard.zip");
+    let stage = root.join("clipboard-stage");
+    let sequence = 0x4508_0001;
+    if archive {
+        ndr::archive::create(&[source.clone()], &zip, None, &AtomicBool::new(false)).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(name), payload).unwrap();
+        app.archive_clipboard = Some(ArchiveClipboard {
+            location: ArchiveLocation { file: zip.clone(), prefix: String::new(), password: String::new() },
+            keys: vec![name.into()], stage: stage.clone(), sequence, moving: false,
+        });
+    } else {
+        app.clipboard = Some((vec![source.clone()], false));
+        app.clipboard_sequence = Some(sequence);
+    }
+    // Neither blocked route may inspect the OS clipboard. The successful
+    // ordinary paste below uses thread-local fixture paths, so clipboard
+    // changes from other applications cannot affect the test or its data.
+    app.clipboard_files_reader = || panic!("pending paste read the clipboard");
+    app.active = 0;
+    app.shortcut_routing = true;
+    app.defer_test_new_tab(0, output.clone());
+    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_some());
+    assert_eq!(app.panes[0].path, previous);
+    let unchanged = |app: &App| {
+        assert!(app.job.is_none() && app.background_jobs.is_empty(), "pending destination cannot start a paste job");
+        assert!(!previous.join(name).exists() && !output.join(name).exists());
+        assert_eq!(fs::read(&source).unwrap(), payload);
+        assert_eq!(app.status, app.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first."));
+        if archive {
+            let clip = app.archive_clipboard.as_ref().expect("blocked paste keeps archive clipboard");
+            assert_eq!(clip.location.file, zip);
+            assert!(clip.location.prefix.is_empty() && clip.location.password.is_empty());
+            assert_eq!(clip.keys, vec![name.to_owned()]);
+            assert_eq!(clip.stage, stage);
+            assert_eq!(clip.sequence, sequence);
+            assert!(!clip.moving);
+            assert_eq!(fs::read(stage.join(name)).unwrap(), payload);
+        } else {
+            assert_eq!(app.clipboard, Some((vec![source.clone()], false)));
+            assert_eq!(app.clipboard_sequence, Some(sequence));
+        }
+    };
+    for command in ["paste", "contextPaste"] {
+        app.dispatch(command, &ctx);
+        unchanged(&app);
+    }
+    let request = app.panes[0].pending_local_navigation.take().unwrap();
+    let generation = app.panes[0].generation;
+    app.panes[0].loading = false;
+    app.navigation_auth_pending.push((0, generation, request));
+    for command in ["paste", "contextPaste"] {
+        app.dispatch(command, &ctx);
+        unchanged(&app);
+    }
+    let (_, _, request) = app.navigation_auth_pending.pop().unwrap();
+    let stale_request = request.clone();
+    app.panes[0].pending_local_navigation = Some(request);
+    app.panes[0].loading = true;
+    wait_listing(&mut app, &ctx);
+    assert_eq!(app.panes[0].path, output);
+
+    app.refresh_after_startup(0);
+    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_none());
+    // An obsolete credential request must not block the committed folder.
+    app.navigation_auth_pending.push((0, app.panes[0].generation.wrapping_sub(1), stale_request));
+    if !archive {
+        PASTE_FILES.with(|paths| *paths.borrow_mut() = vec![source.clone()]);
+        app.clipboard_files_reader = || Ok((PASTE_FILES.with(|paths| paths.borrow().clone()), false));
+    }
+    app.dispatch("contextPaste", &ctx);
+    assert!(app.job.is_some(), "same-folder refresh permits paste into the committed destination");
+    app.navigation_auth_pending.clear();
+    wait_job(&mut app, &ctx);
+    assert_eq!(fs::read(output.join(name)).unwrap(), payload);
+    assert!(!previous.join(name).exists());
+    assert_eq!(fs::read(&source).unwrap(), payload);
+    PASTE_FILES.with(|paths| paths.borrow_mut().clear());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ordinary_paste_waits_for_committed_local_destination() {
+    paste_pending_destination_case(false);
+}
+
+#[test]
+fn archive_paste_waits_for_committed_local_destination() {
+    paste_pending_destination_case(true);
+}
+
+#[test]
+fn shortcut_paste_waits_for_committed_local_destination() {
+    let (root, ctx, mut app) = fixture("shortcut-paste-pending-destination", "en");
+    let source = root.join("shortcut-target.txt");
+    fs::write(&source, b"shortcut source").unwrap();
+    let previous = app.panes[0].path.clone();
+    let output = root.join("pending-output");
+    fs::create_dir(&output).unwrap();
+    PASTE_FILES.with(|paths| *paths.borrow_mut() = vec![source.clone()]);
+    PASTE_SHORTCUTS.with(|calls| calls.borrow_mut().clear());
+    app.system.clipboard_files = || panic!("pending shortcut paste read the clipboard");
+    app.system.create_shortcut = |target, folder| {
+        PASTE_SHORTCUTS.with(|calls| calls.borrow_mut().push((target.to_path_buf(), folder.to_path_buf())));
+        Ok(())
+    };
+    app.active = 0;
+    app.shortcut_routing = true;
+    app.defer_test_new_tab(0, output.clone());
+    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_some());
+    assert_eq!(app.panes[0].path, previous);
+    let unchanged = |app: &App| {
+        assert!(PASTE_SHORTCUTS.with(|calls| calls.borrow().is_empty()), "pending destination cannot create a shortcut");
+        assert_eq!(PASTE_FILES.with(|paths| paths.borrow().clone()), vec![source.clone()]);
+        assert_eq!(app.status, app.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first."));
+    };
+    app.dispatch("pasteShortcut", &ctx);
+    unchanged(&app);
+    let request = app.panes[0].pending_local_navigation.take().unwrap();
+    let generation = app.panes[0].generation;
+    app.panes[0].loading = false;
+    app.navigation_auth_pending.push((0, generation, request));
+    app.dispatch("pasteShortcut", &ctx);
+    unchanged(&app);
+    let (_, _, request) = app.navigation_auth_pending.pop().unwrap();
+    let stale_request = request.clone();
+    app.panes[0].pending_local_navigation = Some(request);
+    app.panes[0].loading = true;
+    wait_listing(&mut app, &ctx);
+    assert_eq!(app.panes[0].path, output);
+
+    app.refresh_after_startup(0);
+    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_none());
+    app.navigation_auth_pending.push((0, app.panes[0].generation.wrapping_sub(1), stale_request));
+    app.system.clipboard_files = || PASTE_FILES.with(|paths| paths.borrow().clone());
+    app.dispatch("pasteShortcut", &ctx);
+    assert_eq!(PASTE_SHORTCUTS.with(|calls| calls.borrow().clone()), vec![(source.clone(), output)],
+        "same-folder refresh creates the shortcut only in the committed destination");
+    assert_eq!(PASTE_FILES.with(|paths| paths.borrow().clone()), vec![source.clone()]);
+    app.navigation_auth_pending.clear();
+    wait_listing(&mut app, &ctx);
+    assert_eq!(fs::read(source).unwrap(), b"shortcut source");
+    PASTE_FILES.with(|paths| paths.borrow_mut().clear());
+    PASTE_SHORTCUTS.with(|calls| calls.borrow_mut().clear());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// All 26 retained legacy resource keys must resolve in all 40 catalogs,

@@ -2271,6 +2271,17 @@ impl App {
     /// Original FUN_0042d518/FUN_0042d910 (copy to the other pane): local -> FTP uploads, FTP -> local downloads. True when handled.
     pub(super) fn ftp_route_copy(&mut self, source: usize) -> bool {
         let target = 1 - source;
+        // A pending local navigation still exposes the previously committed
+        // path. F3/F4 must not download into that old directory, including
+        // while its replacement is waiting for a credential prompt. A
+        // same-folder refresh has no pending destination and remains usable.
+        if (self.panes[source].remote.is_some() || self.panes[target].remote.is_some())
+            && (self.panes[target].pending_local_navigation.is_some()
+                || self.navigation_auth_pending.iter().any(|(pane, generation, _)|
+                    *pane == target && *generation == self.panes[target].generation)) {
+            self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+            return true;
+        }
         match (self.panes[source].remote.is_some(), self.panes[target].remote.is_some()) {
             (false, false) => false,
             (true, false) if self.panes[target].archive.is_none() && self.panes[target].vault.is_none() => {
