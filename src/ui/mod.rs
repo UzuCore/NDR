@@ -1698,6 +1698,20 @@ impl App {
             }
         });
     }
+    fn prune_remote_browse_caches(&self, now: Instant) {
+        // Parked connections own their own browse LRU. Retire expired
+        // snapshots even while the visible pane is local or another server.
+        for pane in &self.panes {
+            let parked = pane.remote_tabs.values().filter_map(|tab| match &tab.state {
+                ftp_pane::RemoteTabState::Parked { remote, .. } => Some(remote),
+                _ => None,
+            });
+            for remote in pane.remote.iter().chain(parked) {
+                if let Ok(mut fs) = remote.fs.try_lock() { fs.prune_browse_cache(now); }
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         if !self.folder_browse_cache.is_empty(){
             self.folder_browse_cache.prune();
@@ -1712,14 +1726,10 @@ impl App {
             // Drop expired browse snapshots during idle maintenance without
             // waiting on a connection performing network I/O.
             let now=Instant::now();
-            for pane in &self.panes {
-                if let Some(remote)=&pane.remote {
-                    if let Ok(mut fs)=remote.fs.try_lock(){fs.prune_browse_cache(now);}
-                }
-            }
+            self.prune_remote_browse_caches(now);
             self.folder_size_prune_at = now;
         }
-        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()) {
+        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
             ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
         }
         let mut auth_panes = std::mem::take(&mut self.auth_pending);

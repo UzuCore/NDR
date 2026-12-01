@@ -1242,6 +1242,43 @@ fn network_tabs_preserve_independent_sessions_local_tabs_and_history() {
 }
 
 #[test]
+fn parked_network_tabs_release_expired_browse_snapshots_without_waiting() {
+    use super::ftp_pane::{CachedPaneFs, PaneFs};
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("network-tab-expiry");
+    // Build two independent parked sessions with known LRU ownership.
+    for name in ["first","second"] {
+        app.ftp_connect(0,tab_site(name,"FTP"),"owned".into());
+        wait_tab_active(&mut app,&ctx,0,name);
+    }
+    app.select_tab(0,0);
+    wait_until(&mut app,&ctx,|a|!a.panes[0].loading);
+    let mut caches=Vec::new();
+    for tab in app.panes[0].remote_tabs.values_mut() {
+        if let super::ftp_pane::RemoteTabState::Parked { remote, .. } = &mut tab.state {
+            let mut cache=CachedPaneFs::new(Box::new(TabTestFs{name:"expiry".into()}));
+            let rows=cache.list_browse("/",true).unwrap();
+            let weak=Arc::downgrade(&rows);
+            drop(rows);
+            remote.fs=Arc::new(Mutex::new(Box::new(cache)));
+            caches.push((remote.fs.clone(),weak));
+        }
+    }
+    assert_eq!(caches.len(),2);
+    assert!(caches.iter().all(|(_,rows)|rows.upgrade().is_some()));
+    let busy=caches[0].0.lock().unwrap();
+    let future=Instant::now()+Duration::from_secs(60);
+    app.prune_remote_browse_caches(future);
+    assert!(caches[0].1.upgrade().is_some(),"busy session must not block UI");
+    assert!(caches[1].1.upgrade().is_none(),"idle parked snapshot expires");
+    drop(busy);
+    app.prune_remote_browse_caches(future);
+    assert!(caches[0].1.upgrade().is_none());
+    assert_eq!(app.panes[0].remote_tabs.len(),2,"prune never disconnects");
+    drop(app); fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn network_tabs_pending_close_and_host_key_retry_are_session_scoped() {
     let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let (root,ctx,mut app)=network_tab_fixture("network-tab-pending");

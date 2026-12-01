@@ -210,20 +210,24 @@ impl RemoteTree {
         while let Some((path,depth)) = stack.pop() {
             let branch = self.branches.get(&path);
             let known_child = lineage.get(path.as_str()).copied();
-            let mut children = Vec::<&str>::new();
-            if let Some(branch) = branch {
-                children.extend(branch.names.iter().map(String::as_str)
-                    .filter(|name| self.hidden || !name.starts_with('.') || Some(*name)==known_child));
-            }
-            if let Some(name) = known_child {
-                if !children.contains(&name) { children.push(name); children.sort_unstable(); }
-            }
             let open = self.open.contains(&path);
-            let expandable = !children.is_empty() || branch.is_none_or(|b|b.error.is_some());
+            let visible = |name: &str| self.hidden || !name.starts_with('.') || Some(name)==known_child;
+            // A collapsed branch only needs an expand marker. Do not
+            // allocate a vector of all its children or scan past the first
+            // visible name. Keep the known current ancestry reachable.
+            let expandable = known_child.is_some() || branch.is_none_or(|b|
+                b.error.is_some() || b.names.iter().any(|name| visible(name)));
             let name = if depth==0 { self.caption.as_str() } else { folder_name(&path) };
             rows.push(RemoteTreeRow { path:Arc::from(path.as_str()), name:Arc::from(name), depth, open, expandable,
                 error:branch.and_then(|b|b.error.clone()) });
             if open {
+                let mut children = Vec::<&str>::new();
+                if let Some(branch) = branch {
+                    children.extend(branch.names.iter().map(String::as_str).filter(|name| visible(name)));
+                }
+                if let Some(name) = known_child {
+                    if !children.contains(&name) { children.push(name); children.sort_unstable(); }
+                }
                 stack.extend(children.into_iter().rev().map(|name|(join_remote(&path,name),depth+1)));
             }
         }

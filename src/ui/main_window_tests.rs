@@ -2197,13 +2197,20 @@ fn address_bar_dividers_open_their_menu_on_press() {
     assert!(app.skin_crumb_menu.is_none(), "a click outside closes it");
     // Press on the ▼, drag onto the first drive and release there: that drive is chosen (TrackPopupMenu press-drag-release).
     let before = app.panes[0].path.clone();
+    let expected = app.crumb_children(0, Path::new(""), true).first().expect("drive menu entry").0.clone();
+    assert_ne!(expected, before);
     run(&mut app, vec![egui::Event::PointerMoved(lead), button(lead, true)]);
-    assert!(app.skin_crumb_menu.is_some());
-    let first = egui::pos2(pane.left() + 2.0 + 30.0, pane.top() + 2.0 + super::skin_pane::ADDRESS_BAR_HEIGHT + 2.0 + 8.0);
+    let (_, _, _, menu_position) = app.skin_crumb_menu.as_ref().expect("drive menu opens");
+    let first = *menu_position + egui::vec2(8.0, 10.0);
     run(&mut app, vec![egui::Event::PointerMoved(first)]);
     run(&mut app, vec![button(first, false)]);
     assert!(app.skin_crumb_menu.is_none(), "releasing over an item chooses it");
-    assert_ne!(app.panes[0].path, before, "the pane goes to the chosen drive");
+    // Local navigation commits only after the new listing is ready.
+    // The real drive root can exceed the short foreground wait on CI.
+    assert!(app.panes[0].path == expected || app.panes[0].pending_local_navigation.as_ref()
+        .is_some_and(|request| request.target == expected), "release must choose the expected drive");
+    wait(&mut app, &ctx);
+    assert_eq!(app.panes[0].path, expected, "the pane goes to the chosen drive");
     fs::remove_dir_all(root).unwrap();
 }
 

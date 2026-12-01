@@ -923,23 +923,7 @@ fn masks(patterns: &str, case: bool) -> Result<Vec<regex::Regex>, String> {
         })
         .collect()
 }
-fn category_matches(category: SearchCategory, entry: &Entry) -> bool {
-    if category == SearchCategory::All {
-        return true;
-    }
-    if category == SearchCategory::Folders {
-        return entry.is_dir;
-    }
-    if entry.is_dir {
-        return false;
-    }
-    let ext = entry
-        .path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let groups = [
+const SEARCH_GROUPS: [(SearchCategory, &str); 6] = [
         (
             SearchCategory::Documents,
             "csv djvu doc docm docx dot dotm dotx epub html htm json key md numbers odf odg odp ods odt pages pdf pot potm potx ppt pptm pptx pps ppsm ppsx rtf tex txt xls xlsb xlsm xlsx xlt xltm xltx xml yaml yml",
@@ -965,25 +949,50 @@ fn category_matches(category: SearchCategory, entry: &Entry) -> bool {
             "appinstaller appx appxbundle bat cmd com cpl dll drv exe msi msix msixbundle msp msu ocx ps1 psd1 psm1 reg scr sys vbs wsf",
         ),
     ];
-    let mut any = false;
-    for (c, list) in groups {
-        let found = list.split_whitespace().any(|e| e == ext);
-        any |= found;
-        if c == category {
-            return found;
+fn category_matches(category: SearchCategory, entry: &Entry) -> bool {
+    if category == SearchCategory::All { return true; }
+    if category == SearchCategory::Folders { return entry.is_dir; }
+    if entry.is_dir { return false; }
+    // Use exactly the legacy extension groups and Unicode lowercase
+    // semantics. A bitset also preserves any overlapping categories.
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, u8>> = std::sync::OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let mut index = std::collections::HashMap::new();
+        for (i, (_, extensions)) in SEARCH_GROUPS.iter().enumerate() {
+            for extension in extensions.split_whitespace() {
+                *index.entry(extension).or_insert(0) |= 1u8 << i;
+            }
         }
-    }
-    category == SearchCategory::Other && !any
+        index
+    });
+    let ext = entry.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ext = if ext.is_ascii() && !ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(ext)
+    } else {
+        std::borrow::Cow::Owned(ext.to_lowercase())
+    };
+    let bits = index.get(ext.as_ref()).copied().unwrap_or(0);
+    if category == SearchCategory::Other { return bits == 0; }
+    SEARCH_GROUPS.iter().position(|(c, _)| *c == category).is_some_and(|i| bits & (1u8 << i) != 0)
 }
+#[derive(Default)]
+struct DecodedTextScratch {
+    buffer: Vec<u8>,
+    text: String,
+}
+impl DecodedTextScratch {
 fn decode_chunks(
+    &mut self,
     path: &Path,
     cancel: &AtomicBool,
     mut consume: impl FnMut(&str) -> Result<bool, String>,
 ) -> Result<bool, String> {
+    check_cancel(cancel)?;
     ensure_plain_path(path)?;
     let mut file = open_read(path)?;
-    let mut buffer = vec![0; 64 * 1024];
-    let first = file.read(&mut buffer).map_err(|e| e.to_string())?;
+    let Self { buffer, text } = self;
+    if buffer.is_empty() { buffer.resize(64 * 1024, 0); }
+    let first = file.read(buffer).map_err(|e| e.to_string())?;
     let sample = &buffer[..first];
     let (encoding, skip) = if sample.starts_with(&[0xef, 0xbb, 0xbf]) {
         (encoding_rs::UTF_8, 3)
@@ -1008,12 +1017,11 @@ fn decode_chunks(
     let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut pending = &buffer[skip..first];
     let mut eof = first == 0;
-    let mut text = String::with_capacity(pending.len() * 4 + 16);
     loop {
         check_cancel(cancel)?;
         text.clear();
         text.reserve(pending.len() * 4 + 16);
-        let (result, used, errors) = decoder.decode_to_string(pending, &mut text, eof);
+        let (result, used, errors) = decoder.decode_to_string(pending, text, eof);
         if errors {
             return Err(format!(
                 "Invalid {} text in {}",
@@ -1035,26 +1043,42 @@ fn decode_chunks(
             pending = &[];
             continue;
         }
-        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        let n = file.read(buffer).map_err(|e| e.to_string())?;
         pending = &buffer[..n];
         eof = n == 0;
     }
 }
-fn contains_folded(path: &Path, needle: &str, cancel: &AtomicBool) -> Result<bool, String> {
-    let mut carry = String::new();
-    decode_chunks(path, cancel, |chunk| {
-        carry.push_str(&chunk.to_lowercase());
-        if carry.contains(needle) {
-            return Ok(true);
-        }
-        let keep = needle.len().saturating_sub(1).min(carry.len());
-        let mut start = carry.len() - keep;
-        while !carry.is_char_boundary(start) {
-            start += 1
-        }
-        carry.drain(..start);
-        Ok(false)
-    })
+}
+struct FoldedContentSearch {
+    needle: String,
+    scratch: DecodedTextScratch,
+    carry: String,
+}
+impl FoldedContentSearch {
+    fn new(needle: &str) -> Self {
+        Self { needle: needle.to_lowercase(), scratch: Default::default(), carry: String::new() }
+    }
+    fn contains(&mut self, path: &Path, cancel: &AtomicBool) -> Result<bool, String> {
+        let Self { needle, scratch, carry } = self;
+        carry.clear();
+        scratch.decode_chunks(path, cancel, |chunk| {
+            if chunk.is_ascii() {
+                let start = carry.len();
+                carry.push_str(chunk);
+                carry[start..].make_ascii_lowercase();
+            } else {
+                // Preserve the existing context-sensitive Unicode folding
+                // for each decoded chunk (e.g. Greek final sigma).
+                carry.push_str(&chunk.to_lowercase());
+            }
+            if carry.contains(needle.as_str()) { return Ok(true); }
+            let keep = needle.len().saturating_sub(1).min(carry.len());
+            let mut start = carry.len() - keep;
+            while !carry.is_char_boundary(start) { start += 1; }
+            carry.drain(..start);
+            Ok(false)
+        })
+    }
 }
 pub fn search_advanced(
     criteria: &SearchCriteria,
@@ -1096,8 +1120,11 @@ pub fn search_advanced_with_progress(
     let mut visited = std::collections::HashSet::new();
     let mut found = Vec::new();
     let mut scanned = 0usize;
-    let mut byte_search = ByteContentSearch::new(&criteria.content);
-    let folded = criteria.content.to_lowercase();
+    // Build only the selected content matcher, and only for nonempty content.
+    let mut byte_search = (!criteria.content.is_empty() && criteria.match_case)
+        .then(|| ByteContentSearch::new(&criteria.content));
+    let mut folded = (!criteria.content.is_empty() && !criteria.match_case)
+        .then(|| FoldedContentSearch::new(&criteria.content));
     while let Some(root) = pending.pop() {
         check_cancel(cancel)?;
         ensure_plain_path(&root)?;
@@ -1158,8 +1185,8 @@ pub fn search_advanced_with_progress(
             }
             if !criteria.content.is_empty()
                 && (entry.is_dir
-                    || if criteria.match_case { !byte_search.contains(&entry.path, cancel)? }
-                       else { !contains_folded(&entry.path, &folded, cancel)? })
+                    || if let Some(search) = byte_search.as_mut() { !search.contains(&entry.path, cancel)? }
+                       else { !folded.as_mut().expect("nonempty folded content").contains(&entry.path, cancel)? })
             {
                 return Ok(());
             }
@@ -1229,11 +1256,12 @@ pub fn merge_text_files(
             writer.write_all(&bytes).map_err(|e| e.to_string())?;
             Ok(false)
         };
+        let mut scratch = DecodedTextScratch::default();
         for (i, path) in parts.iter().enumerate() {
             if i > 0 {
                 write_text(separator)?;
             }
-            decode_chunks(path, cancel, &mut write_text)?;
+            scratch.decode_chunks(path, cancel, &mut write_text)?;
         }
         writer.sync_all().map_err(|e| e.to_string())?;
         drop(writer);
@@ -1650,6 +1678,70 @@ mod advanced_tests {
 #[cfg(test)]
 mod optimized_search_tests {
     use super::*;
+    #[test]
+    fn indexed_categories_preserve_reference_for_every_extension() {
+        let mut extensions: Vec<_> = SEARCH_GROUPS.iter().flat_map(|(_, list)| list.split_whitespace()).map(str::to_owned).collect();
+        extensions.extend(["".into(), "unknown".into(), "\u{212a}ey".into(), "\u{0130}SO".into()]);
+        extensions.extend(extensions.clone().into_iter().map(|e| e.to_uppercase()));
+        for ext in extensions {
+            for category in [SearchCategory::All, SearchCategory::Folders, SearchCategory::Other]
+                .into_iter().chain(SEARCH_GROUPS.iter().map(|(c, _)| *c)) {
+                for is_dir in [true, false] {
+                    let path = PathBuf::from(if ext.is_empty() { "item".into() } else { format!("item.{ext}") });
+                    let entry = Entry { name: "item".into(), path, is_dir, size: 0, modified: None, hidden: false, attributes: 0, drive: false };
+                    let lower = ext.to_lowercase();
+                    let reference = match category {
+                        SearchCategory::All => true,
+                        SearchCategory::Folders => is_dir,
+                        _ if is_dir => false,
+                        SearchCategory::Other => !SEARCH_GROUPS.iter().any(|(_, l)| l.split_whitespace().any(|e| e == lower)),
+                        _ => SEARCH_GROUPS.iter().find(|(c, _)| *c == category).unwrap().1.split_whitespace().any(|e| e == lower),
+                    };
+                    assert_eq!(category_matches(category, &entry), reference, "{ext} {category:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folded_search_reuses_scratch_across_encodings_and_files() {
+        let root=std::env::temp_dir().join(format!("ndr-folded-search-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let cancel=AtomicBool::new(false);
+        let mut search=FoldedContentSearch::new("AbCd\u{d55c}\u{ae00}");
+        let value="aBcD\u{d55c}\u{ae00}";
+        let path=root.join("text");
+        let (legacy,_,errors)=encoding_rs::EUC_KR.encode(value);
+        assert!(!errors);
+        // EUC-KR must expose invalid UTF-8 in the initial sample so the
+        // original encoding detection selects it.
+        let mut korean=legacy.into_owned();
+        korean.extend_from_slice(b"tail");
+        let mut utf8=vec![b'x';65534]; utf8.extend_from_slice(value.as_bytes());
+        let mut utf16le=vec![0xff,0xfe]; utf16le.extend("x".repeat(32766).encode_utf16().flat_map(u16::to_le_bytes));
+        utf16le.extend(value.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut utf16be=vec![0xfe,0xff]; utf16be.extend(value.encode_utf16().flat_map(u16::to_be_bytes));
+        for bytes in [utf8,utf16le,utf16be,korean] {
+            fs::write(&path,bytes).unwrap();
+            assert!(search.contains(&path,&cancel).unwrap());
+            let buffer=search.scratch.buffer.as_ptr();
+            let capacity=search.scratch.buffer.capacity();
+            for unrelated in ["aBcD", "\u{d55c}\u{ae00}", "", "unrelated"] {
+                fs::write(&path,unrelated).unwrap();
+                assert!(!search.contains(&path,&cancel).unwrap());
+                assert_eq!(search.scratch.buffer.as_ptr(),buffer);
+                assert_eq!(search.scratch.buffer.capacity(),capacity);
+            }
+        }
+        let mut sigma=FoldedContentSearch::new("\u{03bf}\u{03c2}");
+        fs::write(&path,"\u{039f}\u{03a3}").unwrap();
+        assert!(sigma.contains(&path,&cancel).unwrap());
+        cancel.store(true,std::sync::atomic::Ordering::Relaxed);
+        assert!(search.contains(&path,&cancel).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn encoded_search_reuses_matchers_without_losing_boundary_or_unicode_matches() {
         let root=std::env::temp_dir().join(format!("ndr-search-reuse-{}-{}",std::process::id(),

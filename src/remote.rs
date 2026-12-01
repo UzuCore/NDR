@@ -1052,6 +1052,7 @@ fn copy_cancel_reporting(
 ) -> Result<u64, String> {
     // Small files do not need to zero 128 KiB on every transfer. The
     // size hint controls the buffer only; we still read to EOF.
+    check_cancel(cancel)?;
     let capacity = size_hint.unwrap_or(128 * 1024).clamp(4096, 128 * 1024) as usize;
     let mut buffer = vec![0u8; capacity];
     let mut total = 0u64;
@@ -4247,6 +4248,61 @@ else:
     }
 
     /// Original FTP queue FUN_00467f0c (+0x40 resume, REST + RETR/STOR, SFTP seek) and FUN_00467dfc (overwrite if newer = time comparison).
+    #[test]
+    #[ignore = "owned localhost FTP/FTPS/SFTP two-session large transfer soak"]
+    fn owned_two_session_large_transfer_soak() {
+        let cancel=AtomicBool::new(false);
+        let payload:Vec<u8>=(0..8*1024*1024u32).map(|i|((i.wrapping_mul(31) ^ (i>>12))%251) as u8).collect();
+        for protocol in ["ftp","ftps","sftp"] {
+            let fixture=Fixture::start(protocol);
+            let mut config=fixture.config(protocol);
+            let tls=if protocol=="ftps" {
+                config.host="localhost".into();
+                let cert=native_tls::Certificate::from_pem(&fs::read(fixture.root.join("fixture-cert.pem")).unwrap()).unwrap();
+                let mut builder=native_tls::TlsConnector::builder();
+                builder.add_root_certificate(cert);
+                Some(builder.build().unwrap())
+            } else { None };
+            if protocol=="sftp" {
+                config.fingerprint=fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+            }
+            let connect=|| {
+                if let Some(tls)=&tls {
+                    let ftp=Ftp::connect(&config,socket(&config.host,config.port).unwrap(),encoding_rs::UTF_8,Some(tls.clone())).unwrap();
+                    Client{backend:Some(Backend::Ftp(Box::new(ftp))),warnings:Vec::new(),browse_config:None,browse_epoch:0,browse_cwd:None}
+                } else { Client::connect(&config).unwrap() }
+            };
+            let mut first=connect();
+            let mut second=connect();
+            let home=first.pwd().unwrap();
+            assert_eq!(home,second.pwd().unwrap());
+            let source=fixture.root.join("soak-source");
+            let output=fixture.root.join("soak-output");
+            fs::write(&source,&payload).unwrap();
+            let start=Instant::now();
+            for round in 0..3 {
+                let a=format!("/session-a-{round}");
+                let b=format!("/session-b-{round}");
+                first.upload(&source,&a,&cancel).unwrap();
+                second.upload(&source,&b,&cancel).unwrap();
+                assert!(first.list(&home).unwrap().iter().any(|r|r.name==b.trim_start_matches('/')));
+                second.download(&a,&output,&cancel).unwrap();
+                assert_eq!(fs::read(&output).unwrap(),payload);
+                fs::remove_file(&output).unwrap();
+                first.download(&b,&output,&cancel).unwrap();
+                assert_eq!(fs::read(&output).unwrap(),payload);
+                fs::remove_file(&output).unwrap();
+                first.delete(&a,false).unwrap();
+                second.delete(&b,false).unwrap();
+            }
+            first.close().unwrap();
+            assert_eq!(second.pwd().unwrap(),home);
+            second.close().unwrap();
+            assert_eq!(fs::read(&source).unwrap(),payload);
+            println!("TWO_SESSION_SOAK {protocol}: 96 MiB total uploaded/downloaded, elapsed_ms={:.3}",start.elapsed().as_secs_f64()*1000.0);
+        }
+    }
+
     #[test]
     #[ignore = "owned localhost integration; requires Python, pyftpdlib, paramiko, cryptography and pyOpenSSL"]
     fn owned_resume_fixture() {
