@@ -214,11 +214,23 @@ impl Clone for State{
         Self{cursor:self.cursor.clone(),stamps,root_identity:self.root_identity,stamp_bytes,stats:self.stats}
     }
 }
+// The WSL redirector may synthesize a different creation timestamp for
+// the same directory on each open (volume serial zero). Retain the nonzero
+// file index as the root guard. WSL still requires fresh physical-path
+// and membership checks for every visited branch, not cached local stamps.
+fn root_identity(root:&Path)->Option<folder_journal::Identity>{
+    let (volume,index,created)=crate::native::folder_size_identity(root)?;
+    if volume==0&&crate::wsl_path::is_wsl(root){
+        return (index!=0).then_some((volume,index,0));
+    }
+    Some((volume,index,created))
+}
+
 impl State {
     pub fn begin(root:&Path,cancel:&AtomicBool)->Self{
         // Capture BEFORE the first read. Changes during enumeration must
         // remain covered by the saved cursor, even if a save is delayed.
-        let root_identity=crate::native::folder_size_identity(root);
+        let root_identity=root_identity(root);
         Self{cursor:folder_journal::snapshot(root,cancel).ok(),root_identity,..Default::default()}
     }
     pub fn record(&mut self,path:PathBuf,stamp:Option<Stamp>){
@@ -277,7 +289,7 @@ pub fn preview_fresh(root:&Path,target:&Path,options:&ScanOptions,cancel:&Atomic
         state.record(path.to_owned(),stamp);Some(names)
     })?;
     if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
-        ||state.root_identity.is_some()&&crate::native::folder_size_identity(root)!=state.root_identity{return None;}
+        ||state.root_identity.is_some()&&root_identity(root)!=state.root_identity{return None;}
     Some(result)
 }
 
@@ -329,7 +341,7 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
     if data.version!=VERSION||data.root!=root||data.serial!=crate::native::volume_serial(root)
         ||data.show_hidden!=options.show_hidden||data.excluded!=rules(options)||data.max_level!=options.max_level
         ||data.lines.is_empty()||data.lines.len()>MAX_NODES||data.known.len()>MAX_PARENTS||data.stamps.len()>MAX_PARENTS{return None;}
-    let identity=crate::native::folder_size_identity(root);
+    let identity=root_identity(root);
     if data.root_identity.is_some()&&data.root_identity!=identity{return None;}
     if data.lines[0].1!=0||Path::new(&data.lines[0].2)!=root{return None;}
     for (_,level,name) in data.lines.iter().skip(1){
@@ -367,21 +379,28 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
 /// Compare cached parents, then enumerate only changed direct child lists.
 /// Providers lacking reliable local metadata are conservatively read again.
 pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Option<Revalidation>{
-    reconcile_with_progress(tree,partial,state,root,options,cancel,&mut |_|{})
+    reconcile_with_progress(tree,partial,state,root,options,cancel,&mut |_|{},None)
 }
 
-fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Revalidation>{
-    let mut paths=Vec::new();let mut at=tree.root;
+fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),scope:Option<usize>)->Option<Revalidation>{
+    let scope_path=scope.map(|i|PathBuf::from(tree.full_path(i)));
+    let scope_level=scope.map(|i|tree.items[i].level);
+    let mut paths=Vec::new();let mut at=scope.or(tree.root);
     while let Some(i)=at{
-        if partial.as_ref().map_or_else(||options.max_level.is_none_or(|d|d==0||tree.items[i].level<d),|known|known.contains(&i)){paths.push((i,PathBuf::from(tree.full_path(i))));}
+        if cancel.load(Ordering::Relaxed){return None;}
+        if tree.items[i].level<99&&partial.as_ref().map_or_else(||options.max_level.is_none_or(|d|d==0||tree.items[i].level<d),|known|known.contains(&i)){paths.push((i,PathBuf::from(tree.full_path(i))));}
         at=tree.next_any(i);
+        if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
     }
-    if paths.len()>MAX_PARENTS{return None;}
-    let known:Vec<_>=paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.clone(),s.parent.identity))).collect();
-    let replay=state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok());
+    if scope.is_none()&&paths.len()>MAX_PARENTS{return None;}
+    // A branch-only refresh cannot consume the drive-wide journal cursor:
+    // an unrelated dirty parent may still need that history on the next F5.
+    // Fresh metadata proofs keep F6 local, including repeated small edits.
+    let known:Vec<_>=if scope.is_none(){paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.clone(),s.parent.identity))).collect()}else{Vec::new()};
+    let replay=if scope.is_none(){state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok())}else{None};
     let journal=replay.is_some()&&known.len()==paths.len();
     let dirty:HashSet<_>=replay.as_ref().map(|r|r.dirty_paths.iter().cloned().collect()).unwrap_or_default();
-    let next_cursor=replay.as_ref().map(|r|r.cursor.clone()).or_else(||folder_journal::snapshot(root,cancel).ok());
+    let next_cursor=if scope.is_none(){replay.as_ref().map(|r|r.cursor.clone()).or_else(||folder_journal::snapshot(root,cancel).ok())}else{None};
     let mut stats=Revalidation{journal,..Default::default()};let mut failed=false;
     // A fallback audit used to read a covered child's attributes once from
     // its parent and then read its full stamp again. Gather each current
@@ -429,17 +448,21 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
             state.forget(&path);failed=true;
             // Preserve the last visible names, but revoke their verified
             // coverage. An explicit search/expand must retry this branch.
-            let covered=partial.get_or_insert_with(||paths.iter().map(|(n,_)|*n).filter(|&n|tree.is_live(n)).collect());
+            let covered=partial.get_or_insert_with(||(0..tree.items.len()).filter(|&n|tree.is_live(n)&&options.max_level.is_none_or(|d|d==0||tree.items[n].level<d)).collect());
             covered.remove(&i);
         }
     }
     if cancel.load(Ordering::Relaxed){return None;}
-    let mut live=HashSet::with_capacity(tree.count());let mut at=tree.root;
-    while let Some(i)=at{live.insert(PathBuf::from(tree.full_path(i)));at=tree.next_any(i);}
+    let mut live=HashSet::with_capacity(if scope.is_none(){tree.count()}else{paths.len()});let mut at=scope.or(tree.root);
+    while let Some(i)=at{
+        if cancel.load(Ordering::Relaxed){return None;}
+        live.insert(PathBuf::from(tree.full_path(i)));at=tree.next_any(i);
+        if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
+    }
     if cancel.load(Ordering::Relaxed){return None;}
-    if !failed{state.cursor=next_cursor;}
+    if !failed&&scope.is_none(){state.cursor=next_cursor;}
     let bytes=&mut state.stamp_bytes;
-    state.stamps.retain(|p,s|if live.contains(p){true}else{*bytes=bytes.saturating_sub(stamp_bytes(p,s));false});
+    state.stamps.retain(|p,s|if scope_path.as_ref().is_some_and(|scope|!p.starts_with(scope))||live.contains(p){true}else{*bytes=bytes.saturating_sub(stamp_bytes(p,s));false});
     if stats.changed!=0{tree.assign_rows();}state.stats=stats;Some(stats)
 }
 
@@ -449,7 +472,7 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
 pub fn refresh(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Revalidation>{
     if cancel.load(Ordering::Relaxed)||!tree.root.is_some_and(|i|Path::new(&tree.items[i].name)==root){return None;}
     crate::fsops::ensure_plain_path(root).ok()?;
-    let identity=crate::native::folder_size_identity(root);
+    let identity=root_identity(root);
     if state.root_identity.is_some()&&state.root_identity!=identity{return None;}
     let was_complete=partial.is_none();
     let before=tree.items.len();
@@ -465,7 +488,7 @@ pub fn refresh(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut Sta
             at=tree.next_any(i);
         }
     }
-    let mut stats=reconcile_with_progress(tree,partial,state,root,options,cancel,progress)?;
+    let mut stats=reconcile_with_progress(tree,partial,state,root,options,cancel,progress,None)?;
     if was_complete&&partial.is_some(){
         let known=partial.as_mut().unwrap();
         let width=if crate::listing_cache::supported_local_path(root){1}else{4};
@@ -473,7 +496,7 @@ pub fn refresh(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut Sta
         if (0..tree.items.len()).all(|i|!tree.is_live(i)||options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d)||known.contains(&i)){*partial=None;}
     }
     if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
-        ||identity.is_some()&&crate::native::folder_size_identity(root)!=identity{return None;}
+        ||identity.is_some()&&root_identity(root)!=identity{return None;}
     state.root_identity=identity;
     // New branches should not open dozens of rows or disturb the viewport.
     if tree.items.len()>before{
@@ -481,6 +504,49 @@ pub fn refresh(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut Sta
         tree.assign_rows();
     }
     if let Some(known)=partial.as_mut(){known.retain(|&i|tree.is_live(i));}
+    state.stats=stats;Some(stats)
+}
+
+/// F6: reuse the same membership validator only within the requested branch,
+/// then enumerate previously unknown descendants there. The outer coverage
+/// and drive-wide journal cursor are retained. Non-root explicit refresh
+/// retains the original F6 behavior of ignoring the global scan-depth limit.
+pub fn refresh_subtree(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Revalidation>{
+    if cancel.load(Ordering::Relaxed)||!tree.root.is_some_and(|i|Path::new(&tree.items[i].name)==root){return None;}
+    crate::fsops::ensure_plain_path(root).ok()?;
+    let identity=root_identity(root);
+    if state.root_identity.is_some()&&state.root_identity!=identity{return None;}
+    let start=tree.find_path(&scope.to_string_lossy())?;
+    let actual=PathBuf::from(tree.full_path(start));
+    if !crate::fsops::plain_metadata(&actual).ok().flatten().is_some_and(|m|m.is_dir()){return None;}
+    let before=tree.items.len();
+    let level=tree.items[start].level;
+    let mut scoped=options.clone();
+    if Some(start)!=tree.root{scoped.max_level=None;}
+    // Only covered parents may skip enumeration. A full but depth-limited
+    // tree becomes explicit coverage when F6 visits beyond that limit.
+    if partial.is_none()&&options.max_level.is_some_and(|d|d!=0){
+        *partial=Some((0..tree.items.len()).filter(|&i|tree.is_live(i)&&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d)).collect());
+    }
+    let mut stats=reconcile_with_progress(tree,partial,state,root,options,cancel,progress,Some(start))?;
+    if let Some(known)=partial.as_mut(){
+        let width=if crate::listing_cache::supported_local_path(scope){1}else{4};
+        extend_frontier_mode(tree,known,state,&actual,&scoped,cancel,progress,true,width,Some(&mut stats))?;
+        known.retain(|&i|tree.is_live(i));
+        // Keep explicit coverage beyond the ordinary depth; it is not safe
+        // to turn a depth-limited tree into a complete unlimited model.
+        if options.max_level.is_none_or(|d|d==0)&&(0..tree.items.len()).all(|i|!tree.is_live(i)||known.contains(&i)){*partial=None;}
+    }
+    if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
+        ||!crate::fsops::plain_metadata(&actual).ok().flatten().is_some_and(|m|m.is_dir())
+        ||identity.is_some()&&root_identity(root)!=identity{return None;}
+    state.root_identity=identity;
+    // Retain existing expansion, and do not open every newly found branch.
+    if tree.items.len()>before{
+        for item in &mut tree.items[before..]{item.expanded=false;}
+        tree.assign_rows();
+    }
+    debug_assert_eq!(tree.items[start].level,level);
     state.stats=stats;Some(stats)
 }
 
@@ -500,7 +566,7 @@ pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&
     extend_mode(&mut tree,&mut known,&mut state,root,options,cancel,progress,true)?;
     if cancel.load(Ordering::Relaxed){return None;}
     if crate::fsops::ensure_plain_path(root).is_err()
-        ||state.root_identity.is_some()&&crate::native::folder_size_identity(root)!=state.root_identity{return None;}
+        ||state.root_identity.is_some()&&root_identity(root)!=state.root_identity{return None;}
     for item in &mut tree.items{item.expanded=item.level<=3;}
     tree.assign_rows();Some((tree,state))
 }
@@ -527,6 +593,7 @@ fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut Stat
             let Some(i)=stack.pop()else{break;};
             if cancel.load(Ordering::Relaxed){return None;}
             if !tree.is_live(i)||options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d){continue;}
+            if tree.items[i].level>=99{known.insert(i);continue;}
             if known.contains(&i){stack.extend(tree.children(i));continue;}
             let path=PathBuf::from(tree.full_path(i));
             progress(&path);

@@ -1,21 +1,19 @@
 //! C# CreateArchiveAsync / AddToArchiveAsync(move) / CreateZipAsync / ExtractArchiveAsync(Selected·CurrentFolder·NewFolder·Auto) /
 //! Create Archive window (original TfAddToArc, [formAddToArchive]) plus extraction and archive properties. Creating and extracting always use the bundled 7-Zip.
-//! Changed (user request): the original external archiver field (eExternalProg) and external program settings are not used. Formats the bundled 7-Zip
+//! Formats the bundled 7-Zip
 //! cannot create, such as RAR and ARJ, cannot be chosen. The name field takes a name only; the archive is always created in the current pane folder.
 //! Difference (HANDOFF): C# writes "built-in" ZIP/7Z/TAR with SharpCompress, Rust uses the bundled 7-Zip (same output format). Adding to a multi-volume
 //! ZIP/7Z archive extracts a temporary snapshot and rebuilds the volume set; ordinary archive jobs use a progress window without pause.
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
-use ndr::archive::{self, ExternalProgram};
+use ndr::archive;
 use ndr::msgbox::{IDYES, MB_ICONEXCLAMATION, MB_OK, MB_YESNO};
 
-/// C# ArchiveFormatOption (extension, display name, external program, built-in, highest compression level).
+/// Supported format, display name and highest compression level.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ArchiveFormat {
     pub extension: String,
     pub label: String,
-    pub program: Option<PathBuf>,
-    pub builtin: bool,
     pub max_level: i32,
 }
 
@@ -357,7 +355,7 @@ impl App {
     /// Formats created with the bundled 7-Zip (user request): zip, 7z, tar, tar.gz, tar.bz2. Names are the bare extensions (no parenthesized notes).
     /// Creating ALZ (original arcformat 4), EGG and WIM is left out (user request). Extracting .alz and .egg still works.
     pub(super) fn archive_formats(&self, _include_wim: bool) -> Vec<ArchiveFormat> {
-        let format = |extension: &str, max_level: i32| ArchiveFormat { extension: extension.into(), label: extension.into(), program: None, builtin: true, max_level };
+        let format = |extension: &str, max_level: i32| ArchiveFormat { extension: extension.into(), label: extension.into(), max_level };
         vec![format("zip", 9), format("7z", 9), format("tar", 0), format("tar.gz", 9), format("tar.bz2", 9)]
     }
 
@@ -449,7 +447,7 @@ impl App {
         if kind == ArchiveKind::Zip {
             let zip = self.archive_formats(false).remove(0);
             let choice = ArchiveChoice { format: zip, format_index: 0, preset: 1, level: 2, password: String::new(), volume: None, recursive: true, output: None };
-            return self.archive_save_step(kind, paths, choice, None);
+            return self.archive_save_step(kind, paths, choice);
         }
         let formats = self.archive_formats(kind == ArchiveKind::Create);
         let default_level = self.settings.values.get("DefaultArchiveCompressionLevel").and_then(|v| v.as_i64()).unwrap_or(2).clamp(0, 9) as i32;
@@ -484,7 +482,7 @@ impl App {
             app.settings.set_text("DefaultArchiveFormatExtension", &choice.format.extension);
             app.settings.values.insert("DefaultArchiveCompressionPresetIndex".into(), serde_json::json!(choice.preset));
             app.save();
-            app.archive_save_step(kind, paths, choice, None);
+            app.archive_save_step(kind, paths, choice);
         });
     }
 
@@ -511,8 +509,8 @@ impl App {
         }
     }
 
-    /// Whether the bundled 7-Zip can create it (no external programs). Ok(None) = bundled 7-Zip.
-    pub(super) fn archive_program(&self, choice: &ArchiveChoice) -> Result<Option<ExternalProgram>, String> {
+    /// Validate the supported archive format options.
+    pub(super) fn validate_archive_choice(&self, choice: &ArchiveChoice) -> Result<(), String> {
         let extension = choice.format.extension.as_str();
         // The bundled 7zip+ puts passwords on ZIP/7Z and splits ZIP/7Z/ALZ/EGG (.001...).
         if !choice.password.is_empty() && !matches!(extension, "zip" | "7z") {
@@ -521,15 +519,14 @@ impl App {
         if choice.volume.is_some() && !matches!(extension, "zip" | "7z" | "alz" | "egg") {
             return Err(super::file_commands::operation_format(&self.language_pack, "NDR.OP_ARCHIVE_THE_0_FORMAT_CANNOT_BE_SPLIT_INTO_VOLUMES", "The .{0} format cannot be split into volumes.", &[&extension]));
         }
-        Ok(None)
+        Ok(())
     }
 
     /// From the save dialog through checks, confirmation and the run.
-    fn archive_save_step(&mut self, kind: ArchiveKind, paths: Vec<PathBuf>, choice: ArchiveChoice, _unused: Option<()>) {
-        let program = match self.archive_program(&choice) {
-            Ok(program) => program,
-            Err(error) => return self.system_box("NDR", &error, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {}),
-        };
+    fn archive_save_step(&mut self, kind: ArchiveKind, paths: Vec<PathBuf>, choice: ArchiveChoice) {
+        if let Err(error) = self.validate_archive_choice(&choice) {
+            return self.system_box("NDR", &error, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
+        }
         let extension = choice.format.extension.clone();
         let folder = self.command_directory(self.active);
         let upper = extension.to_uppercase();
@@ -580,7 +577,7 @@ impl App {
         let family = archive::output_family(&output);
         if matches!(kind, ArchiveKind::Create | ArchiveKind::Zip) {
             if family.is_empty() {
-                return self.run_archive_task(kind, paths, output, choice, program);
+                return self.run_archive_task(kind, paths, output, choice);
             }
             let mut preview = family.iter().take(8).filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect::<Vec<_>>().join("\r\n");
             if family.len() > 8 {
@@ -590,7 +587,7 @@ impl App {
             let caption = self.language_pack.text("NDR.OP_ARCHIVE_REPLACE_ARCHIVE", "Replace archive");
             return self.system_box(&caption, &text, MB_YESNO | MB_ICONEXCLAMATION, move |app, answer, _| {
                 if answer == IDYES {
-                    app.run_archive_task(kind, paths, output, choice, program);
+                    app.run_archive_task(kind, paths, output, choice);
                 }
             });
         }
@@ -607,7 +604,7 @@ impl App {
         let mut choice = choice;
         if exists && family.len() > 1 {
             // C# multi-volume update: bundled 7-Zip only (7z, zip). Split size = chosen value, otherwise the largest volume (rounded down to MiB).
-            if !matches!(extension.as_str(), "7z" | "zip") || program.is_some() {
+            if !matches!(extension.as_str(), "7z" | "zip") {
                 return self.warn_operation(&super::file_commands::operation_format(&self.language_pack, "NDR.OP_ARCHIVE_EXTERNAL_VOLUME", "Updating this split .{0} archive is not supported. Use the built-in ZIP or 7z support to create a new split archive instead.", &[&extension]));
             }
             if choice.volume.is_none() {
@@ -630,15 +627,15 @@ impl App {
             let text = self.language_pack.text("NDR.OP_ARCHIVE_MOVE_THE_ORIGINALS_TO_THE_RECYCLE_BIN_AFTER_CREATING", "Move the originals to the Recycle Bin after creating the archive?");
             return self.system_box(&caption, &text, MB_YESNO | MB_ICONEXCLAMATION, move |app, answer, _| {
                 if answer == IDYES {
-                    app.run_archive_task(kind, paths, output, choice, program);
+                    app.run_archive_task(kind, paths, output, choice);
                 }
             });
         }
-        self.run_archive_task(kind, paths, output, choice, program);
+        self.run_archive_task(kind, paths, output, choice);
     }
 
     /// Archive job (ordinary job window). When done the status bar shows the result text (ArchiveStatus).
-    fn run_archive_task(&mut self, kind: ArchiveKind, paths: Vec<PathBuf>, output: PathBuf, choice: ArchiveChoice, program: Option<ExternalProgram>) {
+    fn run_archive_task(&mut self, kind: ArchiveKind, paths: Vec<PathBuf>, output: PathBuf, choice: ArchiveChoice) {
         let options = ndr::commands::ArchiveOptions {
             extension: choice.format.extension.clone(),
             level: choice.level,
@@ -668,8 +665,7 @@ impl App {
         let focus_output = output.clone();
         let rebuild = options.append && archive::output_family(&output).len() > 1;
         let rebuild_cancelled = self.language_pack.text("NDR.OP_ARCHIVE_THE_MULTI_VOLUME_ARCHIVE_UPDATE_WAS_CANCELLED_THE_EXISTING", "The multi-volume archive update was cancelled. The existing archive was kept.");
-        // C# RunArchiveCreationWithProgress = FileOperationProgressWindow.Run(allowPause: true). External programs cannot pause.
-        let external = program.is_some();
+        // Creation uses the bundled engine's cancellable progress task.
         // Progress window: like the original TfProgress, lFrom = source folder, lTo = archive folder, lFileName = file 7-Zip is adding, bar = 7-Zip percentage.
         // Fixed: previously only "preparing the job" showed until 7-Zip finished and the bar did not move.
         let source_folder = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
@@ -706,7 +702,7 @@ impl App {
                 }
                 result?;
             } else {
-                archive::create_with_progress(&paths, &output, &options, program.as_ref(), &cancel, Some(sink))?;
+                archive::create_with_progress(&paths, &output, &options, &cancel, Some(sink))?;
             }
             let _ = events.send(Event::Progress { path: output.clone(), bytes: 0, files: paths.len() as u64 });
             if moving {
@@ -720,11 +716,7 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        let started = if external {
-            self.start_task(title, work)
-        } else {
-            self.start_progress_task(title, progress_info, work)
-        };
+        let started = self.start_progress_task(title, progress_info, work);
         if started {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
@@ -739,8 +731,8 @@ impl App {
         }
     }
 
-    /// When opening an archive the bundled 7-Zip cannot read (for example .ace). External archivers are not used, so report that it cannot be opened.
-    pub(super) fn open_with_external_archive_program(&mut self, _pane: usize, archive_path: PathBuf, _ask_if_not_empty: bool) {
+    /// Report an unsupported format without attempting a program launch.
+    pub(super) fn warn_unsupported_archive(&mut self, archive_path: PathBuf) {
         let extension = archive_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         self.warn_operation(&super::file_commands::operation_format(&self.language_pack, "NDR.OP_ARCHIVE_CANNOT_OPEN_FORMAT", "The {0} format cannot be opened.", &[&extension]));
     }
@@ -840,18 +832,16 @@ impl App {
             return self.warn_operation(&super::file_commands::operation_format(&self.language_pack, "NDR.OP_ARCHIVE_UNSUPPORTED_FORMAT", "Unsupported archive format: {0}", &[&name]));
         }
         self.remember_destination(&base);
-        let programs: Vec<Option<ExternalProgram>> = archives.iter().map(|_| None).collect();
         let tx = self.async_tx.clone();
         let done = super::file_commands::operation_format(&self.language_pack, "NDR.OP_ARCHIVE_EXTRACTED_TO", "Extracted to {0}", &[&base.display()]);
         let title = self.language_pack.text("NDR.OP_ARCHIVE_EXTRACT", "Extract");
         // C# RunArchiveExtractionWithProgress: the built-in path is FileOperationProgressWindow.Run (source = archive, destination, pausable),
-        // external programs are "external extraction" (allowPause: false).
-        let external = programs.iter().any(Option::is_some);
+        // Bundled decoding uses the progress task.
         let progress = super::file_operation::ProgressInfo { from: archives.first().map(|a| a.to_string_lossy().into_owned()), to: Some(base.to_string_lossy().into_owned()), caption: Some(self.language_pack.text("RES.EXTRACTING", "Extracting...")), prefer_bytes: true, ..Default::default() };
         let language = self.language_pack.clone();
         let work = move |events: Sender<Event>, cancel: Arc<AtomicBool>| -> Result<(), String> {
             let password = (!password.is_empty()).then_some(password);
-            for (archive_path, program) in archives.iter().zip(programs) {
+            for archive_path in &archives {
                 let mut conflicts = |source: &Path, target: &Path| super::commands::ask_conflict(&events, &cancel, source, target);
                 let mut passwords = |archive: &Path, _: Option<&str>| super::commands::ask_password(&events, &cancel, archive);
                 let mut destination = base.clone();
@@ -900,7 +890,7 @@ impl App {
                     let outcome = plan.and_then(|plan| {
                         known = plan.password().map(str::to_owned);
                         archive::extract_prepared_with_locale(plan, &destination, &keys, &cancel,
-                            &mut conflicts, &mut passwords, program.as_ref(), &mut |done, total, key| {
+                            &mut conflicts, &mut passwords, &mut |done, total, key| {
                                 if announced != Some(total) {
                                     announced = Some(total);
                                     let _ = events.send(Event::Totals { files: Some(total as u64), bytes: None });
@@ -939,11 +929,7 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        let started = if external {
-            self.start_task(title, work)
-        } else {
-            self.start_progress_task(title, progress, work)
-        };
+        let started = self.start_progress_task(title, progress, work);
         if mode==ExtractMode::Auto{self.trace_auto_extract("start",&format!("started={started}"));}
         if started {
             if let Some(job) = self.job.as_mut() {
@@ -1013,7 +999,7 @@ mod tests {
         assert_eq!(parse_volume("0"), None, "0 means no splitting");
         assert_eq!(parse_volume("12 bytes"), Some(12));
         assert_eq!(parse_volume("ten MB"), None, "unreadable text: one archive");
-        let zip = ArchiveFormat { extension: "zip".into(), label: String::new(), program: None, builtin: true, max_level: 9 };
+        let zip = ArchiveFormat { extension: "zip".into(), label: String::new(), max_level: 9 };
         let tar = ArchiveFormat { extension: "tar".into(), max_level: 0, ..zip.clone() };
         let rar = ArchiveFormat { extension: "rar".into(), max_level: 5, ..zip.clone() };
         assert_eq!([0, 1, 2].map(|p| level_for_preset(&zip, p, 2)), [9, 5, 0]);
@@ -1040,7 +1026,7 @@ fn rebuild_multivolume(language: &compat::Language, paths: &[PathBuf], first_vol
         let mut overwrite = |_: &Path, _: &Path| ndr::fsops::ConflictChoice::Overwrite;
         let mut passwords = |archive: &Path, _: Option<&str>| super::commands::ask_password(events, cancel, archive);
         let initial = (!options.password.is_empty()).then_some(options.password.as_str());
-        archive::extract_entries_with_program(first_volume, &existing, &[], initial, cancel, &mut overwrite, &mut passwords, None, &mut |done, _, _| {
+        archive::extract_entries(first_volume, &existing, &[], initial, cancel, &mut overwrite, &mut passwords, &mut |done, _, _| {
             let _ = events.send(Event::Progress { path: first_volume.to_path_buf(), bytes: 0, files: done as u64 });
         })
         .map_err(|error| {
@@ -1069,7 +1055,7 @@ fn rebuild_multivolume(language: &compat::Language, paths: &[PathBuf], first_vol
             _ => first_volume.to_path_buf(),
         };
         let rebuilt = ndr::commands::ArchiveOptions { append: false, recursive: true, ..options.clone() };
-        archive::create_with_program(&roots, &base, &rebuilt, None, cancel)
+        archive::create_configured(&roots, &base, &rebuilt, cancel)
     })();
     if stage.exists() {
         if let Err(error) = std::fs::remove_dir_all(&stage) {

@@ -81,8 +81,8 @@ impl App {
                 let mut conflicts = |_: &Path, _: &Path| ConflictChoice::Cancel;
                 let mut passwords = |archive: &Path, _: Option<&str>| super::commands::ask_password(events, cancel, archive);
                 let mut announced_total = false;
-                ndr::archive::extract_entries_with_program(&file, &stage, &keys, password.as_deref(), cancel,
-                    &mut conflicts, &mut passwords, None, &mut |done, total, name| {
+                ndr::archive::extract_entries(&file, &stage, &keys, password.as_deref(), cancel,
+                    &mut conflicts, &mut passwords, &mut |done, total, name| {
                         if !announced_total {
                             announced_total = true;
                             let _ = events.send(Event::Totals { files: Some(total as u64), bytes: None });
@@ -347,7 +347,7 @@ impl App {
                     let stage = std::env::temp_dir().join(format!("ndr-archive-move-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
                     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
                     let result = (|| {
-                        ndr::archive::extract_entries_with_program(&file, &stage, &keys, password.as_deref(), cancel, &mut conflicts, &mut passwords, None, &mut |_, _, _| {})?;
+                        ndr::archive::extract_entries(&file, &stage, &keys, password.as_deref(), cancel, &mut conflicts, &mut passwords, &mut |_, _, _| {})?;
                         // Chosen items are extracted by name only, without their parent path.
                         let extracted: Vec<PathBuf> = keys.iter().map(|k| stage.join(name_of(k))).filter(|p| p.exists()).collect();
                         let mut add_conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry| ask_add_conflict(events, cancel, target_file, source, entry);
@@ -362,7 +362,7 @@ impl App {
                 }
                 None => {
                     std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
-                    ndr::archive::extract_entries_with_program(&file, &destination, &keys, password.as_deref(), cancel, &mut conflicts, &mut passwords, None, &mut |_, _, _| {})?;
+                    ndr::archive::extract_entries(&file, &destination, &keys, password.as_deref(), cancel, &mut conflicts, &mut passwords, &mut |_, _, _| {})?;
                     keys.iter()
                         .filter(|k| {
                             let target = destination.join(name_of(k));

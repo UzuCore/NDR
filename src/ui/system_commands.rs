@@ -531,12 +531,12 @@ impl App {
             }
         }
         for path in opened {
-            // C# OpenItemAsync: goes inside formats that CanReadArchiveInternally or the bundled 7-Zip (GetExternalArchiveListingProgram, BundledSevenZipExtractFormats)
+            // Browse the formats supported by the bundled archive engine.
             // can read. NDR reads with the bundled 7-Zip (UzuCore 7zip+, including ALZ and EGG), so only ACE, which 7-Zip cannot read, is excluded.
-            // ACE is extracted next to a temp folder with an external archiver like C# TryGetExternalArchiveProgram, then that folder opens (the C# error text without the program).
+            // Unsupported formats are reported without an app launch.
             let is_archive = ndr::archive::archive_format(&path).is_some();
             if navigate_archives && is_archive && !ndr::archive::bundled_can_browse(&path) {
-                self.open_with_external_archive_program(pane, path, false);
+                self.warn_unsupported_archive(path);
                 continue;
             }
             let archive = is_archive;

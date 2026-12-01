@@ -64,19 +64,13 @@ fn parse_modified(text: &str) -> Option<std::time::SystemTime> {
     let naive = chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S%.f").ok()?;
     chrono::Local.from_local_datetime(&naive).earliest().map(std::time::SystemTime::from)
 }
-#[derive(Debug, Clone)]
-pub struct ExternalProgram {
-    pub program: PathBuf,
-    pub create_template: Option<String>,
-    pub extract_template: Option<String>,
-}
 pub fn create_configured(
     sources: &[PathBuf],
     output: &Path,
     options: &crate::commands::ArchiveOptions,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    create_with_program(sources, output, options, None, cancel)
+    create_with_progress(sources, output, options, cancel, None)
 }
 fn artifact_name(name: &str, expected: &str) -> bool {
     let name = name.to_lowercase();
@@ -168,24 +162,6 @@ fn commit_artifacts(
         )
     })
 }
-/// Original archive writer FUN_00407628 picks by the archive extension: .zip → FUN_00408f14 (the bundled Ark compressor: level 9 / 5 / 0
-/// for best / normal / store, password, names relative to the first source's folder, folders always recursed by FUN_00408d5c, an
-/// existing archive rewritten through "<archive>.tmp"), .7z → FUN_004094f8 (7z.exe "u -y" for every update mode, -r, -v<n>k, -p,
-/// -mx9/5/0 and a UTF-8 list file "NXArc###.$$$" in the short temp path, removed afterwards), .arj / .rar / .alz → FUN_00407e18 /
-/// FUN_004085ec / FUN_00407714 (external ARJ, WinRAR and ALZ command lines). Changed (user request): everything goes through the
-/// bundled 7-Zip, and ARJ, RAR and ALZ cannot be created. Fixed: the original ZIP writer ignored "Include subfolders" (always recursed).
-pub fn create_with_program(
-    sources: &[PathBuf],
-    output: &Path,
-    options: &crate::commands::ArchiveOptions,
-    program: Option<&ExternalProgram>,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    create_with_progress(sources, output, options, program, cancel, None)
-}
-
-/// create_with_program plus progress reporting (`progress`): passes -bsp1 to the archive step (`a`) of the bundled 7-Zip and reports its percentage and file name.
-
 #[cfg(windows)]
 struct DirectArchiveInputs {
     directory: PathBuf,
@@ -239,22 +215,21 @@ pub fn create_with_progress(
     sources: &[PathBuf],
     output: &Path,
     options: &crate::commands::ArchiveOptions,
-    program: Option<&ExternalProgram>,
     cancel: &AtomicBool,
     progress: Option<ProgressSink>,
 ) -> Result<(), String> {
-    create_with_progress_policy(sources,output,options,program,cancel,progress,false)
+    create_with_progress_policy(sources,output,options,cancel,progress,false)
 }
 
 /// The ordinary archive editor can replace a confirmed archive family.
 /// Individual compression must never replace or append to any destination.
 fn create_with_progress_policy(
     sources:&[PathBuf], output:&Path, options:&crate::commands::ArchiveOptions,
-    program:Option<&ExternalProgram>, cancel:&AtomicBool, progress:Option<ProgressSink>,
+    cancel:&AtomicBool, progress:Option<ProgressSink>,
     new_zip_only:bool,
 )->Result<(),String>{
     check_cancel(cancel)?;
-    if new_zip_only && (options.append || options.volume_bytes.is_some() || program.is_some() || options.extension!="zip") {
+    if new_zip_only && (options.append || options.volume_bytes.is_some() || options.extension!="zip") {
         return Err("Individual ZIP creation requires a new, unsplit ZIP archive".into());
     }
     if sources.is_empty() {
@@ -271,14 +246,12 @@ fn create_with_progress_policy(
         "tar.bz2" | "tbz" | "tbz2" | "tar.bzip2" => Some("bzip2"),
         _ => None,
     };
-    if program.is_none()
-        && wrapped.is_none()
+    if wrapped.is_none()
         && !["7z", "zip", "tar", "gz", "bz2", "xz", "wim", "alz", "egg"].contains(&extension.as_str())
     {
-        return Err("This archive format requires an explicitly configured external program".into());
+        return Err("The bundled archive engine cannot create this format".into());
     }
-    if program.is_none()
-        && !options.password.is_empty()
+    if !options.password.is_empty()
         && !matches!(extension.as_str(), "7z" | "zip")
     {
         return Err("Selected archive format does not support encryption".into());
@@ -305,7 +278,7 @@ fn create_with_progress_policy(
     let allow_direct = true;
     #[cfg(test)]
     let allow_direct = allow_direct && !ARCHIVE_TEST_FORCE_SNAPSHOT.with(|flag| flag.get());
-    let direct = if allow_direct && program.is_none() && wrapped.is_none() && !options.append
+    let direct = if allow_direct && wrapped.is_none() && !options.append
         && matches!(extension.as_str(), "7z" | "zip" | "tar" | "gz" | "bz2" | "xz" | "alz" | "egg") {
         direct_archive_inputs(sources, output, cancel)?
     } else { None };
@@ -362,21 +335,12 @@ fn create_with_progress_policy(
             .iter()
             .map(|p| input_dir.join(p.file_name().unwrap_or_default()))
             .collect();
-        let mut cmd = program_command(program)?;
+        let mut cmd = command()?;
         cmd.current_dir(input_dir);
         // Progress reporting only for the bundled 7-Zip (-bsp1: percentage and file name to standard output).
-        let sink = progress.filter(|_| program.is_none());
+        let sink = progress;
         let bsp: &[&str] = if sink.is_some() { &["-bsp1"] } else { &[] };
-        if let Some(program) = program {
-            let args = crate::commands::build_archive_create_args(
-                options,
-                &source_paths,
-                &archive,
-                &snapshot_abs,
-                program.create_template.as_deref(),
-            )?;
-            cmd.args(args);
-        } else if let Some(outer) = wrapped {
+        if let Some(outer) = wrapped {
             // 1) TAR (for an add, into the TAR extracted from the existing archive), 2) wrap.
             let tar = snapshot_abs.join(".ndr-inner.tar");
             if options.append && output.is_file() {
@@ -394,7 +358,7 @@ fn create_with_progress_policy(
             for path in &source_paths {
                 t.arg(path.file_name().ok_or("Archive source name missing")?);
             }
-            execute_capture(t, cancel, true)?;
+            execute_capture(t, cancel)?;
             cmd.args(["a", &format!("-t{outer}"), "-sccUTF-8", "-y", &format!("-mx={}", options.level.clamp(0, 9))]).args(bsp).arg("--").arg(&archive).arg(&tar);
         } else {
             cmd.arg("a")
@@ -428,7 +392,7 @@ fn create_with_progress_policy(
                 .arg(format!("-i@{}", listfile.display()))
                 .args(bsp).arg("--").arg(&archive);
         }
-        execute_capture_progress(cmd, cancel, program.is_none(), sink)?;
+        execute_capture_progress(cmd, cancel, sink)?;
         // Keep direct-source read locks through the integrity test below.
         inspect_tree(&output_stage)?;
         let mut generated = Vec::new();
@@ -546,7 +510,7 @@ pub fn create_each_zip(sources:&[PathBuf],folder:&Path,cancel:&AtomicBool,progre
         // Progress counts completed selected items, not synthetic byte
         // totals. The source label updates before every individual ZIP.
         if let Some(sink)=&progress{sink(index,&label);}
-        create_with_progress_policy(std::slice::from_ref(source),&output,&options,None,cancel,None,true)?;
+        create_with_progress_policy(std::slice::from_ref(source),&output,&options,cancel,None,true)?;
         created.push(output);
         if let Some(sink)=&progress{sink(index+1,&label);}
     }
@@ -578,27 +542,7 @@ pub fn seven_zip_path() -> Result<PathBuf, String> {
     Err("Bundled 7-Zip not found; set NDR_RESOURCE_DIR to the resource directory".into())
 }
 fn command() -> Result<Command, String> {
-    program_command(None)
-}
-fn program_command(program: Option<&ExternalProgram>) -> Result<Command, String> {
-    let executable = match program {
-        Some(p) => resolve_archive_path(&p.program)
-            .map_err(|e| format!("Cannot open configured archive program: {e}"))?,
-        None => seven_zip_path()?,
-    };
-    if !executable.is_file() {
-        return Err("Archive program is not an ordinary executable file".into());
-    }
-    if executable
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-    {
-        return Err(
-            "Archive programs must be executable binaries; select the executable directly".into(),
-        );
-    }
-    let mut c = Command::new(executable);
+    let mut c = Command::new(seven_zip_path()?);
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -610,7 +554,7 @@ fn program_command(program: Option<&ExternalProgram>) -> Result<Command, String>
     Ok(c)
 }
 fn execute(command: Command, cancel: &AtomicBool) -> Result<String, String> {
-    execute_capture(command, cancel, true)
+    execute_capture(command, cancel)
 }
 /// Receiver of archive progress: (percentage 0-100, current file name (the relative name 7-Zip reported)).
 pub type ProgressSink = std::sync::Arc<dyn Fn(u8, &str) + Send + Sync>;
@@ -628,18 +572,16 @@ pub fn parse_seven_zip_progress(segment: &str) -> Option<(u8, String)> {
 fn execute_capture(
     command: Command,
     cancel: &AtomicBool,
-    strict_utf8: bool,
 ) -> Result<String, String> {
-    execute_capture_progress(command, cancel, strict_utf8, None)
+    execute_capture_progress(command, cancel, None)
 }
 
 fn execute_capture_progress(
     command: Command,
     cancel: &AtomicBool,
-    strict_utf8: bool,
     progress: Option<ProgressSink>,
 ) -> Result<String, String> {
-    execute_capture_polled(command, cancel, strict_utf8, progress, &mut || {})
+    execute_capture_polled(command, cancel, progress, &mut || {})
 }
 
 #[cfg(test)]
@@ -652,7 +594,6 @@ thread_local! {
 fn execute_capture_polled(
     mut command: Command,
     cancel: &AtomicBool,
-    strict_utf8: bool,
     progress: Option<ProgressSink>,
     poll_progress: &mut dyn FnMut(),
 ) -> Result<String, String> {
@@ -748,22 +689,18 @@ fn execute_capture_polled(
     }
     if !status.success() {
         let message = String::from_utf8_lossy(&err);
-        // C# HasExternalArchivePasswordDiagnostic: an "Enter password (will not be echoed):" line on standard output is also a password diagnostic.
+        // Bundled 7-Zip: an "Enter password (will not be echoed):" line on standard output is also a password diagnostic.
         let prompt = String::from_utf8_lossy(&out)
             .lines()
-            .any(|line| line.trim().eq_ignore_ascii_case(EXTERNAL_PASSWORD_PROMPT))
-            .then(|| format!("\n{EXTERNAL_PASSWORD_PROMPT}"))
+            .any(|line| line.trim().eq_ignore_ascii_case(SEVEN_ZIP_PASSWORD_PROMPT))
+            .then(|| format!("\n{SEVEN_ZIP_PASSWORD_PROMPT}"))
             .unwrap_or_default();
         return Err(format!(
             "7-Zip failed ({status}): {}{prompt}",
             message.chars().take(2000).collect::<String>()
         ));
     }
-    if strict_utf8 {
-        decode_tool_output(out)
-    } else {
-        Ok(String::from_utf8_lossy(&out).into_owned())
-    }
+    decode_tool_output(out)
 }
 /// 7-Zip output must be UTF-8 via -sccUTF-8. But the bundled 7zip+ (UzuCore) prints its header "7zip+α ... Copyright (c) ..."
 /// in the OEM code page before -scc applies (Main.cpp ShowCopyrightAndHelp, α = CP949 A5 E1), so only that first line is read lossily.
@@ -1699,9 +1636,9 @@ pub fn archive_format(path: &Path) -> Option<String> {
     }
     None
 }
-/// C# BuiltInArchiveExtensions (+ split piece rules): formats NDR reads itself. Otherwise the external program side.
+/// Formats NDR recognizes, including split-volume naming rules.
 /// ALZ and EGG are added here because the bundled 7-Zip (UzuCore 7zip+) reads them. ACE is read by the C# version (SharpCompress sequential reading) but not by the bundled 7-Zip,
-/// whose format list lacks it, so it is left out (extracted whole with an external archiver, `extract_whole_with_program`).
+/// whose format list lacks it, so it is reported as unsupported.
 pub fn can_read_internally(path: &Path) -> bool {
     if !bundled_can_browse(path) { return false; }
     const BUILT_IN: &[&str] = &["zip", "7z", "rar", "arj", "alz", "egg", "tar", "gz", "bz2", "bzip2", "z", "tar.gz", "tar.bz2", "tar.bzip2", "tar.xz", "tar.lz", "tar.zst", "tgz", "tbz", "tbz2", "txz", "tlz", "tzst"];
@@ -2494,94 +2431,10 @@ pub fn extract_interactive(
     conflicts: &mut dyn FnMut(&Path, &Path) -> ConflictChoice,
     passwords: &mut dyn FnMut(&Path, Option<&str>) -> Option<String>,
 ) -> Result<(), String> {
-    extract_interactive_with_program(
-        archive,
-        destination,
-        initial_password,
-        cancel,
-        conflicts,
-        passwords,
-        None,
-    )
-}
-pub fn extract_interactive_with_program(
-    archive: &Path,
-    destination: &Path,
-    initial_password: Option<&str>,
-    cancel: &AtomicBool,
-    conflicts: &mut dyn FnMut(&Path, &Path) -> ConflictChoice,
-    passwords: &mut dyn FnMut(&Path, Option<&str>) -> Option<String>,
-    program: Option<&ExternalProgram>,
-) -> Result<(), String> {
-    extract_entries_with_program(archive, destination, &[], initial_password, cancel, conflicts, passwords, program, &mut |_, _, _| {})
+    extract_entries(archive, destination, &[], initial_password, cancel, conflicts, passwords, &mut |_, _, _| {})
 }
 
-/// C# ExtractExternalWithPasswordPromptAsync(external program, archive, destination): extracts the whole archive with an external program without reading the listing
-/// (formats the bundled 7-Zip cannot read, e.g. .ace). Extracts into a staging folder in the same folder, checks it (inspect_tree), then moves it to the destination.
-/// When the destination already has the name, it does not overwrite and ends with an error.
-pub fn extract_whole_with_program(archive: &Path, destination: &Path, password: Option<&str>, program: &ExternalProgram, cancel: &AtomicBool) -> Result<(), String> {
-    check_cancel(cancel)?;
-    ensure_plain_path(destination)?;
-    let archive = resolve_archive_path(archive).map_err(|e| e.to_string())?;
-    let parent = stage_parent(destination);
-    ensure_plain_path(parent)?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let stage = unique_path(parent, "whole");
-    fs::create_dir(&stage).map_err(|e| e.to_string())?;
-    let result = (|| {
-        let stage_absolute = resolve_archive_path(&stage).map_err(|e| e.to_string())?;
-        let mut cmd = program_command(Some(program))?;
-        cmd.current_dir(&stage_absolute);
-        cmd.args(crate::commands::build_archive_extract_args(&archive, &stage_absolute, password.unwrap_or(""), &[], program.extract_template.as_deref(), true)?);
-        execute_capture(cmd, cancel, false)?;
-        inspect_tree(&stage)?;
-        fs::create_dir_all(destination).map_err(|e| e.to_string())?;
-        for child in fs::read_dir(&stage).map_err(|e| e.to_string())? {
-            let child = child.map_err(|e| e.to_string())?;
-            rename_new(&child.path(), &destination.join(child.file_name()))?;
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&stage);
-    result
-}
-
-/// Line printed on standard output when an external archiver asks for a password (7-Zip syntax).
-const EXTERNAL_PASSWORD_PROMPT: &str = "Enter password (will not be echoed):";
-
-/// C# HasExternalArchivePasswordDiagnostic: the password prompt line on standard output, or a line starting with "ERROR: Wrong password" /
-/// "ERROR: Data Error in encrypted file. Wrong password?", or exactly "ERROR: Can not open encrypted archive. Wrong password?".
-fn external_password_failure(message: &str) -> bool {
-    message.lines().any(|line| {
-        let line = line.split_once("): ").map_or(line, |(_, rest)| rest);
-        let (start, whole) = (line.trim_start().to_ascii_lowercase(), line.trim().to_ascii_lowercase());
-        whole == EXTERNAL_PASSWORD_PROMPT.to_ascii_lowercase()
-            || start.starts_with("error: wrong password")
-            || start.starts_with("error: data error in encrypted file. wrong password?")
-            || whole == "error: can not open encrypted archive. wrong password?"
-    })
-}
-
-/// C# RunExternalExtractWithPasswordPromptAsync: when the external program emits a password diagnostic, asks through `passwords` (empty or cancel ends) and extracts again with it.
-pub fn extract_whole_with_program_with_passwords(
-    archive: &Path,
-    destination: &Path,
-    password: Option<&str>,
-    program: &ExternalProgram,
-    cancel: &AtomicBool,
-    passwords: &mut dyn FnMut(&Path) -> Option<String>,
-) -> Result<(), String> {
-    let mut current = password.map(str::to_owned);
-    loop {
-        match extract_whole_with_program(archive, destination, current.as_deref(), program, cancel) {
-            Err(error) if external_password_failure(&error) => match passwords(archive).filter(|p| !p.is_empty()) {
-                Some(value) => current = Some(value),
-                None => return Err("Archive password request cancelled".into()),
-            },
-            other => return other,
-        }
-    }
-}
+const SEVEN_ZIP_PASSWORD_PROMPT: &str = "Enter password (will not be echoed):";
 
 /// C# ExtractArchiveWithProgress(requestedKeys): everything when keys is empty, otherwise only items with the same key or inside that folder (case-insensitive, full paths kept).
 /// Progress is (items done, items chosen, key).
@@ -2660,7 +2513,7 @@ fn select_extraction_entries(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn extract_entries_with_program(
+pub fn extract_entries(
     archive: &Path,
     destination: &Path,
     keys: &[String],
@@ -2668,10 +2521,9 @@ pub fn extract_entries_with_program(
     cancel: &AtomicBool,
     conflicts: &mut dyn FnMut(&Path, &Path) -> ConflictChoice,
     passwords: &mut dyn FnMut(&Path, Option<&str>) -> Option<String>,
-    program: Option<&ExternalProgram>,
     progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<(), String> {
-    extract_entries_with_locale(archive, destination, keys, initial_password, cancel, conflicts, passwords, program, progress, None)
+    extract_entries_with_locale(archive, destination, keys, initial_password, cancel, conflicts, passwords, progress, None)
 }
 
 
@@ -2849,7 +2701,7 @@ fn extract_batch(
                 }
             }
         };
-        match execute_capture_polled(cmd, cancel, true, Some(sink), &mut poll) {
+        match execute_capture_polled(cmd, cancel, Some(sink), &mut poll) {
             Ok(_) => {}
             Err(error) => {
                 // Preserve per-member password recovery and legacy handling
@@ -2902,12 +2754,11 @@ pub fn extract_entries_with_locale(
     cancel: &AtomicBool,
     conflicts: &mut dyn FnMut(&Path, &Path) -> ConflictChoice,
     passwords: &mut dyn FnMut(&Path, Option<&str>) -> Option<String>,
-    program: Option<&ExternalProgram>,
     progress: &mut dyn FnMut(usize, usize, &str),
     language: Option<&crate::compat::Language>,
 ) -> Result<(), String> {
     let prepared = prepare_extraction(archive, initial_password, cancel, passwords, language)?;
-    extract_prepared_with_locale(prepared, destination, keys, cancel, conflicts, passwords, program,
+    extract_prepared_with_locale(prepared, destination, keys, cancel, conflicts, passwords,
         progress, &mut |_, _, _| {}, false, language)
 }
 
@@ -2974,7 +2825,6 @@ pub fn extract_prepared_with_locale(
     prepared: PreparedExtraction, destination: &Path, keys: &[String], cancel: &AtomicBool,
     conflicts: &mut dyn FnMut(&Path, &Path) -> ConflictChoice,
     passwords: &mut dyn FnMut(&Path, Option<&str>) -> Option<String>,
-    program: Option<&ExternalProgram>,
     progress: &mut dyn FnMut(usize, usize, &str),
     engine_progress: &mut dyn FnMut(u8, Option<u64>, &str),
     new_destination: bool,
@@ -3000,7 +2850,7 @@ pub fn extract_prepared_with_locale(
     // behavior and no N-times launch cost for one stream.
     let named_archive = archive_format(&archive).is_some_and(|f|
         matches!(f.as_str(), "7z" | "zip" | "zipx" | "rar" | "arj" | "alz" | "egg" | "tar" | "iso" | "cab" | "wim" | "swm" | "esd"));
-    let use_bulk = program.is_none() && named_archive && total > 0;
+    let use_bulk = named_archive && total > 0;
     #[cfg(test)]
     let use_bulk = use_bulk && !ARCHIVE_TEST_FORCE_INDIVIDUAL.with(|flag| flag.get());
     let encrypted_files = entries.iter().filter(|e| !e.is_dir && encrypted.contains(&e.key)).count();
@@ -3057,29 +2907,13 @@ pub fn extract_prepared_with_locale(
                 stopped = Some(error);
                 break;
             }
-            let mut password = if candidate_index < known.len() {
+            let password = if candidate_index < known.len() {
                 let value = known[candidate_index].clone();
                 candidate_index += 1;
                 value
             } else {
                 supplied.take()
             };
-            // Some external templates omit an empty password switch, which can
-            // leave their console waiting for input. Prompt only when trusted
-            // archive metadata explicitly marks this entry as encrypted.
-            if program.is_some() && password.is_none() && encrypted.contains(&entry.key) {
-                if candidate_index < known.len() {
-                    continue;
-                }
-                match passwords(&archive, Some(&entry.key)) {
-                    Some(value) => password = Some(value),
-                    None => {
-                        cancel.store(true, Ordering::Relaxed);
-                        stopped = Some("Archive password request cancelled".into());
-                        break;
-                    }
-                }
-            }
             let attempt = unique_path(parent, "decode");
             if let Err(e) = fs::create_dir(&attempt) {
                 stopped = Some(e.to_string());
@@ -3087,26 +2921,14 @@ pub fn extract_prepared_with_locale(
             }
             let decoded = (|| {
                 let attempt_absolute = resolve_archive_path(&attempt).map_err(|e| e.to_string())?;
-                let mut cmd = program_command(program)?;
+                let mut cmd = command()?;
                 cmd.current_dir(&attempt_absolute);
-                if let Some(program) = program {
-                    let args = crate::commands::build_archive_extract_args(
-                        &archive,
-                        &attempt_absolute,
-                        password.as_deref().unwrap_or(""),
-                        std::slice::from_ref(&entry.key),
-                        program.extract_template.as_deref(),
-                        true,
-                    )?;
-                    cmd.args(args);
-                } else {
                     cmd.args(["x", "-y", "-sccUTF-8", "-spd", "-snl-"])
                         .arg(format!("-o{}", attempt_absolute.display()));
                     if iso9660_fallback { cmd.arg("-tiso"); }
                     password_arg(&mut cmd, password.as_deref())?;
                     cmd.arg("--").arg(&archive).arg(&entry.key);
-                }
-                execute_capture(cmd, cancel, program.is_none())?;
+                execute_capture(cmd, cancel)?;
                 inspect_tree(&attempt)?;
                 let source = attempt.join(&relative);
                 let metadata = fs::symlink_metadata(&source)
@@ -3417,7 +3239,7 @@ mod interactive_tests {
         let read = |key: &str| {
             let out = p.join(format!("read-{}", key.replace('/', "-")));
             let _ = fs::remove_dir_all(&out);
-            extract_entries_with_program(&zip, &out, &[key.into()], None, &cancel, &mut |_, _| ConflictChoice::Overwrite, &mut |_, _| None, None, &mut |_, _, _| {}).unwrap();
+            extract_entries(&zip, &out, &[key.into()], None, &cancel, &mut |_, _| ConflictChoice::Overwrite, &mut |_, _| None, &mut |_, _, _| {}).unwrap();
             fs::read(out.join(key.rsplit('/').next().unwrap())).unwrap()
         };
         assert_eq!(read("new.txt"), b"new", "skipped");
@@ -3595,8 +3417,8 @@ mod tests {
             let out=root.join(format!("all-{ext}"));
             let before=batch_process_count();
             let mut steps=Vec::new();
-            extract_entries_with_program(&archive,&out,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,
-                &mut |_,_|panic!("unexpected password"),None,&mut |done,total,_|steps.push((done,total))).unwrap();
+            extract_entries(&archive,&out,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,
+                &mut |_,_|panic!("unexpected password"),&mut |done,total,_|steps.push((done,total))).unwrap();
             assert_eq!(batch_process_count()-before,2,"one listing and one decoder: {ext}");
             assert!(steps.windows(2).all(|w|w[0].0<=w[1].0));
             assert_eq!(steps.last().unwrap().0,steps.last().unwrap().1);
@@ -3606,8 +3428,8 @@ mod tests {
             assert_eq!(fs::read(out.join("right/@literal.txt")).unwrap(),b"literal");
             let picked=root.join(format!("picked-{ext}"));
             let before=batch_process_count();
-            extract_entries_with_program(&archive,&picked,&["LEFT/NESTED".into(),"right/ leading.txt".into(),"right/@literal.txt".into()],None,&cancel,
-                &mut |_,_|ConflictChoice::Cancel,&mut |_,_|None,None,&mut |_,_,_|{}).unwrap();
+            extract_entries(&archive,&picked,&["LEFT/NESTED".into(),"right/ leading.txt".into(),"right/@literal.txt".into()],None,&cancel,
+                &mut |_,_|ConflictChoice::Cancel,&mut |_,_|None,&mut |_,_,_|{}).unwrap();
             assert_eq!(batch_process_count()-before,2,"one selected-set decode");
             assert!(!picked.join("left").exists() && !picked.join("right").exists());
             assert_eq!(fs::read(picked.join("nested/file-031.bin")).unwrap(),vec![31u8;4096]);
@@ -3637,7 +3459,7 @@ mod tests {
         fs::create_dir_all(dest.join("payload")).unwrap();
         fs::write(dest.join("payload/one"),b"old").unwrap();
         let result=extract_prepared_with_locale(plan,&dest,&[],&cancel,&mut |_,_|ConflictChoice::Overwrite,
-            &mut |_,_|None,None,&mut |_,_,_|{},&mut |percent,_,_|{
+            &mut |_,_|None,&mut |_,_,_|{},&mut |percent,_,_|{
                 if percent==0 {cancel.store(true,std::sync::atomic::Ordering::Relaxed);}
             },false,None);
         assert!(result.is_err());
@@ -3650,7 +3472,7 @@ mod tests {
         let mut counts=Vec::new();
         let mut percentages=Vec::new();
         extract_prepared_with_locale(plan,&dest,&[],&cancel,&mut |_,_|ConflictChoice::Overwrite,
-            &mut |_,_|None,None,&mut |n,t,_|counts.push((n,t)),&mut |p,_,_|percentages.push(p),false,None).unwrap();
+            &mut |_,_|None,&mut |n,t,_|counts.push((n,t)),&mut |p,_,_|percentages.push(p),false,None).unwrap();
         assert_eq!(batch_process_count()-before,2);
         assert_eq!(counts.first().unwrap().0,0);
         assert_eq!(counts.last(),Some(&(3,3)));
@@ -3697,8 +3519,8 @@ mod tests {
                         execute(cmd,&cancel).unwrap();
                     } else {
                         ARCHIVE_TEST_FORCE_INDIVIDUAL.with(|flag|flag.set(mode=="legacy"));
-                        extract_entries_with_program(&archive,&out,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,
-                            &mut |_,_|None,None,&mut |_,_,_|{}).unwrap();
+                        extract_entries(&archive,&out,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,
+                            &mut |_,_|None,&mut |_,_,_|{}).unwrap();
                         ARCHIVE_TEST_FORCE_INDIVIDUAL.with(|flag|flag.set(false));
                     }
                     let ms=start.elapsed().as_secs_f64()*1000.;
@@ -3757,7 +3579,7 @@ mod tests {
         assert!(!dest.exists());
         let plan=prepare_extraction(&archive,None,&cancel,&mut |_,_|None,None).unwrap();
         let result=extract_prepared_with_locale(plan,&dest,&[],&cancel,&mut |_,_|panic!("must not merge"),
-            &mut |_,_|None,None,&mut |_,_,_|{},&mut |percent,_,_|{
+            &mut |_,_|None,&mut |_,_,_|{},&mut |percent,_,_|{
                 if percent==0 && !dest.exists() {fs::create_dir(&dest).unwrap();fs::write(dest.join("foreign"),b"foreign").unwrap();}
             },true,None);
         assert!(result.is_err());
@@ -3766,7 +3588,7 @@ mod tests {
         let next=available_extract_folder(&root,"out").unwrap();
         assert_eq!(next,root.join("out(2)"));
         let plan=prepare_extraction(&archive,None,&cancel,&mut |_,_|None,None).unwrap();
-        extract_prepared_with_locale(plan,&next,&[],&cancel,&mut |_,_|panic!("no collision"),&mut |_,_|None,None,
+        extract_prepared_with_locale(plan,&next,&[],&cancel,&mut |_,_|panic!("no collision"),&mut |_,_|None,
             &mut |_,_,_|{},&mut |_,_,_|{},true,None).unwrap();
         assert_eq!(fs::read(next.join("data")).unwrap(),b"data");
         assert_eq!(fs::read(next.join("second")).unwrap(),b"two");
@@ -3785,8 +3607,8 @@ mod tests {
         let mut asked=0;
         let before=batch_process_count();
         let dest=root.join("out");
-        extract_entries_with_program(&archive,&dest,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,
-            &mut |_,key|{assert!(key.is_some());asked+=1;Some("secret123".into())},None,&mut |_,_,_|{}).unwrap();
+        extract_entries(&archive,&dest,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,
+            &mut |_,key|{assert!(key.is_some());asked+=1;Some("secret123".into())},&mut |_,_,_|{}).unwrap();
         assert_eq!(asked,1);
         assert_eq!(batch_process_count()-before,2);
         for i in 0..8 {assert_eq!(fs::read(dest.join(format!("encrypted/f{i}"))).unwrap(),vec![i as u8;32]);}
@@ -3914,7 +3736,7 @@ mod tests {
         let options=crate::commands::ArchiveOptions{
             extension:"zip".into(),level:5,password:String::new(),volume_bytes:None,recursive:true,append:false,
         };
-        assert!(create_with_progress_policy(&[source.clone()],&dest,&options,None,&AtomicBool::new(false),None,true).is_err());
+        assert!(create_with_progress_policy(&[source.clone()],&dest,&options,&AtomicBool::new(false),None,true).is_err());
         assert_eq!(fs::read(&dest).unwrap(),b"do not overwrite");
         assert_eq!(fs::read(&source).unwrap(),b"source");
         assert_eq!(fs::read_dir(&root).unwrap().count(),2);
@@ -3947,7 +3769,7 @@ mod tests {
         let entries=list(&archive,None).unwrap();
         assert_eq!(entries.len(),4);
         let out=root.join("out");
-        extract_entries_with_program(&archive,&out,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,&mut |_,_|None,None,&mut |_,_,_|{}).unwrap();
+        extract_entries(&archive,&out,&[],None,&cancel,&mut |_,_|ConflictChoice::Cancel,&mut |_,_|None,&mut |_,_,_|{}).unwrap();
         for path in &sources {assert_eq!(fs::read(out.join(path.file_name().unwrap())).unwrap(),fs::read(path).unwrap());}
         assert!(!out.join("sub").exists());
         fs::remove_dir_all(root).unwrap();
@@ -4029,7 +3851,7 @@ mod tests {
         let record = seen.clone();
         let sink: ProgressSink = std::sync::Arc::new(move |percent, name| record.lock().unwrap().push((percent, name.to_owned())));
         let options = crate::commands::ArchiveOptions { extension: "7z".into(), level: 5, password: String::new(), volume_bytes: None, recursive: true, append: false };
-        create_with_progress(&[p.join("noise.bin")], &p.join("out.7z"), &options, None, &AtomicBool::new(false), Some(sink)).unwrap();
+        create_with_progress(&[p.join("noise.bin")], &p.join("out.7z"), &options, &AtomicBool::new(false), Some(sink)).unwrap();
         let seen = seen.lock().unwrap();
         assert!(!seen.is_empty(), "progress was reported");
         assert!(seen.iter().all(|(percent, _)| *percent <= 100), "{seen:?}");
@@ -4169,8 +3991,8 @@ mod safety_tests {
         let destination=p.join("out");
         fs::create_dir(&destination).unwrap();
         fs::write(destination.join("payload"),b"original").unwrap();
-        let result=extract_entries_with_program(&archive,&destination,&[],None,&AtomicBool::new(false),
-            &mut |_,_|ConflictChoice::Overwrite,&mut |_,_|None,None,&mut |_,_,_|{});
+        let result=extract_entries(&archive,&destination,&[],None,&AtomicBool::new(false),
+            &mut |_,_|ConflictChoice::Overwrite,&mut |_,_|None,&mut |_,_,_|{});
         assert!(result.is_err());
         assert_eq!(fs::read(destination.join("payload")).unwrap(),b"original");
         assert!(fs::read_dir(&p).unwrap().all(|e|!e.unwrap().file_name().to_string_lossy().starts_with(".ndr-")));
@@ -4323,7 +4145,7 @@ mod configured_tests {
     use super::*;
     use crate::commands::ArchiveOptions;
     #[test]
-    fn configured_creation_honors_volume_size_and_custom_templates_are_staged() {
+    fn configured_creation_honors_volume_size_encryption_and_rejects_unsupported_writer() {
         let p = super::tests::fixture();
         fs::write(p.join("data.bin"), vec![42; 65536]).unwrap();
         let cancel = AtomicBool::new(false);
@@ -4355,26 +4177,16 @@ mod configured_tests {
             password: "secret".into(),
             ..options
         };
-        let program = ExternalProgram {
-            program: seven_zip_path().unwrap(),
-            create_template: Some(
-                "a -tzip -mx={level} -mem=AES256 -p{password} -sccUTF-8 {archive} {sources}".into(),
-            ),
-            extract_template: Some(
-                "x {archive} -o{destination} -y -sccUTF-8 -p{password} {keys}".into(),
-            ),
-        };
-        create_with_program(
+        create_configured(
             &[p.join("data.bin")],
-            &p.join("custom.zip"),
+            &p.join("encrypted.zip"),
             &options,
-            Some(&program),
             &cancel,
         )
         .unwrap();
         let mut asked = 0;
-        extract_interactive_with_program(
-            &p.join("custom.zip"),
+        extract_interactive(
+            &p.join("encrypted.zip"),
             &p.join("out"),
             None,
             &cancel,
@@ -4384,22 +4196,17 @@ mod configured_tests {
                 asked += 1;
                 Some("secret".into())
             },
-            Some(&program),
         )
         .unwrap();
         assert_eq!(asked, 1);
         assert_eq!(fs::read(p.join("out/data.bin")).unwrap(), vec![42; 65536]);
         fs::write(p.join("protected.zip"), b"old archive").unwrap();
-        let bad = ExternalProgram {
-            create_template: Some("a -tzip -invalid-switch {archive} {sources}".into()),
-            ..program
-        };
+        let bad = ArchiveOptions { extension: "rar".into(), ..options.clone() };
         assert!(
-            create_with_program(
+            create_configured(
                 &[p.join("data.bin")],
                 &p.join("protected.zip"),
-                &options,
-                Some(&bad),
+                &bad,
                 &cancel
             )
             .is_err()
@@ -4438,8 +4245,8 @@ mod entry_tests {
             ("duplicate basename", vec!["One/duplicate.txt".into(), "Two/duplicate.txt".into()], "collide"),
         ] {
             let destination = root.join(format!("should-not-exist-{label}"));
-            let error = extract_entries_with_program(&archive, &destination, &keys, None, &cancel,
-                &mut |_, _| ConflictChoice::Cancel, &mut |_, _| None, None, &mut |_, _, _| {}).unwrap_err();
+            let error = extract_entries(&archive, &destination, &keys, None, &cancel,
+                &mut |_, _| ConflictChoice::Cancel, &mut |_, _| None, &mut |_, _, _| {}).unwrap_err();
             assert!(error.contains(expected), "{label}: unexpected error: {error}");
             assert!(!destination.exists(), "{label}: invalid selections must not create a destination");
             assert_eq!(fs::read(&archive).unwrap(), original, "{label}: source archive is unchanged");
@@ -4448,8 +4255,8 @@ mod entry_tests {
         // original capitalization must not make the inner parent reappear in
         // the destination when stripping a selected entry's parent prefix.
         let destination = root.join("casefolded-selected-copy");
-        extract_entries_with_program(&archive, &destination, &["assets/fonts/casesensitive.txt".into()], None,
-            &cancel, &mut |_, _| ConflictChoice::Cancel, &mut |_, _| None, None, &mut |_, _, _| {}).unwrap();
+        extract_entries(&archive, &destination, &["assets/fonts/casesensitive.txt".into()], None,
+            &cancel, &mut |_, _| ConflictChoice::Cancel, &mut |_, _| None, &mut |_, _, _| {}).unwrap();
         assert_eq!(fs::read(destination.join("CaseSensitive.TXT")).unwrap(), b"safe selected payload");
         assert!(!destination.join("Assets").exists(), "do not re-create the archive's full path for a selected file");
         assert_eq!(fs::read(&archive).unwrap(), original);
@@ -4696,7 +4503,7 @@ mod entry_tests {
         create_configured(&[root.join("src/a.txt"), root.join("src/dir")], &full, &options("zip", false), &cancel).unwrap();
         let destination = root.join("picked");
         let mut steps = vec![];
-        extract_entries_with_program(&full, &destination, &["DIR".into()], None, &cancel, &mut |_, _| ConflictChoice::Overwrite, &mut |_, _| None, None, &mut |done, total, _| steps.push((done, total))).unwrap();
+        extract_entries(&full, &destination, &["DIR".into()], None, &cancel, &mut |_, _| ConflictChoice::Overwrite, &mut |_, _| None, &mut |done, total, _| steps.push((done, total))).unwrap();
         assert!(destination.join("dir/deep/c.txt").is_file() && !destination.join("a.txt").exists());
         assert_eq!(steps.last(), Some(&(3, 3)), "dir, deep, c.txt");
         let entries = list(&full, None).unwrap();
@@ -4848,43 +4655,4 @@ mod entry_tests {
         }
     }
 
-    #[test]
-    fn whole_archive_extraction_with_an_external_program_moves_everything_into_the_folder() {
-        let root = super::tests::fixture();
-        fs::create_dir_all(root.join("src/inner")).unwrap();
-        fs::write(root.join("src/inner/b.txt"), b"inside").unwrap();
-        fs::write(root.join("src/a.txt"), b"top").unwrap();
-        let cancel = AtomicBool::new(false);
-        let archive = root.join("pack.zip");
-        create(&[root.join("src/inner"), root.join("src/a.txt")], &archive, None, &cancel).unwrap();
-        // Whole extraction without a listing (C# ExtractExternalWithPasswordPromptAsync): the bundled 7-Zip and an extract format in place of the external program.
-        let program = ExternalProgram { program: seven_zip_path().unwrap(), create_template: None, extract_template: Some("x {archive} -o{destination} -y {keys}".into()) };
-        let destination = root.join("pack");
-        extract_whole_with_program(&archive, &destination, None, &program, &cancel).unwrap();
-        assert_eq!(fs::read(destination.join("a.txt")).unwrap(), b"top");
-        assert_eq!(fs::read(destination.join("inner/b.txt")).unwrap(), b"inside");
-        // No staging folder is left behind.
-        assert!(!fs::read_dir(&root).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".ndr-whole-")));
-        // When the name already exists, it does not overwrite and fails.
-        assert!(extract_whole_with_program(&archive, &destination, None, &program, &cancel).is_err());
-        assert_eq!(fs::read(destination.join("a.txt")).unwrap(), b"top");
-        // C# RunExternalExtractWithPasswordPromptAsync: on a password diagnostic (7-Zip syntax) asks and extracts again with that password. Wrong asks again, cancel ends.
-        let secret = root.join("secret.zip");
-        create(&[root.join("src/a.txt")], &secret, Some("s3cret"), &cancel).unwrap();
-        let program = ExternalProgram { extract_template: Some("x {archive} -o{destination} -y -p{password} {keys}".into()), ..program };
-        let mut asked = 0;
-        let mut answers = |_: &Path| {
-            asked += 1;
-            Some(if asked == 1 { "wrong" } else { "s3cret" }.to_owned())
-        };
-        let unlocked = root.join("secret");
-        extract_whole_with_program_with_passwords(&secret, &unlocked, None, &program, &cancel, &mut answers).unwrap();
-        assert_eq!((asked, fs::read(unlocked.join("a.txt")).unwrap()), (2, b"top".to_vec()));
-        let mut cancelled = |_: &Path| None;
-        assert_eq!(extract_whole_with_program_with_passwords(&secret, &root.join("secret2"), None, &program, &cancel, &mut cancelled), Err("Archive password request cancelled".into()));
-        assert!(!root.join("secret2").exists());
-        assert!(external_password_failure("7-Zip failed (exit code: 2): ERROR: Wrong password : a.txt") && external_password_failure("x\nEnter password (will not be echoed):"));
-        assert!(!external_password_failure("ERROR: a password.txt : cannot open"));
-        fs::remove_dir_all(root).unwrap();
-    }
 }

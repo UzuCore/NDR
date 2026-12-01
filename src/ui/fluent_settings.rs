@@ -1038,6 +1038,13 @@ mod tests { use super::*;
             let pages: Vec<_> = form.tabs.iter().enumerate().map(|(p, rows)| project_page(&form,p,rows)).collect();
             assert_eq!(pages.len(), 9, "{code}");
             assert_eq!(form.tab_titles.len(), 9, "{code}");
+            // Test the actual Fluent projection, not just the settings
+            // model: the old disabled archive controls were decorations.
+            assert_eq!(pages[4].iter().filter(|i|i.kind==7).count(),1,"{code}: obsolete group");
+            let programs:Vec<_>=pages[4].iter().filter(|i|i.kind==3).collect();
+            assert_eq!(programs.len(),2,"{code}: obsolete archive path fields");
+            assert!(programs.iter().all(|i|i.enabled&&!i.read_only&&i.geometry[1]<100.0&&matches!(i.key.as_str(),"TextViewerPath"|"TextEditorPath")),"{code}: text programs must occupy the first group");
+            assert!(pages[3].iter().filter(|i|i.kind==2).all(|i|i.target!=Target::None),"{code}: obsolete disabled option");
             assert_ne!(form.tab_titles[8], "NDR", "{code}: missing laboratory translation");
             for (p, items) in pages.iter().enumerate() {
                 for item in items {

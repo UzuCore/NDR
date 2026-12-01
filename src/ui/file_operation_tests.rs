@@ -729,7 +729,7 @@ fn adding_to_a_multivolume_archive_rebuilds_it_like_csharp() {
     let noise: Vec<u8> = (0..1_572_864).map(|_| { state ^= state << 13; state ^= state >> 17; state ^= state << 5; (state >> 24) as u8 }).collect();
     fs::write(left.join("noise.bin"), &noise).unwrap();
     let options = ndr::commands::ArchiveOptions { extension: "7z".into(), level: 1, password: String::new(), volume_bytes: Some(1024 * 1024), recursive: true, append: false };
-    ndr::archive::create_with_program(&[left.join("noise.bin")], &left.join("set.7z"), &options, None, &AtomicBool::new(false)).unwrap();
+    ndr::archive::create_configured(&[left.join("noise.bin")], &left.join("set.7z"), &options, &AtomicBool::new(false)).unwrap();
     let first = left.join("set.7z.001");
     assert!(first.exists() && left.join("set.7z.002").exists());
     // Add: choose 7z and target the first volume in the current folder (the archive always goes to the current pane folder).

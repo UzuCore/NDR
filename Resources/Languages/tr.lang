@@ -555,7 +555,6 @@ Form.Caption=Arşiv oluştur
 Caption.chkRecursive=Alt klasörleri dahil et(&E)
 Caption.btnCancel=İptal
 Caption.btnOk=Tamam
-Caption.lExtProg=Arşiv programı(&X)
 Caption.lFileName=Arşiv adı(&F)
 Caption.lVolume=Parça boyutu(&S)
 
@@ -728,7 +727,6 @@ combobox.cbcolumn2=Otomatik;1;2;3;4;5;6
 caption.chkoverlayicons=Kabuk simgesi kaplamalarını göster
 caption.tntlabel3=px
 caption.tntlabel66=^F1 = Ctrl + F1
-groupbox.gbarchive=Arşiv uygulamaları
 listviewcols.lvfunctionkey=Tuş;Etiket;Eylem
 caption.btnlistfont=Yazı tipi seç
 caption.btntreefont=Yazı tipi seç
@@ -744,7 +742,6 @@ caption.lactivatekey=Etkinleştirme kısayolu
 caption.lwinkey=Windows tuşu +
 caption.lapplyafterrestart=Yeniden başlatınca uygulanır.
 caption.chkdrivefolders=Her sürücünün son klasörünü hatırla
-caption.chkuseextarcprogram=Harici arşiv uygulaması kullan
 caption.chkplaywave=WAV oynatmayı etkinleştir
 groupbox.gbstartpath=Başlangıç konumları
 groupbox.gbmyfolders=Özel klasörler

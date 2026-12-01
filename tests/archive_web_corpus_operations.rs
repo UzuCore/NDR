@@ -11,10 +11,10 @@ fn sha(path: &Path) -> String {
 }
 
 fn selected_copy(source: &Path, key: &str, destination: &Path, stop: &AtomicBool) -> Result<(), String> {
-    archive::extract_entries_with_program(
+    archive::extract_entries(
         source, destination, &[key.to_owned()], None, stop,
         &mut |_, _| ConflictChoice::Cancel,
-        &mut |_, _| None, None, &mut |_, _, _| {},
+        &mut |_, _| None, &mut |_, _, _| {},
     )?;
     let basename = key.rsplit(['/', '\\']).next().unwrap_or("");
     if !destination.join(basename).is_file() {

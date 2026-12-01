@@ -634,12 +634,6 @@ pub fn import_ini(path: &Path) -> Result<Settings, String> {
         ("UseExplorerMenu", "Operation", "explorermenu", false),
         ("ShowDeleteButton", "Operation", "showdelbtn", true),
         (
-            "UseExternalArchivePrograms",
-            "Operation",
-            "useextarc",
-            false,
-        ),
-        (
             "CheckForUpdatesOnStartup",
             "Operation",
             "checkupdate",
@@ -924,18 +918,6 @@ pub fn import_ini(path: &Path) -> Result<Settings, String> {
         "FunctionKeys".into(),
         json!(raw_section(&content, "FuncKey")),
     );
-    let programs: BTreeMap<_, _> = ["rar", "arj", "ace", "alz"]
-        .iter()
-        .map(|name| {
-            (
-                *name,
-                expand_setting(get("ExtProg", &format!("{name}prog")).unwrap_or("")),
-            )
-        })
-        .collect();
-    settings
-        .values
-        .insert("ExternalPrograms".into(), json!(programs));
     let special: BTreeMap<_, _> = [
         ("Documents", "path_documents"),
         ("Pictures", "path_pictures"),
@@ -2704,6 +2686,17 @@ mod tests {
             cached.translate_pair("이름 바꾸기", "Rename"),
             "이름 바꾸기"
         );
+    }
+    #[test]
+    fn legacy_archive_program_preferences_are_inert_but_text_apps_import(){
+        let root=sandbox("retired-archive-programs");let file=root.join("nexusfile.ini");
+        fs::write(&file,"[Operation]\nuseextarc=1\n[ExtProg]\nrarprog=untrusted-rar.exe\narjprog=untrusted-arj.exe\naceprog=untrusted-ace.exe\nalzprog=untrusted-alz.exe\ntextviewer=viewer.exe\ntexteditor=editor.exe\n").unwrap();
+        let settings=import_ini(&file).unwrap();
+        for key in ["UseExternalArchivePrograms","ExternalPrograms","ExternalArchiveArgumentTemplates","ExternalArchiveExtractArgumentTemplates"]{
+            assert!(!settings.values.contains_key(key),"obsolete preference was imported: {key}");
+        }
+        assert_eq!(settings.text("TextViewerPath",""),"viewer.exe");assert_eq!(settings.text("TextEditorPath",""),"editor.exe");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn ini_maps_real_keys_and_preserves_unmapped_values() {

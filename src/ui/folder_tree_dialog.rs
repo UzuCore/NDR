@@ -1046,11 +1046,16 @@ impl FolderTreeForm {
     /// F5 refreshes verified coverage, not the entire drive. Keep the live
     /// model interactive and commit the worker's copy only on success.
     fn refresh_incremental(&mut self){
+        self.refresh_scope(None);
+    }
+
+    fn refresh_scope(&mut self,scope:Option<String>){
         if self.scan.is_some(){return;}
-        if self.tree.is_empty(){self.start_scan_cached(None,self.opened_path(),true);return;}
+        if self.tree.is_empty(){if scope.is_none(){self.start_scan_cached(None,self.opened_path(),true);}return;}
         self.after_full=None;self.cancel_validation();self.auto.cancel_read();
         let root=PathBuf::from(&self.drive);let options=self.options.clone();
         let mut tree=self.tree.clone();let mut partial=self.partial.clone();let mut persistent=self.persistent.clone();
+        let mut previous_observed=if scope.is_some(){self.observed.clone()}else{Observations::new()};
         let then_path=self.focused.map(|i|self.tree.full_path(i));let target=then_path.clone();
         let cache_folder=self.tree_folder.clone();let wake=self.wake.clone();
         let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();
@@ -1064,10 +1069,14 @@ impl FolderTreeForm {
                 if last.elapsed()>=Duration::from_millis(50){if let Ok(mut text)=shown.try_lock(){*text=path.to_string_lossy().into_owned();last=Instant::now();}}
             };
             let was_partial=partial.is_some();
-            let stats=folder_snapshot::refresh(&mut tree,&mut partial,&mut persistent,&root,&options,&flag,&mut progress);
+            let stats=if let Some(scope)=scope.as_deref(){
+                folder_snapshot::refresh_subtree(&mut tree,&mut partial,&mut persistent,&root,Path::new(scope),&options,&flag,&mut progress)
+            }else{folder_snapshot::refresh(&mut tree,&mut partial,&mut persistent,&root,&options,&flag,&mut progress)};
             let refresh_unchanged=stats.is_some_and(|s|s.changed==0);
             if stats.is_none(){
-                if flag.load(Ordering::Relaxed){return;}
+                // A failed branch refresh must never silently turn into a
+                // drive-wide scan or graft an unverified subtree.
+                if flag.load(Ordering::Relaxed)||scope.is_some(){if let Some(ctx)=wake.as_ref(){ctx.request_repaint();}return;}
                 // Invalid root/proof bounds cannot authorize reuse. A lazy
                 // view falls back to a fresh ancestor preview, not a drive scan.
                 if was_partial{
@@ -1085,14 +1094,17 @@ impl FolderTreeForm {
                 let file=folder_tree::cache_file(&cache_folder,&root,native::volume_serial(&root),&options);
                 // Only bounded recent observations are retained. The watcher
                 // stays armed and any intervening notifications remain queued.
-                let now=Instant::now();let mut observed=Observations::new();
-                let mut at=tree.root;
+                let now=Instant::now();let mut observed=std::mem::take(&mut previous_observed);
+                let scope_item=scope.as_ref().and_then(|p|tree.find_path(p));
+                if let Some(scope)=scope.as_ref(){observed.retain(|p,_|!p.starts_with(Path::new(scope)));}
+                let mut at=scope_item.or(tree.root);
                 while let Some(i)=at{
                     if observed.len()>=OBSERVATION_COUNT{break;}
                     if partial.as_ref().map_or_else(||options.max_level.is_none_or(|d|d==0||tree.items[i].level<d),|known|known.contains(&i)){
                         observe(&mut observed,PathBuf::from(tree.full_path(i)),now);
                     }
                     at=tree.next_visible(i);
+                    if let Some(start)=scope_item{at=at.filter(|&n|tree.items[n].level>tree.items[start].level);}
                 }
                 let _=tx.send(TreeLoad{tree,refresh_unchanged,file:Some(file),dirty:true,cached:false,preview:false,observed,view:None,parked:None,partial,persistent});
             }
@@ -2919,13 +2931,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
                 form.start_scan(None, then);
             }
             "subRefresh" => {
-                if let Some(item) = focused.filter(|i| Some(*i) != form.tree.root) {
-                    let path = form.tree.full_path(item);
-                    form.start_scan(Some(path.clone()), Some(path));
-                } else if focused.is_some() {
-                    let then = focused.map(|i| form.tree.full_path(i));
-                    form.start_scan(None, then);
-                }
+                if let Some(item)=focused{form.refresh_scope(Some(form.tree.full_path(item)));}
             }
             _ => {}
         }
@@ -3479,6 +3485,96 @@ mod tests {
         drop(form);fs::remove_dir_all(owned).unwrap();
     }
     #[test]
+    fn f10_f6_incremental_is_scoped_and_retains_global_change_history(){
+        let owned=owned_root("f6-scoped-delta");let drive=owned.join("drive");let profile=owned.join("profile");
+        for i in 0..50{fs::create_dir_all(drive.join(format!("outside-{i:02}/leaf"))).unwrap();}
+        fs::create_dir_all(drive.join("a/old/leaf")).unwrap();fs::create_dir_all(drive.join("a/keep/leaf")).unwrap();
+        fs::create_dir_all(drive.join("b/old")).unwrap();
+        let mut form=new_form(&drive,&profile);form.start_scan(None,None);wait_scan(&mut form);
+        let find=|form:&FolderTreeForm,p:&str|form.tree.find_path(&drive.join(p).to_string_lossy());
+        let a=find(&form,"a").unwrap();let keep=find(&form,"a/keep/leaf").unwrap();let outside=find(&form,"outside-20/leaf").unwrap();
+        form.focus(Some(a),1);let scope=form.tree.full_path(a);let cursor=form.persistent.cursor.clone();
+        let outside_stamp=form.persistent.stamps.get(&drive.join("outside-20")).map(|s|serde_json::to_vec(s).unwrap());
+        fs::rename(drive.join("a/old"),drive.join("a/renamed")).unwrap();fs::create_dir_all(drive.join("a/new/deep/leaf")).unwrap();
+        fs::remove_dir_all(drive.join("b/old")).unwrap();fs::create_dir_all(drive.join("b/new/leaf")).unwrap();
+        form.refresh_scope(Some(scope.clone()));wait_scan(&mut form);
+        assert_eq!(form.focused,Some(a));assert_eq!(find(&form,"a/keep/leaf"),Some(keep));assert_eq!(find(&form,"outside-20/leaf"),Some(outside));
+        assert!(find(&form,"a/old").is_none());assert!(find(&form,"a/renamed/leaf").is_some());assert!(find(&form,"a/new/deep/leaf").is_some());
+        assert!(find(&form,"b/old").is_some());assert!(find(&form,"b/new").is_none());assert!(form.partial.is_none());
+        assert!(form.persistent.stats.checked<20);assert!(form.persistent.stats.enumerated<10);assert_eq!(form.persistent.cursor,cursor);
+        assert_eq!(form.persistent.stamps.get(&drive.join("outside-20")).map(|s|serde_json::to_vec(s).unwrap()),outside_stamp);
+        let ptr=form.tree.items.as_ptr();let lines=form.tree.to_lines();form.refresh_scope(Some(scope.clone()));wait_scan(&mut form);
+        assert_eq!(form.tree.items.as_ptr(),ptr);assert_eq!(form.tree.to_lines(),lines);assert_eq!(form.persistent.stats.enumerated,0);
+        assert_eq!(form.persistent.cursor,cursor);
+        form.refresh_incremental();wait_scan(&mut form);
+        assert!(find(&form,"b/old").is_none());assert!(find(&form,"b/new/leaf").is_some(),"F6 must not consume unrelated F5 journal history");
+        let lines=form.tree.to_lines();form.refresh_scope(Some(scope));form.scan.as_ref().unwrap().cancel.store(true,Ordering::Relaxed);wait_scan(&mut form);
+        assert_eq!(form.tree.to_lines(),lines);drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_f6_explicit_depth_and_missing_scope_are_safe(){
+        let owned=owned_root("f6-depth");let drive=owned.join("drive");let profile=owned.join("profile");
+        fs::create_dir_all(drive.join("a/child/deep/leaf")).unwrap();fs::create_dir_all(drive.join("b/child/deep")).unwrap();
+        let mut form=new_form(&drive,&profile);form.options.max_level=Some(2);form.start_scan(None,None);wait_scan(&mut form);
+        let a=form.tree.find_path(&drive.join("a").to_string_lossy()).unwrap();form.focus(Some(a),1);let scope=form.tree.full_path(a);
+        assert!(form.tree.find_path(&drive.join("a/child/deep").to_string_lossy()).is_none());
+        form.refresh_scope(Some(scope.clone()));wait_scan(&mut form);
+        assert!(form.tree.find_path(&drive.join("a/child/deep/leaf").to_string_lossy()).is_some());
+        assert!(form.tree.find_path(&drive.join("b/child/deep").to_string_lossy()).is_none());assert!(form.partial.is_some());
+        let lines=form.tree.to_lines();let known=form.partial.clone();form.refresh_scope(Some(drive.join("missing").to_string_lossy().into_owned()));wait_scan(&mut form);
+        assert_eq!(form.tree.to_lines(),lines);assert_eq!(form.partial,known);
+        fs::rename(drive.join("a"),drive.join("moved-a")).unwrap();form.refresh_scope(Some(scope));wait_scan(&mut form);
+        assert_eq!(form.tree.to_lines(),lines,"unreadable branch must not replace the tree");
+        form.refresh_incremental();wait_scan(&mut form);assert!(form.tree.find_path(&drive.join("a").to_string_lossy()).is_none());
+        drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    #[ignore="owned WSL fixture specified by NDR_F10_QA_ROOT"]
+    fn f10_f6_wsl_scoped_refresh(){
+        let root=PathBuf::from(std::env::var_os("NDR_F10_QA_ROOT").expect("owned WSL fixture"));
+        assert!(root.to_string_lossy().starts_with(r"\\wsl.localhost\Ubuntu\tmp\ndr-f10-qa-"));
+        assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-f10-owned");
+        let drive=root.join("manual-f6");let profile=owned_root("manual-f6-wsl-profile");
+        fs::create_dir_all(drive.join("a/old/leaf")).unwrap();fs::create_dir_all(drive.join("b/unvisited/deep")).unwrap();
+        let mut form=lazy_form(&drive,&profile);form.start_scan_cached(None,None,true);wait_scan(&mut form);
+        let a=form.tree.find_path(&drive.join("a").to_string_lossy()).unwrap();form.focus(Some(a),1);let scope=form.tree.full_path(a);
+        form.refresh_scope(Some(scope.clone()));wait_scan(&mut form);
+        assert!(form.tree.find_path(&drive.join("a/old/leaf").to_string_lossy()).is_some());assert!(form.tree.find_path(&drive.join("b/unvisited").to_string_lossy()).is_none());
+        fs::remove_dir_all(drive.join("a/old")).unwrap();fs::create_dir_all(drive.join("a/new/deep/leaf")).unwrap();
+        form.refresh_scope(Some(scope));wait_scan(&mut form);
+        assert!(form.tree.find_path(&drive.join("a/old").to_string_lossy()).is_none());assert!(form.tree.find_path(&drive.join("a/new/deep/leaf").to_string_lossy()).is_some());
+        assert!(form.tree.find_path(&drive.join("b/unvisited").to_string_lossy()).is_none());assert!(form.partial.is_some());
+        eprintln!("F6_WSL scoped_checked={} enumerated={} total_visible_model={}",form.persistent.stats.checked,form.persistent.stats.enumerated,form.tree.count());
+        drop(form);fs::remove_dir_all(drive).unwrap();fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    #[ignore="owned local F6 subtree delta versus forced subtree scan benchmark"]
+    fn f10_f6_scoped_owned_benchmark(){
+        let owned=owned_root("f6-benchmark");let drive=owned.join("drive");let profile=owned.join("profile");
+        for i in 0..20{for j in 0..9{fs::create_dir_all(drive.join(format!("a/b{i:02}/leaf{j:02}"))).unwrap();}}
+        for i in 0..40{for j in 0..19{fs::create_dir_all(drive.join(format!("outside/b{i:02}/leaf{j:02}"))).unwrap();}}
+        let mut form=new_form(&drive,&profile);form.start_scan(None,None);wait_scan(&mut form);
+        let scope=drive.join("a");let target=scope.to_string_lossy().into_owned();
+        for round in 0..3{
+            fs::create_dir(scope.join(format!("extra-{round}"))).unwrap();if round>0{fs::remove_dir(scope.join(format!("extra-{}",round-1))).unwrap();}
+            let t=Instant::now();form.refresh_scope(Some(target.clone()));wait_scan(&mut form);let delta=t.elapsed().as_secs_f64()*1000.0;let stats=form.persistent.stats;
+            assert_eq!(stats.enumerated,2);assert_eq!(stats.checked,202);
+            let paths=|tree:&Tree|{let mut p=Vec::new();let mut at=tree.root;while let Some(i)=at{p.push(tree.full_path(i));at=tree.next_any(i);}p};
+            let expected=paths(&form.tree);
+            // This is the previous F6 worker/graft path, including startup
+            // and publication costs rather than timing only the decoder.
+            let t=Instant::now();form.start_scan(Some(target.clone()),Some(target.clone()));wait_scan(&mut form);let full=t.elapsed().as_secs_f64()*1000.0;
+            assert_eq!(paths(&form.tree),expected);let lines=form.tree.to_lines();
+            let t=Instant::now();form.refresh_scope(Some(target.clone()));wait_scan(&mut form);let clean=t.elapsed().as_secs_f64()*1000.0;assert_eq!(form.persistent.stats.enumerated,0);assert_eq!(form.tree.to_lines(),lines);
+            eprintln!("F6_BENCH round={} total={} scope=202 enumerated={} delta_ms={:.3} fresh_ms={:.3} clean_ms={:.3}",round+1,form.tree.count(),stats.enumerated,delta,full,clean);
+        }
+        drop(form);fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
     fn f10_incremental_and_forced_refresh_keyboard_dispatch_and_localization(){
         let owned=owned_root("f5-keyboard");let drive=owned.join("drive");let profile=owned.join("profile");
         fs::create_dir_all(drive.join("a/deep")).unwrap();let mut form=lazy_form(&drive,&profile);
@@ -3503,6 +3599,11 @@ mod tests {
         assert!(form.partial.is_some());paint(&mut form,vec![key(egui::Modifiers::CTRL)]);
         assert!(form.scan.as_ref().is_some_and(|s|!s.incremental_refresh&&!s.preview_ready));wait_scan(&mut form);
         assert!(form.partial.is_none());assert!(form.tree.find_path(&drive.join("a/deep").to_string_lossy()).is_some());
+        let a=form.tree.find_path(&drive.join("a").to_string_lossy()).unwrap();form.focus(Some(a),1);
+        fs::create_dir_all(drive.join("a/new/leaf")).unwrap();
+        paint(&mut form,vec![egui::Event::Key{key:egui::Key::F6,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}]);
+        assert!(form.scan.as_ref().is_some_and(|s|s.incremental_refresh&&s.preview_ready));wait_scan(&mut form);
+        assert!(form.tree.find_path(&drive.join("a/new/leaf").to_string_lossy()).is_some());assert!(form.persistent.stats.checked<10);
         drop(form);fs::remove_dir_all(owned).unwrap();
     }
 
@@ -3606,7 +3707,7 @@ mod tests {
         let a=form.tree.find_path(&drive.join("a").to_string_lossy()).unwrap();
         let target=form.tree.full_path(a);
         assert!(form.partial.is_some()&&form.unknown_children(a));
-        form.start_scan(Some(target.clone()),Some(target.clone()));wait_scan(&mut form);
+        form.focus(Some(a),1);form.refresh_scope(Some(target.clone()));wait_scan(&mut form);
         let z=form.tree.find_path(&drive.join("a/x/y/z").to_string_lossy()).unwrap();
         assert!(!form.unknown_children(z)&&!form.expandable(z));
         assert!(form.partial.is_some()&&form.tree.find_path(&drive.join("b/x").to_string_lossy()).is_none());

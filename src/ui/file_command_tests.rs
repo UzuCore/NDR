@@ -3151,7 +3151,7 @@ fn archive_conflicts_ask_and_drops_into_archive_folders() {
     wait_listing(&mut app, &ctx);
     let read = |key: &str| {
         let out = root.join(format!("read-{}-{}", key.replace('/', "-"), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        ndr::archive::extract_entries_with_program(&zip, &out, &[key.into()], None, &std::sync::atomic::AtomicBool::new(false), &mut |_, _| ndr::fsops::ConflictChoice::Overwrite, &mut |_, _| None, None, &mut |_, _, _| {}).unwrap();
+        ndr::archive::extract_entries(&zip, &out, &[key.into()], None, &std::sync::atomic::AtomicBool::new(false), &mut |_, _| ndr::fsops::ConflictChoice::Overwrite, &mut |_, _| None, &mut |_, _, _| {}).unwrap();
         fs::read_to_string(out.join(key.rsplit('/').next().unwrap())).unwrap()
     };
     let wait_conflict = |app: &mut App| -> (PathBuf, bool, Option<u64>, bool) {

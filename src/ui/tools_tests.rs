@@ -585,7 +585,6 @@ fn archive_window_has_no_external_program_formats() {
     app.dispatch("createArchive", &ctx);
     let formats: Vec<String> = archive_form(&app).formats.iter().map(|f| f.extension.clone()).collect();
     assert!(!formats.iter().any(|f| f == "rar" || f == "arj"), "{formats:?}");
-    assert!(archive_form(&app).formats.iter().all(|f| f.program.is_none() && f.builtin));
     let _ = fs::remove_dir_all(root);
 }
 
@@ -1313,8 +1312,8 @@ fn alz_and_egg_are_not_creation_formats() {
     assert!(!formats.iter().any(|f| f.extension == "egg" || f.extension == "alz"), "no ALZ/EGG creation");
     let tar = formats.iter().find(|f| f.extension == "tar").cloned().expect("tar");
     let choice = |password: &str| super::archive_dialog::ArchiveChoice { format: tar.clone(), format_index: 2, preset: 0, level: 0, password: password.into(), volume: None, recursive: true, output: None };
-    assert!(matches!(app.archive_program(&choice("")), Ok(None)));
-    assert_eq!(app.archive_program(&choice("secret")).unwrap_err(), ".tar 형식은 암호를 넣을 수 없습니다.");
+    assert!(matches!(app.validate_archive_choice(&choice("")), Ok(())));
+    assert_eq!(app.validate_archive_choice(&choice("secret")).unwrap_err(), ".tar 형식은 암호를 넣을 수 없습니다.");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -1464,7 +1463,7 @@ fn unreadable_archives_are_not_handed_to_an_external_program() {
     fs::write(&ace, b"not an archive").unwrap();
     let seven = ndr::archive::seven_zip_path().unwrap();
     app.settings.values.insert("ExternalPrograms".into(), serde_json::json!({ "ace": seven.to_string_lossy() }));
-    app.open_with_external_archive_program(0, ace, true);
+    app.warn_unsupported_archive(ace);
     assert!(app.job.is_none(), "no extraction job");
     assert!(app.msgboxes.last().is_some_and(|m| m.text == "The .ace format cannot be opened."), "{:?}", app.msgboxes.last().map(|m| m.text.clone()));
     let _ = fs::remove_dir_all(root);

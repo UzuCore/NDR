@@ -389,9 +389,6 @@ impl Settings {
         }
         let missing_extensions=!self.values.get("ExtensionColors").is_some_and(Value::is_object);
         for key in [
-            "ExternalPrograms",
-            "ExternalArchiveArgumentTemplates",
-            "ExternalArchiveExtractArgumentTemplates",
             "FunctionKeys",
             "FunctionKeyBindings",
             "KeyboardShortcuts",

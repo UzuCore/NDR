@@ -288,7 +288,6 @@ fn original_pages(built: Vec<Vec<Row>>, language: &compat::Language, _ko: bool) 
         take("DefaultDeleteButton", l("Caption.lDefDelBtn", "Default Button :")),
         take("EscapeKeyAction", l("Caption.lESC", "ESC function:")),
     ];
-    // The original gbArchive (external archivers ARJ, RAR, 7Z, ALZ) was removed (user request: archives always use the bundled 7-Zip).
     let programs = vec![
         section("GroupBox.gbPrograms", "External Program"),
         take("TextViewerPath", l("Caption.lView", "View:")),
@@ -651,7 +650,6 @@ impl SettingsForm {
         ]);
 
         // External programs.
-        // External archivers (original chkUseExtArcProgram, the C# per-format programs and arguments) are not used (user request).
         let mut programs = vec![
             check("UseCopyHandler", language.localized("NDR.UI_SETTINGS_USE_THE_REGISTERED_EXTERNAL_A57224", "등록한 외부 복사 프로그램 사용", "Use the registered external copy program"), false),
             Row::Program { key: "TextViewerPath".into(), label: language.localized("NDR.UI_SETTINGS_TEXT_VIEWER_PROGRAM_BF3C33", "텍스트 보기 프로그램", "Text viewer program"), value: text_of(&draft, "TextViewerPath") },
@@ -707,8 +705,6 @@ impl SettingsForm {
             ("GroupBox.gbFormat", "Format"),
             ("Caption.TntLabel3", "pixel"),
             ("GroupBox.gbTreeFont", "Font"),
-            ("GroupBox.gbArchive", "External Archive Programs"),
-            ("Caption.chkUseExtArcProgram", "Use external archive programs"),
             ("GroupBox.gbPrograms", "External Program"),
             ("GroupBox.gbMyFolders", "Paths"),
             ("Caption.lHelpPath", "Leave blank to use system default path"),

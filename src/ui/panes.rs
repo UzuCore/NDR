@@ -2062,9 +2062,9 @@ impl App {
             return;
         }
         // C# OpenItemAsync: IsArchive (format table) → open the first volume with GetArchiveFirstVolumePath.
-        // A format the bundled 7-Zip cannot read (.ace) is extracted with an external program like C# TryGetExternalArchiveProgram and goes to that folder.
+        // Unsupported formats are reported without launching another app.
         if ndr::archive::archive_format(&entry.path).is_some() && !ndr::archive::bundled_can_browse(&entry.path) {
-            self.open_with_external_archive_program(i, ndr::archive::first_volume_path(&entry.path), true);
+            self.warn_unsupported_archive(ndr::archive::first_volume_path(&entry.path));
         } else if ndr::archive::archive_format(&entry.path).is_some() {
             self.panes[i].archive = Some(ArchiveLocation {
                 file: ndr::archive::first_volume_path(&entry.path),

@@ -48,8 +48,8 @@ fn real_local_iso_files_list_copy_preview_and_refuse_mutation() {
                 && e.key.replace('\\', "/").split('/').next_back().is_some_and(|name| name.eq_ignore_ascii_case(entry)))
                 .unwrap_or_else(|| panic!("{}: missing {entry} in listing", iso.display()));
             let destination = case.join(format!("copy-{label}"));
-            archive::extract_entries_with_program(iso, &destination, &[selected.key.clone()], None, &cancel,
-                &mut |_, _| ConflictChoice::Cancel, &mut |_, _| None, None,
+            archive::extract_entries(iso, &destination, &[selected.key.clone()], None, &cancel,
+                &mut |_, _| ConflictChoice::Cancel, &mut |_, _| None,
                 &mut |_, _, _| {},
             ).unwrap_or_else(|e| panic!("{}: selective copy {} failed: {e}", iso.display(), selected.key));
             let extracted = destination.join(entry);

@@ -81,20 +81,14 @@ pub(super) fn arrange(form: &SettingsForm, tab: usize, mut items: Vec<Item>) -> 
             row(&mut items,"UseNexusFileColorMap",193.,395.,355.,22.,0.);
         }
         3 => {
-            checks(&mut items,24.,505.,&[(16.,"SelectFolders"),(38.,"UseExplorerMenu"),(84.,"RemoveReadOnlyWhenCopying"),(107.,"SaveDriveFolders"),(129.,"ConfirmDragDrop"),(152.,"PlayCompletionSound"),(175.,"PlayWaveInProgram"),(201.,"UseTabs"),(227.,"ShowDeleteButton")]);
-            let mut disabled=item_text(2,&cap("Caption.chkUseExtArcProgram","Use external archive programs"),24.,61.,505.,19.);
-            disabled.enabled=false; decorations.push(disabled);
-            row(&mut items,"DefaultDeleteButton",46.,251.,345.,40.,0.);
-            row(&mut items,"EscapeKeyAction",24.,308.,345.,40.,0.);
+            checks(&mut items,24.,505.,&[(16.,"SelectFolders"),(38.,"UseExplorerMenu"),(60.,"RemoveReadOnlyWhenCopying"),(83.,"SaveDriveFolders"),(105.,"ConfirmDragDrop"),(128.,"PlayCompletionSound"),(151.,"PlayWaveInProgram"),(177.,"UseTabs"),(203.,"ShowDeleteButton")]);
+            row(&mut items,"DefaultDeleteButton",46.,227.,345.,40.,0.);
+            row(&mut items,"EscapeKeyAction",24.,284.,345.,40.,0.);
         }
         4 => {
-            group("GroupBox.gbArchive","External Archiver",32.,24.,481.,170.);
-            group("GroupBox.gbPrograms","External Program",32.,208.,481.,101.);
-            for (y,name) in [(49.,"ARJ:"),(85.,"RAR:"),(121.,"7Z:"),(157.,"ALZ:")] {
-                let mut i=item_text(3,name,46.,y,455.,25.); i.geometry[4]=63.; i.enabled=false; i.read_only=true; i.auxiliary="...".into(); decorations.push(i);
-            }
-            row(&mut items,"TextViewerPath",42.,231.,459.,25.,108.);
-            row(&mut items,"TextEditorPath",42.,267.,459.,25.,108.);
+            group("GroupBox.gbPrograms","External Program",32.,24.,481.,101.);
+            row(&mut items,"TextViewerPath",42.,47.,459.,25.,108.);
+            row(&mut items,"TextEditorPath",42.,83.,459.,25.,108.);
         }
         5 => {
             group("GroupBox.gbMyFolders","Paths",24.,16.,501.,209.);
