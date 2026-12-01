@@ -559,6 +559,16 @@ pub fn extend(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&P
 /// Explicit forced full scan collects restart proofs during the same fresh walk.
 /// Its cursor predates every directory read; no second enumeration is needed.
 pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
+    build_fresh_mode(root,options,cancel,progress,false)
+}
+
+/// Full-window F10 needs all rows. Do not collapse a newly built tree only
+/// to expand it and recompute its geometry again on the GUI thread.
+pub fn build_fresh_expanded(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
+    build_fresh_mode(root,options,cancel,progress,true)
+}
+
+fn build_fresh_mode(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),expanded:bool)->Option<(Tree,State)>{
     if cancel.load(Ordering::Relaxed){return None;}
     let mut state=State::begin(root,cancel);
     let mut tree=Tree::with_root(&root.to_string_lossy());
@@ -567,8 +577,13 @@ pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&
     if cancel.load(Ordering::Relaxed){return None;}
     if crate::fsops::ensure_plain_path(root).is_err()
         ||state.root_identity.is_some()&&root_identity(root)!=state.root_identity{return None;}
-    for item in &mut tree.items{item.expanded=item.level<=3;}
-    tree.assign_rows();Some((tree,state))
+    if expanded{tree.expand_all();}
+    else{
+        let mut changed=false;
+        for item in &mut tree.items{let next=item.level<=3;changed|=item.expanded!=next;item.expanded=next;}
+        if changed{tree.assign_rows();}
+    }
+    Some((tree,state))
 }
 
 fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool)->Option<()>{
@@ -586,9 +601,10 @@ fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,sco
 fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,mut refresh_stats:Option<&mut Revalidation>)->Option<()>{
     let start=tree.find_path(&scope.to_string_lossy())?;
     let mut stack=vec![start];
+    let mut batch=Vec::with_capacity(width.clamp(1,4));
     while !stack.is_empty(){
         if cancel.load(Ordering::Relaxed){return None;}
-        let mut batch=Vec::with_capacity(width.clamp(1,4));
+        batch.clear();
         while batch.len()<width.clamp(1,4){
             let Some(i)=stack.pop()else{break;};
             if cancel.load(Ordering::Relaxed){return None;}
@@ -606,7 +622,7 @@ fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut Stat
         }
         if batch.is_empty(){continue;}
         let results=read_frontier(&batch,options,cancel,fresh)?;
-        for ((i,path),result) in batch.into_iter().zip(results){
+        for ((i,path),result) in batch.drain(..).zip(results){
             if cancel.load(Ordering::Relaxed){return None;}
             if !tree.is_live(i)||Path::new(&tree.full_path(i))!=path{return None;}
             match result{

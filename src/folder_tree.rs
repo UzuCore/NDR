@@ -390,19 +390,26 @@ impl Tree {
             }
             return name;
         }
-        let mut parts=vec![item.name.as_str()];
-        let mut at=item.parent;
-        let mut root=None;
-        while let Some(p)=at{
-            let parent=&self.items[p];
-            if parent.parent.is_none(){root=Some(p);break;}
-            parts.push(parent.name.as_str());
-            at=parent.parent;
+        let mut path=PathBuf::new();
+        let mut ancestors=Vec::new();
+        self.write_full_path(i,&mut path,&mut ancestors);
+        path.into_os_string().into_string().unwrap_or_else(|s|s.to_string_lossy().into_owned())
+    }
+
+    /// Reuse the path and ancestor buffers during a full-tree search. Keep
+    /// Windows PathBuf joining semantics, including UNC and verbatim roots.
+    pub fn write_full_path(&self,i:usize,path:&mut PathBuf,ancestors:&mut Vec<usize>){
+        path.clear();ancestors.clear();
+        let mut at=i;
+        while let Some(parent)=self.items[at].parent{
+            ancestors.push(at);at=parent;
         }
-        let mut path=root.map(|i|PathBuf::from(self.full_path(i))).unwrap_or_default();
-        path.reserve(parts.iter().map(|part|part.len()+1).sum::<usize>());
-        for part in parts.into_iter().rev(){path.push(part);}
-        path.to_string_lossy().into_owned()
+        let root=&self.items[at];
+        path.as_mut_os_string().push(&root.name);
+        if root.level==0&&!root.name.is_empty()&&(root.name.contains(':')||root.name.starts_with(['/', '\\']))&&!root.name.ends_with('\\'){
+            path.as_mut_os_string().push("\\");
+        }
+        for &part in ancestors.iter().rev(){path.push(&self.items[part].name);}
     }
 
     /// FUN_007e5594: the item for a path. The root when the path is not longer than the root. Names are case-insensitive.
@@ -432,12 +439,26 @@ impl Tree {
     fn set_expanded_inner(&mut self,i:usize,expanded:bool,recurse:bool){
         self.items[i].expanded=expanded;
         if recurse {
-            let mut stack: Vec<usize> = self.children(i).collect();
-            while let Some(c) = stack.pop() {
-                self.items[c].expanded = expanded;
-                stack.extend(self.children(c));
+            let level=self.items[i].level;
+            let mut at=self.items[i].child;
+            while let Some(c)=at{
+                self.items[c].expanded=expanded;
+                at=self.next_any(c).filter(|&n|self.items[n].level>level);
             }
         }
+    }
+
+    /// Expand the entire connected tree without a temporary DFS stack.
+    /// The caller must have current row geometry before this operation.
+    /// Reopening Find Folder on an already expanded tree does not recount rows.
+    pub fn expand_all(&mut self)->bool{
+        let Some(root)=self.root else{return false;};
+        let mut changed=false;
+        for (item,removed) in self.items.iter_mut().zip(&self.removed){
+            if !*removed&&!item.expanded{item.expanded=true;changed=true;}
+        }
+        if changed||self.row_starts.first()!=Some(&root){self.assign_rows();}
+        changed
     }
 
     pub fn set_children_expanded(&mut self,parent:usize,expanded:bool){
@@ -1323,6 +1344,31 @@ mod tests {
         let tree=Tree::from_lines(&large).unwrap();
         println!("B1025 rows={rows} old_ms={old_times:?} new_ms={new_times:?} rows100k_ms={:.3} resident_bytes={}",at.elapsed().as_secs_f64()*1000.,tree.estimated_bytes());
         assert_eq!(tree.count(),100001);
+    }
+
+    #[test]
+    fn full_expansion_and_reusable_paths_preserve_tree_geometry(){
+        for root in ["C:\\", "D:", "\\\\server\\share", "\\\\?\\C:\\long", "relative", "\u{d55c}\u{ae00}"]{
+            let mut t=Tree::from_owned_lines(vec![(true,0,root.into()),(false,1,"Alpha".into()),(false,2,"\u{03a3}\u{d55c}".into()),(false,1,"Beta".into()),(false,2,"leaf".into()),(false,1,"Retired".into())]).unwrap();
+            let dead=t.children(t.root.unwrap()).last().unwrap();t.remove(dead);
+            let mut reference=t.clone();let r=reference.root.unwrap();reference.set_expanded(r,true,true);
+            assert!(t.expand_all());assert_eq!(t.items,reference.items);assert_eq!(t.row_starts,reference.row_starts);assert_eq!(t.max_level,reference.max_level);assert_eq!(t.last,reference.last);
+            assert!(!t.expand_all());assert!(!t.is_live(dead));assert!(!t.items[dead].expanded);
+            let mut buffer=PathBuf::new();let mut ancestors=Vec::new();
+            let mut at=t.root;
+            while let Some(i)=at{
+                let mut parts=vec![];let mut n=i;
+                while let Some(parent)=t.items[n].parent{parts.push(&t.items[n].name);n=parent;}
+                let mut root=t.items[n].name.clone();
+                if !root.is_empty()&&(root.contains(':')||root.starts_with(['/', '\\']))&&!root.ends_with('\\'){root.push('\\');}
+                let mut expected=PathBuf::from(root);for part in parts.into_iter().rev(){expected.push(part);}
+                t.write_full_path(i,&mut buffer,&mut ancestors);
+                assert_eq!(buffer.as_os_str(),expected.as_os_str());assert_eq!(t.full_path(i),expected.to_string_lossy());
+                at=t.next_any(i);
+            }
+            let a=t.children(t.root.unwrap()).next().unwrap();let b=t.items[a].next.unwrap();t.set_expanded(a,false,true);
+            assert!(!t.items[a].expanded&&t.items[b].expanded);assert!(t.expand_all());
+        }
     }
 
     #[test]

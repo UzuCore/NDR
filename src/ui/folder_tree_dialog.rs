@@ -625,6 +625,9 @@ struct SearchWork{
     candidates:SearchCandidates,
     terms:Vec<String>,
     path_mode:bool,
+    path:PathBuf,
+    ancestors:Vec<usize>,
+    ascii_lower:String,
 }
 fn path_query(query:&str)->bool{
     query.contains('\\')||query.split_whitespace().nth(1).is_some()
@@ -675,7 +678,7 @@ impl SearchFolder {
         let terms=if path_mode{self.active_query.split_whitespace().map(str::to_owned).collect()}
             else{vec![self.active_query.clone()]};
         let candidates=if narrow{SearchCandidates::Matches{ids:old_matches,next:0}}else{SearchCandidates::Tree(tree.root)};
-        self.work=Some(SearchWork{candidates,terms,path_mode});
+        self.work=Some(SearchWork{candidates,terms,path_mode,path:PathBuf::new(),ancestors:Vec::new(),ascii_lower:String::new()});
         self.due=Some(now+if immediate{Duration::ZERO}else{SEARCH_DEBOUNCE});
     }
     /// Incrementally search a stable tree. Bound both node count and
@@ -692,13 +695,16 @@ impl SearchFolder {
             visited+=1;
             if tree.is_live(i){
                 let name=&tree.items[i].name;
-                let mut path=None;
                 let matched=if work.path_mode{
-                    let full=tree.full_path(i);
-                    let lower=full.to_lowercase();
-                    let matched=work.terms.iter().all(|term|lower.contains(term));
-                    if matched{path=Some(full);}
-                    matched
+                    tree.write_full_path(i,&mut work.path,&mut work.ancestors);
+                    let full=work.path.to_string_lossy();
+                    if full.is_ascii(){
+                        work.ascii_lower.clear();work.ascii_lower.push_str(&full);work.ascii_lower.make_ascii_lowercase();
+                        work.terms.iter().all(|term|work.ascii_lower.contains(term))
+                    }else{
+                        // str::to_lowercase preserves context-sensitive Unicode casing.
+                        let lower=full.to_lowercase();work.terms.iter().all(|term|lower.contains(term))
+                    }
                 }else{
                     let needle=&work.terms[0];
                     if name.is_ascii()&&needle.is_ascii(){
@@ -707,7 +713,8 @@ impl SearchFolder {
                 };
                 if matched{
                     self.matches.push(i);
-                    self.results.push(path.unwrap_or_else(||tree.full_path(i)));
+                    if !work.path_mode{tree.write_full_path(i,&mut work.path,&mut work.ancestors);}
+                    self.results.push(work.path.to_string_lossy().into_owned());
                     if self.selected.is_none(){self.selected=Some(0);}
                 }
             }
@@ -959,6 +966,7 @@ impl FolderTreeForm {
         let cache_folder=self.tree_folder.clone();
         let refresh_path=then_path.clone();
         let save_state=self.save_state;
+        let expand_initial=load_cached&&part.is_none()&&self.expand_on_open&&!save_state;
         let defer_cold=self.defer_cold_scan;
         let warm=if load_cached&&part.is_none(){let key=self.warm_key();self.warm.take(&key)}else{None};
         let wake=self.wake.clone();
@@ -1007,8 +1015,9 @@ impl FolderTreeForm {
                         }else{None}
                     };
                     let loaded=loaded.filter(|(t,..)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
-                    if let Some((mut tree,dirty,observed,view,parked,partial,persistent))=loaded{
-                        if !save_state{
+                    if let Some((mut tree,mut dirty,observed,view,parked,partial,persistent))=loaded{
+                        if expand_initial&&partial.is_none(){dirty|=tree.expand_all();}
+                        else if !save_state{
                             let mut changed=false;
                             for (i,item) in tree.items.iter_mut().enumerate(){
                                 let expanded=item.level<=3&&partial.as_ref().is_none_or(|set|set.contains(&i));
@@ -1037,7 +1046,8 @@ impl FolderTreeForm {
                                 if let Some(ctx)=&wake{ctx.request_repaint();}
                             }
                         }
-                        let Some((mut tree,persistent))=folder_snapshot::build_fresh(&root,&options,&flag,&mut progress)else{return;};
+                        let built=if expand_initial{folder_snapshot::build_fresh_expanded(&root,&options,&flag,&mut progress)}else{folder_snapshot::build_fresh(&root,&options,&flag,&mut progress)};
+                        let Some((mut tree,persistent))=built else{return;};
                         if let Some(path)=refresh_path.as_deref(){
                             // A complete scan already enumerated the chosen
                             // branch, unless it lies outside the depth limit.
@@ -1185,7 +1195,10 @@ impl FolderTreeForm {
         let preview_view=if scan.preview_ready{
             let anchor=self.tree.row_starts.get(self.top_row).map(|&i|self.tree.full_path(i));
             let selected=self.focused.map(|i|self.tree.full_path(i));
-            result.inherit_expansion(&self.tree);
+            // An explicit full search/expand overrides preview expansion.
+            // Do not collapse worker-prepared rows and rebuild them again.
+            let expand=partial.is_none()&&((scan.initial_load&&self.expand_on_open&&!self.save_state)||matches!(self.after_full,Some(AfterFullScan::Search|AfterFullScan::ExpandAll)));
+            if !expand{result.inherit_expansion(&self.tree);}
             Some((anchor,selected,self.address.clone(),self.scroll_x))
         }else{None};
         // Cancellation never replaces a valid tree or publishes partial data.
@@ -1312,6 +1325,7 @@ impl FolderTreeForm {
             _=>(root.clone(),None),
         };
         let whole=scope==root&&level_limit.is_none();
+        let expand_result=matches!(&action,AfterFullScan::Search|AfterFullScan::ExpandAll);
         let mut tree=self.tree.clone();let mut partial=self.partial.clone();let mut persistent=self.persistent.clone();
         let mut options=self.options.clone();
         let original_options=options.clone();
@@ -1334,12 +1348,16 @@ impl FolderTreeForm {
                 let Some((fresh,state))=folder_snapshot::build_fresh(&root,&original_options,&flag,&mut progress)else{return;};
                 tree=fresh;persistent=state;partial=None;
             }
-            let mut known=partial.unwrap_or_else(||(0..tree.items.len()).filter(|&i|tree.is_live(i)).collect());
-            if folder_snapshot::extend(&mut tree,&mut known,&mut persistent,&scope,&options,&flag,&mut progress).is_none(){return;}
-            let complete=whole||(0..tree.items.len()).all(|i|!tree.is_live(i)||original_options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d)||known.contains(&i));
+            if !whole||partial.is_some(){
+                let mut known=partial.take().unwrap_or_else(||(0..tree.items.len()).filter(|&i|tree.is_live(i)).collect());
+                if folder_snapshot::extend(&mut tree,&mut known,&mut persistent,&scope,&options,&flag,&mut progress).is_none(){return;}
+                let complete=whole||(0..tree.items.len()).all(|i|!tree.is_live(i)||original_options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d)||known.contains(&i));
+                partial=(!complete).then_some(known);
+            }
+            if expand_result&&partial.is_none(){tree.expand_all();}
             if !flag.load(Ordering::Relaxed){
                 let _=tx.send(TreeLoad{tree,refresh_unchanged:false,file,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,
-                    partial:(!complete).then_some(known),persistent});
+                    partial,persistent});
             }
             if let Some(ctx)=wake{ctx.request_repaint();}
         });
@@ -2061,12 +2079,10 @@ impl FolderTreeForm {
     pub(super) fn expand_all(&mut self, expanded: bool) {
         self.clear_quick_find();
         if expanded&&self.partial.is_some(){self.request_full(AfterFullScan::ExpandAll);return;}
-        self.auto.invalidate_view();
         let Some(root) = self.tree.root else { return };
-        if expanded{self.tree.set_expanded(root,true,true);}
-        else{self.tree.set_children_expanded(root,false);}
+        let changed=if expanded{self.tree.expand_all()}else{self.tree.set_children_expanded(root,false);true};
+        if changed{self.auto.invalidate_view();self.dirty=true;}
         if expanded { self.align(1) } else { self.focus(Some(root), 0) }
-        self.dirty = true;
     }
 
     /// LevelExpandClick 0x425604: for the selected item and its descendants, expand those shallower than (selected level + n) and collapse the rest.
@@ -2994,7 +3010,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         if open_search||keys.iter().any(|(k,m)|*k==egui::Key::F&&m.ctrl&&!m.alt){form.open_search();return None;}
         if scan_cancel || keys.iter().any(|(k, _)| *k == egui::Key::Escape) {
             form.scan=None;form.after_full=None;
-            if form.tree.is_empty(){form.tree=Tree::with_root(&form.drive);form.tree.assign_rows();form.partial=form.defer_cold_scan.then(HashSet::new);form.focus(form.tree.root,0);}
+            if form.tree.is_empty(){form.tree=Tree::with_root(&form.drive);form.tree.assign_rows();form.partial=Some(HashSet::new());form.focus(form.tree.root,0);}
         }
         return None;
     }
@@ -4366,6 +4382,55 @@ mod tests {
             inbox.add(ndr::listing_cache::TreeChanges::Parents([PathBuf::from(format!("p{i}"))].into_iter().collect()));
         }
         assert!(inbox.resync&&inbox.parents.is_empty());
+    }
+
+    #[test]
+    #[ignore="explicit F10 optimization A/B benchmark; synthetic in-memory tree"]
+    fn f10_expansion_and_path_search_ab_benchmark(){
+        // Exact pre-optimization path construction and expansion, isolated
+        // from disk speed and from changes to the rest of the application.
+        fn old_path(tree:&Tree,i:usize)->String{
+            let item=&tree.items[i];
+            if item.level==0&&item.parent.is_none(){return tree.full_path(i);}
+            let mut parts=vec![item.name.as_str()];let mut at=item.parent;let mut root=None;
+            while let Some(p)=at{let parent=&tree.items[p];if parent.parent.is_none(){root=Some(p);break;}parts.push(parent.name.as_str());at=parent.parent;}
+            let mut path=root.map(|i|PathBuf::from(tree.full_path(i))).unwrap_or_default();
+            path.reserve(parts.iter().map(|part|part.len()+1).sum::<usize>());
+            for part in parts.into_iter().rev(){path.push(part);}path.to_string_lossy().into_owned()
+        }
+        fn old_expand(tree:&mut Tree){
+            let root=tree.root.unwrap();tree.items[root].expanded=true;
+            let mut stack:Vec<_>=tree.children(root).collect();
+            while let Some(i)=stack.pop(){tree.items[i].expanded=true;stack.extend(tree.children(i));}
+            tree.assign_rows();
+        }
+        let mut lines=vec![(true,0,"D:\\".into())];
+        for n in 0..1000{
+            lines.push((false,1,format!("project-{n:04}")));
+            lines.push((false,2,"Assets".into()));
+            for m in 0..98{lines.push((false,3,format!("{}-{m:03}",if m==17{"needle"}else{"folder"})));}
+        }
+        let tree=Tree::from_owned_lines(lines).unwrap();let nodes=tree.count();
+        let mut expanded=tree.clone();expanded.expand_all();
+        let mut old_expand_ms=vec![];let mut new_expand_ms=vec![];
+        let mut old_repeat_ms=vec![];let mut new_repeat_ms=vec![];
+        let mut old_search_ms=vec![];let mut new_search_ms=vec![];
+        for _ in 0..5{
+            let mut old=tree.clone();let mut new=tree.clone();
+            let at=Instant::now();old_expand(&mut old);old_expand_ms.push(at.elapsed().as_secs_f64()*1000.);
+            let at=Instant::now();assert!(new.expand_all());new_expand_ms.push(at.elapsed().as_secs_f64()*1000.);
+            assert_eq!(old.row_starts,new.row_starts);assert_eq!(old.items,new.items);
+            let at=Instant::now();old_expand(&mut old);old_repeat_ms.push(at.elapsed().as_secs_f64()*1000.);
+            let at=Instant::now();assert!(!new.expand_all());new_repeat_ms.push(at.elapsed().as_secs_f64()*1000.);
+            let at=Instant::now();let mut expected=vec![];let mut ids=vec![];let mut item=expanded.root;
+            while let Some(i)=item{let full=old_path(&expanded,i);let lower=full.to_lowercase();if lower.contains("assets")&&lower.contains("needle"){expected.push(full);ids.push(i);}item=expanded.next_any(i);}
+            old_search_ms.push(at.elapsed().as_secs_f64()*1000.);
+            let at=Instant::now();let mut search=SearchFolder::with_query("assets needle".into());search.run(&expanded);
+            new_search_ms.push(at.elapsed().as_secs_f64()*1000.);
+            assert_eq!(search.results,expected);assert_eq!(search.matches,ids);assert_eq!(expected.len(),1000);
+        }
+        let median=|mut v:Vec<f64>|{v.sort_by(f64::total_cmp);v[v.len()/2]};
+        println!("F10_AB nodes={nodes} expand_old_ms={:.3} expand_new_ms={:.3} repeat_old_ms={:.3} repeat_new_ms={:.3} path_old_ms={:.3} path_new_ms={:.3}",median(old_expand_ms),median(new_expand_ms),median(old_repeat_ms),median(new_repeat_ms),median(old_search_ms),median(new_search_ms));
     }
 
     #[test]
