@@ -2761,9 +2761,11 @@ fn selected_root_moves(entries:&[ArchiveEntry],wanted:&[String],cancel:&AtomicBo
                     return Err(format!("Selected archive destinations collide: {name}"));
                 }
                 slot.insert((root,name));
+                if roots.len()==wanted.len(){break;}
             }
         }
     }
+    check_cancel(cancel)?;
     if roots.len() != wanted.len() { return Err("Missing archive selection".into()); }
     let mut moves: Vec<_> = roots.into_values().collect();
     moves.sort_by(|a, b| a.0.cmp(&b.0));

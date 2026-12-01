@@ -89,6 +89,9 @@ pub(super) trait PaneFs: Send {
         if cancel.load(Ordering::Relaxed) { return Err("Operation cancelled".into()); }
         self.list_browse(path, reuse)
     }
+    fn list_menu_cancel(&mut self,path:&str,cancel:&AtomicBool)->Result<Arc<[RemoteEntry]>,String>{
+        self.list_browse_cancel(path,false,cancel)
+    }
     fn browse_epoch(&self) -> u64 { 0 }
     fn prune_browse_cache(&mut self, _now: Instant) {}
     // Update logging context without fabricating a protocol exchange.
@@ -196,6 +199,10 @@ impl PaneFs for LoggedFs {
         self.set_prefix(path);
         self.run(|fs| fs.list_browse_cancel(path, reuse, cancel))
     }
+    fn list_menu_cancel(&mut self,path:&str,cancel:&AtomicBool)->Result<Arc<[RemoteEntry]>,String>{
+        self.set_prefix(path);
+        self.run(|fs|fs.list_menu_cancel(path,cancel))
+    }
     fn browse_epoch(&self) -> u64 { self.inner.browse_epoch() }
     fn set_browse_context(&mut self, path: &str) { self.set_prefix(path); }
     fn download(&mut self, remote: &str, local: &Path, cancel: &AtomicBool, resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice, progress: &mut dyn FnMut(TransferProgress)) -> Result<(), String> {
@@ -280,6 +287,18 @@ impl CachedPaneFs {
         self.listings.push_back(entry);
         Some(rows)
     }
+    fn fetch_browse(&mut self,path:&str,cancel:&AtomicBool)->Result<Arc<[RemoteEntry]>,String>{
+        if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
+        let fetched=Instant::now();
+        let epoch=self.inner.browse_epoch();
+        let result=self.inner.list_browse_cancel(path,false,cancel);
+        if result.is_err()||epoch!=self.inner.browse_epoch(){self.clear();}
+        else if let Some(at)=self.listings.iter().position(|entry|entry.path==path){self.remove(at);}
+        let rows=result?;
+        if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
+        self.remember(path,rows.clone(),fetched);
+        Ok(rows)
+    }
     fn remember(&mut self, path: &str, rows: Arc<[RemoteEntry]>, fetched: Instant) {
         self.remember_at(path,rows,fetched,Instant::now());
     }
@@ -342,14 +361,19 @@ impl PaneFs for CachedPaneFs {
         } else {
             self.clear();
         }
-        let fetched = Instant::now();
-        let epoch = self.inner.browse_epoch();
-        let result = self.inner.list_browse_cancel(path, false, cancel);
-        if result.is_err() || epoch != self.inner.browse_epoch() { self.clear(); }
-        else if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
-        let rows = result?;
-        if cancel.load(Ordering::Relaxed) { return Err("Operation cancelled".into()); }
-        self.remember(path, rows.clone(), fetched);
+        self.fetch_browse(path,cancel)
+    }
+    fn list_menu_cancel(&mut self,path:&str,cancel:&AtomicBool)->Result<Arc<[RemoteEntry]>,String>{
+        if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
+        self.sync_epoch();
+        let epoch=self.inner.browse_epoch();
+        let result=self.inner.list_menu_cancel(path,cancel);
+        if result.is_err()||epoch!=self.inner.browse_epoch(){self.clear();}
+        else if let Some(at)=self.listings.iter().position(|entry|entry.path==path){self.remove(at);}
+        let rows=result?;
+        if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
+        // The menu owns these rows. Do not seed navigation from a menu
+        // observation: the user may return after a server-side mutation.
         Ok(rows)
     }
     fn download(&mut self, remote: &str, local: &Path, cancel: &AtomicBool, resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice, progress: &mut dyn FnMut(TransferProgress)) -> Result<(), String> {
@@ -1203,6 +1227,7 @@ impl App {
     /// Navigation only revokes the request to auto-select a newly connected
     /// tab. It must not cancel a login that belongs to another tab.
     pub(super) fn defer_network_tab_activation(&mut self, index: usize) {
+        self.close_crumb_menu(index);
         for slot in self.panes[index].remote_tabs.values_mut() {
             if let RemoteTabState::Connecting { activate } = &mut slot.state { *activate = false; }
         }

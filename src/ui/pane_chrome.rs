@@ -18,7 +18,15 @@ fn is_archive(path: &Path) -> bool {
 
 use super::ftp_pane::{self, RemoteTabState};
 
-type CrumbKey = (PathBuf, bool, bool, Option<usize>);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CrumbPath {
+    Local(PathBuf),
+    Remote(String),
+}
+impl CrumbPath {
+    fn capacity(&self)->usize{match self{Self::Local(p)=>p.capacity(),Self::Remote(p)=>p.capacity()}}
+}
+type CrumbKey = (CrumbPath, bool, bool, Option<usize>);
 type CrumbOwner = std::sync::Weak<Mutex<Box<dyn ftp_pane::PaneFs>>>;
 
 #[derive(Default)]
@@ -52,24 +60,117 @@ struct CrumbCacheEntry {
     rows: Arc<CrumbListing>,
     owner: Option<CrumbOwner>,
     bytes: usize,
+    last_used: Instant,
+}
+struct CrumbRead {
+    key: CrumbKey,
+    owner: CrumbOwner,
+    cancel: Arc<AtomicBool>,
+    result: std::sync::mpsc::Receiver<Result<Vec<(PathBuf,String)>,String>>,
+}
+impl Drop for CrumbRead {
+    fn drop(&mut self) { self.cancel.store(true,Ordering::Relaxed); }
 }
 #[derive(Default)]
 pub(super) struct CrumbCache {
     entries: HashMap<CrumbKey, CrumbCacheEntry>,
     bytes: usize,
+    // A cancelled protocol operation still occupies the single worker slot
+    // until it has drained. Opening and closing menus cannot spawn a queue.
+    pending: Option<CrumbRead>,
 }
 impl CrumbCache {
     const MAX_ENTRIES:usize=64;
     const MAX_BYTES:usize=8*1024*1024;
-    pub(super) fn clear(&mut self){self.entries.clear();self.bytes=0;}
-    fn get(&self,key:&CrumbKey,owner:Option<&CrumbOwner>)->Option<Arc<CrumbListing>>{
-        let entry=self.entries.get(key)?;
+    pub(super) fn cancel_read(&mut self) {
+        if let Some(read)=&self.pending { read.cancel.store(true,Ordering::Relaxed); }
+        // Retire the channel only after completion (or worker exit).
+        if self.pending.as_ref().is_some_and(|read| !matches!(read.result.try_recv(),Err(std::sync::mpsc::TryRecvError::Empty))) {
+            self.pending=None;
+        }
+    }
+    pub(super) fn clear(&mut self){self.cancel_read();self.entries.clear();self.bytes=0;}
+    fn poll_remote(&mut self,key:CrumbKey,remote:&ftp_pane::PaneRemote,ctx:&egui::Context)->Option<Arc<CrumbListing>>{
+        use std::sync::{TryLockError,mpsc::{self,TryRecvError}};
+        let owner=Arc::downgrade(&remote.fs);
+        if let Some(read)=&self.pending{
+            let same=read.key==key&&read.owner.ptr_eq(&owner)&&!read.cancel.load(Ordering::Relaxed);
+            if !same{read.cancel.store(true,Ordering::Relaxed);}
+            match read.result.try_recv(){
+                Ok(result)=>{
+                    self.pending=None;
+                    if same{return Some(match result{Ok(rows)=>self.insert(key,Some(owner),rows),Err(_)=>Arc::new(CrumbListing::default())});}
+                }
+                Err(TryRecvError::Disconnected)=>{self.pending=None;if same{return Some(Arc::new(CrumbListing::default()));}}
+                Err(TryRecvError::Empty)=>{
+                    // A warm snapshot can be displayed while an obsolete
+                    // read drains, but no additional worker is created.
+                    return self.get(&key,Some(&owner));
+                }
+            }
+        }
+        if let Some(rows)=self.get(&key,Some(&owner)){return Some(rows);}
+        if remote.busy.load(Ordering::Acquire){return Some(Arc::new(CrumbListing::default()));}
+        let (tx,result)=mpsc::channel();
+        let cancel=Arc::new(AtomicBool::new(false));
+        let stop=cancel.clone();
+        let fs=remote.fs.clone();let busy=remote.busy.clone();let ctx=ctx.clone();
+        // A remote path is protocol text, not a Windows filesystem path.
+        // Backslashes in Unix folder names must survive unchanged.
+        let CrumbPath::Remote(folder)=&key.0 else{return Some(Arc::new(CrumbListing::default()));};
+        let folder=folder.clone();
+        let worker=thread::Builder::new().name("ndr-remote-crumb".into()).spawn(move||{
+            let rows=(||{
+                let deadline=Instant::now()+Duration::from_secs(2);
+                let mut fs=loop{
+                    if stop.load(Ordering::Relaxed)||busy.load(Ordering::Acquire){return Err("Operation cancelled".into());}
+                    match fs.try_lock(){
+                        Ok(fs)=>break fs,
+                        Err(TryLockError::Poisoned(_))=>return Err("Network connection unavailable".into()),
+                        Err(TryLockError::WouldBlock) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(20)),
+                        Err(TryLockError::WouldBlock)=>return Err("Network connection busy".into()),
+                    }
+                };
+                if stop.load(Ordering::Relaxed)||busy.load(Ordering::Acquire){return Err("Operation cancelled".into());}
+                let items=fs.list_menu_cancel(&folder,&stop)?;
+                drop(fs);
+                let mut children=Vec::new();
+                for entry in items.iter(){
+                    if stop.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
+                    // Preserve the original menu's hidden-folder policy.
+                    if entry.is_dir&&entry.name!="."&&entry.name!=".."&&!entry.name.is_empty()&&!entry.name.contains('/'){
+                        children.push((PathBuf::from(ftp_pane::join_remote(&folder,&entry.name)),entry.name.clone()));
+                    }
+                }
+                children.sort_by_cached_key(|child|child.1.to_uppercase());
+                if stop.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
+                Ok(children)
+            })();
+            let _=tx.send(rows);
+            ctx.request_repaint();
+        });
+        if worker.is_err(){return Some(Arc::new(CrumbListing::default()));}
+        self.pending=Some(CrumbRead{key,owner,cancel,result});
+        None
+    }
+    pub(super) fn is_empty(&self)->bool{self.entries.is_empty()}
+    pub(super) fn prune_idle(&mut self,now:Instant){
+        self.entries.retain(|_,entry|{
+            let keep=entry.bytes<=Self::MAX_BYTES
+                && now.saturating_duration_since(entry.last_used)<Duration::from_secs(120)
+                && entry.owner.as_ref().is_none_or(|owner|owner.strong_count()!=0);
+            if !keep{self.bytes=self.bytes.saturating_sub(entry.bytes);}
+            keep
+        });
+    }
+    fn get(&mut self,key:&CrumbKey,owner:Option<&CrumbOwner>)->Option<Arc<CrumbListing>>{
+        let entry=self.entries.get_mut(key)?;
         let matches=match (entry.owner.as_ref(),owner){
             (None,None)=>true,
             (Some(a),Some(b))=>a.ptr_eq(b),
             _=>false,
         };
-        matches.then(||entry.rows.clone())
+        matches.then(||{entry.last_used=Instant::now();entry.rows.clone()})
     }
     fn insert(&mut self,key:CrumbKey,owner:Option<CrumbOwner>,rows:Vec<(PathBuf,String)>)->Arc<CrumbListing>{
         let rows=Arc::new(CrumbListing::new(rows));
@@ -79,7 +180,7 @@ impl CrumbCache {
         // again on every paint. All other menu snapshots share a fixed cap.
         if self.entries.len()>=Self::MAX_ENTRIES||self.bytes.saturating_add(bytes)>Self::MAX_BYTES{self.clear();}
         self.bytes=self.bytes.saturating_add(bytes);
-        self.entries.insert(key,CrumbCacheEntry{rows:rows.clone(),owner,bytes});
+        self.entries.insert(key,CrumbCacheEntry{rows:rows.clone(),owner,bytes,last_used:Instant::now()});
         rows
     }
 }
@@ -87,20 +188,25 @@ impl CrumbCache {
 #[test]
 fn crumb_cache_shares_large_rows_and_keeps_hidden_modes_and_owners_separate(){
     let mut cache=CrumbCache::default();
-    let key=(PathBuf::from("folder"),false,false,None);
+    let key=(CrumbPath::Local(PathBuf::from("folder")),false,false,None);
     let rows=(0..20_000).map(|i|(PathBuf::from(format!("folder/{i}")),format!("child-{i}"))).collect();
     let first=cache.insert(key.clone(),None,rows);
     for _ in 0..1000{assert!(Arc::ptr_eq(&first,&cache.get(&key,None).unwrap()));}
     let hidden=(key.0.clone(),false,true,None);
     assert!(cache.get(&hidden,None).is_none());
     for i in 0..100 {
-        cache.insert((PathBuf::from(format!("item-{i}")),false,false,None),None,vec![(PathBuf::from("name"),"n".into())]);
+        cache.insert((CrumbPath::Local(PathBuf::from(format!("item-{i}"))),false,false,None),None,vec![(PathBuf::from("name"),"n".into())]);
         assert!(cache.entries.len()<=CrumbCache::MAX_ENTRIES);
         assert!(cache.bytes<=CrumbCache::MAX_BYTES);
     }
     let large=cache.insert(key.clone(),None,vec![(PathBuf::from("huge"),"x".repeat(CrumbCache::MAX_BYTES+1))]);
     assert_eq!(cache.entries.len(),1);
     assert!(Arc::ptr_eq(&large,&cache.get(&key,None).unwrap()));
+    cache.prune_idle(Instant::now());
+    assert!(cache.is_empty(),"oversized snapshot is retired after closing");
+    cache.insert(key.clone(),None,vec![(PathBuf::from("name"),"n".into())]);
+    cache.prune_idle(Instant::now()+Duration::from_secs(121));
+    assert!(cache.is_empty(),"idle snapshots expire");
     cache.clear();
     assert_eq!(cache.bytes,0);
     assert!(cache.get(&key,None).is_none());
@@ -490,6 +596,8 @@ impl App {
         let pane=&self.panes[index];
         if tab>=pane.tabs.len(){return;}
         if pane.tab==tab{self.cancel_local_navigation(index);self.defer_network_tab_activation(index);return;}
+        self.close_crumb_menu(index);
+        let pane=&self.panes[index];
         if pane.active_network_tab() || pane.remote_tabs.contains_key(&pane.tabs[tab]) {
             self.switch_network_tab(index, tab);
             return;
@@ -754,29 +862,29 @@ impl App {
     /// ">" asks the enumerator for the remote folder's subfolders (FUN_0045c948, body 0x45c94e: hourglass cursor; FTP changes to the folder,
     /// lists with "AList" and keeps entries that are not files, then returns to the pane folder; SFTP SetCurrentDir + ListDir keeps type 2,
     /// then TStringList Sorted); archive = nothing. An empty list shows no menu. Fixed: "." and ".." from servers that list them are dropped.
-    pub(super) fn crumb_children(&mut self, index: usize, path: &Path, drives: bool) -> Arc<CrumbListing> {
-        let empty=||Arc::new(CrumbListing::default());
-        let pane=&self.panes[index];
-        if pane.archive.is_some() || (drives && pane.remote.is_some()) { return empty(); }
-        // Include the exact session owner as well as pane/hidden mode.
-        // A remote tab switch can occur before its listing is delivered.
-        let owner=pane.remote.as_ref().map(|remote|Arc::downgrade(&remote.fs));
-        let key=(path.to_path_buf(),drives,pane.show_hidden,owner.as_ref().map(|_|index));
-        if let Some(cached)=self.crumb_cache.get(&key,owner.as_ref()){return cached;}
-        if let Some(remote) = &self.panes[index].remote {
-            let folder = path.to_string_lossy().replace('\\', "/");
-            // The listing shares the pane's connection; while a transfer holds it the menu stays closed instead of freezing the window.
-            let Ok(mut fs) = remote.fs.try_lock() else { return empty() };
-            let Ok(items) = fs.list(&folder) else { return empty() };
-            drop(fs);
-            let mut children: Vec<(PathBuf, String)> = items
-                .into_iter()
-                .filter(|e| e.is_dir && e.name != "." && e.name != "..")
-                .map(|e| (PathBuf::from(super::ftp_pane::join_remote(&folder, &e.name)), e.name))
-                .collect();
-            children.sort_by_cached_key(|child| child.1.to_uppercase());
-            return self.crumb_cache.insert(key,owner,children);
+    pub(super) fn close_crumb_menu(&mut self,index:usize){
+        if self.skin_crumb_menu.as_ref().is_some_and(|(pane,..)|*pane==index){
+            self.skin_crumb_menu=None;
+            self.crumb_cache.cancel_read();
         }
+    }
+    pub(super) fn poll_crumb_children(&mut self,index:usize,path:&Path,drives:bool)->Option<Arc<CrumbListing>>{
+        let pane=&self.panes[index];
+        if let Some(remote)=pane.remote.as_ref(){
+            if drives||pane.archive.is_some(){self.crumb_cache.cancel_read();return Some(Arc::new(CrumbListing::default()));}
+            let key=(CrumbPath::Remote(path.to_string_lossy().into_owned()),drives,pane.show_hidden,Some(index));
+            return self.crumb_cache.poll_remote(key,remote,&self.egui_ctx);
+        }
+        self.crumb_cache.cancel_read();
+        Some(self.crumb_children(index,path,drives))
+    }
+    // Only local callers use this synchronous helper. Remote LIST always
+    // goes through poll_crumb_children on a bounded worker lane.
+    pub(super) fn crumb_children(&mut self, index: usize, path: &Path, drives: bool) -> Arc<CrumbListing> {
+        let pane=&self.panes[index];
+        if pane.archive.is_some()||pane.remote.is_some(){return Arc::new(CrumbListing::default());}
+        let key=(CrumbPath::Local(path.to_path_buf()),drives,pane.show_hidden,None);
+        if let Some(cached)=self.crumb_cache.get(&key,None){return cached;}
         let children: Vec<(PathBuf, String)> = if drives {
             native::drives()
                 .into_iter()
@@ -811,7 +919,7 @@ impl App {
                 })
                 .unwrap_or_default()
         };
-        self.crumb_cache.insert(key,owner,children)
+        self.crumb_cache.insert(key,None,children)
     }
 
     pub(super) fn go_crumb(&mut self, index: usize, target: CrumbTarget) {

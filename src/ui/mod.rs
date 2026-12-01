@@ -1727,9 +1727,10 @@ impl App {
             // waiting on a connection performing network I/O.
             let now=Instant::now();
             self.prune_remote_browse_caches(now);
+            if self.skin_crumb_menu.is_none(){self.crumb_cache.prune_idle(now);}
             self.folder_size_prune_at = now;
         }
-        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
+        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||!self.crumb_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
             ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
         }
         let mut auth_panes = std::mem::take(&mut self.auth_pending);
@@ -2955,9 +2956,11 @@ impl eframe::App for App {
         self.pending_close_request |= ctx.input(|i| i.viewport().close_requested());
         if self.pending_close_request {
             self.pending_shell_menu = None;
+            self.skin_crumb_menu=None;
         } else {
             self.poll_shell_menu(ctx, ndr::shell_menu::show);
         }
+        if self.skin_crumb_menu.is_none(){self.crumb_cache.cancel_read();}
         // Count left button presses by the Windows double-click rule (so presses in frames that do not draw the list are not missed).
         let _ = panes::windows_double_press(ctx);
         // Fixed (user report: flicker when starting maximized): winit with_maximized showed an empty window with ShowWindow(SW_MAXIMIZE) before the first frame.

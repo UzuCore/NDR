@@ -76,19 +76,25 @@ pub(super) struct ArchiveBrowseSnapshot {
 }
 
 impl ArchiveBrowseSnapshot {
-    fn new(mut entries: Vec<ArchiveEntry>, skipped: usize, stamp: Option<Stamp>) -> Self {
-        for entry in &mut entries {
+    fn new(mut entries: Vec<ArchiveEntry>, skipped: usize, stamp: Option<Stamp>,cancel:&AtomicBool) -> Result<Self,String> {
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        for (i,entry) in entries.iter_mut().enumerate() {
+            if i%256==0&&cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
             if entry.key.contains('\\') { entry.key = entry.key.replace('\\', "/"); }
         }
         let bytes = entries.capacity().saturating_mul(std::mem::size_of::<ArchiveEntry>() + 4)
             .saturating_add(entries.iter().map(|e| e.key.capacity()).sum::<usize>());
         let stamp = stamp.filter(|_| bytes <= CACHE_BYTES && u32::try_from(entries.len()).is_ok());
         let mut order = if stamp.is_some() { (0..entries.len() as u32).collect::<Vec<_>>() } else { Vec::new() };
-        order.sort_unstable_by(|&a, &b| entries[a as usize].key.cmp(&entries[b as usize].key));
-        Self { stamp, entries, order, skipped }
+        if !order.is_sorted_by(|&a,&b|entries[a as usize].key<=entries[b as usize].key){
+            order.sort_unstable_by(|&a, &b| entries[a as usize].key.cmp(&entries[b as usize].key));
+        }
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
+        Ok(Self { stamp, entries, order, skipped })
     }
 
     fn project(&self, prefix: &str, cancel: &AtomicBool) -> Result<Vec<Entry>, String> {
+        if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
         if prefix.is_empty() || self.order.is_empty() {
             return project_rows(self.entries.iter(), prefix, None, cancel);
         }
@@ -103,7 +109,11 @@ impl ArchiveBrowseSnapshot {
         if count > self.entries.len() / 3 {
             return project_rows(self.entries.iter(), prefix, None, cancel);
         }
-        let mut indices = self.order[start..start + count].to_vec();
+        let indices=&self.order[start..start+count];
+        if indices.is_sorted(){
+            return project_rows(indices.iter().map(|&i|&self.entries[i as usize]),prefix,own,cancel);
+        }
+        let mut indices = indices.to_vec();
         indices.sort_unstable();
         project_rows(indices.into_iter().map(|i| &self.entries[i as usize]), prefix, own, cancel)
     }
@@ -139,6 +149,7 @@ fn project_rows<'a>(
     let mut listed = Vec::with_capacity(rows.len() + usize::from(parent.is_some()));
     if let Some(time) = parent { listed.push(Entry::parent_item(PathBuf::from(".."), time)); }
     listed.extend(rows.into_values());
+    if cancel.load(Ordering::Relaxed){return Err("Cancelled".into());}
     Ok(listed)
 }
 
@@ -171,7 +182,7 @@ pub(super) fn read(
     let stamp = guard.as_ref().and_then(|(_, before)| {
         guarded_stamp(&location.file).and_then(|(_, after)| (after == *before).then(|| before.clone()))
     });
-    let snapshot = Arc::new(ArchiveBrowseSnapshot::new(entries, skipped.len(), stamp));
+    let snapshot = Arc::new(ArchiveBrowseSnapshot::new(entries, skipped.len(), stamp,cancel)?);
     let rows = snapshot.project(&location.prefix, cancel)?;
     if snapshot.stamp.is_some() {
         if let Ok(mut current) = cache.lock() {
@@ -192,8 +203,12 @@ fn batch429_archive_index_matches_original_order_and_folder_times() {
         make("a/z", true, 3), make("a/z/earlier", false, 4), make("a/one", false, 5),
         make("c/x", false, 6), make("d/x", false, 7), make("e/x", false, 8)];
     let stamp = Stamp { path: "a.7z".into(), volume: 1, file_id: 1, size: 1, creation: 1, write: 1, change: 1 };
-    let plain = ArchiveBrowseSnapshot::new(entries.clone(), 0, None);
-    let indexed = ArchiveBrowseSnapshot::new(entries, 0, Some(stamp));
+    let cancelled=AtomicBool::new(true);
+    assert!(ArchiveBrowseSnapshot::new(entries.clone(),0,None,&cancelled).is_err());
+    let cancel=AtomicBool::new(false);
+    let plain = ArchiveBrowseSnapshot::new(entries.clone(), 0, None,&cancel).unwrap();
+    let indexed = ArchiveBrowseSnapshot::new(entries, 0, Some(stamp),&cancel).unwrap();
+    assert!(indexed.project("missing/",&cancelled).is_err());
     let cancel = AtomicBool::new(false);
     for prefix in ["", "a/", "a/z/", "b/", "missing/"] {
         let a = plain.project(prefix, &cancel).unwrap();

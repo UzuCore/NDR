@@ -1670,7 +1670,9 @@ fn tree_totals_before(sources: &[PathBuf], destination: &Path, moving: bool, des
 /// uses its original fresh protection checks. Preserve legacy path matching
 /// including WSL spelling aliases, Unicode case folding, and boundaries.
 struct ProgressSkipRoots<'a>{
-    absolute:Vec<(String,Option<String>)>,
+    absolute:std::collections::HashSet<String>,
+    ordinary:std::collections::HashSet<String>,
+    wsl:std::collections::HashSet<String>,
     relative:Vec<&'a Path>,
 }
 fn progress_path_key(path:&Path)->String{
@@ -1683,15 +1685,20 @@ fn progress_wsl_key(path:&Path)->Option<String>{
     #[cfg(not(windows))]
     {let _=path;None}
 }
-fn progress_key_contains(path:&str,root:&str)->bool{
-    path==root||path.strip_prefix(root).is_some_and(|suffix|suffix.starts_with('\\'))
+fn progress_key_contains(path:&str,roots:&std::collections::HashSet<String>)->bool{
+    if roots.is_empty(){return false;}
+    if roots.contains(path){return true;}
+    path.match_indices('\\').any(|(end,_)|roots.contains(&path[..end]))
 }
 impl<'a> ProgressSkipRoots<'a>{
     fn new(paths:&'a [PathBuf])->Self{
-        let mut keys=Self{absolute:Vec::new(),relative:Vec::new()};
+        let mut keys=Self{absolute:Default::default(),ordinary:Default::default(),wsl:Default::default(),relative:Vec::new()};
         for path in paths{
             if path.is_absolute(){
-                keys.absolute.push((progress_path_key(path),progress_wsl_key(path)));
+                let key=progress_path_key(path);
+                if let Some(wsl)=progress_wsl_key(path){keys.wsl.insert(wsl);}
+                else{keys.ordinary.insert(key.clone());}
+                keys.absolute.insert(key);
             }else{keys.relative.push(path);}
         }
         keys
@@ -1699,12 +1706,9 @@ impl<'a> ProgressSkipRoots<'a>{
     fn contains(&self,path:&Path)->bool{
         if !self.absolute.is_empty(){
             let key=progress_path_key(path);
-            let wsl=progress_wsl_key(path);
-            if self.absolute.iter().any(|(root,wsl_root)|{
-                if let Some((p,r))=wsl.as_deref().zip(wsl_root.as_deref()){
-                    progress_key_contains(p,r)
-                }else{progress_key_contains(&key,root)}
-            }){return true;}
+            if let Some(wsl)=progress_wsl_key(path){
+                if progress_key_contains(&wsl,&self.wsl)||progress_key_contains(&key,&self.ordinary){return true;}
+            }else if progress_key_contains(&key,&self.absolute){return true;}
         }
         self.relative.iter().any(|root|same_or_inside(path,root))
     }
@@ -1722,6 +1726,28 @@ fn batch5331_progress_skip_keys_match_legacy_boundaries_and_aliases(){
             assert_eq!(keys.contains(Path::new(p)),same_or_inside(Path::new(p),&roots[0]),"{p} vs {root}");
         }
     }
+}
+#[test]
+fn indexed_progress_skip_mixed_roots_match_legacy(){
+    let paths=[r"C:\Data",r"C:\Data\a",r"C:\Data2",r"c:\DATA\A",r"C:\Data\..\Other",r"C:\",
+        r".\a",r".\a\..\b",r"\\server\share\folder",r"\\server\share\folder2",
+        r"\\wsl$\Ubuntu\home\A",r"\\wsl.localhost\Ubuntu\home\a\b",
+        r"\\?\UNC\wsl.localhost\Ubuntu\home\A",r"\\wsl.localhost\Ubuntu\",r"\\wsl.localhost\Other\home\A",
+        "C:\\\u{00c9}","C:\\\u{00e9}\\file"];
+    // Every pair of roots exercises the mixed ordinary/WSL/relative
+    // rules, including component boundaries and the fallback comparison.
+    for a in paths{for b in paths{
+        let roots=[PathBuf::from(a),PathBuf::from(b)];
+        let index=ProgressSkipRoots::new(&roots);
+        for path in paths{assert_eq!(index.contains(Path::new(path)),roots.iter().any(|r|same_or_inside(Path::new(path),r)),"{path} vs {a}, {b}");}
+    }}
+    let roots=(0..10000).map(|i|format!("c:\\root\\folder-{i:05}")).collect::<std::collections::HashSet<_>>();
+    let start=Instant::now();
+    for i in 0..10000{
+        assert!(progress_key_contains(&format!("c:\\root\\folder-{i:05}\\nested\\file"),&roots));
+        assert!(!progress_key_contains(&format!("c:\\root\\folder-{i:05}-other\\file"),&roots));
+    }
+    println!("PROGRESS_SKIP 10000 roots, 20000 membership checks {:.3}ms",start.elapsed().as_secs_f64()*1000.0);
 }
 fn delete_totals(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, cancel: &AtomicBool) -> Option<(u64, u64)> {
     delete_totals_before(sources, skipped, with_folders, cancel, Instant::now() + PROGRESS_SCAN_TIME)

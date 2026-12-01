@@ -1084,6 +1084,7 @@ impl App {
             }
             (None, Some((None, Some((folder, drives, position))))) => {
                 self.active = index;
+                self.crumb_cache.cancel_read();
                 self.skin_crumb_menu = Some((index, folder, drives, position));
                 self.skin_crumb_press = pressed;
                 just_opened = true;
@@ -1736,10 +1737,12 @@ impl App {
         if pane != index {
             return;
         }
-        let children = self.crumb_children(index, &folder, drives);
-        // Original DropDownMenu (0x7c91d8): with no items the menu does not appear (empty TPopupMenu). Fixed: previously it showed "no subfolders".
-        if children.is_empty() {
-            self.skin_crumb_menu = None;
+        let children = self.poll_crumb_children(index, &folder, drives);
+        // A remote cache miss may take a round trip. Keep the normal menu
+        // open with a small loading row, instead of blocking input or
+        // showing a misleading empty directory before the worker returns.
+        if children.as_ref().is_some_and(|rows|rows.is_empty()){
+            self.close_crumb_menu(index);
             return;
         }
         // A breadcrumb popup is a fast list of subfolders, not an Explorer
@@ -1755,11 +1758,12 @@ impl App {
             // has a gray (0x808080) background with white text. The icon (small shell icon) at left + 4, text at left + 4 + 0x14 (DT_SINGLELINE | DT_VCENTER),
             // width = text width + 0x1C. The border is the Windows menu border.
             let font = egui::TextStyle::Button.resolve(ui.style());
-            let widest = children.menu_width(ui,&font);
+            let widest = children.as_ref().map_or(100.0,|rows|rows.menu_width(ui,&font));
             let item_width = (widest + 28.0).ceil();
             let item_height = (ui.fonts_mut(|f| f.row_height(&font)) + 6.0).ceil().max(20.0);
             egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0_f32, Color32::from_gray(0xA0))).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
+                if let Some(children)=children.as_ref(){
                 egui::ScrollArea::vertical().max_height(400.0).show_rows(ui,item_height,children.len(),|ui,range| {
                     for (child, header) in &children[range] {
                         let (rect, response) = ui.allocate_exact_size(egui::vec2(item_width, item_height), egui::Sense::click());
@@ -1773,15 +1777,22 @@ impl App {
                         }
                     }
                 });
+                }else{
+                    ui.allocate_ui_with_layout(egui::vec2(item_width,item_height),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                        ui.add_space(8.0);
+                        ui.add(egui::Spinner::new().size(14.0).color(Color32::DARK_GRAY));
+                        ui.label(egui::RichText::new("...").color(Color32::DARK_GRAY));
+                    });
+                }
             });
         });
         let outside = !just_opened && !press_open && ctx.input(|i| i.pointer.any_click()) && !area.response.hovered() && !area.response.rect.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or(position));
         if let Some(child) = chosen {
-            self.skin_crumb_menu = None;
-            let target = if self.panes[index].remote.is_some() { CrumbTarget::Remote(child.to_string_lossy().replace('\\', "/")) } else { CrumbTarget::Local(child) };
+            self.close_crumb_menu(index);
+            let target = if self.panes[index].remote.is_some() { CrumbTarget::Remote(child.to_string_lossy().into_owned()) } else { CrumbTarget::Local(child) };
             self.go_crumb(index, target);
         } else if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.skin_crumb_menu = None;
+            self.close_crumb_menu(index);
         }
     }
 }

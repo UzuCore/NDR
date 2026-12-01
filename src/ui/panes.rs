@@ -1470,6 +1470,7 @@ impl App {
     }
 
     fn refresh_inner(&mut self, index: usize, foreground: bool, from_watch: bool, remote_navigation: bool,navigation:Option<LocalNavigation>) {
+        if foreground||remote_navigation||self.panes[index].remote.is_some(){self.close_crumb_menu(index);}
         self.panes[index].listing_cancel.store(true, Ordering::Relaxed);
         if let Some(remote)=&self.panes[index].remote {
             if let Ok(mut tree)=remote.tree.lock() {

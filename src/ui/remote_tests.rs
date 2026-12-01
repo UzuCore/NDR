@@ -595,8 +595,17 @@ fn batch451_remote_browse_cache_is_session_scoped_and_invalidates_on_mutation() 
     let old = first.list_browse("/pub", false).unwrap();
     assert_eq!(old.len(), 1);
     assert!(Arc::ptr_eq(&old, &first.list_browse("/pub", true).unwrap()));
-    assert_eq!(first.list_browse("/PUB", true).unwrap()[0].name, "upper.txt");
+    let upper=first.list_browse("/PUB",true).unwrap();
+    assert_eq!(upper[0].name,"upper.txt");
     FAKE_FTP.lock().unwrap().insert("/pub/new.txt".into(), (false, b"new".to_vec()));
+    let menu=first.list_menu_cancel("/pub",&AtomicBool::new(false)).unwrap();
+    assert_eq!(menu.len(),2,"cold menu reads fresh data");
+    assert!(!Arc::ptr_eq(&menu,&old));
+    assert!(Arc::ptr_eq(&upper,&first.list_browse("/PUB",true).unwrap()),"menu read must not purge unrelated fresh paths");
+    let nav=first.list_browse("/pub",true).unwrap();
+    assert!(!Arc::ptr_eq(&menu,&nav),"menu rows must not seed navigation");
+    assert!(first.list_menu_cancel("/pub",&AtomicBool::new(true)).is_err());
+    assert!(Arc::ptr_eq(&nav,&first.list_browse("/pub",true).unwrap()),"pre-cancelled menu preserves snapshot");
     assert_eq!(second.list_browse("/pub", true).unwrap().len(), 2);
     assert_eq!(first.list("/pub").unwrap().len(), 2); // fresh operation query
     let fresh = first.list_browse("/pub", false).unwrap();
@@ -821,9 +830,9 @@ fn ftp_pane_mode_connects_lists_transfers_and_disconnects_like_the_original() {
         FAKE_FTP.lock().unwrap().insert("/Docs".into(), (true, Vec::new()));
         let segments = app.crumb_segments(0);
         assert_eq!(segments[0].folder.as_deref(), Some(Path::new("/")));
-        let children = app.crumb_children(0, Path::new("/"), false);
+        let children = wait_remote_crumb(&mut app, 0, Path::new("/"), false);
         assert_eq!(children.iter().map(|(p, n)| (p.to_string_lossy().into_owned(), n.as_str())).collect::<Vec<_>>(), [("/Docs".to_owned(), "Docs"), ("/pub".to_owned(), "pub")]);
-        assert!(app.crumb_children(0, Path::new(""), true).is_empty(), "no drive list on an FTP pane");
+        assert!(wait_remote_crumb(&mut app, 0, Path::new(""), true).is_empty(), "no drive list on an FTP pane");
         FAKE_FTP.lock().unwrap().remove("/Docs");
         app.go_crumb(0, super::pane_chrome::CrumbTarget::Remote("/pub".into()));
         wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
@@ -1107,6 +1116,7 @@ fn remote_conflict_rename_asks_for_the_new_name() {
 // can expose entirely different contents for different authenticated users.
 static TAB_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TAB_RELEASE_SLOW: AtomicBool = AtomicBool::new(false);
+static CRUMB_RELEASE_SLOW:AtomicBool=AtomicBool::new(false);
 
 struct TabTestFs { name: String }
 impl super::ftp_pane::PaneFs for TabTestFs {
@@ -1114,10 +1124,20 @@ impl super::ftp_pane::PaneFs for TabTestFs {
     fn change_directory(&mut self, _: &str, path: &str) -> Result<(String,Option<String>),String> { Ok((path.into(),None)) }
     fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>,String> {
         TAB_EVENTS.lock().unwrap().push(format!("list:{}:{path}",self.name));
+        if path=="/slow-crumb"{
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while !CRUMB_RELEASE_SLOW.load(Ordering::Acquire){
+                if Instant::now()>=deadline{return Err("slow crumb fixture timeout".into());}
+                thread::sleep(Duration::from_millis(2));
+            }
+            return Ok(vec![RemoteEntry{name:"obsolete".into(),is_dir:true,..Default::default()}]);
+        }
         if self.name.starts_with("tree-") {
             let mut dirs=match (self.name.as_str(),path) {
                 ("tree-one","/")=>vec!["Docs","docs",".hidden"],
                 ("tree-one","/Docs")=>vec!["a\\b","leaf"],
+                ("tree-one","/Docs/a\\b")=>vec!["literal"],
+                ("tree-one","/Docs/a/b")=>vec!["nested"],
                 ("tree-two","/")=>vec!["other"],
                 _=>vec![],
             }.into_iter().map(|name|RemoteEntry{name:name.into(),is_dir:true,..Default::default()}).collect::<Vec<_>>();
@@ -1241,21 +1261,73 @@ fn network_tabs_preserve_independent_sessions_local_tabs_and_history() {
     drop(app);fs::remove_dir_all(root).unwrap();
 }
 
+fn wait_remote_crumb(app:&mut App,index:usize,path:&Path,drives:bool)->Arc<super::pane_chrome::CrumbListing>{
+    let deadline=Instant::now()+Duration::from_secs(5);
+    loop{
+        if let Some(rows)=app.poll_crumb_children(index,path,drives){return rows;}
+        assert!(Instant::now()<deadline,"breadcrumb worker stalled");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
 #[test]
 fn crumb_menu_cache_cannot_leak_between_remote_session_owners(){
     let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let (root,ctx,mut app)=network_tab_fixture("crumb-session-owner");
     app.ftp_connect(0,tab_site("tree-one","FTP"),"owned".into());
     wait_tab_active(&mut app,&ctx,0,"tree-one");
-    let old=app.crumb_children(0,Path::new("/"),false);
+    let old=wait_remote_crumb(&mut app, 0,Path::new("/"),false);
     assert!(old.iter().any(|(_,name)|name=="Docs"));
-    assert!(Arc::ptr_eq(&old,&app.crumb_children(0,Path::new("/"),false)));
+    assert!(Arc::ptr_eq(&old,&wait_remote_crumb(&mut app, 0,Path::new("/"),false)));
     // Emulate the new connection before its first full listing event.
     app.panes[0].remote.as_mut().unwrap().fs=Arc::new(Mutex::new(Box::new(TabTestFs{name:"tree-two".into()})));
-    let new=app.crumb_children(0,Path::new("/"),false);
+    let new=wait_remote_crumb(&mut app, 0,Path::new("/"),false);
     assert_eq!(new.len(),1);
     assert_eq!(new[0].1,"other");
     assert!(!Arc::ptr_eq(&old,&new));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn remote_crumb_pending_read_never_blocks_ui_or_leaks_stale_session(){
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("async-crumb");
+    app.ftp_connect(0,tab_site("tree-one","FTP"),"owned".into());
+    wait_tab_active(&mut app,&ctx,0,"tree-one");
+    CRUMB_RELEASE_SLOW.store(false,Ordering::Release);
+    // A cold menu returns immediately even though LIST cannot finish.
+    let started=Instant::now();
+    assert!(app.poll_crumb_children(0,Path::new("/slow-crumb"),false).is_none());
+    assert!(started.elapsed()<Duration::from_millis(250));
+    wait_until(&mut app,&ctx,|_|tab_event("list:tree-one:/slow-crumb"));
+    for _ in 0..100{assert!(app.poll_crumb_children(0,Path::new("/slow-crumb"),false).is_none());}
+    assert_eq!(TAB_EVENTS.lock().unwrap().iter().filter(|e|e.as_str()=="list:tree-one:/slow-crumb").count(),1);
+    // ESC cancels publication even on a provider that cannot interrupt
+    // the active LIST. The obsolete read retains the sole lane until exit.
+    app.skin_crumb_menu=Some((0,PathBuf::from("/slow-crumb"),false,egui::pos2(10.0,10.0)));
+    app.close_crumb_menu(0);
+    app.panes[0].remote.as_mut().unwrap().fs=Arc::new(Mutex::new(Box::new(TabTestFs{name:"tree-two".into()})));
+    for _ in 0..100{assert!(app.poll_crumb_children(0,Path::new("/"),false).is_none());}
+    CRUMB_RELEASE_SLOW.store(true,Ordering::Release);
+    let next=wait_remote_crumb(&mut app,0,Path::new("/"),false);
+    assert_eq!(next.len(),1);assert_eq!(next[0].1,"other");
+    assert_eq!(TAB_EVENTS.lock().unwrap().iter().filter(|e|e.as_str()=="list:tree-two:/").count(),1);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn remote_crumb_paths_preserve_literal_backslashes_and_separate_slash_paths(){
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("literal-crumb-path");
+    app.ftp_connect(0,tab_site("tree-one","FTP"),"owned".into());
+    wait_tab_active(&mut app,&ctx,0,"tree-one");
+    let parent=wait_remote_crumb(&mut app,0,Path::new("/Docs"),false);
+    let literal=parent.iter().find(|(_,name)|name==r"a\b").unwrap();
+    assert_eq!(literal.0.to_string_lossy(),r"/Docs/a\b");
+    let a=wait_remote_crumb(&mut app,0,&literal.0,false);
+    let b=wait_remote_crumb(&mut app,0,Path::new("/Docs/a/b"),false);
+    assert_eq!(a[0].1,"literal");assert_eq!(b[0].1,"nested");
+    assert!(!Arc::ptr_eq(&a,&b));
+    assert!(Arc::ptr_eq(&a,&wait_remote_crumb(&mut app,0,&literal.0,false)));
     drop(app);fs::remove_dir_all(root).unwrap();
 }
 
