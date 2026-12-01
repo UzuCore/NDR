@@ -81,6 +81,8 @@ struct ChangeWatch {
     overlapped:Box<OVERLAPPED>,
     buffer:Box<[u32;4096]>,
     pending:bool,
+    subtree:bool,
+    filter:u32,
 }
 // The kernel references the boxed allocations, whose addresses remain
 // stable when the exclusively owned watch moves between listing workers.
@@ -89,13 +91,16 @@ struct ChangeWatch {
 unsafe impl Send for ChangeWatch {}
 impl ChangeWatch {
     fn open(path:&Path)->Option<Self>{
+        Self::open_filtered(path,false,NOTIFY_FILTER)
+    }
+    fn open_filtered(path:&Path,subtree:bool,filter:u32)->Option<Self>{
         let file=fs::OpenOptions::new().access_mode(FILE_LIST_DIRECTORY)
             .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OVERLAPPED)
             .open(path).ok()?;
         let event=unsafe{CreateEventW(ptr::null(),1,0,ptr::null())};
         if event.is_null(){return None}
-        let mut w=Self{file,event,overlapped:Box::new(unsafe{std::mem::zeroed()}),buffer:Box::new([0;4096]),pending:false};
+        let mut w=Self{file,event,overlapped:Box::new(unsafe{std::mem::zeroed()}),buffer:Box::new([0;4096]),pending:false,subtree,filter};
         w.arm().then_some(w)
     }
     fn arm(&mut self)->bool{
@@ -105,7 +110,7 @@ impl ChangeWatch {
             *self.overlapped=std::mem::zeroed();
             self.overlapped.hEvent=self.event;
             let result=ReadDirectoryChangesW(self.file.as_raw_handle(),self.buffer.as_mut_ptr().cast(),
-                16384,0,NOTIFY_FILTER,ptr::null_mut(),&mut *self.overlapped,None);
+                16384,i32::from(self.subtree),self.filter,ptr::null_mut(),&mut *self.overlapped,None);
             self.pending=result!=0 || GetLastError()==ERROR_IO_PENDING;
         }
         self.pending
@@ -114,6 +119,9 @@ impl ChangeWatch {
     // the kernel owns it. After taking a completed batch, re-arm before
     // doing any directory metadata reads.
     fn poll(&mut self)->Result<Option<Changes>,()>{
+        self.poll_with(parse_changes)
+    }
+    fn poll_with<T>(&mut self,parse:impl FnOnce(&[u8])->T)->Result<Option<T>,()>{
         if !self.pending{return Err(())}
         let mut bytes=0;
         let ok=unsafe{GetOverlappedResult(self.file.as_raw_handle(),&*self.overlapped,&mut bytes,0)};
@@ -124,7 +132,7 @@ impl ChangeWatch {
         self.pending=false;
         if bytes as usize>16384{return Err(())}
         let data=unsafe{std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(),bytes as usize)};
-        let changed=parse_changes(data);
+        let changed=parse(data);
         if !self.arm(){return Err(())}
         Ok(Some(changed))
     }
@@ -149,6 +157,85 @@ impl Drop for ChangeWatch{
             CloseHandle(self.event);
         }
     }
+}
+
+/// Recursive folder-name notifications used by F10. A batch is only
+/// a hint to enumerate the indicated parents, never an authority to
+/// create/remove a tree node. Directory contents are verified separately.
+#[derive(Debug,PartialEq,Eq)]
+pub enum TreeChanges {
+    Parents(HashSet<PathBuf>),
+    Resync,
+}
+const TREE_CHANGED_LIMIT:usize=128;
+fn parse_tree_changes(bytes:&[u8])->TreeChanges{
+    if bytes.is_empty(){return TreeChanges::Resync;}
+    let word=|s:&[u8]|u32::from_le_bytes(s.try_into().unwrap());
+    let mut parents=HashSet::new();let mut offset=0usize;
+    let mut wide=Vec::new();
+    loop{
+        let Some(h)=bytes.get(offset..offset.saturating_add(12))else{return TreeChanges::Resync;};
+        let next=word(&h[..4]) as usize;let action=word(&h[4..8]);let len=word(&h[8..12]) as usize;
+        if !matches!(action,FILE_ACTION_ADDED|FILE_ACTION_REMOVED|FILE_ACTION_MODIFIED|FILE_ACTION_RENAMED_OLD_NAME|FILE_ACTION_RENAMED_NEW_NAME)
+            ||len==0||len%2!=0{return TreeChanges::Resync;}
+        let Some(raw)=bytes.get(offset+12..(offset+12).saturating_add(len))else{return TreeChanges::Resync;};
+        wide.clear();wide.extend(raw.chunks_exact(2).map(|v|u16::from_le_bytes([v[0],v[1]])));
+        // Subtree names may contain separators; do not normalize away
+        // absolute paths, parent traversal, or empty components.
+        if wide.iter().any(|c|matches!(*c,0|47|58|42|63))
+            ||wide.split(|c|*c==92).any(|p|p.is_empty()||p==[46]||p==[46,46]){
+            return TreeChanges::Resync;
+        }
+        let name=PathBuf::from(OsString::from_wide(&wide));
+        if !name.components().all(|c|matches!(c,Component::Normal(_))){return TreeChanges::Resync;}
+        parents.insert(name.parent().unwrap_or(Path::new("")).to_path_buf());
+        if parents.len()>TREE_CHANGED_LIMIT{return TreeChanges::Resync;}
+        if next==0{return TreeChanges::Parents(parents);}
+        if next<12+len||next%4!=0{return TreeChanges::Resync;}
+        let Some(pos)=offset.checked_add(next)else{return TreeChanges::Resync;};
+        if pos>=bytes.len(){return TreeChanges::Resync;}
+        offset=pos;
+    }
+}
+
+pub struct TreeChangeWatch(ChangeWatch);
+impl TreeChangeWatch{
+    /// Fixed local volumes only. Remote filesystems use demand polling.
+    pub fn open(root:&Path)->Option<Self>{
+        if !supported_local_path(root)||fsops::ensure_plain_path(root).is_err(){return None;}
+        ChangeWatch::open_filtered(root,true,FILE_NOTIFY_CHANGE_DIR_NAME).map(Self)
+    }
+    pub fn poll(&mut self)->Result<Option<TreeChanges>,()>{
+        self.0.poll_with(parse_tree_changes)
+    }
+    pub fn wait(&self,millis:u32)->bool{
+        use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0,WAIT_TIMEOUT},System::Threading::WaitForSingleObject};
+        matches!(unsafe{WaitForSingleObject(self.0.event,millis)},WAIT_OBJECT_0|WAIT_TIMEOUT)
+    }
+}
+#[test]
+fn tree_notification_parents_are_exact_and_bounded(){
+    fn record(action:u32,name:&str,next:bool)->Vec<u8>{
+        let wide=name.encode_utf16().collect::<Vec<_>>();let len=wide.len()*2;
+        let size=(12+len+3)&!3;
+        let mut b=Vec::with_capacity(size);
+        b.extend((if next{size as u32}else{0}).to_le_bytes());
+        b.extend(action.to_le_bytes());b.extend((len as u32).to_le_bytes());
+        for c in wide{b.extend(c.to_le_bytes());}
+        b.resize(size,0);b
+    }
+    let mut bytes=record(FILE_ACTION_RENAMED_OLD_NAME,r"a\old",true);
+    bytes.extend(record(FILE_ACTION_RENAMED_NEW_NAME,r"b\new",true));
+    bytes.extend(record(FILE_ACTION_ADDED,"root-child",false));
+    assert_eq!(parse_tree_changes(&bytes),TreeChanges::Parents([PathBuf::from("a"),PathBuf::from("b"),PathBuf::new()].into_iter().collect()));
+    for name in [r"..\x",r"a\..\x",r"C:\x",r"\x",r"a\\x",r"a\.\x",r"a\x:stream","a/x"]{
+        assert_eq!(parse_tree_changes(&record(FILE_ACTION_ADDED,name,false)),TreeChanges::Resync,"{name}");
+    }
+    let mut large=Vec::new();
+    for i in 0..129{large.extend(record(FILE_ACTION_ADDED,&format!("p{i}\\child"),i<128));}
+    assert_eq!(parse_tree_changes(&large),TreeChanges::Resync);
+    assert_eq!(parse_tree_changes(&[]),TreeChanges::Resync);
+    for end in 0..12{assert_eq!(parse_tree_changes(&bytes[..end]),TreeChanges::Resync);}
 }
 
 // Store the native filename once, without repeating the directory path or
