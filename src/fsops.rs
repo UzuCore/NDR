@@ -1002,7 +1002,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Original GetFileListToWork (FUN_00413ac4) + FUN_004138d4: the totals of a folder copy are known before the first file.
+    // Preflight totals are advisory: a slow/redirected provider may skip
+    // the entire estimate. If emitted, the one exact total must precede
+    // all actual progress. Final accounting is always mandatory.
+    fn assert_optional_preflight_totals(events: &[Event], files: u64, bytes: u64) {
+        let first_progress = events.iter().position(|e| matches!(e, Event::Progress { .. })).expect("actual progress");
+        let mut seen = false;
+        for (index, event) in events.iter().enumerate() {
+            if let Event::Totals { files: counted, bytes: size } = event {
+                assert!(!seen, "duplicate preflight totals");
+                assert!(index < first_progress, "totals must precede work");
+                assert_eq!((*counted, *size), (Some(files), Some(bytes)), "inaccurate preflight total");
+                seen = true;
+            }
+        }
+    }
+
+    /// Original GetFileListToWork (FUN_00413ac4) + FUN_004138d4: when the bounded scan completes, totals precede the first file.
     /// A move inside the same drive whose destination name is free counts as one item (renamed as a whole).
     #[test]
     fn copy_reports_tree_totals_before_the_first_file() {
@@ -1010,14 +1026,22 @@ mod tests {
         fs::create_dir_all(p.join("in/a/sub")).unwrap();
         fs::write(p.join("in/a/x.txt"), [0u8; 5]).unwrap();
         fs::write(p.join("in/a/sub/y.txt"), [0u8; 7]).unwrap();
-        let events = copy(&p, false, false, ConflictChoice::Overwrite);
-        let totals = events.iter().position(|e| matches!(e, Event::Totals { .. })).expect("totals");
-        let first_progress = events.iter().position(|e| matches!(e, Event::Progress { .. })).expect("progress");
-        assert!(totals < first_progress, "totals come first");
-        assert!(matches!(events[totals], Event::Totals { files: Some(2), bytes: Some(12) }));
         let cancel = AtomicBool::new(false);
-        assert_eq!(tree_totals(&[p.join("out/a")], &p.join("other"), true, false, &cancel), Some((1, 0)), "a same-drive move renames the folder");
-        assert_eq!(tree_totals(&[p.join("out/a")], &p.join("in"), true, false, &cancel), Some((2, 12)), "the destination name exists, so its files are moved one by one");
+        let source = [p.join("in/a")];
+        let destination = p.join("out");
+        // Exercise the actual bounded scanner with a generous deadline,
+        // independently of runner scheduling and disk classification.
+        let ample = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(tree_totals_before(&source, &destination, false, false, &cancel, ample()), Some((2, 12)));
+        assert_eq!(tree_totals_before(&source, &destination, false, false, &cancel, Instant::now()), None);
+        let events = copy(&p, false, false, ConflictChoice::Overwrite);
+        assert!(!events.iter().any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. })), "{events:?}");
+        assert_optional_preflight_totals(&events, 2, 12);
+        assert!(matches!(events.last(), Some(Event::Finished { cancelled: false, files: 2, bytes: 12 })));
+        assert_eq!(fs::read(p.join("out/a/x.txt")).unwrap(), [0u8; 5]);
+        assert_eq!(fs::read(p.join("out/a/sub/y.txt")).unwrap(), [0u8; 7]);
+        assert_eq!(tree_totals_before(&[p.join("out/a")], &p.join("other"), true, false, &cancel, ample()), Some((1, 0)), "a same-drive move renames the folder");
+        assert_eq!(tree_totals_before(&[p.join("out/a")], &p.join("in"), true, false, &cancel, ample()), Some((2, 12)), "the destination name exists, so its files are moved one by one");
         fs::remove_dir_all(&p).unwrap();
     }
 
@@ -1493,16 +1517,32 @@ mod tests {
         fs::create_dir_all(p.join("folder/sub")).unwrap();
         fs::write(p.join("folder/sub/a.bin"), vec![7u8; 3 * 1024 * 1024 + 5]).unwrap();
         fs::write(p.join("b.txt"), b"secret").unwrap();
-        let events = run_events(Operation::Shred { sources: vec![p.join("folder"), p.join("b.txt"), p.join("missing")] });
-        assert!(!events.iter().any(|e| matches!(e, Event::Error { .. })), "{events:?}");
+        let sources = vec![p.join("folder"), p.join("b.txt"), p.join("missing")];
+        let total = 3 * 1024 * 1024 + 5 + 6;
+        let cancel = AtomicBool::new(false);
+        assert_eq!(delete_totals_before(&sources, &[], false, &cancel, Instant::now() + Duration::from_secs(30)), Some((2, total)));
+        assert_eq!(delete_totals_before(&sources, &[], false, &cancel, Instant::now()), None, "expired scan must not advertise partial totals");
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(delete_totals_before(&sources, &[], false, &cancelled, Instant::now() + Duration::from_secs(30)), None);
+        let events = run_events(Operation::Shred { sources });
+        assert!(!events.iter().any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. })), "{events:?}");
         assert!(!p.join("folder").exists() && !p.join("b.txt").exists());
         assert!(fs::read_dir(&p).unwrap().next().is_none(), "no temporary shred names remain");
         // Original GetFileListToWork mode 2 + flag 0x8: the total is the file bytes; FUN_00415128 reports bytes per 0xffff block.
-        let total = 3 * 1024 * 1024 + 5 + 6;
-        assert!(events.iter().any(|e| matches!(e, Event::Totals { files: Some(2), bytes: Some(b) } if *b == total)), "{events:?}");
-        let byte_steps = events.iter().filter(|e| matches!(e, Event::Progress { .. })).count();
-        assert!(byte_steps as u64 >= (3 * 1024 * 1024) / 0xffff, "progress per block: {byte_steps}");
-        assert!(matches!(events.last(), Some(Event::Finished { bytes, files: 2, .. }) if *bytes == total));
+        assert_optional_preflight_totals(&events, 2, total);
+        let mut prior = (0u64, 0u64);
+        let mut byte_steps = 0u64;
+        for event in &events {
+            if let Event::Progress { bytes, files, .. } = event {
+                assert!(*bytes >= prior.0 && *bytes <= total && *files >= prior.1 && *files <= 2);
+                assert!(*bytes - prior.0 <= 0xffff, "each overwrite block reports its own progress");
+                prior = (*bytes, *files);
+                byte_steps += 1;
+            }
+        }
+        assert!(byte_steps >= (3 * 1024 * 1024) / 0xffff, "progress per block: {byte_steps}");
+        assert_eq!(prior, (total, 2));
+        assert!(matches!(events.last(), Some(Event::Finished { cancelled: false, bytes, files: 2 }) if *bytes == total));
         fs::remove_dir_all(p).unwrap();
     }
 }
@@ -1568,8 +1608,11 @@ fn flat_remote_progress_totals(sources:&[PathBuf],cancel:&AtomicBool)->Option<(u
 fn tree_totals(sources: &[PathBuf], destination: &Path, moving: bool, descriptions: bool, cancel: &AtomicBool) -> Option<(u64, u64)> {
     // A large or slow directory uses indeterminate progress. Limit work
     // spent on counting before the first file can start transferring.
+    tree_totals_before(sources, destination, moving, descriptions, cancel, Instant::now() + PROGRESS_SCAN_TIME)
+}
+
+fn tree_totals_before(sources: &[PathBuf], destination: &Path, moving: bool, descriptions: bool, cancel: &AtomicBool, deadline: Instant) -> Option<(u64, u64)> {
     let mut remaining = PROGRESS_SCAN_LIMIT;
-    let deadline = Instant::now() + PROGRESS_SCAN_TIME;
     let mut count_entry = || {
         if remaining == 0 || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
             return None;
@@ -1681,6 +1724,10 @@ fn batch5331_progress_skip_keys_match_legacy_boundaries_and_aliases(){
     }
 }
 fn delete_totals(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, cancel: &AtomicBool) -> Option<(u64, u64)> {
+    delete_totals_before(sources, skipped, with_folders, cancel, Instant::now() + PROGRESS_SCAN_TIME)
+}
+
+fn delete_totals_before(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, cancel: &AtomicBool, deadline: Instant) -> Option<(u64, u64)> {
     struct Scan<'a> {
         remaining: usize,
         deadline: Instant,
@@ -1740,7 +1787,7 @@ fn delete_totals(sources: &[PathBuf], skipped: &[PathBuf], with_folders: bool, c
     if skipped.len()>PROGRESS_SCAN_LIMIT||cancel.load(Ordering::Relaxed){return None;}
     let mut scan = Scan {
         remaining: PROGRESS_SCAN_LIMIT,
-        deadline: Instant::now() + PROGRESS_SCAN_TIME,
+        deadline,
         cancel,
         skipped: ProgressSkipRoots::new(skipped),
         with_folders,
