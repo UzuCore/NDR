@@ -1028,6 +1028,7 @@ impl App {
                     };
                     let colors = tree_colors.unwrap_or_else(|| super::folder_tree_dialog::TreeColors::read(&self.settings));
                     folder_tree_action = super::folder_tree_dialog::folder_tree_ui(ui, form, &self.language_pack, &colors, size, !waiting, &tree_icons);
+                    form.paint_find_indicator(ui,title_row);
                     folder_tree_changed=std::mem::take(&mut form.changed_branches);
                 }
                 DialogKind::Comparison(form) => {
