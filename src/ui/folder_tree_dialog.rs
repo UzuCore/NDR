@@ -2463,7 +2463,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     ui.painter().with_clip_rect(address_label_rect).text(address_label_rect.left_center(), egui::Align2::LEFT_CENTER, &address_caption, menu_font.clone(), visuals.text_color());
     address_response.on_hover_text(address_caption);
     let address_id = egui::Id::new("ndr-folder-tree-address");
-    let address = ui.add_enabled_ui(tree_input, |ui| ui.put(at(address_left, address_top, if compact { w - address_left - 3.0 } else { (w - address_left - 159.0).max(80.0) }, 21.0), egui::TextEdit::singleline(&mut form.address).id(address_id))).inner;
+    let address = ui.add_enabled_ui(tree_input, |ui| ui.put(at(address_left, address_top, if compact { w - address_left - 3.0 } else { (w - address_left - 159.0).max(80.0) }, 21.0), super::form_widgets::text_edit(&mut form.address).id(address_id))).inner;
     if address.clicked() || address.has_focus() {
         form.tree_focus = false;
     }
@@ -2664,7 +2664,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let search_label = super::favorites_dialog::access_key(&language.raw("formSearchFolder.Caption.btnSearch").unwrap_or_else(|| "Search".into())).0;
         let search_bw = if compact { (super::original_dialogs::caption_width(ui, &search_label) + 16.0).clamp(75.0, sw * 0.52) } else { 75.0 };
         let search_bh = if compact { super::original_dialogs::compact_button_height(ui, std::slice::from_ref(&search_label), search_bw) } else { 25.0 };
-        let edit = ui.put(put(4.0, 8.0, if compact { sw - search_bw - 16.0 } else { 441.0 }, 21.0), egui::TextEdit::singleline(&mut search.query).id(edit_id));
+        let edit = ui.put(put(4.0, 8.0, if compact { sw - search_bw - 16.0 } else { 441.0 }, 21.0), super::form_widgets::text_edit(&mut search.query).id(edit_id));
         if search.first_frame {
             edit.request_focus();
             search.first_frame = false;

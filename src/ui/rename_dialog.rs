@@ -253,7 +253,7 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                 ui.set_width((body.width() - 12.0).max(80.0));
                 let field = |ui: &mut egui::Ui, label: &str, value: &mut String, enabled: bool| {
                     ui.add(egui::Label::new(label).wrap());
-                    ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(value)));
+                    ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(value)));
                 };
                 let radio = |ui: &mut egui::Ui, value: &mut String, option: &str, caption: &str| {
                     let (mut job, access) = access_job_colored(ui, caption, None);
@@ -290,7 +290,7 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                             for (i, option) in ["Position", "Prefix", "Suffix"].into_iter().enumerate() {
                                 radio(ui, &mut editor.position, option, &raw(keys[i], option));
                                 if i == 0 && editor.position == "Position" {
-                                    ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(&mut numbers[0]));
+                                    ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut numbers[0]));
                                 }
                             }
                         }
@@ -308,8 +308,8 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                                 match editor.delete_from_mode.as_str() { "FromStart" => editor.delete_direction = "LeftToRight".into(), "FromEnd" => editor.delete_direction = "RightToLeft".into(), _ => {} }
                             }
                             match editor.delete_from_mode.as_str() {
-                                "Position" => { ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(&mut numbers[0])); }
-                                "Delimiter" => { ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(&mut editor.find)); }
+                                "Position" => { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut numbers[0])); }
+                                "Delimiter" => { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut editor.find)); }
                                 _ => {}
                             }
                             ui.label(t("Caption.lDelDirection", "B. Direction"));
@@ -318,7 +318,7 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                             radio(ui, &mut editor.delete_to_mode, "Count", &raw("Caption.rbDelCount", "Count:"));
                             if editor.delete_to_mode == "Count" { field(ui, &t("Caption.lUnit", "character(s)"), &mut numbers[1], true); }
                             radio(ui, &mut editor.delete_to_mode, "Delimiter", &raw("Caption.rbToDelimiter", "Delimiter:"));
-                            if editor.delete_to_mode == "Delimiter" { ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(&mut editor.delete_to_delimiter)); }
+                            if editor.delete_to_mode == "Delimiter" { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut editor.delete_to_delimiter)); }
                         }
                         "Case" => for (value, key, label) in [("Upper", "Caption.rbCaseUpper", "Upper case"), ("Lower", "Caption.rbCaseLower", "Lower case"), ("WordFirst", "Caption.rbCaseWordFirst", "First of each word uppercase"), ("FirstLetter", "Caption.rbCaseFirstLetter", "First letter upper case")] {
                             radio(ui, &mut editor.case_mode, value, &raw(key, label));
@@ -456,19 +456,19 @@ pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &com
     match action.as_str() {
         "Insert" => {
             put_left(ui, page(16.0, 51.0, 300.0, 15.0), egui::Label::new(t("Caption.lInsText", "A. Text:")));
-            ui.put(page(48.0, 70.0, 241.0, 21.0), egui::TextEdit::singleline(&mut editor.text));
+            ui.put(page(48.0, 70.0, 241.0, 21.0), super::form_widgets::text_edit(&mut editor.text));
             put_left(ui, page(18.0, 105.0, 300.0, 15.0), egui::Label::new(t("Caption.lInsLoc", "B. Insert Location:")));
             radio(ui, page(48.0, 126.0, 137.0, 17.0), &mut editor.position, "Position", r("Caption.rbInsertLocPos", "Position"));
             // Original 0x41888c: seInsertPos is enabled only when rbInsertLocPos is chosen.
-            put_enabled(ui, page(191.0, 124.0, 64.0, 22.0), editor.position == "Position", egui::TextEdit::singleline(&mut numbers[0]));
+            put_enabled(ui, page(191.0, 124.0, 64.0, 22.0), editor.position == "Position", super::form_widgets::text_edit(&mut numbers[0]));
             radio(ui, page(48.0, 147.0, 137.0, 17.0), &mut editor.position, "Prefix", r("Caption.rbInsertLocFirst", "Prefix"));
             radio(ui, page(48.0, 168.0, 137.0, 17.0), &mut editor.position, "Suffix", r("Caption.rbInsertLocLast", "Suffix"));
         }
         "Replace" => {
             put_left(ui, page(16.0, 73.0, 118.0, 15.0), egui::Label::new(t("Caption.lRepFind", "Find:")));
-            ui.put(page(136.0, 70.0, 183.0, 21.0), egui::TextEdit::singleline(&mut editor.find));
+            ui.put(page(136.0, 70.0, 183.0, 21.0), super::form_widgets::text_edit(&mut editor.find));
             put_left(ui, page(16.0, 104.0, 118.0, 15.0), egui::Label::new(t("Caption.lRepReplace", "Replace with:")));
-            ui.put(page(136.0, 101.0, 183.0, 21.0), egui::TextEdit::singleline(&mut editor.replace));
+            ui.put(page(136.0, 101.0, 183.0, 21.0), super::form_widgets::text_edit(&mut editor.replace));
             radio(ui, page(23.0, 149.0, 85.0, 17.0), &mut editor.position, "All", r("Caption.rbReplaceAll", "All occurrences"));
             radio(ui, page(110.0, 149.0, 111.0, 17.0), &mut editor.position, "First", r("Caption.rbReplaceFirst", "First occurrence"));
             radio(ui, page(223.0, 149.0, 111.0, 17.0), &mut editor.position, "Last", r("Caption.rbReplaceLast", "Last occurrence"));
@@ -489,10 +489,10 @@ pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &com
             }
             match editor.delete_from_mode.as_str() {
                 "Position" => {
-                    ui.put(page(140.0, 74.0, 61.0, 21.0), egui::TextEdit::singleline(&mut numbers[0]));
+                    ui.put(page(140.0, 74.0, 61.0, 21.0), super::form_widgets::text_edit(&mut numbers[0]));
                 }
                 "Delimiter" => {
-                    ui.put(page(140.0, 74.0, 61.0, 21.0), egui::TextEdit::singleline(&mut editor.find));
+                    ui.put(page(140.0, 74.0, 61.0, 21.0), super::form_widgets::text_edit(&mut editor.find));
                 }
                 _ => {}
             }
@@ -504,10 +504,10 @@ pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &com
             radio(ui, page(28.0, 133.0, 120.0, 17.0), &mut editor.delete_to_mode, "Count", r("Caption.rbDelCount", "Count:"));
             // Original 0x418954: seDelCount is enabled only with rbDelCount, eDelToDelimiter only with rbToDelimiter.
             let by_count = editor.delete_to_mode == "Count";
-            put_enabled(ui, page(151.0, 130.0, 57.0, 21.0), by_count, egui::TextEdit::singleline(&mut numbers[1]));
+            put_enabled(ui, page(151.0, 130.0, 57.0, 21.0), by_count, super::form_widgets::text_edit(&mut numbers[1]));
             put_left(ui, page(214.0, 133.0, 120.0, 15.0), egui::Label::new(t("Caption.lUnit", "character(s)")));
             radio(ui, page(28.0, 160.0, 120.0, 17.0), &mut editor.delete_to_mode, "Delimiter", r("Caption.rbToDelimiter", "Delimiter:"));
-            put_enabled(ui, page(151.0, 158.0, 90.0, 21.0), !by_count, egui::TextEdit::singleline(&mut editor.delete_to_delimiter));
+            put_enabled(ui, page(151.0, 158.0, 90.0, 21.0), !by_count, super::form_widgets::text_edit(&mut editor.delete_to_delimiter));
         }
         "Case" => {
             for (top, value, key, fallback) in [
@@ -526,19 +526,19 @@ pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &com
             for (top, field, key, fallback) in [(57.0, 2, "Caption.lNumStart", "Start:"), (79.0, 3, "Caption.lNumStep", "Step:"), (101.0, 4, "Caption.lNumDigit", "Digits:")] {
                 let label = ndr::msgbox::display_caption(&r(key, fallback)).0;
                 put_left(ui, page(23.0, top, 235.0, 21.0), egui::Label::new(&label).truncate()).on_hover_text(&label);
-                ui.put(page(261.0, top, 68.0, 21.0), egui::TextEdit::singleline(&mut numbers[field]).horizontal_align(egui::Align::Center));
+                ui.put(page(261.0, top, 68.0, 21.0), super::form_widgets::text_edit(&mut numbers[field]).horizontal_align(egui::Align::Center));
             }
             let location = t("Caption.lNumLoc", "B. Location");
             put_left(ui, page(12.0, 125.0, 115.0, 38.0), egui::Label::new(&location).wrap()).on_hover_text(&location);
             radio(ui, page(131.0, 125.0, 127.0, 21.0), &mut editor.position, "Position", r("Caption.rbNumLocPos", "Position"));
             // Original 0x4189a8: seNumLocPos is enabled only when rbNumLocPos is chosen.
-            put_enabled(ui, page(261.0, 125.0, 68.0, 21.0), editor.position == "Position", egui::TextEdit::singleline(&mut numbers[0]));
+            put_enabled(ui, page(261.0, 125.0, 68.0, 21.0), editor.position == "Position", super::form_widgets::text_edit(&mut numbers[0]));
             radio(ui, page(131.0, 147.0, 198.0, 21.0), &mut editor.position, "Prefix", r("Caption.rbNumLocFirst", "Prefix"));
             radio(ui, page(131.0, 169.0, 198.0, 21.0), &mut editor.position, "Suffix", r("Caption.rbNumLocLast", "Suffix"));
         }
         _ => {
             put_left(ui, page(16.0, 77.0, 300.0, 15.0), egui::Label::new(t("Caption.lExtText", "New Extension:")));
-            ui.put(page(56.0, 96.0, 217.0, 21.0), egui::TextEdit::singleline(&mut editor.text));
+            ui.put(page(56.0, 96.0, 217.0, 21.0), super::form_widgets::text_edit(&mut editor.text));
         }
     }
     // 2. Apply to (not used by change extension).

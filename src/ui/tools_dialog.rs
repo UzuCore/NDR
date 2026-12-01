@@ -339,12 +339,12 @@ pub(super) fn credentials_ui(ui: &mut egui::Ui, user: &mut String, password: &mu
     let (area, _) = ui.allocate_exact_size(egui::vec2(width, 142.0), egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
     put_left(ui, at(12.0, 24.0, label_width - 4.0, 18.0), egui::Label::new(user_label));
-    let response = ui.put(at(field, 21.0, width - field - 22.0, 21.0), egui::TextEdit::singleline(user));
+    let response = ui.put(at(field, 21.0, width - field - 22.0, 21.0), super::form_widgets::text_edit(user));
     if first_frame {
         response.request_focus();
     }
     put_left(ui, at(12.0, 64.0, label_width - 4.0, 18.0), egui::Label::new(password_label));
-    ui.put(at(field, 61.0, width - field - 22.0, 21.0), egui::TextEdit::singleline(password).password(true));
+    ui.put(at(field, 61.0, width - field - 22.0, 21.0), super::form_widgets::text_edit(password).password(true));
     if ui.put(at(width - 30.0 - button_width * 2.0, 105.0, button_width, 25.0), egui::Button::new(ok)).clicked() {
         result = Some(true);
     }

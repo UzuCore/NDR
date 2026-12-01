@@ -663,34 +663,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     let screen=ui.ctx().content_rect();
     let width=(screen.width()-36.0).clamp(120.0,840.0);
     let height=(screen.height()-145.0).clamp(64.0,590.0);
-    let style=ui.style_mut();
-    for font in style.text_styles.values_mut(){font.size=12.0;}
-    style.wrap_mode=Some(egui::TextWrapMode::Truncate);
-    style.spacing.interact_size.y=24.0;
-    style.spacing.button_padding=egui::vec2(8.0,3.0);
-    style.spacing.icon_width=16.0;
-    style.spacing.icon_width_inner=10.0;
-    style.spacing.icon_spacing=7.0;
-    style.spacing.slider_rail_height=4.0;
-    style.spacing.item_spacing=egui::vec2(5.0,5.0);
-    let colors=&mut style.visuals;
-    let ink=colors.text_color();
-    let panel=colors.window_fill();
-    let accent=colors.selection.stroke.color;
-    let border=colors.widgets.noninteractive.bg_stroke.color;
-    let button_fill=mix(panel,ink,if colors.dark_mode{0.055}else{0.025});
-    for (w,fill,stroke) in [
-        (&mut colors.widgets.inactive,button_fill,border),
-        (&mut colors.widgets.hovered,mix(button_fill,accent,0.08),border),
-        (&mut colors.widgets.active,mix(button_fill,accent,0.15),accent),
-        (&mut colors.widgets.open,mix(button_fill,accent,0.10),accent),
-    ] {
-        w.corner_radius=egui::CornerRadius::same(4);
-        w.expansion=0.0;
-        w.bg_fill=fill;
-        w.weak_bg_fill=fill;
-        w.bg_stroke=egui::Stroke::new(1.0_f32,stroke);
-    }
+    super::super::form_widgets::apply_style(ui,true);
     ui.set_width(width);
     ui.set_max_width(width);
     let [ok,cancel,apply]=form.button_captions.clone();

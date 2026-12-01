@@ -760,7 +760,7 @@ pub(super) fn ftp_quick_ui(ui: &mut egui::Ui, form: &mut FtpQuickForm, language:
     // Original cbHost is a drop-down combo (▼ even with no recent hosts) and is the first control: it has the focus when the window opens.
     // Previously the ▼ showed only with recent hosts and nothing had the focus.
     let host_width = width - field - port_width - 88.0;
-    let host = ui.put(at(field, 20.0, host_width, 21.0), egui::TextEdit::singleline(&mut form.host).id(host_id));
+    let host = ui.put(at(field, 20.0, host_width, 21.0), super::form_widgets::text_edit(&mut form.host).id(host_id));
     let mut address_changed = host.changed();
     if first_frame {
         host.request_focus();
@@ -791,11 +791,11 @@ pub(super) fn ftp_quick_ui(ui: &mut egui::Ui, form: &mut FtpQuickForm, language:
         }
     }
     super::original_dialogs::access_label(ui, at(width - port_width - 60.0, 23.0, port_width - 2.0, 18.0), &port, port_id);
-    ui.put(at(width - 60.0, 20.0, 49.0, 21.0), egui::TextEdit::singleline(&mut form.port).id(port_id).horizontal_align(egui::Align::Center));
+    ui.put(at(width - 60.0, 20.0, 49.0, 21.0), super::form_widgets::text_edit(&mut form.port).id(port_id).horizontal_align(egui::Align::Center));
     super::original_dialogs::access_label(ui, at(13.0, 59.0, label_width - 4.0, 18.0), &user, user_id);
-    ui.put(at(field, 57.0, (width - field - 11.0).min(260.0), 21.0), egui::TextEdit::singleline(&mut form.user).id(user_id));
+    ui.put(at(field, 57.0, (width - field - 11.0).min(260.0), 21.0), super::form_widgets::text_edit(&mut form.user).id(user_id));
     super::original_dialogs::access_label(ui, at(13.0, 86.0, label_width - 4.0, 18.0), &password, password_id);
-    ui.put(at(field, 84.0, (width - field - 11.0).min(260.0), 21.0), egui::TextEdit::singleline(&mut form.password).id(password_id).password(true));
+    ui.put(at(field, 84.0, (width - field - 11.0).min(260.0), 21.0), super::form_widgets::text_edit(&mut form.password).id(password_id).password(true));
     let protocol_id = egui::Id::new("ftp-quick-protocol");
     super::original_dialogs::access_label(ui, at(13.0, 115.0, label_width - 4.0, 18.0), &protocol, protocol_id);
     let old_protocol = form.protocol.clone();

@@ -440,6 +440,33 @@ impl App {
         self.navigate(pane, parent, false);
     }
 
+    /// Resolve an address only within the active authenticated container.
+    /// A failed lookup must not leave the vault or change its folder stack.
+    pub(super) fn navigate_vault_address(&mut self,pane:usize,value:&str)->bool {
+        let Some(state)=self.panes[pane].vault.as_ref() else{return false};
+        let path=Path::new(value);
+        let Ok(rest)=path.strip_prefix(&state.file) else{return false};
+        let parts:Option<Vec<_>>=rest.components().map(|part|match part{
+            std::path::Component::Normal(name)=>name.to_str(),_=>None,
+        }).collect();
+        let policy=SessionPolicy::from_settings(&self.settings);
+        if state.database.expired(policy)||self.settings.flag("VaultLockOnMinimize",false)&&self.egui_ctx.input(|i|i.viewport().minimized.unwrap_or(false)){
+            self.refresh_vault(pane);return true;
+        }
+        let state=self.panes[pane].vault.as_mut().unwrap();
+        let mut stack=vec![(1,String::new())];
+        let resolved=parts.is_some_and(|parts|parts.into_iter().all(|name|{
+            let Some(item)=state.database.find_child(stack.last().unwrap().0,name).ok().flatten().filter(|item|item.folder) else{return false};
+            stack.push((item.id,item.name.clone()));true
+        }));
+        if resolved{
+            state.stack=stack;state.database.touch();self.refresh_vault(pane);
+        }else{
+            self.status=super::file_commands::operation_format(&self.language_pack,"NDR.UI_PANE_FOLDER_NOT_FOUND","The folder was not found: {0}",&[&value]);
+        }
+        true
+    }
+
     pub(super) fn enter_vault_item(&mut self, pane: usize, entry: &Entry) {
         // Navigating back must remain possible without the former modal
         // Close-and-save button. Leaving the vault finalizes its mounted file.
@@ -1197,6 +1224,33 @@ impl Drop for VaultDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch45083_vault_crumbs_and_address_roundtrip_without_leaving_session(){
+        let (root,ctx,mut app)=super::super::tools_tests::fixture("vault-crumbs","ko");
+        let path=root.join("left/private.ndr");
+        let mut database=Vault::create(&path,"breadcrumb test password".into()).unwrap();
+        let a=database.add_folder(1,"documents").unwrap();
+        let b=database.add_folder(a,"reports").unwrap();
+        database.add_file(b,"report.txt",b"protected").unwrap();
+        app.attach_vault(0,PaneVault::new(path.clone(),database));
+        let target=path.join("documents").join("reports");
+        app.navigate_address(0,&target.to_string_lossy());
+        assert_eq!(app.panes[0].vault.as_ref().unwrap().folder(),b);
+        assert_eq!(app.address_text(0),target.to_string_lossy());
+        let segments=app.crumb_segments(0);let labels:Vec<_>=segments.iter().map(|s|s.label.as_str()).collect();
+        assert!(labels.ends_with(&["private.ndr","documents","reports"]));
+        assert!(segments.iter().rev().take(3).all(|s|s.folder.is_none()),"virtual folders must not use the shell directory reader");
+        app.begin_address_edit(0,&ctx);assert_eq!(app.panes[0].address,target.to_string_lossy());app.end_address_edit(0);
+        app.navigate_address(0,&path.join("missing").to_string_lossy());
+        assert_eq!(app.panes[0].vault.as_ref().unwrap().folder(),b);
+        let parent=app.crumb_segments(0).into_iter().find(|s|s.label=="documents").unwrap();
+        app.go_crumb(0,parent.target);assert_eq!(app.panes[0].vault.as_ref().unwrap().folder(),a);
+        let stale=super::super::pane_chrome::CrumbTarget::Vault{file:path.clone(),depth:2,folder:b};
+        app.go_crumb(0,stale);assert_eq!(app.panes[0].vault.as_ref().unwrap().folder(),a);
+        app.navigate_address(0,&path.to_string_lossy());assert_eq!(app.panes[0].vault.as_ref().unwrap().folder(),1);
+        app.discard_vault(0);assert!(app.panes[0].vault.is_none());drop(app);std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn vault_ctrl_c_and_ctrl_v_export_selected_item_without_copying_ndr_path() {
@@ -2815,7 +2869,7 @@ impl VaultDialog {
         super::original_dialogs::put_left(ui, at(18.0, 8.0, content, 25.0), egui::Label::new(hint).wrap());
         super::original_dialogs::put_left(ui, at(18.0, 47.0, label_width, 21.0), egui::Label::new(folder));
         let response = ui.put(at(122.0 + delta, 43.0, 307.0, 23.0),
-            egui::TextEdit::singleline(&mut self.folder_name)
+            super::form_widgets::text_edit(&mut self.folder_name)
                 .id(egui::Id::new("ndr-vault-folder-name")));
         if ui.is_enabled() && self.name_select_pending {
             response.request_focus();
@@ -2824,10 +2878,10 @@ impl VaultDialog {
         }
         super::original_dialogs::put_left(ui, at(18.0, 80.0, label_width, 21.0), egui::Label::new(password));
         ui.put(at(122.0 + delta, 76.0, 307.0, 23.0),
-            egui::TextEdit::singleline(&mut self.password).password(true));
+            super::form_widgets::text_edit(&mut self.password).password(true));
         super::original_dialogs::put_left(ui, at(18.0, 113.0, label_width, 21.0), egui::Label::new(confirm));
         ui.put(at(122.0 + delta, 109.0, 307.0, 23.0),
-            egui::TextEdit::singleline(&mut self.confirmation).password(true));
+            super::form_widgets::text_edit(&mut self.confirmation).password(true));
 
         super::original_dialogs::put_left(ui, at(18.0, 145.0, content, note_height), egui::Label::new(egui::RichText::new(note).small().weak()).wrap());
         super::original_dialogs::put_left(ui, at(18.0, 146.0 + note_height, content, recovery_height), egui::Label::new(egui::RichText::new(recovery).small().weak()).wrap());
@@ -2875,7 +2929,7 @@ impl VaultDialog {
             .on_hover_text(display_name.as_ref());
         super::original_dialogs::put_left(ui, at(18.0, 51.0, label_width, 23.0), egui::Label::new(password));
         let edit = ui.put(at(122.0 + delta, 47.0, 307.0, 23.0),
-            egui::TextEdit::singleline(&mut self.password).password(true)
+            super::form_widgets::text_edit(&mut self.password).password(true)
                 .id(egui::Id::new("ndr-vault-unlock-password")));
         if ui.is_enabled() && self.name_select_pending {
             edit.request_focus();

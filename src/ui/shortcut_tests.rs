@@ -454,7 +454,7 @@ fn archive_each_context_menu_uses_actual_selection_and_supported_formats(){
 
 #[test]
 fn responsive_menu_inside_writable_and_readonly_archives(){
-    let (root,_ctx,mut app,zip)=archive_clipboard_fixture("responsive-archive");
+    let (root,ctx,mut app,zip)=archive_clipboard_fixture("responsive-archive");
     app.active=0;
     app.panes[0].selected.clear();
     app.panes[0].cursor=app.panes[0].entries.iter().position(|e|e.name=="a.txt").unwrap();
@@ -465,6 +465,29 @@ fn responsive_menu_inside_writable_and_readonly_archives(){
     for id in ["split","join","attributes","properties","advancedRename","archiveAdd","calculateFolderSize","pasteShortcut","newVault"]{
         assert!(!enabled(&app,id),"ZIP cannot run {id}");
     }
+    for explorer in [false,true]{
+        app.settings.set_flag("UseExplorerMenu",explorer);
+        assert!(matches!(app.list_menu_kind(0),super::panes::ListMenu::Main));
+        assert!(matches!(app.rocker_menu_kind(0),super::panes::ListMenu::Main));
+        let commands=app.list_menu_items(0);
+        for id in ["open","copy","rename","newFolder","newEmpty","deleteRecycle","archiveProperties"]{
+            assert!(commands.iter().flatten().any(|(_,cmd,on)|*cmd==id&&*on),"archive context {id}");
+        }
+        assert!(!commands.iter().flatten().any(|(_,cmd,_)|*cmd=="explorerMenu"));
+    }
+    draw_panes(&mut app,&ctx);
+    let at=app.panes[0].list_rect.unwrap().center();
+    let frame=|app:&mut App,events:Vec<egui::Event>|{
+        let input=egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1400.,850.))),events,..Default::default()};
+        let _=ctx.run(input,|ctx|{egui::CentralPanel::default().show(ctx,|ui|ui.columns(2,|columns|{
+            app.pane_ui(&mut columns[0],0,ctx);app.pane_ui(&mut columns[1],1,ctx);
+        }));});
+    };
+    let click=|pressed|egui::Event::PointerButton{pos:at,button:egui::PointerButton::Secondary,pressed,modifiers:Default::default()};
+    app.active=1;frame(&mut app,vec![egui::Event::PointerMoved(at),click(true)]);frame(&mut app,vec![click(false)]);
+    assert_eq!(app.active,0);
+    assert!(egui::Popup::is_id_open(&ctx,egui::Id::new(("ndr-list-menu",0usize))));
+    egui::Popup::close_all(&ctx);
     // A known non-writable archive suffix must never offer mutations,
     // while the currently displayed rows remain readable. The original
     // real ZIP and all its bytes are untouched.

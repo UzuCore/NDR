@@ -191,7 +191,7 @@ fn compact_archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm, la
         ui.strong(t("Caption.lSecName", "1. File Name"));
         let name_id = egui::Id::new("archive-file-name");
         field_label(ui, &raw("Caption.lFileName", "&Filename:"), name_id);
-        ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(&mut form.file_name).id(name_id));
+        ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut form.file_name).id(name_id));
         ui.separator();
         ui.strong(t("Caption.lSecFormat", "2. Archive Type"));
         let mut picked = form.format;
@@ -217,7 +217,7 @@ fn compact_archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm, la
         field_label(ui, &raw("Caption.lVolume", "Volume(&S):"), volume_id);
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 34.0).max(40.0);
-            ui.add_sized([w, 23.0], egui::TextEdit::singleline(&mut form.volume).id(volume_id));
+            ui.add_sized([w, 23.0], super::form_widgets::text_edit(&mut form.volume).id(volume_id));
             ui.menu_button("▼", |ui| {
                 for label in form.volume_labels.clone() {
                     if ui.button(&label).clicked() { form.volume = label; ui.close(); }
@@ -226,7 +226,7 @@ fn compact_archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm, la
         });
         let password_id = egui::Id::new("archive-password");
         field_label(ui, &raw("Caption.lPassword", "&Password:"), password_id);
-        ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(&mut form.password).id(password_id).password(true));
+        ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut form.password).id(password_id).password(true));
     });
     choice.or_else(|| enter.then_some(0))
 }
@@ -266,7 +266,7 @@ pub(super) fn archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm,
     }
     let name_id = egui::Id::new("archive-file-name");
     super::original_dialogs::access_label(ui, at(44.0, 43.0, label_width - 4.0, 18.0), &raw("Caption.lFileName", "&Filename:"), name_id);
-    ui.put(at(field, 40.0, width - field - 24.0, 21.0), egui::TextEdit::singleline(&mut form.file_name).id(name_id));
+    ui.put(at(field, 40.0, width - field - 24.0, 21.0), super::form_widgets::text_edit(&mut form.file_name).id(name_id));
     // Per format: (extension, left, label with the access key). zip is bold like the original rbZIP.
     let layout = [("zip", 44.0, "&zip"), ("7z", 101.0, "&7z"), ("tar", 152.0, "&tar"), ("tar.gz", 207.0, "tar.&gz"), ("tar.bz2", 280.0, "tar.&bz2")];
     let index_of = |extension: &str| form.formats.iter().position(|f| f.extension.trim_start_matches('.').eq_ignore_ascii_case(extension));
@@ -300,7 +300,7 @@ pub(super) fn archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm,
     super::original_dialogs::access_checkbox(ui, at(44.0, 239.0, width - 68.0, 20.0), &mut form.recursive, &recursive);
     let volume_id = egui::Id::new("archive-volume");
     super::original_dialogs::access_label(ui, at(44.0, 275.0, label_width - 4.0, 18.0), &raw("Caption.lVolume", "Volume(&S):"), volume_id);
-    ui.put(at(field, 272.0, volume_width - 22.0, 21.0), egui::TextEdit::singleline(&mut form.volume).id(volume_id));
+    ui.put(at(field, 272.0, volume_width - 22.0, 21.0), super::form_widgets::text_edit(&mut form.volume).id(volume_id));
     ui.scope_builder(egui::UiBuilder::new().max_rect(at(field + volume_width - 22.0, 272.0, 22.0, 21.0)), |ui| {
         ui.menu_button("▼", |ui| {
             for label in form.volume_labels.clone() {
@@ -313,7 +313,7 @@ pub(super) fn archive_create_ui(ui: &mut egui::Ui, form: &mut ArchiveCreateForm,
     });
     let password_id = egui::Id::new("archive-password");
     super::original_dialogs::access_label(ui, at(44.0, 308.0, label_width - 4.0, 18.0), &raw("Caption.lPassword", "&Password:"), password_id);
-    ui.put(at(field, 305.0, 180.0, 21.0), egui::TextEdit::singleline(&mut form.password).password(true).id(password_id));
+    ui.put(at(field, 305.0, 180.0, 21.0), super::form_widgets::text_edit(&mut form.password).password(true).id(password_id));
     ui.painter().hline(area.min.x + 20.0..=area.min.x + width - 19.0, area.min.y + 342.0, ui.visuals().widgets.noninteractive.bg_stroke);
     if ui.put(at(width - 28.0 - 2.0 * button_width, 352.0, button_width, 25.0), egui::Button::new(ok)).clicked() {
         choice = Some(0);

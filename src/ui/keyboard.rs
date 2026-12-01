@@ -907,28 +907,27 @@ impl App {
     pub(super) fn column_items(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let columns_title = self.language_pack.text("Menu.miColumn", "Columns").replace('&', "");
         let current = self.settings.values.get(if self.active == 0 { "LeftColumnCount" } else { "RightColumnCount" }).and_then(|v| v.as_i64()).unwrap_or(0);
-        let mut chosen = None;
+        let mut choices=super::skin_pane::MenuChoices::new(ui,"columns");
         // Original miColAuto and miCol1-6 are RadioItems: RCHECK on the current value.
         let shortcuts=self.shortcut_map();
         let radio = |ui: &mut egui::Ui, on: bool, text: String,name:&str| super::skin_pane::menu_check_button(ui,true,on,true,egui::Button::new(text).shortcut_text(shortcuts.effective_menu_text(name)));
         let auto = self.raw_menu("miColAuto", "&A. Auto");
         let response = radio(ui, current == 0, super::favorites_dialog::access_key(&auto).0,"miColAuto");
-        if response.clicked() || self.take_menu_letter(&auto, &response) {
-            chosen = Some("column:0".into());
-        }
+        let hit=response.clicked()||self.take_menu_letter(&auto,&response);
+        choices.item(&response,"column:0".to_owned(),hit);
         ui.separator();
-        if (7..=19).contains(&current) && radio(ui, true, format!("{current} {columns_title}"),"").clicked() {
-            chosen = Some(format!("column:{current}"));
+        if (7..=19).contains(&current){
+            let response=radio(ui,true,format!("{current} {columns_title}"),"");
+            choices.item(&response,format!("column:{current}"),response.clicked());
         }
         for count in 1..=6 {
             let name=format!("miCol{count}");
             let raw = self.raw_menu(&name, &format!("&{count}  Column"));
             let response = radio(ui,current==count,super::favorites_dialog::access_key(&raw).0,&name);
-            if response.clicked() || self.take_menu_letter(&raw, &response) {
-                chosen = Some(format!("column:{count}"));
-            }
+            let hit=response.clicked()||self.take_menu_letter(&raw,&response);
+            choices.item(&response,format!("column:{count}"),hit);
         }
-        chosen
+        choices.finish(ui)
     }
 
     /// Original pmColCountPopup (0x437634): pmColCount of the vertical bar column button (bColCount) copies the miColumn items as is (without submenus)
@@ -960,17 +959,19 @@ impl App {
         let shortcuts=self.shortcut_map();
         let set_raw = self.raw_menu("miSetWorkFolder", "&W. Set Work Folder");
         self.access_submenu(ui, &set_raw, |app, ui| {
+            let mut choices=super::skin_pane::MenuChoices::new(ui,"work-set");
             for index in 0..5 {
                 let name=format!("miWorkFolder{}",index+1);
                 let raw = app.raw_menu(&name, &format!("Work Folder &{}", index + 1));
                 let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&raw).0).shortcut_text(shortcuts.effective_menu_text(&name)));
-                if response.clicked() || app.take_menu_letter(&raw, &response) {
-                    chosen = Some(format!("workSet:{index}"));
-                }
+                let hit=response.clicked()||app.take_menu_letter(&raw,&response);
+                choices.item(&response,format!("workSet:{index}"),hit);
             }
+            if let Some(value)=choices.finish(ui){chosen=Some(value);}
         });
         let go_raw = self.raw_menu("miGoToWorkFolder", "&G. Go to Work Folder");
         self.access_submenu(ui, &go_raw, |app, ui| {
+            let mut choices=super::skin_pane::MenuChoices::new(ui,"work-open");
             for index in 0..5 {
                 let path = folders.get(index).cloned().unwrap_or_default();
                 let name=format!("miGoToWorkFolder{}",index+1);
@@ -983,10 +984,10 @@ impl App {
                     format!("{open} — {path}")
                 };
                 let response = ui.add(egui::Button::new(label).shortcut_text(shortcuts.effective_menu_text(&name)));
-                if response.clicked() || app.take_menu_letter(&raw, &response) {
-                    chosen = Some(format!("workOpen:{index}"));
-                }
+                let hit=response.clicked()||app.take_menu_letter(&raw,&response);
+                choices.item(&response,format!("workOpen:{index}"),hit);
             }
+            if let Some(value)=choices.finish(ui){chosen=Some(value);}
         });
         if let Some(command) = chosen {
             ui.close();

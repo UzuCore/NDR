@@ -732,7 +732,7 @@ impl App {
                         compact_input_message(ui, message, text_color, width, screen.height());
                         let response = ui.horizontal(|ui| {
                             let edit_width = if history.is_some() { (width - 32.0).max(60.0) } else { width };
-                            let response = ui.add_sized([edit_width, 23.0], egui::TextEdit::singleline(value).password(*password).desired_width(edit_width));
+                            let response = ui.add_sized([edit_width, 23.0], super::form_widgets::text_edit(value).password(*password).desired_width(edit_width));
                             if let Some(items) = history.as_ref() {
                                 ui.menu_button("▼", |ui| {
                                     egui::ScrollArea::vertical().max_height((screen.height() - 60.0).max(48.0)).show(ui, |ui| {
@@ -758,7 +758,7 @@ impl App {
                     // cbText is a drop-down combo whenever the caller passes a history list, even an empty one (the command line box shows its ▼ with no
                     // history; the filter box has none). Previously the ▼ appeared only with history entries.
                     let has_history = history.is_some();
-                    let edit = egui::TextEdit::singleline(value).password(*password);
+                    let edit = super::form_widgets::text_edit(value).password(*password);
                     let response = ui.put(at(16.0, 67.0, if has_history { 389.0 } else { 413.0 }, 21.0), edit);
                     if let Some(items) = history.as_ref() {
                         ui.scope_builder(egui::UiBuilder::new().max_rect(at(407.0, 67.0, 22.0, 21.0)), |ui| {
@@ -796,9 +796,9 @@ impl App {
                         let ext_width = (width * 0.25).clamp(50.0, 90.0);
                         let name_width = (width - ext_width - 2.0 * ui.spacing().item_spacing.x - 10.0).max(50.0);
                         let response = ui.horizontal(|ui| {
-                            let response = ui.add_sized([name_width, 23.0], egui::TextEdit::singleline(name).char_limit(260).desired_width(name_width));
+                            let response = ui.add_sized([name_width, 23.0], super::form_widgets::text_edit(name).char_limit(260).desired_width(name_width));
                             ui.label(".");
-                            ui.add_sized([ext_width, 23.0], egui::TextEdit::singleline(extension).desired_width(ext_width));
+                            ui.add_sized([ext_width, 23.0], super::form_widgets::text_edit(extension).desired_width(ext_width));
                             response
                         }).inner;
                         if first_frame { response.request_focus(); select_all(ui, response.id, name.chars().count()); }
@@ -814,9 +814,9 @@ impl App {
                     let (area, _) = ui.allocate_exact_size(egui::vec2(444.0, 132.0), egui::Sense::hover());
                     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
                     bottom_label(ui, at(18.0, 8.0, 410.0, 53.0), markup_job(message, 13.0, text_color, ui.visuals().window_fill(), 410.0));
-                    let response = ui.put(at(16.0, 67.0, 334.0, 21.0), egui::TextEdit::singleline(name).char_limit(260));
+                    let response = ui.put(at(16.0, 67.0, 334.0, 21.0), super::form_widgets::text_edit(name).char_limit(260));
                     super::original_dialogs::put_left(ui, at(355.0, 70.0, 6.0, 13.0), egui::Label::new("."));
-                    ui.put(at(362.0, 67.0, 69.0, 21.0), egui::TextEdit::singleline(extension));
+                    ui.put(at(362.0, 67.0, 69.0, 21.0), super::form_widgets::text_edit(extension));
                     if first_frame {
                         response.request_focus();
                         select_all(ui, response.id, name.chars().count());
@@ -1365,7 +1365,7 @@ mod dialog_batch_qa{
             let _=ctx.run(raw,|ctx|{
                 actions=ctx.input(|i|(i.key_pressed(egui::Key::Enter),i.key_pressed(egui::Key::Escape),i.key_pressed(egui::Key::ArrowDown)));
                 egui::CentralPanel::default().show(ctx,|ui|{
-                    ui.add(egui::TextEdit::singleline(&mut text).id(id)).request_focus();
+                    ui.add(super::form_widgets::text_edit(&mut text).id(id)).request_focus();
                 });
             });
             actions

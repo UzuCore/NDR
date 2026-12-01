@@ -90,6 +90,71 @@ pub(super) fn skin_menu_style(skin: &Skin) -> egui::style::StyleModifier {
     })
 }
 
+/// Menu-local hover memory. Only a primary click that starts and ends in
+/// an actual interior gap may select the last enabled, hovered leaf. A
+/// disabled row, a submenu row, leaving the menu, or reopening clears it.
+#[derive(Clone,Default)]
+struct MenuGapState{frame:u64,last:Option<egui::Id>,armed:Option<egui::Id>}
+pub(super) struct MenuGap{key:egui::Id,rows:Vec<(egui::Rect,Option<egui::Id>)>}
+impl MenuGap{
+    pub(super) fn new(ui:&egui::Ui,scope:impl std::hash::Hash)->Self{
+        Self{key:ui.id().with(("ndr-menu-gap",scope)),rows:Vec::new()}
+    }
+    pub(super) fn row(&mut self,response:&egui::Response,key:egui::Id,enabled:bool){
+        let rect=response.rect.intersect(response.interact_rect);
+        if rect.is_positive(){self.rows.push((rect,enabled.then_some(key)));}
+    }
+    pub(super) fn block(&mut self,rect:egui::Rect){self.rows.push((rect,None));}
+    pub(super) fn finish(self,ui:&egui::Ui,allowed:bool,direct:bool)->Option<egui::Id>{
+        let frame=ui.ctx().cumulative_frame_nr();
+        let mut state=ui.data(|d|d.get_temp::<MenuGapState>(self.key)).filter(|s|s.frame.saturating_add(1)>=frame).unwrap_or_default();
+        state.frame=frame;
+        let bounds=self.rows.iter().fold(egui::Rect::NOTHING,|area,(rect,_)|area.union(*rect));
+        let (pointer,press,click,down,reopen)=ui.input(|i|(i.pointer.hover_pos(),i.pointer.primary_pressed(),i.pointer.primary_clicked(),i.pointer.primary_down(),i.pointer.secondary_clicked()));
+        let inside=allowed&&!direct&&!reopen&&self.rows.len()>1&&pointer.is_some_and(|p|bounds.contains(p))&&ui.rect_contains_pointer(bounds);
+        let mut result=None;
+        if inside{
+            let point=pointer.unwrap();
+            if let Some((_,id))=self.rows.iter().find(|(rect,_)|rect.contains(point)){
+                state.last=*id;state.armed=None;
+            }else if self.rows.iter().any(|(r,_)|r.left()<=point.x&&point.x<=r.right()&&r.bottom()<=point.y)
+                &&self.rows.iter().any(|(r,_)|r.left()<=point.x&&point.x<=r.right()&&r.top()>=point.y){
+                // Verify the remembered identity is still enabled in the
+                // CURRENT menu, not a stale row index from an old selection.
+                let valid=|id|self.rows.iter().any(|(_,row)|*row==Some(id));
+                state.last=state.last.filter(|&id|valid(id));
+                if press{state.armed=state.last;}
+                if click{result=state.armed.filter(|&id|valid(id)&&Some(id)==state.last);}
+                if !down||click{state.armed=None;}
+            }else{state.last=None;state.armed=None;}
+        }else{state.last=None;state.armed=None;}
+        if result.is_some(){state.last=None;state.armed=None;}
+        ui.data_mut(|d|d.insert_temp(self.key,state));result
+    }
+}
+
+/// Shared command selection for nested menus. The command value, not the
+/// row index, is used to validate a remembered hover after a redraw.
+pub(super) struct MenuChoices<T>{gap:MenuGap,items:Vec<(egui::Id,T)>,chosen:Option<T>}
+impl<T:std::hash::Hash+Clone> MenuChoices<T>{
+    pub(super) fn new(ui:&egui::Ui,scope:impl std::hash::Hash)->Self{
+        Self{gap:MenuGap::new(ui,scope),items:Vec::new(),chosen:None}
+    }
+    pub(super) fn item(&mut self,response:&egui::Response,value:T,hit:bool){
+        let key=egui::Id::new(&value);let enabled=response.enabled();
+        self.gap.row(response,key,enabled);
+        if enabled{
+            if hit&&self.chosen.is_none(){self.chosen=Some(value.clone());}
+            self.items.push((key,value));
+        }
+    }
+    pub(super) fn finish(self,ui:&mut egui::Ui)->Option<T>{
+        let gap=self.gap.finish(ui,true,self.chosen.is_some());
+        let chosen=self.chosen.or_else(||gap.and_then(|id|self.items.into_iter().find(|(key,_)|*key==id).map(|(_,value)|value)));
+        if chosen.is_some(){ui.close();}chosen
+    }
+}
+
 const MENU_STYLE_ID: &str = "ndr-skin-menu-style";
 
 /// Left padding of the original dropdown menu row (MenuDrawItem: text = row left + 0x10).
@@ -842,6 +907,17 @@ impl App {
             target: CrumbTarget::Local(path.to_path_buf()),
             folder: Some(path.to_path_buf()),
         };
+        if let Some(vault)=&pane.vault {
+            let full=std::path::absolute(&vault.file).unwrap_or_else(|_|vault.file.clone());
+            let mut folders:Vec<_>=full.parent().map(|p|p.ancestors().map(Path::to_path_buf).collect()).unwrap_or_default();
+            folders.reverse();
+            segments.extend(folders.iter().enumerate().map(|(i,path)|local(path,i==0)));
+            for (depth,(folder,name)) in vault.stack.iter().enumerate(){
+                let label=if depth==0{vault.file.file_name().unwrap_or_default().to_string_lossy().into_owned()}else{name.clone()};
+                segments.push(CrumbSegment{label,target:CrumbTarget::Vault{file:vault.file.clone(),depth,folder:*folder},folder:None});
+            }
+            return segments;
+        }
         if let Some(location) = &pane.archive {
             let full = std::path::absolute(&location.file).unwrap_or_else(|_| location.file.clone());
             let mut folders: Vec<PathBuf> = full.parent().map(|p| p.ancestors().map(Path::to_path_buf).collect()).unwrap_or_default();
@@ -988,7 +1064,17 @@ impl App {
             action = Some((None, Some((PathBuf::new(), true, lead.left_bottom()))));
         }
         x += 16.0;
-        let segments = self.crumb_segments(index);
+        let mut segments = self.crumb_segments(index);
+        // A deeply nested encrypted path must never lose its current folder
+        // just because legacy ancestor slots exhaust the available width.
+        if self.panes[index].vault.is_some(){
+            let budget=(label.width()-32.0).max(0.0);
+            while segments.len()>1{
+                let first=ui.fonts_mut(|f|f.layout_no_wrap(segments[0].label.clone(),font.clone(),text).size().x);
+                let needed=first+4.0+(segments.len()-1) as f32*36.0;
+                if needed<=budget{break;}segments.remove(0);
+            }
+        }
         let count = segments.len();
         // Original UpdateDisplayInfo: segment widths are set to fit the label width, and shrunken segments are drawn with DrawTextW(DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).
         let (naturals, dots) = ui.fonts_mut(|f| {
@@ -996,7 +1082,16 @@ impl App {
             let naturals = segments.iter().map(|s| measure(&s.label)).collect::<Vec<_>>();
             (naturals, measure("..."))
         });
-        let widths = path_label_widths(&naturals, dots, label.width() as i32);
+        let mut widths = path_label_widths(&naturals, dots, label.width() as i32);
+        if self.panes[index].vault.is_some()&&!widths.is_empty(){
+            let budget=(label.width() as i32-16-(count as i32)*16).max(0);
+            let mut left=budget;
+            for i in 0..count{
+                let reserve=if i+1<count{(count-i-1) as i32*8}else{0};
+                widths[i]=widths[i].max(0).min((left-reserve).max(0));left-=widths[i];
+            }
+            if let Some(last)=widths.last_mut(){*last=(*last+left).min(naturals[count-1]+4);}
+        }
         for (i, segment) in segments.into_iter().enumerate() {
             let width = widths[i].max(0) as f32;
             let galley = if widths[i] < naturals[i] + 4 {
@@ -1019,6 +1114,13 @@ impl App {
                         if text.len() == 3 && text.ends_with('\\') { text.trim_end_matches('\\').to_owned() } else { text }
                     }
                     CrumbTarget::Archive(inner) | CrumbTarget::Remote(inner) => inner.clone(),
+                    CrumbTarget::Vault {file,depth,..} => {
+                        let mut path=file.clone();
+                        if let Some(v)=self.panes[index].vault.as_ref().filter(|v|v.file==*file){
+                            for (_,name) in v.stack.iter().take(depth+1).skip(1){path.push(name);}
+                        }
+                        path.to_string_lossy().into_owned()
+                    }
                 };
                 ui.interact(cell, egui::Id::new(("ndr-skin-crumb-tip", index, i)), egui::Sense::hover()).on_hover_text(path_of_level);
             }

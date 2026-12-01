@@ -339,10 +339,7 @@ impl App {
     pub(super) fn address_text(&self, index: usize) -> String {
         let pane = &self.panes[index];
         if let Some(vault) = &pane.vault {
-            let root = vault.file.with_extension("");
-            let mut display = root;
-            for (_, name) in vault.stack.iter().skip(1) { display.push(name); }
-            return display.to_string_lossy().into_owned();
+            return vault.virtual_path().to_string_lossy().into_owned();
         }
         if let Some(remote) = &pane.remote {
             return remote.address();
@@ -519,6 +516,8 @@ impl App {
                     let after = popup.items[index + 1..].iter().any(|i| !matches!(i, PopupItem::Separator));
                     before && after && !previous_is_separator
                 };
+                let mut gap=super::skin_pane::MenuGap::new(ui,"popup");
+                let mut commands=Vec::new();
                 for (index, item) in popup.items.iter().enumerate() {
                     match item {
                         PopupItem::Separator => {
@@ -534,6 +533,8 @@ impl App {
                             let text = format!("     {label}");
                             let button = egui::Button::new(text).shortcut_text(gesture.as_str()).frame(false).selected(highlighted).min_size(egui::vec2(300.0, 22.0));
                             let response = ui.add_enabled(*enabled, button);
+                            let key=egui::Id::new((index,label.as_str()));gap.row(&response,key,*enabled);
+                            if *enabled{commands.push((key,index));}
                             if *checked {
                                 let (x, y) = (response.rect.left() + 8.0, response.rect.center().y);
                                 let stroke = egui::Stroke::new(1.5_f32, ui.visuals().text_color());
@@ -551,6 +552,9 @@ impl App {
                             }
                         }
                     }
+                }
+                if let Some(id)=gap.finish(ui,!popup.opened,chosen.is_some()){
+                    chosen=commands.into_iter().find(|(key,_)|*key==id).map(|(_,index)|index);
                 }
             });
         });

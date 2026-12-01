@@ -404,10 +404,10 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
             (DiskMode::Restore, language.text("NDR.OP_DISK_MODE_RESTORE", "Restore an image to a removable drive")),
             (DiskMode::Copy, language.text("NDR.OP_DISK_MODE_COPY", "Copy directly to another removable drive")),
         ] {
-            ui.radio_value(&mut form.mode, mode, label);
+            super::form_widgets::radio_value(ui, &mut form.mode, mode, label);
             ui.add_space(4.0);
         }
-        ui.checkbox(&mut form.whole_disk, language.text("NDR.OP_DISK_INCLUDE_PARTITION_TABLE_AND_EVERY_PARTITION", "Include partition table and every partition"));
+        super::form_widgets::checkbox(ui, &mut form.whole_disk, language.text("NDR.OP_DISK_INCLUDE_PARTITION_TABLE_AND_EVERY_PARTITION", "Include partition table and every partition"));
     });
     ui.add_space(8.0);
     let direct = form.direct();
@@ -432,14 +432,14 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
         if whole && direct {
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
-                ui.checkbox(&mut form.same_drive, language.text("NDR.OP_DISK_USE_ONE_DRIVE_AND_SWAP_MEDIA", "Use one drive and swap media"));
+                super::form_widgets::checkbox(ui, &mut form.same_drive, language.text("NDR.OP_DISK_USE_ONE_DRIVE_AND_SWAP_MEDIA", "Use one drive and swap media"));
             });
             ui.add_space(8.0);
         }
         if direct {
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
-                ui.checkbox(&mut form.verify, language.text("NDR.OP_DISK_VERIFY_COPIED_DATA_AFTER_WRITING", "Verify copied data after writing"));
+                super::form_widgets::checkbox(ui, &mut form.verify, language.text("NDR.OP_DISK_VERIFY_COPIED_DATA_AFTER_WRITING", "Verify copied data after writing"));
             });
             ui.add_space(8.0);
         }
@@ -451,7 +451,7 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
                 ui.set_min_width(120.0);
                 ui.label(label);
             });
-            ui.add_enabled(!running, egui::TextEdit::singleline(&mut form.image_path.as_str()).desired_width(340.0));
+            ui.add_enabled(!running, super::form_widgets::text_edit(&mut form.image_path.as_str()).desired_width(340.0));
             if ui.add_enabled(!running, egui::Button::new(language.text("NDR.OP_DISK_BROWSE", "Browse…")).min_size(egui::vec2(96.0, 22.0))).clicked() {
                 action = Some(DiskAction::Browse);
             }

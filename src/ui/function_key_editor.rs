@@ -225,7 +225,7 @@ pub(super) fn function_key_edit_ui(ui: &mut egui::Ui, form: &mut FunctionKeyEdit
     }
     ui.painter().hline(area.min.x + 20.0..=area.min.x + 441.0 + delta, area.min.y + 36.0, ui.visuals().widgets.noninteractive.bg_stroke);
     put_left(ui, at(20.0, 60.0, 92.0, 15.0), egui::Label::new(text("Caption.lName", "Display Name:")).truncate());
-    ui.put(at(113.0, 57.0, 141.0, 21.0), egui::TextEdit::singleline(&mut form.name));
+    ui.put(at(113.0, 57.0, 141.0, 21.0), super::form_widgets::text_edit(&mut form.name));
     put_left(ui, at(20.0, 88.0, 92.0, 15.0), egui::Label::new(text("Caption.lCommand", "Command:")).truncate());
     if form.internal {
         // C# LocalizeCommand(name) = TranslateText(name): text in the current language by reverse lookup of language file values.
@@ -239,7 +239,7 @@ pub(super) fn function_key_edit_ui(ui: &mut egui::Ui, form: &mut FunctionKeyEdit
         });
     } else {
         // Original cbCommandChange (0x41fc30): when user command (+0x3e4) is chosen, copies the cbCommand text into eName (+0x3f8) as is.
-        if ui.put(at(113.0, 85.0, 294.0, 21.0), egui::TextEdit::singleline(&mut form.command).id(egui::Id::new("ndr-function-key-command"))).changed() {
+        if ui.put(at(113.0, 85.0, 294.0, 21.0), super::form_widgets::text_edit(&mut form.command).id(egui::Id::new("ndr-function-key-command"))).changed() {
             form.name = form.command.clone();
         }
     }
@@ -264,7 +264,7 @@ pub(super) fn function_key_edit_ui(ui: &mut egui::Ui, form: &mut FunctionKeyEdit
         put_left(ui, at(20.0, 115.0, 92.0, 15.0), egui::Label::new(text("Caption.lParams", "Parameter(s):")).truncate());
         // Original eParams + btnParam ("...", PopupMenu1 -> ParameterClick).
         let id = ui.make_persistent_id("function-key-parameters");
-        ui.put(at(113.0, 112.0, 294.0, 21.0), egui::TextEdit::singleline(&mut form.parameters).id(id));
+        ui.put(at(113.0, 112.0, 294.0, 21.0), super::form_widgets::text_edit(&mut form.parameters).id(id));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at(412.0, 112.0, 28.0, 23.0)), |ui| {
             ui.menu_button("...", |ui| {
                 for caption in PARAMETER_MENU {

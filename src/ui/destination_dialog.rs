@@ -459,7 +459,7 @@ pub(super) fn destination_ui_original(ui: &mut egui::Ui, form: &mut DestinationF
         draw_rows(ui, rows_rect.translate(egui::vec2(0.0, -offset)));
     });
     // Bottom band: cbPath (key focus when the window opens, original FormShow), browse in btnTree's place, btnOk, btnCancel.
-    let edit = ui.put(at(4.0, 7.0, width - 8.0, 21.0), egui::TextEdit::singleline(&mut form.path).id(path_id));
+    let edit = ui.put(at(4.0, 7.0, width - 8.0, 21.0), super::form_widgets::text_edit(&mut form.path).id(path_id));
     // Original cbPath Hint "Alt+D": Alt+D gives the path field key focus.
     let alt_d = ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::D));
     if alt_d || (!ui.memory(|m| m.had_focus_last_frame(path_id)) && ui.memory(|m| m.focused().is_none())) {

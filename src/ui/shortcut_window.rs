@@ -189,7 +189,7 @@ impl App {
                 let search = ui.horizontal(|ui| {
                     let search = ui.add_sized(
                         [(width - count_width - spacing).max(40.0), (row_font_height + 10.0).max(24.0)],
-                        egui::TextEdit::singleline(&mut state.filter).hint_text(&search_hint),
+                        super::form_widgets::text_edit(&mut state.filter).hint_text(&search_hint),
                     );
                     ui.add_sized([count_width, search.rect.height()], egui::Label::new(RichText::new(&count).weak()).truncate())
                         .on_hover_text(&count);
@@ -376,7 +376,7 @@ pub(super) fn edit_shortcut_ui(ui: &mut egui::Ui, form: &mut EditShortcutForm, l
         let body_height = (screen.height() - button_height - 72.0).max(48.0);
         egui::ScrollArea::vertical().id_salt("compact-shortcut-editor").max_width(width).max_height(body_height).auto_shrink([false,false]).show(ui,|ui|{
             ui.add(egui::Label::new(RichText::new(&form.caption).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into()))).wrap());
-            ui.add(egui::TextEdit::singleline(&mut form.text.clone()).desired_width(ui.available_width()).interactive(false));
+            ui.add(super::form_widgets::text_edit(&mut form.text.clone()).desired_width(ui.available_width()).interactive(false));
             if !validation.tip.is_empty() { ui.add(egui::Label::new(RichText::new(&validation.tip).color(Color32::RED)).wrap()); }
             if !validation.tip2.is_empty() { ui.add(egui::Label::new(&validation.tip2).wrap()); }
             ui.add(egui::Label::new(text("Caption.lAvailableKeys", "Available Keys")).wrap());
@@ -404,7 +404,7 @@ pub(super) fn edit_shortcut_ui(ui: &mut egui::Ui, form: &mut EditShortcutForm, l
     ui.set_max_width(width);
     let bold = egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into());
     ui.add(egui::Label::new(RichText::new(&form.caption).strong().family(bold.clone())).wrap());
-    ui.add_sized([width, 28.0], egui::TextEdit::singleline(&mut form.text.clone()).interactive(false));
+    ui.add_sized([width, 28.0], super::form_widgets::text_edit(&mut form.text.clone()).interactive(false));
     if !validation.tip.is_empty() {
         let color = super::skin_pane::readable_color(ui.visuals().error_fg_color, ui.visuals().window_fill(), 4.5);
         ui.add(egui::Label::new(RichText::new(&validation.tip).color(color)).wrap());

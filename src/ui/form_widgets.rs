@@ -64,3 +64,49 @@ fn paint_option(ui:&egui::Ui,rect:egui::Rect,r:egui::Response,title:&str,text:eg
     if r.gained_focus(){r.scroll_to_me(None);}
     r.on_hover_text(title)
 }
+
+/// The accepted Preferences palette is also the source of every form's
+/// widget appearance. Fixed legacy dialogs keep their compact slot sizes;
+/// Preferences retains its larger layout and dedicated text sizing.
+pub(super) fn apply_style(ui:&mut egui::Ui,preferences:bool){
+    let style=ui.style_mut();
+    if preferences{
+        for font in style.text_styles.values_mut(){font.size=12.0;}
+        style.wrap_mode=Some(egui::TextWrapMode::Truncate);
+        style.spacing.item_spacing=egui::vec2(5.0,5.0);
+    }
+    style.spacing.interact_size.y=if preferences{24.0}else{21.0};
+    style.spacing.button_padding=egui::vec2(8.0,if preferences{3.0}else{2.0});
+    style.spacing.icon_width=16.0;style.spacing.icon_width_inner=10.0;
+    style.spacing.icon_spacing=7.0;style.spacing.slider_rail_height=4.0;
+    let colors=&mut style.visuals;
+    colors.handle_shape=egui::style::HandleShape::Circle;
+    let ink=colors.text_color();let panel=colors.window_fill();
+    let accent=colors.selection.stroke.color;let border=colors.widgets.noninteractive.bg_stroke.color;
+    let button_fill=mix(panel,ink,if colors.dark_mode{0.055}else{0.025});
+    for (w,fill,stroke) in [
+        (&mut colors.widgets.inactive,button_fill,border),
+        (&mut colors.widgets.hovered,mix(button_fill,accent,0.08),border),
+        (&mut colors.widgets.active,mix(button_fill,accent,0.15),accent),
+        (&mut colors.widgets.open,mix(button_fill,accent,0.10),accent),
+    ]{
+        w.corner_radius=egui::CornerRadius::same(4);w.expansion=0.0;
+        w.bg_fill=fill;w.weak_bg_fill=fill;w.bg_stroke=egui::Stroke::new(1.0_f32,stroke);
+    }
+}
+/// Shared single-line editor, preserving the caller's ID, password mode,
+/// width, character limit and focus behavior.
+pub(super) fn text_edit(text:&mut dyn egui::TextBuffer)->egui::TextEdit<'_>{
+    egui::TextEdit::singleline(text).margin(egui::Margin::symmetric(8,2)).vertical_align(egui::Align::Center)
+}
+/// Flow-layout forms use the very same indicator painter as fixed forms.
+pub(super) fn checkbox(ui:&mut egui::Ui,value:&mut bool,title:impl AsRef<str>)->egui::Response{
+    let (id,rect)=ui.allocate_space(egui::vec2(ui.available_width(),ui.spacing().interact_size.y));
+    let mut response=option(ui,rect,title.as_ref(),*value,false,id);
+    if response.clicked(){*value=!*value;response.mark_changed();}response
+}
+pub(super) fn radio_value<T:PartialEq>(ui:&mut egui::Ui,value:&mut T,choice:T,title:impl AsRef<str>)->egui::Response{
+    let (id,rect)=ui.allocate_space(egui::vec2(ui.available_width(),ui.spacing().interact_size.y));
+    let mut response=option(ui,rect,title.as_ref(),*value==choice,true,id);
+    if response.clicked()&&*value!=choice{*value=choice;response.mark_changed();}response
+}

@@ -7,7 +7,7 @@ impl App {
     /// Items of the original miSortBy (miSortByNone ... miSortByColor, separator, miSortDescend), checked by the current sort. Returns the chosen command.
     pub(super) fn sort_items(&mut self, ui: &mut egui::Ui, ko: bool) -> Option<String> {
         let i = self.active;
-        let mut chosen = None;
+        let mut choices=super::skin_pane::MenuChoices::new(ui,"sort");
         let mode = self.settings.text(&App::side_key(i, "SortMode"), "Name");
         let shortcuts=self.shortcut_map();
         for (value, command, fallback) in [
@@ -22,20 +22,16 @@ impl App {
             let key = menu_data::ORIGINAL_ACTIONS.iter().find(|(_, action)| *action == command).map(|(name, _)| format!("Menu.{name}"));
             let label = key.map(|key| self.language_pack.text(&key, fallback)).unwrap_or_else(|| fallback.into()).replace('&', "");
             let response = super::skin_pane::menu_check_button(ui, true, mode == value, true, egui::Button::new(label).shortcut_text(Self::menu_shortcut_text(command,&shortcuts)));
-            if response.clicked() || self.take_item_letter(command, &response) {
-                chosen = Some(format!("sort:{value}"));
-                ui.close();
-            }
+            let hit=response.clicked()||self.take_item_letter(command,&response);
+            choices.item(&response,format!("sort:{value}"),hit);
         }
         ui.separator();
         let descend = self.raw_menu("miSortDescend", if ko { "&D. 내림차순" } else { "&D. Descend" });
         let descending = self.settings.flag(&App::side_key(i, "SortDescending"), false);
         let response = super::skin_pane::menu_check_button(ui, true, descending, false, egui::Button::new(super::favorites_dialog::access_key(&descend).0).shortcut_text(shortcuts.effective_menu_text("miSortDescend")));
-        if response.clicked() || self.take_menu_letter(&descend, &response) {
-            chosen = Some("sortDescending".into());
-            ui.close();
-        }
-        chosen
+        let hit=response.clicked()||self.take_menu_letter(&descend,&response);
+        choices.item(&response,"sortDescending".to_owned(),hit);
+        choices.finish(ui)
     }
 
     /// Original pmSortPopup (0x437464): pmSort of the vertical bar sort button (bSort) copies the miSortBy items as they are (without submenus) and
@@ -226,6 +222,9 @@ impl App {
                         });
                     }
                     let mut row = 0usize;
+                    let mut gap=super::skin_pane::MenuGap::new(ui,*title_key);
+                    let mut commands=Vec::new();
+                    let mut chosen_command=None;
                     // Paint the normal shortcut column behind the menu rows so
                     // each row's highlight also covers its shortcut.
                     let column_slot = shortcut_colors.map(|_| ui.painter().add(egui::Shape::Noop));
@@ -257,6 +256,7 @@ impl App {
                         }
                         shown = true;
                         if let Some(submenu) = id.strip_prefix('@') {
+                            let start=ui.cursor().top();
                             if enabled {
                                 self.original_submenu(submenu, ui, &ctx, ko);
                             } else {
@@ -268,12 +268,15 @@ impl App {
                                 ui.add_enabled(false, egui::Button::new(super::favorites_dialog::access_key(&raw).0)
                                     .right_text(egui::containers::menu::SubMenuButton::RIGHT_ARROW));
                             }
+                            gap.block(egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(),start),egui::pos2(ui.min_rect().right(),ui.cursor().top()-ui.spacing().item_spacing.y)));
                             row += 1;
                             continue;
                         }
                         // Original miLanguage and miSkin are submenus (FUN_00441830, FUN_0043e580).
                         if *id == "language" || *id == "theme" {
+                            let start=ui.cursor().top();
                             self.original_submenu(if *id == "language" { "language" } else { "skin" }, ui, &ctx, ko);
+                            gap.block(egui::Rect::from_min_max(egui::pos2(ui.min_rect().left(),start),egui::pos2(ui.min_rect().right(),ui.cursor().top()-ui.spacing().item_spacing.y)));
                             row += 1;
                             continue;
                         }
@@ -292,6 +295,8 @@ impl App {
                             Some(checked) => super::skin_pane::menu_check_button(ui, enabled, checked, Self::radio_menu_item(id), button),
                             None => ui.add_enabled(enabled, button),
                         };
+                        let key=egui::Id::new(*id);gap.row(&response,key,enabled);
+                        if enabled{commands.push((key,*id));}
                         // A moving mouse takes the keyboard highlight too (Windows menus share one highlighted row); a resting pointer does not.
                         if response.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                             highlight = Some(row);
@@ -315,15 +320,18 @@ impl App {
                             self.menu_target(letter, &response)
                         };
                         if enabled && (response.clicked() || letter_hit) {
-                            Self::drop_menu_keys(ui);
-                            self.menu_letter = None;
-                            self.dispatch(id, &ctx);
-                            ui.close();
+                            chosen_command=Some(*id);
                         }
                     }
                     if any_focus {
                         highlight = None;
-                    } else if let Some(id) = highlighted_command.filter(|_| enter_key) {
+                    } else if chosen_command.is_none()&&enter_key {
+                        chosen_command=highlighted_command;
+                    }
+                    if let Some(id)=gap.finish(ui,!sub_open,chosen_command.is_some()){
+                        chosen_command=commands.into_iter().find(|(key,_)|*key==id).map(|(_,command)|command);
+                    }
+                    if let Some(id)=chosen_command {
                         Self::drop_menu_keys(ui);
                         self.menu_letter = None;
                         self.dispatch(id, &ctx);
@@ -504,12 +512,12 @@ impl App {
                 let current = ndr::styles::canonical_theme_name(&saved);
                 let mut chosen = None;
                 self.access_submenu(ui, &raw, |_, ui| {
+                    let mut choices=super::skin_pane::MenuChoices::new(ui,"skin");
                     for name in &names {
-                        if super::skin_pane::menu_check_button(ui, true, name.eq_ignore_ascii_case(&current), true, egui::Button::new(*name)).clicked() {
-                            chosen = Some(*name);
-                            ui.close();
-                        }
+                        let response=super::skin_pane::menu_check_button(ui,true,name.eq_ignore_ascii_case(&current),true,egui::Button::new(*name));
+                        choices.item(&response,*name,response.clicked());
                     }
+                    chosen=choices.finish(ui);
                 });
                 if let Some(name) = chosen {
                     self.apply_theme(name);
@@ -525,25 +533,25 @@ impl App {
                 let size = self.settings.toolbar_icon_size();
                 self.access_submenu(ui, &title, |app, ui| {
                     app.access_submenu(ui, &size_title, |_, ui| {
+                        let mut choices=super::skin_pane::MenuChoices::new(ui,"toolbar-size");
                         for value in [16, 24, 32] {
-                            if super::skin_pane::menu_check_button(ui, true, size == value, true, egui::Button::new(format!("{value}px"))).clicked() {
-                                chosen_size = Some(value);
-                                ui.close();
-                            }
+                            let response=super::skin_pane::menu_check_button(ui,true,size==value,true,egui::Button::new(format!("{value}px")));
+                            choices.item(&response,value,response.clicked());
                         }
+                        chosen_size=choices.finish(ui);
                     });
                     ui.separator();
                     egui::ScrollArea::vertical().id_salt("ndr-toolbar-design-menu")
                         .max_height((ctx.content_rect().height()*0.65).clamp(100.0, 440.0))
                         .auto_shrink([true, true]).show(ui, |ui| {
+                            let mut choices=super::skin_pane::MenuChoices::new(ui,"toolbar-design");
                             for (index, name) in ndr::commands::TOOLBAR_ICON_SET_NAMES.iter().enumerate() {
                                 let id = (index+1) as u8;
                                 let label = format!("{id:02}. {name}");
-                                if super::skin_pane::menu_check_button(ui, true, current == id, true, egui::Button::new(label)).clicked() {
-                                    chosen = Some(format!("{id:02}"));
-                                    ui.close();
-                                }
+                                let response=super::skin_pane::menu_check_button(ui,true,current==id,true,egui::Button::new(label));
+                                choices.item(&response,format!("{id:02}"),response.clicked());
                             }
+                            chosen=choices.finish(ui);
                         });
                 });
                 if let Some(value) = chosen {
@@ -562,22 +570,22 @@ impl App {
                 let mut chosen = None;
                 let mut open_more = false;
                 self.access_submenu(ui, &raw, |app, ui| {
+                    let mut choices=super::skin_pane::MenuChoices::new(ui,"language");
                     egui::ScrollArea::vertical().id_salt("ndr-language-menu")
                         .max_height(340.0).auto_shrink([true, true]).show(ui, |ui| {
                             for (code, name) in &languages {
                                 let selected = code.eq_ignore_ascii_case(&current);
                                 let button = egui::Button::new(name.as_str());
-                                if super::skin_pane::menu_check_button(ui, true, selected, true, button).clicked() {
-                                    chosen = Some(code.clone());
-                                    ui.close();
-                                }
+                                let response=super::skin_pane::menu_check_button(ui,true,selected,true,button);
+                                choices.item(&response,Some(code.clone()),response.clicked());
                             }
                         });
                     ui.separator();
                     let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&more).0).shortcut_text(shortcuts.effective_menu_text("miMoreLanguages")));
-                    if response.clicked() || app.take_menu_letter(&more, &response) {
-                        open_more = true;
-                        ui.close();
+                    let hit=response.clicked()||app.take_menu_letter(&more,&response);
+                    choices.item(&response,None,hit);
+                    if let Some(value)=choices.finish(ui){
+                        open_more=value.is_none();chosen=value;
                     }
                 });
                 if let Some(code) = chosen {
@@ -593,20 +601,18 @@ impl App {
                 let items = self.ftp_site_items();
                 let mut chosen = None;
                 self.access_submenu(ui, &raw, |app, ui| {
+                    let mut choices=super::skin_pane::MenuChoices::new(ui,"ftp-sites");
                     for (index, caption) in &items {
                         let response = ui.button(super::favorites_dialog::access_key(caption).0);
-                if response.clicked() || app.take_menu_letter(caption, &response) {
-                            chosen = Some(format!("ftpConnect:{index}"));
-                            ui.close();
-                        }
+                        let hit=response.clicked()||app.take_menu_letter(caption,&response);
+                        choices.item(&response,format!("ftpConnect:{index}"),hit);
                     }
                     ui.separator();
                     let manage = app.raw_menu("miFTPManageSites", if ko { "&Z. FTP 사이트 관리..." } else { "&Z. FTP Site Manager..." });
                     let response = ui.add(egui::Button::new(super::favorites_dialog::access_key(&manage).0).shortcut_text(shortcuts.effective_menu_text("miFTPManageSites")));
-                if response.clicked() || app.take_menu_letter(&manage, &response) {
-                        chosen = Some("sites".to_owned());
-                        ui.close();
-                    }
+                    let hit=response.clicked()||app.take_menu_letter(&manage,&response);
+                    choices.item(&response,"sites".to_owned(),hit);
+                    chosen=choices.finish(ui);
                 });
                 if let Some(id) = chosen {
                     self.dispatch(&id, ctx);
@@ -618,14 +624,14 @@ impl App {
                 let raw = self.raw_menu("miListStyle", if ko { "&S. 보기 방식" } else { "&S. List Style" });
                 let mut chosen = None;
                 self.access_submenu(ui, &raw, |app, ui| {
+                    let mut choices=super::skin_pane::MenuChoices::new(ui,"list-style");
                     for (id, ko_label, en_label) in [("viewAuto", "Auto List", "Auto List"), ("viewNames", "이름 목록", "Names"), ("viewDetails", "상세 목록", "Details"), ("viewThumbnails", "미리 보기 목록", "Thumbnails")] {
                         let label = app.menu_label(id, if ko { ko_label } else { en_label });
                         let response=super::skin_pane::menu_check_button(ui,true,app.menu_checked(id).unwrap_or(false),true,egui::Button::new(label).shortcut_text(Self::menu_shortcut_text(id,&shortcuts)));
-                if response.clicked() || app.take_item_letter(id, &response) {
-                            chosen = Some(id);
-                            ui.close();
-                        }
+                        let hit=response.clicked()||app.take_item_letter(id,&response);
+                        choices.item(&response,id,hit);
                     }
+                    chosen=choices.finish(ui);
                 });
                 if let Some(id) = chosen {
                     self.dispatch(id, ctx);

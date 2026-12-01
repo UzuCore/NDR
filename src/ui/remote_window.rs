@@ -578,7 +578,7 @@ pub(super) fn remote_ui(ui: &mut egui::Ui, form: &mut RemoteForm, labels: &Remot
             ui.label(&labels.fields[0]);
             let host_hint = language.text("NDR.NET_HOST_NAME_OR_IP", "Host name or IP");
             let host_width = (ui.fonts_mut(|f| f.layout_no_wrap(host_hint.clone(), egui::TextStyle::Body.resolve(ui.style()), Color32::WHITE).size().x) + 20.0).max(176.0);
-            ui.add(egui::TextEdit::singleline(&mut form.host).desired_width(host_width).hint_text(host_hint));
+            ui.add(super::form_widgets::text_edit(&mut form.host).desired_width(host_width).hint_text(host_hint));
             if !form.recent_hosts.is_empty() {
                 ui.menu_button("▼", |ui| {
                     for host in form.recent_hosts.clone() {
@@ -590,11 +590,11 @@ pub(super) fn remote_ui(ui: &mut egui::Ui, form: &mut RemoteForm, labels: &Remot
                 });
             }
             ui.label(&labels.fields[1]);
-            ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(52.0).hint_text(language.text("NDR.NET_PORT", "Port")));
+            ui.add(super::form_widgets::text_edit(&mut form.port).desired_width(52.0).hint_text(language.text("NDR.NET_PORT", "Port")));
             ui.label(&labels.fields[2]);
-            ui.add(egui::TextEdit::singleline(&mut form.user).desired_width(140.0).hint_text(language.text("formPassword.Caption.lUser", "User name")));
+            ui.add(super::form_widgets::text_edit(&mut form.user).desired_width(140.0).hint_text(language.text("formPassword.Caption.lUser", "User name")));
             ui.label(&labels.fields[3]);
-            ui.add(egui::TextEdit::singleline(&mut form.password).password(true).desired_width(150.0).hint_text(language.text("NDRVault.Password", "Password")))
+            ui.add(super::form_widgets::text_edit(&mut form.password).password(true).desired_width(150.0).hint_text(language.text("NDRVault.Password", "Password")))
                 .on_hover_text(language.text("NDR.NET_PASSWORD_NOT_SAVED", "Password (not saved)"));
             if ui.add_enabled(form.busy != Some(Busy::Connecting), egui::Button::new(&labels.connect)).clicked() {
                 action = Some(RemoteAction::Connect);
@@ -603,8 +603,8 @@ pub(super) fn remote_ui(ui: &mut egui::Ui, form: &mut RemoteForm, labels: &Remot
                 action = Some(RemoteAction::Disconnect);
             }
             if form.quick_options_visible() {
-                ui.checkbox(&mut form.add_to_sites, &labels.add_to_sites);
-                ui.checkbox(&mut form.passive, &labels.passive);
+                super::form_widgets::checkbox(ui, &mut form.add_to_sites, &labels.add_to_sites);
+                super::form_widgets::checkbox(ui, &mut form.passive, &labels.passive);
                 ui.label(RichText::new(&labels.password_notice).small().weak());
             }
         });
@@ -625,7 +625,7 @@ pub(super) fn remote_ui(ui: &mut egui::Ui, form: &mut RemoteForm, labels: &Remot
             if ui.button("↑").on_hover_text(language.text("RES.FUNC_GOTOPARENT", "Parent folder")).clicked() {
                 action = Some(RemoteAction::LocalUp);
             }
-            let response = ui.add(egui::TextEdit::singleline(&mut form.local_path_box).desired_width(half - 190.0))
+            let response = ui.add(super::form_widgets::text_edit(&mut form.local_path_box).desired_width(half - 190.0))
                 .on_hover_text(&form.local_path_box);
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 action = Some(RemoteAction::LocalGo);
@@ -647,7 +647,7 @@ pub(super) fn remote_ui(ui: &mut egui::Ui, form: &mut RemoteForm, labels: &Remot
             if ui.button("↑").clicked() {
                 action = Some(RemoteAction::RemoteUp);
             }
-            let response = ui.add(egui::TextEdit::singleline(&mut form.remote_path_box).desired_width(half - 150.0))
+            let response = ui.add(super::form_widgets::text_edit(&mut form.remote_path_box).desired_width(half - 150.0))
                 .on_hover_text(&form.remote_path_box);
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 action = Some(RemoteAction::RemoteGo);
@@ -1051,7 +1051,7 @@ pub(super) fn permission_ui(ui: &mut egui::Ui, form: &mut PermissionForm, langua
         form.mode_text = numeric_value(form.mode()).to_string();
     }
     super::original_dialogs::put_left(ui, at(10.0, 167.0, edit_width, 15.0), egui::Label::new(edit_label));
-    let attr = ui.put(at(13.0 + edit_width, 164.0, 57.0, 21.0), egui::TextEdit::singleline(&mut form.mode_text).char_limit(3));
+    let attr = ui.put(at(13.0 + edit_width, 164.0, 57.0, 21.0), super::form_widgets::text_edit(&mut form.mode_text).char_limit(3));
     if attr.changed() {
         form.text_changed();
     }

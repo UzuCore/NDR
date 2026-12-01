@@ -906,7 +906,10 @@ impl App {
         pane.address_editing = false;
         pane.address = if let Some(vault) = &pane.vault {
             vault.virtual_path().to_string_lossy().into_owned()
-        } else { pane.path.to_string_lossy().into_owned() };
+        } else if let Some(location)=&pane.archive {
+            format!("{}!/{}",location.file.display(),location.prefix)
+        } else if let Some(remote)=&pane.remote {remote.address()}
+        else { pane.path.to_string_lossy().into_owned() };
     }
 
     /// C# RenderPathBreadcrumb: "archive name › folder..." for archives, otherwise "root › folder..." (current folder bold). Each local segment has ⌄ (subfolders, the drive list at a drive root).
@@ -921,19 +924,14 @@ impl App {
             let text = RichText::new(label).size(11.0).color(if is_current { current } else { normal });
             ui.add(egui::Button::new(if is_current { text.strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())) } else { text }).frame(false)).clicked()
         };
-        if let Some(vault) = &self.panes[index].vault {
-            let labels: Vec<String> = std::iter::once(vault.file.file_stem().unwrap_or_default().to_string_lossy().into_owned())
-                .chain(vault.stack.iter().skip(1).map(|(_, name)| name.clone())).collect();
-            for (depth, label) in labels.iter().enumerate() {
-                if depth > 0 { separator(ui); }
-                if crumb(ui, label, depth + 1 == labels.len()) {
-                    if let Some(vault) = self.panes[index].vault.as_mut() {
-                        vault.stack.truncate(depth + 1);
-                    }
-                    self.refresh_vault(index);
-                }
+        if self.panes[index].vault.is_some() {
+            let segments=self.crumb_segments(index);
+            let count=segments.len();
+            for (depth,segment) in segments.into_iter().enumerate(){
+                if depth>0 {separator(ui);}
+                if crumb(ui,&segment.label,depth+1==count){chosen=Some(AddressAction::Navigate(segment.target));}
             }
-            return None;
+            return chosen;
         }
         if let Some(remote) = self.panes[index].remote.clone() {
             // Original FUN_0048aa30 (FTP mode): "/%s%s" path. The host segment = root.
@@ -1080,6 +1078,13 @@ impl App {
                 }
                 self.refresh_remote_navigation(index);
             }
+            CrumbTarget::Vault {file,depth,folder} => {
+                // The captured folder ID must belong to the active session.
+                if let Some(vault)=self.panes[index].vault.as_mut().filter(|v|v.file==file&&v.stack.get(depth).is_some_and(|s|s.0==folder)) {
+                    vault.stack.truncate(depth+1);
+                    self.refresh_vault(index);
+                }
+            }
         }
     }
 
@@ -1105,7 +1110,9 @@ impl App {
     /// C# NavigateAddressAsync + ResolveLocalNavigationPath: environment variables, "~", relative paths (from the current folder), "archive!/prefix".
     /// A missing folder warns "go to folder".
     pub(super) fn navigate_address(&mut self, index: usize, address: &str) {
-        let value = native::expand_environment(address.trim().trim_matches('"'));
+        let raw=address.trim().trim_matches('"');
+        if self.navigate_vault_address(index,raw){return;}
+        let value = native::expand_environment(raw);
         let base = match &self.panes[index].archive {
             Some(location) => location.file.parent().map(Path::to_path_buf).unwrap_or_default(),
             None => self.panes[index].path.clone(),
@@ -1190,6 +1197,7 @@ pub(super) fn tab_name(path: &Path, my_computer: &str) -> String {
 pub(super) enum CrumbTarget {
     Local(PathBuf),
     Archive(String),
+    Vault {file:PathBuf,depth:usize,folder:i64},
     /// Remote folder of the pane FTP mode.
     Remote(String),
 }
@@ -1214,6 +1222,7 @@ impl App {
     pub(super) fn list_menu_items(&self, index: usize) -> Vec<Option<(String, &'static str, bool)>> {
         let pane = &self.panes[index];
         if pane.remote.is_some() { return self.ftp_list_menu_items(index); }
+        if pane.archive.is_some(){return self.archive_list_menu_items(index); }
         let state=self.menu_state_for(index);
         let enabled=|id| state.item(id).1;
         let local = pane.archive.is_none();
@@ -1283,6 +1292,28 @@ impl App {
         reduced
     }
 
+    fn archive_list_menu_items(&self,index:usize)->Vec<Option<(String,&'static str,bool)>>{
+        let state=self.menu_state_for(index);
+        let item=|key:&str,fallback:&str,id:&'static str|Some((self.language_pack.raw(&format!("formMain.Menu.{key}")).unwrap_or_else(||fallback.to_owned()),id,state.item(id).1));
+        vec![
+            item("miOpen","Open","open"),
+            item("mipOpenWith","Open with...","openWith"),
+            item("mipView","View file","textView"),
+            item("mipEdit","Edit file","textEdit"),None,
+            item("mipEditCopy","Copy","copy"),item("mipEditCut","Cut","cut"),item("mipEditPaste","Paste","paste"),None,
+            item("mipCopyTo","Copy to...","copyToFolder"),item("mipMoveTo","Move to...","moveToFolder"),None,
+            item("miNewFolder","New folder","newFolder"),item("miCreateEmptyFile","Create a blank file...","newEmpty"),
+            item("mipRename","Rename","rename"),item("mipDelete","Delete","deleteRecycle"),None,
+            item("miCopyFileName","Copy file name","copyName"),item("miCopyFullPath","Copy full path","copyFullPath"),None,
+            item("mipAddToArchive","Add to archive...","archiveAdd"),
+            item("mipCompressEach","Compress by each file/folder name","compressEach"),
+            item("mipArcExtractAuto","Smart extract","extractAuto"),
+            item("mipExtractEach","Extract to each archive name","extractEach"),
+            Some((self.language_pack.text("NDR.OP_ARCHIVE_ARCHIVE_PROPERTIES","Archive properties"),"archiveProperties",state.item("archiveProperties").1)),
+            item("miRefresh","Refresh","refresh"),
+        ]
+    }
+
     /// Remote paths are not Windows files. Only expose commands which
     /// have a real remote implementation, even when Explorer-menu mode
     /// is enabled for local panels.
@@ -1324,6 +1355,8 @@ impl App {
     fn draw_list_menu(&self, ui: &mut egui::Ui, items: Vec<Option<(String, &'static str, bool)>>,remote:bool) -> Option<&'static str> {
         let shortcuts=self.shortcut_map();
         let mut chosen = None;
+        let mut gap=super::skin_pane::MenuGap::new(ui,"list");
+        let mut commands=Vec::new();
         for item in items {
             match item {
                 None => {
@@ -1332,12 +1365,17 @@ impl App {
                 Some((label, command, enabled)) => {
                     let (label, access) = super::favorites_dialog::access_key(&label);
                     let response=ui.add_enabled(enabled,egui::Button::new(label).shortcut_text(Self::list_menu_shortcut(command,remote,&shortcuts)));
+                    let key=egui::Id::new(command);gap.row(&response,key,enabled);
+                    if enabled{commands.push((key,command));}
                     let letter_hit = enabled && chosen.is_none() && self.note_menu_target(access.map(|c| c.to_ascii_lowercase()), &response);
                     if enabled && (response.clicked() || letter_hit) {
                         chosen = Some(command);
                     }
                 }
             }
+        }
+        if let Some(id)=gap.finish(ui,true,chosen.is_some()){
+            chosen=commands.into_iter().find(|(key,_)|*key==id).map(|(_,command)|command);
         }
         if chosen.is_some() {
             ui.close();

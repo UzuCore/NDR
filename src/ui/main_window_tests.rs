@@ -1981,6 +1981,56 @@ fn clicking_empty_pane_space_activates_the_pane() {
 /// The list right-click menu (original pmMain) does not close after being opened even when the pressed row scrolls out of view (full update path).
 /// Fix: when the menu was attached to the row's response, egui closed the menu in a frame that did not draw that row, so it vanished at once.
 #[test]
+fn batch45083_real_menu_gap_click_selects_last_hovered_enabled_leaf(){
+    let ctx=egui::Context::default();
+    let key_a=egui::Id::new("a");let key_b=egui::Id::new("b");
+    let menu=egui::Id::new(("ndr-list-menu",0usize));
+    let button=|p,pressed|egui::Event::PointerButton{pos:p,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    let frame=|open:bool,enabled:bool,events:Vec<egui::Event>|{
+        let mut rects=None;let mut chosen=None;
+        let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.,650.))),events,..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                super::skin_pane::pane_menu(ui,0,open.then_some(egui::pos2(200.,200.)),|ui|{
+                    ui.set_min_width(180.);ui.spacing_mut().item_spacing.y=9.;
+                    let mut gap=super::skin_pane::MenuGap::new(ui,"regression");
+                    let a=ui.add_enabled(enabled,egui::Button::new("First"));gap.row(&a,key_a,enabled);
+                    ui.separator();let b=ui.button("Second");gap.row(&b,key_b,true);
+                    rects=Some((a.rect,b.rect));
+                    chosen=if a.clicked(){Some(key_a)}else if b.clicked(){Some(key_b)}else{None};
+                    if let Some(id)=gap.finish(ui,true,chosen.is_some()){chosen=Some(id);}
+                    if chosen.is_some(){ui.close();}
+                });
+            });
+        });
+        (rects,chosen)
+    };
+    // Settle the popup geometry, then hover, move into the separator and
+    // click. The click is not inside either button's hit rectangle.
+    frame(true,true,vec![]);frame(false,true,vec![]);
+    let (a,b)=frame(false,true,vec![]).0.unwrap();
+    let blank=egui::pos2(a.center().x,(a.bottom()+b.top())*0.5);
+    assert!(!a.contains(blank)&&!b.contains(blank));
+    frame(false,true,vec![egui::Event::PointerMoved(a.center())]);
+    assert_eq!(frame(false,true,vec![egui::Event::PointerMoved(blank),button(blank,true)]).1,None);
+    assert_eq!(frame(false,true,vec![button(blank,false)]).1,Some(key_a));
+    assert!(!egui::Popup::is_id_open(&ctx,menu));
+    // A disabled row cannot arm the prior action; the outside click cannot
+    // dispatch the last item either.
+    frame(true,false,vec![]);frame(false,false,vec![]);
+    let (a,b)=frame(false,false,vec![]).0.unwrap();
+    let blank=egui::pos2(a.center().x,(a.bottom()+b.top())*0.5);
+    frame(false,false,vec![egui::Event::PointerMoved(b.center())]);
+    frame(false,false,vec![egui::Event::PointerMoved(a.center())]);
+    frame(false,false,vec![egui::Event::PointerMoved(blank),button(blank,true)]);
+    assert_eq!(frame(false,false,vec![button(blank,false)]).1,None);
+    frame(true,true,vec![]);frame(false,true,vec![]);
+    let (_,b)=frame(false,true,vec![]).0.unwrap();frame(false,true,vec![egui::Event::PointerMoved(b.center())]);
+    let outside=egui::pos2(10.,10.);frame(false,true,vec![egui::Event::PointerMoved(outside),button(outside,true)]);
+    assert_eq!(frame(false,true,vec![button(outside,false)]).1,None);
+    assert!(!egui::Popup::is_id_open(&ctx,menu));
+}
+
+#[test]
 fn pane_menu_reopening_with_a_second_right_click_does_not_immediately_close() {
     let ctx = egui::Context::default();
     let menu_id = egui::Id::new(("ndr-list-menu", 0usize));

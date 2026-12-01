@@ -145,17 +145,17 @@ pub(super) fn sites_ui(ui: &mut egui::Ui, form: &mut SitesForm, language: &compa
         };
         let id = |name: &str| egui::Id::new(("ftp-site", name.to_owned()));
         label(ui, 176.0, 28.0, "Caption.lName", "Site &Name:", "name");
-        ui.put(at(field, 25.0, width - field - 16.0, 21.0), egui::TextEdit::singleline(&mut form.name).id(id("name")));
+        ui.put(at(field, 25.0, width - field - 16.0, 21.0), super::form_widgets::text_edit(&mut form.name).id(id("name")));
         label(ui, 176.0, 56.0, "Caption.lAddress", "Address(&L):", "host");
-        ui.put(at(field, 53.0, width - field - 16.0, 21.0), egui::TextEdit::singleline(&mut form.host).id(id("host")));
+        ui.put(at(field, 53.0, width - field - 16.0, 21.0), super::form_widgets::text_edit(&mut form.host).id(id("host")));
         label(ui, 176.0, 85.0, "Caption.lUser", "&User:", "user");
-        ui.put(at(field, 82.0, 176.0, 21.0), egui::TextEdit::singleline(&mut form.user).id(id("user")));
+        ui.put(at(field, 82.0, 176.0, 21.0), super::form_widgets::text_edit(&mut form.user).id(id("user")));
         label(ui, 176.0, 114.0, "Caption.lPassword", "Pass&word:", "password");
-        ui.put(at(field, 111.0, 176.0, 21.0), egui::TextEdit::singleline(&mut form.password).password(true).id(id("password")));
+        ui.put(at(field, 111.0, 176.0, 21.0), super::form_widgets::text_edit(&mut form.password).password(true).id(id("password")));
         label(ui, 176.0, 142.0, "Caption.lRemoteDir", "&Remote Dir:", "remote");
-        ui.put(at(field, 139.0, width - field - 16.0, 21.0), egui::TextEdit::singleline(&mut form.remote_directory).id(id("remote")));
+        ui.put(at(field, 139.0, width - field - 16.0, 21.0), super::form_widgets::text_edit(&mut form.remote_directory).id(id("remote")));
         label(ui, 175.0, 171.0, "Caption.lPort", "&Port:", "port");
-        ui.put(at(field, 168.0, 65.0, 21.0), egui::TextEdit::singleline(&mut form.port).horizontal_align(egui::Align::Center).id(id("port")));
+        ui.put(at(field, 168.0, 65.0, 21.0), super::form_widgets::text_edit(&mut form.port).horizontal_align(egui::Align::Center).id(id("port")));
         put_left(ui, at(175.0, 200.0, label_width - 4.0, 18.0), egui::Label::new(text("Caption.lServerType", "&Server Type:")));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at(field, 197.0, 145.0, 21.0)), |ui| {
             egui::ComboBox::from_id_salt("remote-sites-protocol").width(137.0).selected_text(form.protocol.clone()).show_opaque(ui, |ui| {
@@ -279,7 +279,7 @@ pub(super) fn site_editor_ui(ui: &mut egui::Ui, form: &mut SiteEditorForm, langu
             ui.label(text);
         };
         label(ui, &language.text("NDR.NET_PROFILE_NAME", "Profile name"));
-        ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.name).desired_width(f32::INFINITY));
         label(ui, &language.text("NDR.NET_PROTOCOL", "Protocol"));
         egui::ComboBox::from_id_salt("remote-site-editor-protocol").width(200.0).selected_text(form.protocol.clone()).show_opaque(ui, |ui| {
             for name in EDITOR_PROTOCOLS {
@@ -290,27 +290,27 @@ pub(super) fn site_editor_ui(ui: &mut egui::Ui, form: &mut SiteEditorForm, langu
             }
         });
         label(ui, &language.text("NDRSFTPHostKey.HostLabel", "Host"));
-        ui.add(egui::TextEdit::singleline(&mut form.host).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.host).desired_width(f32::INFINITY));
         label(ui, &language.text("NDR.NET_PORT", "Port"));
-        ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.port).desired_width(f32::INFINITY));
         label(ui, &language.text("formPassword.Caption.lUser", "User name"));
-        ui.add(egui::TextEdit::singleline(&mut form.user).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.user).desired_width(f32::INFINITY));
         label(ui, &language.text("formPassword.Caption.lPassword", "Password"));
-        ui.add(egui::TextEdit::singleline(&mut form.password).password(true).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.password).password(true).desired_width(f32::INFINITY));
         label(ui, &language.text("NDR.NET_REMOTE_START_FOLDER", "Remote start folder"));
-        ui.add(egui::TextEdit::singleline(&mut form.remote_directory).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.remote_directory).desired_width(f32::INFINITY));
         label(ui, &language.text("NDR.NET_LISTING_CHARACTER_ENCODING", "Listing character encoding"));
-        ui.add(egui::TextEdit::singleline(&mut form.encoding).desired_width(f32::INFINITY));
-        ui.checkbox(&mut form.passive, language.text("NDR.NET_FTP_PASSIVE_MODE", "FTP passive mode"));
+        ui.add(super::form_widgets::text_edit(&mut form.encoding).desired_width(f32::INFINITY));
+        super::form_widgets::checkbox(ui, &mut form.passive, language.text("NDR.NET_FTP_PASSIVE_MODE", "FTP passive mode"));
         label(ui, &language.text("NDR.NET_SFTP_PRIVATE_KEY_OPTIONAL", "SFTP private key (optional)"));
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut form.key_path).desired_width(440.0));
+            ui.add(super::form_widgets::text_edit(&mut form.key_path).desired_width(440.0));
             if ui.button(language.text("NDR.NET_CHOOSE_KEY_FILE", "Choose key file")).clicked() {
                 action = Some(EditorAction::BrowseKey);
             }
         });
         label(ui, &language.text("NDR.NET_PRIVATE_KEY_PASSPHRASE", "Private key passphrase"));
-        ui.add(egui::TextEdit::singleline(&mut form.key_passphrase).password(true).desired_width(f32::INFINITY));
+        ui.add(super::form_widgets::text_edit(&mut form.key_passphrase).password(true).desired_width(f32::INFINITY));
         if form.protocol.eq_ignore_ascii_case("SFTP") {
             label(ui, &language.text("NDRSFTPHostKey.StoredHostFingerprint", "Stored SFTP host fingerprint (SHA-256)"));
             ui.horizontal(|ui| {

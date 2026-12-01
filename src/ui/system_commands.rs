@@ -107,14 +107,7 @@ pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
 /// Compact Fluent-inspired form metrics. Apply only inside forms and popup
 /// bodies: do not resize file lists, toolbars or existing panel chrome.
 pub(super) fn form_style(ui: &mut egui::Ui) {
-    let style=ui.style_mut();
-    style.spacing.interact_size.y=21.0;
-    style.spacing.button_padding=egui::vec2(6.0,2.0);
-    style.spacing.icon_width=15.0;
-    style.spacing.icon_width_inner=10.0;
-    style.spacing.icon_spacing=5.0;
-    style.spacing.slider_rail_height=4.0;
-    style.visuals.handle_shape=egui::style::HandleShape::Circle;
+    super::form_widgets::apply_style(ui,false);
 }
 
 /// Summary of exactly the same marked-items-or-cursor selection used by

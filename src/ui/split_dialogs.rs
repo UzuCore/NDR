@@ -108,7 +108,7 @@ fn compact_split_ui(ui: &mut egui::Ui, form: &mut SplitForm, language: &compat::
         compact_label(ui, &raw("Caption.lPath", "Save &parts in"), path_id);
         ui.horizontal(|ui| {
             let field = (ui.available_width() - 42.0).max(55.0);
-            ui.add_sized([field, 23.0], egui::TextEdit::singleline(&mut form.path).id(path_id).desired_width(field));
+            ui.add_sized([field, 23.0], super::form_widgets::text_edit(&mut form.path).id(path_id).desired_width(field));
             if ui.add_sized([34.0, 23.0], egui::Button::new("...")).clicked() {
                 let title = format!("{}{}", language.text("RES.FILESPLIT", "Split File"), language.text("RES.SELECTDEST", " - Select a destination"));
                 let initial = Path::new(&form.path).is_dir().then(|| PathBuf::from(&form.path)).or_else(|| form.source.parent().map(Path::to_path_buf));
@@ -118,7 +118,7 @@ fn compact_split_ui(ui: &mut egui::Ui, form: &mut SplitForm, language: &compat::
         compact_label(ui, &raw("Caption.lSplitSize", "Byte&s per part"), size_id);
         ui.horizontal(|ui| {
             let field = (ui.available_width() - 32.0).max(55.0);
-            ui.add_sized([field, 23.0], egui::TextEdit::singleline(&mut form.size).id(size_id).desired_width(field));
+            ui.add_sized([field, 23.0], super::form_widgets::text_edit(&mut form.size).id(size_id).desired_width(field));
             ui.menu_button("▼", |ui| {
                 egui::ScrollArea::vertical().max_height((screen.height() - 65.0).max(48.0)).show(ui, |ui| {
                     for preset in ndr::split::SPLIT_SIZE_PRESETS { if ui.button(preset).clicked() { form.size = preset.into(); ui.close(); } }
@@ -175,7 +175,7 @@ fn compact_join_ui(ui: &mut egui::Ui, form: &mut JoinForm, language: &compat::La
     super::original_dialogs::put_left(ui, at(4.0, 0.0, width - 8.0, name_height), egui::Label::new(name_job).wrap());
     if ui.is_enabled() && take_dialog_char(ui.ctx(), name_access) { ui.memory_mut(|m| m.request_focus(name_id)); }
     let mut y = name_height + 2.0;
-    let edit = ui.put(at(4.0, y, width - 46.0, 23.0), egui::TextEdit::singleline(&mut form.name).id(name_id));
+    let edit = ui.put(at(4.0, y, width - 46.0, 23.0), super::form_widgets::text_edit(&mut form.name).id(name_id));
     if first_frame { edit.request_focus(); super::original_dialogs::select_all(ui, name_id, form.name.chars().count()); }
     if ui.put(at(width - 38.0, y, 34.0, 23.0), egui::Button::new("...")).clicked() {
         if let Some(chosen) = ndr::file_dialogs::open_any_file("", None, "", &[]) { form.name = chosen.to_string_lossy().into_owned(); }
@@ -255,7 +255,7 @@ pub(super) fn split_ui(ui: &mut egui::Ui, form: &mut SplitForm, language: &compa
     super::original_dialogs::put_left(ui, at(16.0, 16.0, width - 29.0, 15.0), egui::Label::new(job).truncate()).on_hover_text(format!("{} ({bytes})", form.source.display()));
     let (path_id, size_id) = (egui::Id::new("split-path"), egui::Id::new("split-size"));
     super::original_dialogs::access_label(ui, at(16.0, 59.0, label_width, 15.0), &path_caption, path_id);
-    ui.put(at(field, 56.0, width - field - 55.0, 21.0), egui::TextEdit::singleline(&mut form.path).id(path_id));
+    ui.put(at(field, 56.0, width - field - 55.0, 21.0), super::form_widgets::text_edit(&mut form.path).id(path_id));
     if ui.put(at(width - 49.0, 54.0, 41.0, 25.0), egui::Button::new("...")).clicked() {
         // Original (0x423b8e): FILESPLIT + SELECTDEST.
         let title = format!("{}{}", language.text("RES.FILESPLIT", "Split File"), language.text("RES.SELECTDEST", " - Select a destination"));
@@ -265,7 +265,7 @@ pub(super) fn split_ui(ui: &mut egui::Ui, form: &mut SplitForm, language: &compa
         }
     }
     super::original_dialogs::access_label(ui, at(16.0, 99.0, label_width, 15.0), &size_caption, size_id);
-    ui.put(at(field, 96.0, 116.0, 21.0), egui::TextEdit::singleline(&mut form.size).id(size_id));
+    ui.put(at(field, 96.0, 116.0, 21.0), super::form_widgets::text_edit(&mut form.size).id(size_id));
     ui.scope_builder(egui::UiBuilder::new().max_rect(at(field + 116.0, 96.0, 22.0, 21.0)), |ui| {
         ui.menu_button("▼", |ui| {
             for preset in ndr::split::SPLIT_SIZE_PRESETS {
@@ -320,7 +320,7 @@ pub(super) fn join_ui(ui: &mut egui::Ui, form: &mut JoinForm, language: &compat:
     let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
     let name_id = egui::Id::new("join-file-name");
     super::original_dialogs::access_label(ui, at(16.0, 25.0, field - 19.0, 15.0), &caption, name_id);
-    let name_response = ui.put(at(field, 22.0, width - field - 51.0, 21.0), egui::TextEdit::singleline(&mut form.name).id(name_id));
+    let name_response = ui.put(at(field, 22.0, width - field - 51.0, 21.0), super::form_widgets::text_edit(&mut form.name).id(name_id));
     // eFileName is the first control in the tab order: it has the focus with its text selected when the window opens (seen in the running original).
     if first_frame {
         name_response.request_focus();

@@ -257,7 +257,7 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
         let mut action = None;
         let field = |ui: &mut egui::Ui, label: String, value: &mut String| {
             ui.add(egui::Label::new(label).wrap());
-            ui.add_sized([ui.available_width(), 23.0], egui::TextEdit::singleline(value))
+            ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(value))
         };
         field(ui, t("Caption.lRoot", "Search in", "검색 위치"), &mut form.root).on_hover_text(&form.root);
         ui.horizontal_wrapped(|ui| {
@@ -282,7 +282,7 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
         ui.add(egui::Label::new(t("Caption.lName","File name","파일 이름")).wrap());
         ui.horizontal(|ui| {
             let w=if form.history.is_empty(){ui.available_width()}else{(ui.available_width()-34.0).max(40.0)};
-            ui.add_sized([w,23.0],egui::TextEdit::singleline(&mut form.patterns));
+            ui.add_sized([w,23.0],super::form_widgets::text_edit(&mut form.patterns));
             if !form.history.is_empty() { ui.menu_button("▼",|ui| { for item in form.history.clone() { if ui.button(&item).clicked() { form.patterns=item;ui.close(); } } }); }
         });
         ui.add(egui::Label::new(t("Caption.lCategory","Category","범주")).wrap());
@@ -300,7 +300,7 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
             ui.add(egui::Label::new(label).wrap());
             ui.horizontal(|ui| {
                 let w=(ui.available_width()-94.0).max(40.0);
-                ui.add_sized([w,23.0],egui::TextEdit::singleline(value));
+                ui.add_sized([w,23.0],super::form_widgets::text_edit(value));
                 egui::ComboBox::from_id_salt(id).width(75.0).selected_text(units[(*unit).min(3)]).show_opaque(ui,|ui| {
                     for (i,u) in units.iter().enumerate(){ui.selectable_value(unit,i,*u);}
                 });
@@ -312,8 +312,8 @@ fn compact_search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &compat
             ui.add(egui::Label::new(label).wrap());
             ui.horizontal(|ui| {
                 let w=ui.available_width()-ui.spacing().item_spacing.x;
-                ui.add_sized([w*0.60,23.0],egui::TextEdit::singleline(date).hint_text("yyyy-MM-dd"));
-                ui.add_sized([w*0.40,23.0],egui::TextEdit::singleline(time).hint_text("HH:mm"));
+                ui.add_sized([w*0.60,23.0],super::form_widgets::text_edit(date).hint_text("yyyy-MM-dd"));
+                ui.add_sized([w*0.40,23.0],super::form_widgets::text_edit(time).hint_text("HH:mm"));
             });
         }
         ui.add(egui::Label::new(t("Caption.lDateKind","Date kind","날짜 기준")).wrap());
@@ -345,7 +345,7 @@ pub(super) fn search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &com
         ui.label(t("Caption.lRoot", "Search in", "검색 위치"));
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut form.root).desired_width(400.0))
+                ui.add(super::form_widgets::text_edit(&mut form.root).desired_width(400.0))
                     .on_hover_text(&form.root);
                 if ui.button(t("Caption.btnBrowse", "Browse…", "찾아보기…")).clicked() {
                     action = Some(SearchAction::Browse);
@@ -389,7 +389,7 @@ pub(super) fn search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &com
         ui.end_row();
         ui.label(t("Caption.lName", "File name", "파일 이름"));
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut form.patterns).desired_width(400.0));
+            ui.add(super::form_widgets::text_edit(&mut form.patterns).desired_width(400.0));
             if !form.history.is_empty() {
                 ui.menu_button("▼", |ui| {
                     for item in form.history.clone() {
@@ -421,23 +421,23 @@ pub(super) fn search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &com
         });
         ui.end_row();
         ui.label(t("Caption.lExtension", "Extensions", "확장자"));
-        ui.add(egui::TextEdit::singleline(&mut form.extensions).desired_width(430.0)).on_hover_text(t("Hint.extension", "e.g. TXT; DOC; *.PDF (empty: every extension)", "예: TXT; DOC; *.PDF (비우면 모든 확장자)"));
+        ui.add(super::form_widgets::text_edit(&mut form.extensions).desired_width(430.0)).on_hover_text(t("Hint.extension", "e.g. TXT; DOC; *.PDF (empty: every extension)", "예: TXT; DOC; *.PDF (비우면 모든 확장자)"));
         ui.end_row();
         ui.label(t("Caption.lContent", "Containing text", "파일 내용 포함"));
-        ui.add(egui::TextEdit::singleline(&mut form.content).desired_width(430.0));
+        ui.add(super::form_widgets::text_edit(&mut form.content).desired_width(430.0));
         ui.end_row();
         ui.label(t("Caption.lSize", "Size range", "크기 범위"));
         ui.horizontal(|ui| {
             let bytes = language.text("NDR.UI_SIZE_BYTES", "bytes");
             let units = [bytes.as_str(), "KiB", "MiB", "GiB"];
-            ui.add(egui::TextEdit::singleline(&mut form.minimum).desired_width(78.0));
+            ui.add(super::form_widgets::text_edit(&mut form.minimum).desired_width(78.0));
             egui::ComboBox::from_id_salt("search-min-unit").width(70.0).selected_text(units[form.minimum_unit]).show_opaque(ui, |ui| {
                 for (index, unit) in units.iter().enumerate() {
                     ui.selectable_value(&mut form.minimum_unit, index, *unit);
                 }
             });
             ui.label(format!("  {}   ~   ", t("Caption.btnMinimum", "minimum", "최소")));
-            ui.add(egui::TextEdit::singleline(&mut form.maximum).desired_width(78.0));
+            ui.add(super::form_widgets::text_edit(&mut form.maximum).desired_width(78.0));
             egui::ComboBox::from_id_salt("search-max-unit").width(70.0).selected_text(units[form.maximum_unit]).show_opaque(ui, |ui| {
                 for (index, unit) in units.iter().enumerate() {
                     ui.selectable_value(&mut form.maximum_unit, index, *unit);
@@ -448,11 +448,11 @@ pub(super) fn search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &com
         ui.end_row();
         ui.label(t("Caption.lDateRange", "Date/time range", "날짜/시간 범위"));
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut form.date_from).desired_width(100.0).hint_text("yyyy-MM-dd"));
-            ui.add(egui::TextEdit::singleline(&mut form.time_from).desired_width(70.0).hint_text("HH:mm"));
+            ui.add(super::form_widgets::text_edit(&mut form.date_from).desired_width(100.0).hint_text("yyyy-MM-dd"));
+            ui.add(super::form_widgets::text_edit(&mut form.time_from).desired_width(70.0).hint_text("HH:mm"));
             ui.label(format!("{}   ~   ", t("Caption.btnFrom", "from", "부터")));
-            ui.add(egui::TextEdit::singleline(&mut form.date_to).desired_width(100.0).hint_text("yyyy-MM-dd"));
-            ui.add(egui::TextEdit::singleline(&mut form.time_to).desired_width(70.0).hint_text("HH:mm"));
+            ui.add(super::form_widgets::text_edit(&mut form.date_to).desired_width(100.0).hint_text("yyyy-MM-dd"));
+            ui.add(super::form_widgets::text_edit(&mut form.time_to).desired_width(70.0).hint_text("HH:mm"));
             ui.label(t("Caption.btnTo", "to", "까지"));
         });
         ui.end_row();
@@ -471,11 +471,11 @@ pub(super) fn search_ui(ui: &mut egui::Ui, form: &mut SearchForm, language: &com
         ui.end_row();
         ui.label(t("Caption.lOptions", "Options", "검색 옵션"));
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut form.recursive, t("Caption.chkRecursive", "Include subfolders", "하위 폴더 포함"));
-            ui.checkbox(&mut form.hidden, t("Caption.chkHidden", "Include hidden and system items", "숨김·시스템 항목 포함"));
-            ui.checkbox(&mut form.files, t("Caption.chkFiles", "Files", "파일"));
-            ui.checkbox(&mut form.folders, t("Caption.chkFolders", "Folders", "폴더"));
-            ui.checkbox(&mut form.match_case, t("Caption.chkMatchCase", "Match case", "대소문자 구분"));
+            super::form_widgets::checkbox(ui, &mut form.recursive, t("Caption.chkRecursive", "Include subfolders", "하위 폴더 포함"));
+            super::form_widgets::checkbox(ui, &mut form.hidden, t("Caption.chkHidden", "Include hidden and system items", "숨김·시스템 항목 포함"));
+            super::form_widgets::checkbox(ui, &mut form.files, t("Caption.chkFiles", "Files", "파일"));
+            super::form_widgets::checkbox(ui, &mut form.folders, t("Caption.chkFolders", "Folders", "폴더"));
+            super::form_widgets::checkbox(ui, &mut form.match_case, t("Caption.chkMatchCase", "Match case", "대소문자 구분"));
         });
         ui.end_row();
     });
