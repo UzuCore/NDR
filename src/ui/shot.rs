@@ -659,6 +659,22 @@ fn all_locale_dialog_layout_sweep() {
             println!("shortcut layout sweep {locale}: {} cases",sizes.len()*2);
             continue;
         }
+        if std::env::var_os("NDR_LAYOUT_QA_RESPONSIVE_ONLY").is_some(){
+            assert_eq!(tabs,9,"{locale}");
+            let cases:Vec<_>=(0..tabs).map(|i|format!("settings{i}")).chain(["advrename","advrename-replace","advrename-delete","advrename-case","advrename-number","advrename-extension","advrename-rules","advrename-preview"].into_iter().map(str::to_owned)).collect();
+            let sizes=[(1400.,850.,1.0),(960.,720.,1.0),(944.,681.,1.25),(768.,576.,1.25),(640.,480.,1.5),(480.,360.,2.0)];
+            for (w,h,scale) in sizes{
+                for kind in &cases{
+                    app.original_dialogs.clear();app.msgboxes.clear();app.open_shot_sample(kind);
+                    for pass in 0..4{
+                        let mut input=raw(w,h);input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                        let _=ctx.run(input,|ctx|{app.original_dialog_ui(ctx);if pass==3{audit_shot_text(ctx,&dir.join(format!("{kind}-{w}x{h}-{scale}.png")));}});
+                    }
+                    assert!(!app.original_dialogs.is_empty(),"{locale}:{kind}:{w}x{h}");
+                }
+            }
+            println!("responsive layout sweep {locale}: {} cases",cases.len()*sizes.len());continue;
+        }
         // Focused gate for renderer migrations. It exercises all shipped
         // locales, pages and compact logical sizes with the actual modal.
         if std::env::var_os("NDR_LAYOUT_QA_SETTINGS_ONLY").is_some() {

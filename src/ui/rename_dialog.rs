@@ -58,14 +58,15 @@ fn position_choices(language: &compat::Language, action: &str) -> Vec<(&'static 
 fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&'static str, String)], width: f32) -> bool {
     let shown = options.iter().find(|(v, _)| *v == value.as_str()).map_or_else(|| value.clone(), |(_, l)| l.clone());
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).width(width).selected_text(shown).show_opaque(ui, |ui| {
+    let response=egui::ComboBox::from_id_salt(id).width(width).selected_text(&shown).truncate().show_opaque(ui, |ui| {
         for (option, label) in options {
             if ui.selectable_label(value.as_str() == *option, label).clicked() {
                 *value = (*option).to_owned();
                 changed = true;
             }
         }
-    });
+    }).response;
+    response.on_hover_text(shown);
     changed
 }
 
@@ -164,7 +165,7 @@ pub(super) fn valid_new_name(form: &RenameForm, index: usize) -> bool {
 /// rule model, commit/confirmation handlers, macro format and preview
 /// validation are shared; only the presentation changes.
 fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat::Language) -> Option<usize> {
-    use super::original_dialogs::{access_job_colored, compact_button_height, take_dialog_char, vcl_wrapped_button};
+    use super::original_dialogs::{compact_button_height, vcl_wrapped_button};
     let screen = ui.ctx().content_rect();
     // Reclaim the outer margin only on the smallest supported viewport.
     let width = (screen.width() - if screen.width() < 400.0 { 24.0 } else { 40.0 }).clamp(180.0, 650.0);
@@ -251,85 +252,8 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                 // Otherwise adding the bar on the next pass can reflow the
                 // buttons beyond the initially calculated scroll content.
                 ui.set_width((body.width() - 12.0).max(80.0));
-                let field = |ui: &mut egui::Ui, label: &str, value: &mut String, enabled: bool| {
-                    ui.add(egui::Label::new(label).wrap());
-                    ui.add_enabled_ui(enabled, |ui| ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(value)));
-                };
-                let radio = |ui: &mut egui::Ui, value: &mut String, option: &str, caption: &str| {
-                    let (mut job, access) = access_job_colored(ui, caption, None);
-                    job.wrap.max_width = (ui.available_width() - 22.0).max(1.0);
-                    job.wrap.break_anywhere = true;
-                    if ui.add(egui::RadioButton::new(value.as_str() == option, job)).clicked() || (ui.is_enabled() && take_dialog_char(ui.ctx(), access)) {
-                        *value = option.to_owned();
-                    }
-                };
-                if selected_page == 0 {
-                    let options = action_choices(language);
-                    combo(ui, "compact-rename-action", &mut form.editor.action, &options, (ui.available_width() - 8.0).max(80.0));
-                    if previous != form.editor.action && !position_choices(language, &form.editor.action).iter().any(|(v, _)| *v == form.editor.position) {
-                        form.editor.position = if form.editor.action == "Replace" { "All" } else { "Prefix" }.into();
-                    }
-                    let action = form.editor.action.clone();
-                    let editor = &mut form.editor;
-                    let numbers = &mut form.numbers;
-                    match action.as_str() {
-                        "Insert" | "Number" => {
-                            if action == "Insert" {
-                                field(ui, &t("Caption.lInsText", "A. Text:"), &mut editor.text, true);
-                                ui.label(t("Caption.lInsLoc", "B. Insert Location:"));
-                            } else {
-                                ui.label(t("Caption.lNumFormat", "A. Format"));
-                                field(ui, &t("Caption.lNumStart", "Start:"), &mut numbers[2], true);
-                                field(ui, &t("Caption.lNumStep", "Step:"), &mut numbers[3], true);
-                                field(ui, &t("Caption.lNumDigit", "Digits:"), &mut numbers[4], true);
-                                ui.label(t("Caption.lNumLoc", "B. Location"));
-                            }
-                            let keys = if action == "Insert" {
-                                ["Caption.rbInsertLocPos", "Caption.rbInsertLocFirst", "Caption.rbInsertLocLast"]
-                            } else { ["Caption.rbNumLocPos", "Caption.rbNumLocFirst", "Caption.rbNumLocLast"] };
-                            for (i, option) in ["Position", "Prefix", "Suffix"].into_iter().enumerate() {
-                                radio(ui, &mut editor.position, option, &raw(keys[i], option));
-                                if i == 0 && editor.position == "Position" {
-                                    ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut numbers[0]));
-                                }
-                            }
-                        }
-                        "Replace" => {
-                            field(ui, &t("Caption.lRepFind", "Find:"), &mut editor.find, true);
-                            field(ui, &t("Caption.lRepReplace", "Replace with:"), &mut editor.replace, true);
-                            for (value, key, label) in [("All", "Caption.rbReplaceAll", "All occurrences"), ("First", "Caption.rbReplaceFirst", "First occurrence"), ("Last", "Caption.rbReplaceLast", "Last occurrence")] {
-                                radio(ui, &mut editor.position, value, &raw(key, label));
-                            }
-                        }
-                        "Delete" => {
-                            ui.label(t("Caption.lDelFrom", "A. From"));
-                            let w = (ui.available_width() - 8.0).max(80.0);
-                            if combo(ui, "compact-delete-from", &mut editor.delete_from_mode, &choices(language, "ComboBox.cbDelFrom", "Position;From Start;From End;Delimiter", &["Position", "FromStart", "FromEnd", "Delimiter"]), w) {
-                                match editor.delete_from_mode.as_str() { "FromStart" => editor.delete_direction = "LeftToRight".into(), "FromEnd" => editor.delete_direction = "RightToLeft".into(), _ => {} }
-                            }
-                            match editor.delete_from_mode.as_str() {
-                                "Position" => { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut numbers[0])); }
-                                "Delimiter" => { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut editor.find)); }
-                                _ => {}
-                            }
-                            ui.label(t("Caption.lDelDirection", "B. Direction"));
-                            combo(ui, "compact-delete-direction", &mut editor.delete_direction, &choices(language, "ComboBox.cbDelDirection", "right-to-left;left-to-right", &["RightToLeft", "LeftToRight"]), w);
-                            ui.label(t("Caption.lDelTo", "C. To"));
-                            radio(ui, &mut editor.delete_to_mode, "Count", &raw("Caption.rbDelCount", "Count:"));
-                            if editor.delete_to_mode == "Count" { field(ui, &t("Caption.lUnit", "character(s)"), &mut numbers[1], true); }
-                            radio(ui, &mut editor.delete_to_mode, "Delimiter", &raw("Caption.rbToDelimiter", "Delimiter:"));
-                            if editor.delete_to_mode == "Delimiter" { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut editor.delete_to_delimiter)); }
-                        }
-                        "Case" => for (value, key, label) in [("Upper", "Caption.rbCaseUpper", "Upper case"), ("Lower", "Caption.rbCaseLower", "Lower case"), ("WordFirst", "Caption.rbCaseWordFirst", "First of each word uppercase"), ("FirstLetter", "Caption.rbCaseFirstLetter", "First letter upper case")] {
-                            radio(ui, &mut editor.case_mode, value, &raw(key, label));
-                        },
-                        _ => field(ui, &t("Caption.lExtText", "New Extension:"), &mut editor.text, true),
-                    }
-                    ui.separator();
-                    ui.add_enabled_ui(action != "Extension", |ui| {
-                        radio(ui, &mut editor.target, "Name", &raw("Caption.rbApplyToName", "Name"));
-                        radio(ui, &mut editor.target, "Extension", &raw("Caption.rbApplyToExt", "Extension"));
-                    });
+                if selected_page==0{
+                    responsive_editor(ui,form,language,&previous,true);
                 } else {
                     let selected = form.selected_rule.filter(|i| *i < form.rules.len());
                     let captions = [raw("Caption.btnDeleteAction", "< &Delete"), raw("Caption.btnUp", "Up"), raw("Caption.btnDown", "Down")];
@@ -358,12 +282,12 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
                     let custom = text(language, "ComboBox.cbMacroList", "Custom");
                     let shown = form.macro_name.clone().unwrap_or_else(|| custom.clone());
                     let mut picked = None;
-                    egui::ComboBox::from_id_salt("compact-rename-macros").width((ui.available_width() - 8.0).max(80.0)).selected_text(shown).show_opaque(ui, |ui| {
+                    egui::ComboBox::from_id_salt("compact-rename-macros").width((ui.available_width() - 2.0).max(1.0)).selected_text(&shown).truncate().show_opaque(ui, |ui| {
                         if ui.selectable_label(form.macro_name.is_none(), &custom).clicked() { picked = Some(None); }
                         for item in &form.macros {
                             if ui.selectable_label(form.macro_name.as_deref() == Some(item.name.as_str()), &item.name).clicked() { picked = Some(Some(item.name.clone())); }
                         }
-                    });
+                    }).response.on_hover_text(shown);
                     if let Some(name) = picked {
                         if let Some(found) = name.as_ref().and_then(|n| form.macros.iter().find(|m| m.name.eq_ignore_ascii_case(n))) { form.rules = found.rules.clone(); form.selected_rule = None; }
                         form.macro_name = name;
@@ -397,299 +321,264 @@ fn compact_rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat
     choice
 }
 
-/// Original TfAdvRename (ClientWidth 650 x ClientHeight 555): lAction "1. choose action" (16,17), pcAction (12,45 353x220: tsInsert, tsReplace,
-/// tsDelete·tsCase·tsNumbering·tsExtension), lApplyDest "2. 동작 적용"(371,17) rbApplyToName(371,69)·rbApplyToExt(371,97),
-/// btnAddAction(371,129 67×25) btnDeleteAction(371,168), lAppliedList(448,45) lbActions(448,64 194×145) btnUp(448,215)·btnDown(549,215) 93×25,
-/// cbMacroList(448,248 141×21) sbtnSave(593,248)·sbtnDelete(619,248) 23×22, lPreview "3. 미리보기"(12,277) lvPreview(12,300 630×213:
-/// number, original name 250, new name 250), btnRun (409,522), btnCancel (529,522) 114x25. Each page's image (Image1-6) is not drawn.
-/// Returns 0 rename, 1 cancel, 2 add action, 3 save macro, 4 delete macro.
-pub(super) fn rename_ui(ui: &mut egui::Ui, form: &mut RenameForm, language: &compat::Language, _ko: bool) -> Option<usize> {
-    let screen = ui.ctx().content_rect();
-    if screen.width() < 690.0 || screen.height() < 610.0 { return compact_rename_ui(ui, form, language); }
-    use super::original_dialogs::{put_enabled, put_left};
-    let mut choice = None;
-    let (area, _) = ui.allocate_exact_size(egui::vec2(650.0, 555.0), egui::Sense::hover());
-    let at = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
-    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-    let blue = ui.visuals().hyperlink_color;
-    let t = |key: &str, fallback: &str| text(language, key, fallback).replace('&', "");
-    // VCL Caption as is (with the '&' access key).
-    let r = |key: &str, fallback: &str| language.raw(&format!("formAdvRename.{key}")).unwrap_or_else(|| fallback.to_owned());
-    for (x, y, key, fallback) in [(16.0, 17.0, "Caption.lAction", "1. Choose Action"), (371.0, 17.0, "Caption.lApplyDest", "2. Apply Action"), (12.0, 277.0, "Caption.lPreview", "3. Preview")] {
-        put_left(ui, at(x, y, 260.0, 16.0), egui::Label::new(RichText::new(t(key, fallback)).strong().family(egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())).color(blue)));
-    }
-    // pcAction tab row and pages.
-    let before = form.editor.action.clone();
-    // Original TntFormKeyDown (0x418bd0): Alt + '1'-'6' goes to that page (0-5) of pcAction.
-    let digit_keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
-    if let Some(page) = ui.input(|i| if i.modifiers.alt { digit_keys.iter().position(|k| i.key_pressed(*k)) } else { None }) {
-        if let Some((value, _)) = action_choices(language).get(page) {
-            form.editor.action = (*value).to_owned();
+/// Both sizes share one editor and the same action/position semantics.
+fn responsive_editor(ui:&mut egui::Ui,form:&mut RenameForm,language:&compat::Language,previous:&str,choose:bool){
+    let t=|key:&str,fallback:&str|text(language,key,fallback).replace('&',"");
+    let raw=|key:&str,fallback:&str|language.raw(&format!("formAdvRename.{key}")).unwrap_or_else(||fallback.to_owned());
+    let field=|ui:&mut egui::Ui,label:&str,value:&mut String,enabled:bool|{
+        let width=ui.available_width().max(1.0);
+        let label_width=(super::form_widgets::text_width(ui,label)+4.0).max(84.0);
+        if width>=250.0&&label_width<=width-112.0{
+            ui.horizontal(|ui|{
+                ui.add_sized([label_width,23.0],egui::Label::new(label).wrap());
+                ui.add_enabled_ui(enabled,|ui|{let w=ui.available_width().max(1.0);ui.add_sized([w,23.0],super::form_widgets::text_edit(value).desired_width(w));});
+            });
+        }else{
+            ui.add(egui::Label::new(super::form_widgets::wrapped_job(ui,label,width,ui.visuals().text_color())).wrap());
+            ui.add_enabled_ui(enabled,|ui|{let w=ui.available_width().max(1.0);ui.add_sized([w,23.0],super::form_widgets::text_edit(value).desired_width(w));});
         }
-    }
-    ui.scope_builder(egui::UiBuilder::new().max_rect(at(14.0, 45.0, 351.0, 22.0)).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for (value, label) in action_choices(language) {
-            if ui.selectable_label(form.editor.action == value, label).clicked() {
-                form.editor.action = value.to_owned();
+    };
+    let radios=|ui:&mut egui::Ui,value:&mut String,options:&[(&str,String)]|{
+        let labels:Vec<_>=options.iter().map(|(_,s)|ndr::msgbox::display_caption(s).0).collect();
+        let width=ui.available_width().max(1.0);
+        if choose{
+            for ((option,caption),label) in options.iter().zip(labels){
+                let h=(super::form_widgets::wrap_height(ui,&label,width-32.0)+4.0).max(22.0);
+                let (rect,_)=ui.allocate_exact_size(egui::vec2(width,h),egui::Sense::hover());
+                if super::form_widgets::wrapped_mnemonic_option(ui,rect,caption,value.as_str()==*option,true){*value=(*option).to_owned();}
+            }
+        }else{
+            let (slots,h)=super::form_widgets::flow_options(ui,&labels,width);
+            let (area,_)=ui.allocate_exact_size(egui::vec2(width,h),egui::Sense::hover());
+            for ((option,caption),r) in options.iter().zip(slots){
+                if super::form_widgets::wrapped_mnemonic_option(ui,r.translate(area.min.to_vec2()),caption,value.as_str()==*option,true){*value=(*option).to_owned();}
             }
         }
-    });
-    if before != form.editor.action {
-        // UpdateEditor: the position choice stays when the new action has that value, otherwise the default (All for replace, Prefix for the rest).
-        let positions = position_choices(language, &form.editor.action);
-        if !positions.iter().any(|(v, _)| *v == form.editor.position) {
-            form.editor.position = if form.editor.action == "Replace" { "All" } else { "Prefix" }.into();
-        }
+    };
+    let combo_field=|ui:&mut egui::Ui,id:&str,label:&str,value:&mut String,options:&[(&'static str,String)]|{
+        let label_w=(super::form_widgets::text_width(ui,label)+4.0).max(84.0);
+        if !choose&&label_w+145.0<=ui.available_width(){
+            ui.horizontal(|ui|{ui.add_sized([label_w,23.0],egui::Label::new(label).wrap());let w=ui.available_width()-2.0;combo(ui,id,value,options,w.max(1.0))}).inner
+        }else{ui.add(egui::Label::new(label).wrap());let w=ui.available_width()-2.0;combo(ui,id,value,options,w.max(1.0))}
+    };
+    if choose{combo(ui,"compact-rename-action",&mut form.editor.action,&action_choices(language),(ui.available_width()-2.0).max(1.0));}
+    if previous != form.editor.action && !position_choices(language, &form.editor.action).iter().any(|(v, _)| *v == form.editor.position) {
+        form.editor.position = if form.editor.action == "Replace" { "All" } else { "Prefix" }.into();
     }
-    ui.painter().rect_stroke(at(12.0, 67.0, 353.0, 198.0), 2.0, stroke, egui::StrokeKind::Inside);
-    let page = |x: f32, y: f32, w: f32, h: f32| at(16.0 + x, 69.0 + y, w, h);
-    ui.painter().hline(area.min.x + 30.0..=area.min.x + 351.0, area.min.y + 69.0 + 38.0, stroke);
     let action = form.editor.action.clone();
     let editor = &mut form.editor;
     let numbers = &mut form.numbers;
-    let radio = |ui: &mut egui::Ui, rect: egui::Rect, value: &mut String, option: &str, label: String| {
-        if super::original_dialogs::access_radio(ui, rect, value.as_str() == option, &label) {
-            *value = option.to_owned();
-        }
-    };
     match action.as_str() {
-        "Insert" => {
-            put_left(ui, page(16.0, 51.0, 300.0, 15.0), egui::Label::new(t("Caption.lInsText", "A. Text:")));
-            ui.put(page(48.0, 70.0, 241.0, 21.0), super::form_widgets::text_edit(&mut editor.text));
-            put_left(ui, page(18.0, 105.0, 300.0, 15.0), egui::Label::new(t("Caption.lInsLoc", "B. Insert Location:")));
-            radio(ui, page(48.0, 126.0, 137.0, 17.0), &mut editor.position, "Position", r("Caption.rbInsertLocPos", "Position"));
-            // Original 0x41888c: seInsertPos is enabled only when rbInsertLocPos is chosen.
-            put_enabled(ui, page(191.0, 124.0, 64.0, 22.0), editor.position == "Position", super::form_widgets::text_edit(&mut numbers[0]));
-            radio(ui, page(48.0, 147.0, 137.0, 17.0), &mut editor.position, "Prefix", r("Caption.rbInsertLocFirst", "Prefix"));
-            radio(ui, page(48.0, 168.0, 137.0, 17.0), &mut editor.position, "Suffix", r("Caption.rbInsertLocLast", "Suffix"));
+        "Insert" | "Number" => {
+            if action == "Insert" {
+                field(ui, &t("Caption.lInsText", "A. Text:"), &mut editor.text, true);
+                ui.label(t("Caption.lInsLoc", "B. Insert Location:"));
+            } else {
+                ui.label(t("Caption.lNumFormat", "A. Format"));
+                field(ui, &t("Caption.lNumStart", "Start:"), &mut numbers[2], true);
+                field(ui, &t("Caption.lNumStep", "Step:"), &mut numbers[3], true);
+                field(ui, &t("Caption.lNumDigit", "Digits:"), &mut numbers[4], true);
+                ui.label(t("Caption.lNumLoc", "B. Location"));
+            }
+            let keys = if action == "Insert" {
+                ["Caption.rbInsertLocPos", "Caption.rbInsertLocFirst", "Caption.rbInsertLocLast"]
+            } else { ["Caption.rbNumLocPos", "Caption.rbNumLocFirst", "Caption.rbNumLocLast"] };
+            let positions=["Position","Prefix","Suffix"].into_iter().enumerate().map(|(i,v)|(v,raw(keys[i],v))).collect::<Vec<_>>();
+            radios(ui,&mut editor.position,&positions);
+            if editor.position=="Position"{let w=ui.available_width();ui.add_sized([w,23.0],super::form_widgets::text_edit(&mut numbers[0]).desired_width(w));}
         }
         "Replace" => {
-            put_left(ui, page(16.0, 73.0, 118.0, 15.0), egui::Label::new(t("Caption.lRepFind", "Find:")));
-            ui.put(page(136.0, 70.0, 183.0, 21.0), super::form_widgets::text_edit(&mut editor.find));
-            put_left(ui, page(16.0, 104.0, 118.0, 15.0), egui::Label::new(t("Caption.lRepReplace", "Replace with:")));
-            ui.put(page(136.0, 101.0, 183.0, 21.0), super::form_widgets::text_edit(&mut editor.replace));
-            radio(ui, page(23.0, 149.0, 85.0, 17.0), &mut editor.position, "All", r("Caption.rbReplaceAll", "All occurrences"));
-            radio(ui, page(110.0, 149.0, 111.0, 17.0), &mut editor.position, "First", r("Caption.rbReplaceFirst", "First occurrence"));
-            radio(ui, page(223.0, 149.0, 111.0, 17.0), &mut editor.position, "Last", r("Caption.rbReplaceLast", "Last occurrence"));
+            field(ui, &t("Caption.lRepFind", "Find:"), &mut editor.find, true);
+            field(ui, &t("Caption.lRepReplace", "Replace with:"), &mut editor.replace, true);
+            let options=[("All","Caption.rbReplaceAll","All occurrences"),("First","Caption.rbReplaceFirst","First occurrence"),("Last","Caption.rbReplaceLast","Last occurrence")].map(|(v,k,s)|(v,raw(k,s)));
+            radios(ui,&mut editor.position,&options);
         }
         "Delete" => {
-            put_left(ui, page(16.0, 55.0, 190.0, 15.0), egui::Label::new(t("Caption.lDelFrom", "A. From")));
-            let from_before = editor.delete_from_mode.clone();
-            ui.scope_builder(egui::UiBuilder::new().max_rect(page(28.0, 74.0, 106.0, 21.0)), |ui| {
-                combo(ui, "rename-delete-from", &mut editor.delete_from_mode, &choices(language, "ComboBox.cbDelFrom", "Position;From Start;From End;Delimiter", &["Position", "FromStart", "FromEnd", "Delimiter"]), 98.0);
-            });
-            // HandleDeleteFromModeChanged: from the start is left -> right, from the end right -> left.
-            if from_before != editor.delete_from_mode {
-                match editor.delete_from_mode.as_str() {
-                    "FromStart" => editor.delete_direction = "LeftToRight".into(),
-                    "FromEnd" => editor.delete_direction = "RightToLeft".into(),
-                    _ => {}
-                }
+            if combo_field(ui,"compact-delete-from",&t("Caption.lDelFrom","A. From"),&mut editor.delete_from_mode,&choices(language,"ComboBox.cbDelFrom","Position;From Start;From End;Delimiter",&["Position","FromStart","FromEnd","Delimiter"])){
+                match editor.delete_from_mode.as_str() { "FromStart" => editor.delete_direction = "LeftToRight".into(), "FromEnd" => editor.delete_direction = "RightToLeft".into(), _ => {} }
             }
             match editor.delete_from_mode.as_str() {
-                "Position" => {
-                    ui.put(page(140.0, 74.0, 61.0, 21.0), super::form_widgets::text_edit(&mut numbers[0]));
-                }
-                "Delimiter" => {
-                    ui.put(page(140.0, 74.0, 61.0, 21.0), super::form_widgets::text_edit(&mut editor.find));
-                }
+                "Position" => { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut numbers[0])); }
+                "Delimiter" => { ui.add_sized([ui.available_width(), 23.0], super::form_widgets::text_edit(&mut editor.find)); }
                 _ => {}
             }
-            put_left(ui, page(214.0, 55.0, 120.0, 15.0), egui::Label::new(t("Caption.lDelDirection", "B. Direction")));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(page(224.0, 74.0, 105.0, 21.0)), |ui| {
-                combo(ui, "rename-delete-direction", &mut editor.delete_direction, &choices(language, "ComboBox.cbDelDirection", "right-to-left;left-to-right", &["RightToLeft", "LeftToRight"]), 97.0);
-            });
-            put_left(ui, page(16.0, 110.0, 190.0, 15.0), egui::Label::new(t("Caption.lDelTo", "C. To")));
-            radio(ui, page(28.0, 133.0, 120.0, 17.0), &mut editor.delete_to_mode, "Count", r("Caption.rbDelCount", "Count:"));
-            // Original 0x418954: seDelCount is enabled only with rbDelCount, eDelToDelimiter only with rbToDelimiter.
-            let by_count = editor.delete_to_mode == "Count";
-            put_enabled(ui, page(151.0, 130.0, 57.0, 21.0), by_count, super::form_widgets::text_edit(&mut numbers[1]));
-            put_left(ui, page(214.0, 133.0, 120.0, 15.0), egui::Label::new(t("Caption.lUnit", "character(s)")));
-            radio(ui, page(28.0, 160.0, 120.0, 17.0), &mut editor.delete_to_mode, "Delimiter", r("Caption.rbToDelimiter", "Delimiter:"));
-            put_enabled(ui, page(151.0, 158.0, 90.0, 21.0), !by_count, super::form_widgets::text_edit(&mut editor.delete_to_delimiter));
+            combo_field(ui,"compact-delete-direction",&t("Caption.lDelDirection","B. Direction"),&mut editor.delete_direction,&choices(language,"ComboBox.cbDelDirection","right-to-left;left-to-right",&["RightToLeft","LeftToRight"]));
+            ui.add(egui::Label::new(t("Caption.lDelTo","C. To")).wrap());
+            radios(ui,&mut editor.delete_to_mode,&[("Count",raw("Caption.rbDelCount","Count:")),("Delimiter",raw("Caption.rbToDelimiter","Delimiter:"))]);
+            if editor.delete_to_mode=="Count"{field(ui,&t("Caption.lUnit","character(s)"),&mut numbers[1],true);}
+            else{let w=ui.available_width();ui.add_sized([w,23.0],super::form_widgets::text_edit(&mut editor.delete_to_delimiter).desired_width(w));}
         }
-        "Case" => {
-            for (top, value, key, fallback) in [
-                (71.0, "Upper", "Caption.rbCaseUpper", "Upper case"),
-                (95.0, "Lower", "Caption.rbCaseLower", "Lower case"),
-                (119.0, "WordFirst", "Caption.rbCaseWordFirst", "First of each word uppercase"),
-                (144.0, "FirstLetter", "Caption.rbCaseFirstLetter", "First letter upper case"),
-            ] {
-                radio(ui, page(16.0, top, 320.0, 17.0), &mut editor.case_mode, value, t(key, fallback));
-            }
-        }
-        "Number" => {
-            // Preserve the action pane, but give every localized numeric caption
-            // a full-width row rather than truncating two captions into 52px.
-            put_left(ui, page(12.0, 40.0, 320.0, 17.0), egui::Label::new(t("Caption.lNumFormat", "A. Format")));
-            for (top, field, key, fallback) in [(57.0, 2, "Caption.lNumStart", "Start:"), (79.0, 3, "Caption.lNumStep", "Step:"), (101.0, 4, "Caption.lNumDigit", "Digits:")] {
-                let label = ndr::msgbox::display_caption(&r(key, fallback)).0;
-                put_left(ui, page(23.0, top, 235.0, 21.0), egui::Label::new(&label).truncate()).on_hover_text(&label);
-                ui.put(page(261.0, top, 68.0, 21.0), super::form_widgets::text_edit(&mut numbers[field]).horizontal_align(egui::Align::Center));
-            }
-            let location = t("Caption.lNumLoc", "B. Location");
-            put_left(ui, page(12.0, 125.0, 115.0, 38.0), egui::Label::new(&location).wrap()).on_hover_text(&location);
-            radio(ui, page(131.0, 125.0, 127.0, 21.0), &mut editor.position, "Position", r("Caption.rbNumLocPos", "Position"));
-            // Original 0x4189a8: seNumLocPos is enabled only when rbNumLocPos is chosen.
-            put_enabled(ui, page(261.0, 125.0, 68.0, 21.0), editor.position == "Position", super::form_widgets::text_edit(&mut numbers[0]));
-            radio(ui, page(131.0, 147.0, 198.0, 21.0), &mut editor.position, "Prefix", r("Caption.rbNumLocFirst", "Prefix"));
-            radio(ui, page(131.0, 169.0, 198.0, 21.0), &mut editor.position, "Suffix", r("Caption.rbNumLocLast", "Suffix"));
-        }
-        _ => {
-            put_left(ui, page(16.0, 77.0, 300.0, 15.0), egui::Label::new(t("Caption.lExtText", "New Extension:")));
-            ui.put(page(56.0, 96.0, 217.0, 21.0), super::form_widgets::text_edit(&mut editor.text));
-        }
+        "Case"=>{
+            let options=[("Upper","Caption.rbCaseUpper","Upper case"),("Lower","Caption.rbCaseLower","Lower case"),("WordFirst","Caption.rbCaseWordFirst","First of each word uppercase"),("FirstLetter","Caption.rbCaseFirstLetter","First letter upper case")].map(|(v,k,s)|(v,raw(k,s)));
+            radios(ui,&mut editor.case_mode,&options);
+        },
+        _ => field(ui, &t("Caption.lExtText", "New Extension:"), &mut editor.text, true),
     }
-    // 2. Apply to (not used by change extension).
+    ui.separator();
     ui.add_enabled_ui(action != "Extension", |ui| {
-        radio(ui, at(371.0, 69.0, 75.0, 17.0), &mut editor.target, "Name", r("Caption.rbApplyToName", "Name"));
-        radio(ui, at(371.0, 97.0, 75.0, 17.0), &mut editor.target, "Extension", r("Caption.rbApplyToExt", "Extension"));
+        radios(ui,&mut editor.target,&[("Name",raw("Caption.rbApplyToName","Name")),("Extension",raw("Caption.rbApplyToExt","Extension"))]);
     });
-    if super::original_dialogs::access_button(ui, at(371.0, 129.0, 67.0, 25.0), &r("Caption.btnAddAction", "&Add >")) {
-        choice = Some(2);
+}
+
+/// Three columns consume exactly the row's usable width, including the
+/// last name column; the only extra space is a real scrollbar gutter.
+fn macro_slots(row:egui::Rect)->[egui::Rect;3]{
+    let gap=4.0;let button=30.0_f32.min(row.width()/4.0);
+    let combo=egui::Rect::from_min_max(row.min,egui::pos2(row.right()-2.0*(button+gap),row.bottom()));
+    [combo,egui::Rect::from_min_size(egui::pos2(combo.right()+gap,row.top()),egui::vec2(button,row.height())),egui::Rect::from_min_size(egui::pos2(row.right()-button,row.top()),egui::vec2(button,row.height()))]
+}
+fn preview_widths(width:f32,number:f32)->[f32;3]{
+    let n=number.clamp(32.0,(width*0.25).max(32.0)).min(width);
+    let old=((width-n)*0.5).floor();[n,old,width-n-old]
+}
+fn rename_preview(ui:&mut egui::Ui,form:&mut RenameForm,language:&compat::Language,rect:egui::Rect){
+    use super::form_widgets::{wrap_height,wrapped_job,text_width};
+    let stroke=ui.visuals().widgets.noninteractive.bg_stroke;
+    let headers=text(language,"ListViewCols.lvPreview","Num;Original Name;New Name");
+    let heads:Vec<_>=headers.split(';').collect();
+    let titles=[heads.first().copied().unwrap_or("Num"),heads.get(1).copied().unwrap_or("Original Name"),heads.get(2).copied().unwrap_or("New Name")];
+    let shown=form.paths.len().min(500);let more=form.paths.len()-shown;let count=shown+usize::from(more>0);
+    let row_h=22.0;
+    let inner=rect.shrink(2.0);
+    let number=(text_width(ui,titles[0])+12.0).max(48.0);
+    let full=preview_widths(inner.width(),number);
+    let head_h=|widths:[f32;3]|titles.iter().zip(widths).map(|(s,w)|wrap_height(ui,s,w-12.0)+8.0).fold(25.0,f32::max);
+    let mut header_h=head_h(full);
+    let gutter=if count as f32*row_h>inner.height()-header_h{ui.spacing().scroll.bar_width+ui.spacing().scroll.bar_inner_margin+ui.spacing().scroll.bar_outer_margin+2.0}else{0.0};
+    let row_w=(inner.width()-gutter).max(1.0);let widths=preview_widths(row_w,number);header_h=head_h(widths);
+    ui.painter().rect(rect,3,ui.visuals().extreme_bg_color,stroke,egui::StrokeKind::Inside);
+    let font=egui::TextStyle::Body.resolve(ui.style());let mut x=inner.left();
+    for (title,w) in titles.iter().zip(widths){
+        let cell=egui::Rect::from_min_size(egui::pos2(x,inner.top()),egui::vec2(w,header_h));
+        ui.painter().rect(cell,0,ui.visuals().widgets.inactive.weak_bg_fill,stroke,egui::StrokeKind::Inside);
+        let color=ui.visuals().strong_text_color();let job=wrapped_job(ui,title,w-12.0,color);let galley=ui.fonts_mut(|f|f.layout_job(job));
+        ui.painter_at(cell).galley(egui::pos2(x+6.0,cell.center().y-galley.size().y*0.5),galley,color);x+=w;
     }
-    let selected = form.selected_rule.filter(|i| *i < form.rules.len());
-    if super::original_dialogs::vcl_button(ui, at(371.0, 168.0, 67.0, 25.0), selected.is_some(), &r("Caption.btnDeleteAction", "< &Delete")).1 {
-        if let Some(index) = selected {
-            form.rules.remove(index);
-            // Original btnDeleteActionClick (0x4187bc): after removing, select the item now at that index, or the new last one when the last was removed.
-            // Fixed (match): NDR used to clear the selection, so the next Delete or Up/Down needed another click.
-            form.selected_rule = selection_after_remove(index, form.rules.len());
-        }
+    if let Some(row)=form.preview_selected.filter(|r|*r<shown&&ui.ctx().memory(|m|m.focused().is_none())){
+        if ui.input(|i|i.modifiers.command&&i.key_pressed(egui::Key::C)||i.events.iter().any(|e|matches!(e,egui::Event::Copy))){if let Some(name)=form.paths[row].file_name(){ui.ctx().copy_text(name.to_string_lossy().into_owned());}}
     }
-    put_left(ui, at(448.0, 45.0, 194.0, 16.0), egui::Label::new(t("Caption.lAppliedList", "Applied Actions")));
-    let list = at(448.0, 64.0, 194.0, 145.0);
-    ui.painter().rect(list, 0.0, ui.visuals().extreme_bg_color, stroke, egui::StrokeKind::Inside);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(list.shrink(2.0)), |ui| {
-        egui::ScrollArea::vertical().id_salt("rename-rules").auto_shrink([false, false]).show(ui, |ui| {
-            for (index, rule) in form.rules.iter().enumerate() {
-                let description = rule_display(rule, language);
-                if ui.add(egui::Button::selectable(form.selected_rule == Some(index), &description).wrap()).on_hover_text(&description).clicked() {
-                    form.selected_rule = Some(index);
+    let rows=egui::Rect::from_min_max(egui::pos2(inner.left(),inner.top()+header_h),inner.max);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rows),|ui|{
+        ui.set_clip_rect(ui.clip_rect().intersect(rows));
+        ui.spacing_mut().item_spacing.y=0.0;
+        egui::ScrollArea::vertical().id_salt("rename-preview").max_height(rows.height()).max_width(rows.width()).auto_shrink([false,false]).show_rows(ui,row_h,count,|ui,range|{
+            for row in range{
+                let (r,response)=ui.allocate_exact_size(egui::vec2(row_w,row_h),egui::Sense::click());
+                if row<shown&&response.clicked(){form.preview_selected=Some(row);}
+                if form.preview_selected==Some(row){ui.painter().rect_filled(r,0,ui.visuals().selection.bg_fill);}
+                let cells=if row<shown{[(row+1).to_string(),form.paths[row].file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default(),preview_name(form,row)]}else{[String::new(),super::file_commands::operation_format(language,"NDR.OP_RENAME_MORE_ITEMS","{0} more items",&[&more]),String::new()]};
+                let invalid=row<shown&&!valid_new_name(form,row);let mut x=r.left();
+                for (i,(name,w)) in cells.iter().zip(widths).enumerate(){
+                    let cell=egui::Rect::from_min_size(egui::pos2(x,r.top()),egui::vec2(w,row_h));
+                    let fg=if i==2&&invalid{Color32::RED}else{ui.visuals().text_color()};
+                    let shown=super::original_dialogs::path_ellipsis(ui,name,(w-12.0).max(1.0),&font);
+                    ui.painter_at(cell).text(cell.left_center()+egui::vec2(6.0,0.0),egui::Align2::LEFT_CENTER,shown,font.clone(),fg);
+                    if i<2{ui.painter().vline(cell.right(),cell.y_range(),stroke);}x+=w;
                 }
+                ui.painter().hline(r.x_range(),r.bottom(),stroke);response.on_hover_text(format!("{}\n{}",cells[1],cells[2]));
             }
         });
     });
-    for (left, offset, key, fallback) in [(448.0, -1isize, "Caption.btnUp", "Up"), (549.0, 1, "Caption.btnDown", "Down")] {
-        let movable = selected.is_some_and(|i| { let next = i as isize + offset; next >= 0 && (next as usize) < form.rules.len() });
-        if super::original_dialogs::vcl_button(ui, at(left, 215.0, 93.0, 25.0), movable, &r(key, fallback)).1 {
-            if let Some(index) = selected {
-                let next = (index as isize + offset) as usize;
-                form.rules.swap(index, next);
-                form.selected_rule = Some(next);
-            }
-        }
+}
+
+/// Desktop forms use measured rows and two bounded groups. Only the body
+/// scrolls; macro icons and the confirmation buttons never leave the frame.
+pub(super) fn rename_ui(ui:&mut egui::Ui,form:&mut RenameForm,language:&compat::Language,_ko:bool)->Option<usize>{
+    use super::form_widgets::{flow_buttons,wrap_height,wrapped_job,text_width};
+    use super::original_dialogs::{compact_button_height,vcl_wrapped_button};
+    let screen=ui.ctx().content_rect();
+    if screen.width()<690.0||screen.height()<610.0{return compact_rename_ui(ui,form,language);}
+    let t=|key:&str,fallback:&str|text(language,key,fallback).replace('&',"");
+    let raw=|key:&str,fallback:&str|language.raw(&format!("formAdvRename.{key}")).unwrap_or_else(||fallback.to_owned());
+    let desired_tabs=action_choices(language).iter().map(|(_,s)|(text_width(ui,s)+22.0).max(70.0)+4.0).sum::<f32>();
+    let desired_width=(desired_tabs+28.0).clamp(780.0,900.0);
+    let width=(screen.width()-44.0).min(desired_width).max(640.0);let height=(screen.height()-78.0).clamp(530.0,680.0);
+    ui.set_width(width);ui.set_max_width(width);
+    let (area,_)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::hover());
+    let at=|x,y,w,h|egui::Rect::from_min_size(area.min+egui::vec2(x,y),egui::vec2(w,h));
+    let previous=form.editor.action.clone();let digit_keys=[egui::Key::Num1,egui::Key::Num2,egui::Key::Num3,egui::Key::Num4,egui::Key::Num5,egui::Key::Num6];
+    let options=action_choices(language);
+    if let Some(i)=ui.input(|i|if i.modifiers.alt{digit_keys.iter().position(|k|i.key_pressed(*k))}else{None}){form.editor.action=options[i].0.to_owned();}
+    let labels:Vec<_>=options.iter().map(|(_,s)|s.replace('&',"")).collect();
+    let (tabs,tab_h)=flow_buttons(ui,&labels,width-12.0,70.0,26.0,4.0);
+    for (i,r) in tabs.iter().enumerate(){
+        let r=r.translate(area.min.to_vec2()+egui::vec2(6.0,2.0));
+        if ui.put(r,egui::Button::new(&labels[i]).selected(form.editor.action==options[i].0).wrap()).clicked(){form.editor.action=options[i].0.to_owned();}
     }
-    let custom = text(language, "ComboBox.cbMacroList", "Custom");
-    let shown = form.macro_name.clone().unwrap_or_else(|| custom.clone());
-    let mut picked: Option<Option<String>> = None;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(at(448.0, 248.0, 141.0, 21.0)), |ui| {
-        egui::ComboBox::from_id_salt("rename-macros").width(133.0).selected_text(shown).show_opaque(ui, |ui| {
-            if ui.selectable_label(form.macro_name.is_none(), &custom).clicked() {
-                picked = Some(None);
-            }
-            for item in &form.macros {
-                if ui.selectable_label(form.macro_name.as_deref() == Some(item.name.as_str()), &item.name).clicked() {
-                    picked = Some(Some(item.name.clone()));
-                }
-            }
+    let footer=[raw("Caption.btnRun","&Rename"),raw("Caption.btnCancel","Cancel")];
+    let footer_w=footer.iter().map(|s|text_width(ui,&s.replace('&',""))+24.0).fold(114.0,f32::max).min((width-24.0)*0.5);
+    let footer_h=compact_button_height(ui,&footer,footer_w).max(30.0);
+    let preview_title=t("Caption.lPreview","3. Preview");let preview_title_h=wrap_height(ui,&preview_title,width-12.0)+5.0;
+    let preview_h=((height-tab_h-footer_h)*0.34).clamp(120.0,210.0);
+    let group_top=tab_h+9.0;let preview_top=height-footer_h-preview_h-preview_title_h-16.0;
+    let group_h=(preview_top-group_top-6.0).max(150.0);let gap=8.0;
+    let left_w=((width-12.0-gap)*0.53).floor();let right_w=width-12.0-gap-left_w;
+    let left=at(6.0,group_top,left_w,group_h);let right=at(6.0+left_w+gap,group_top,right_w,group_h);
+    let stroke=ui.visuals().widgets.noninteractive.bg_stroke;let mut choice=None;
+    let title=|ui:&egui::Ui,rect:egui::Rect,s:&str|{
+        let color=ui.visuals().hyperlink_color;let job=wrapped_job(ui,s,rect.width()-12.0,color);let galley=ui.fonts_mut(|f|f.layout_job(job));
+        let h=galley.size().y+9.0;ui.painter_at(rect).galley(rect.min+egui::vec2(6.0,4.0),galley,color);h
+    };
+    for rect in [left,right]{ui.painter().rect_stroke(rect,4,stroke,egui::StrokeKind::Inside);}
+    let editor_h=title(ui,left,&t("Caption.lAction","1. Choose Action"));
+    let add=raw("Caption.btnAddAction","&Add >");let add_h=compact_button_height(ui,std::slice::from_ref(&add),left.width()-12.0).max(28.0);
+    let add_rect=egui::Rect::from_min_size(egui::pos2(left.left()+6.0,left.bottom()-add_h-6.0),egui::vec2(left.width()-12.0,add_h));
+    let body=egui::Rect::from_min_max(left.min+egui::vec2(6.0,editor_h),egui::pos2(left.right()-6.0,add_rect.top()-5.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body),|ui|{
+        ui.set_clip_rect(ui.clip_rect().intersect(body));
+        egui::ScrollArea::vertical().id_salt("rename-editor").max_height(body.height()).max_width(body.width()).auto_shrink([false,false]).show(ui,|ui|{
+            ui.set_width((body.width()-14.0).max(1.0));ui.spacing_mut().item_spacing.y=4.0;
+            responsive_editor(ui,form,language,&previous,false);
         });
     });
-    if let Some(name) = picked {
-        // HandleMacroSelection: choosing a macro replaces the actions with its actions.
-        // Original cbMacroListChange (0x419644): with ItemIndex >= 1 the rules are cleared (FUN_0046cd94), the section's lines read (FUN_00417718)
-        // and each line of 4+ characters goes to the reader named by its first three characters (lstrcmpW "ins"/"rep"/"del"/"cas"/"num"/"ext");
-        // the first item changes nothing.
-        if let Some(found) = name.as_ref().and_then(|n| form.macros.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
-            form.rules = found.rules.clone();
-            form.selected_rule = None;
-        }
-        form.macro_name = name;
-    }
-    // Original sbtnSave and sbtnDelete (TSpeedButton 23x22, Glyph.Data 16x16 bitmaps, no Hint). sbtnDeleteClick (0x419420) is always enabled and
-    // does nothing without a chosen macro (cbMacroList.ItemIndex < 1).
-    let ctx = ui.ctx().clone();
-    let glyph = |name: &str, bmp: &'static [u8]| glyph_texture(&ctx, name, bmp).map(|t| egui::Image::new(&t).fit_to_exact_size(egui::vec2(16.0, 16.0)));
-    let save = glyph("advrename-save", SAVE_GLYPH).map_or_else(|| egui::Button::new("S"), egui::Button::image);
-    if ui.put(at(593.0, 248.0, 23.0, 22.0), save).on_hover_text(t("Caption.macroSaveTitle", "Save Rename Macro")).clicked() {
-        choice = Some(3);
-    }
-    let delete = glyph("advrename-delete", DELETE_GLYPH).map_or_else(|| egui::Button::new("X"), egui::Button::image);
-    if ui.put(at(619.0, 248.0, 23.0, 22.0), delete).on_hover_text(t("Caption.macroDeleteTitle", "Delete Rename Macro")).clicked() {
-        choice = Some(4);
-    }
-    // lvPreview (number, original name, new name, row lines).
-    let headers = text(language, "ListViewCols.lvPreview", "Num;Original Name;New Name");
-    let headers: Vec<&str> = headers.split(';').collect();
-    let preview = at(12.0, 300.0, 630.0, 213.0);
-    ui.painter().rect(preview, 0.0, ui.visuals().extreme_bg_color, stroke, egui::StrokeKind::Inside);
-    let widths = [50.0, 250.0, 250.0];
-    let font = egui::FontId::proportional(13.0);
-    let header = egui::Rect::from_min_size(preview.min + egui::vec2(2.0, 2.0), egui::vec2(626.0, 20.0));
-    let mut x = header.left();
-    for (index, fallback) in ["Num", "Original Name", "New Name"].iter().enumerate() {
-        let cell = egui::Rect::from_min_size(egui::pos2(x, header.top()), egui::vec2(widths[index], 20.0));
-        ui.painter().rect_filled(cell.shrink2(egui::vec2(0.5, 0.0)), 0.0, ui.visuals().widgets.inactive.weak_bg_fill);
-        ui.painter().with_clip_rect(cell.shrink2(egui::vec2(4.0, 0.0))).text(cell.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, headers.get(index).unwrap_or(fallback), font.clone(), ui.visuals().strong_text_color());
-        x += widths[index];
-    }
-    let shown = form.paths.len().min(500);
-    let more = form.paths.len() - shown;
-    let rows = egui::Rect::from_min_max(egui::pos2(preview.left() + 2.0, header.bottom()), preview.max - egui::vec2(2.0, 2.0));
-    let text_color = ui.visuals().text_color();
-    // Original lvPreviewKeyDown (0x419a4c): Ctrl + C copies the chosen row's SubItems[0] (original name) to the clipboard (a focused text field copies its own text).
-    if let Some(row) = form.preview_selected.filter(|r| *r < shown && ui.ctx().memory(|m| m.focused().is_none())) {
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-            if let Some(name) = form.paths[row].file_name() {
-                ui.ctx().copy_text(name.to_string_lossy().into_owned());
-            }
-        }
-    }
-    let selection = ui.visuals().selection.bg_fill;
-    let mut clicked_row = None;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
-        egui::ScrollArea::vertical().id_salt("rename-preview").auto_shrink([false, false]).show_rows(ui, 18.0, shown + usize::from(more > 0), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for row in range {
-                let (rect, response) = ui.allocate_exact_size(egui::vec2(626.0, 18.0), egui::Sense::click());
-                if response.clicked() && row < shown {
-                    clicked_row = Some(row);
-                }
-                if form.preview_selected == Some(row) {
-                    ui.painter().rect_filled(rect, 0.0, selection);
-                }
-                let cells = if row < shown {
-                    [(row + 1).to_string(), form.paths[row].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), preview_name(form, row)]
-                } else {
-                    [String::new(), super::file_commands::operation_format(language, "NDR.OP_RENAME_MORE_ITEMS", "{0} more items", &[&more]), "…".into()]
-                };
-                let mut x = rect.left();
-                // Original lvPreviewAdvancedCustomDrawSubItem (FUN_00418b04): the new name cell (SubItem 2) turns red (clRed) when it fails FUN_00469b64 (length < 0x105 and no forbidden characters
-                // "\/:*?\"<>|"). Fixed: previously all rows had the same color, so no row matched the REN_INVALIDNAMES notice.
-                let invalid = row < shown && !valid_new_name(form, row);
-                for (index, cell_text) in cells.iter().enumerate() {
-                    let cell = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(widths[index], 18.0));
-                    let text_color = if index == 2 && invalid { Color32::from_rgb(0xFF, 0, 0) } else { text_color };
-                    ui.painter().with_clip_rect(cell.shrink2(egui::vec2(4.0, 0.0))).text(cell.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, cell_text, font.clone(), text_color);
-                    ui.painter().vline(cell.right(), cell.y_range(), stroke);
-                    x += widths[index];
-                }
-                ui.painter().hline(rect.x_range(), rect.bottom(), stroke);
-            }
+    if vcl_wrapped_button(ui,add_rect,true,&add).1{choice=Some(2);}
+    let right_h=title(ui,right,&t("Caption.lAppliedList","Applied Actions"));
+    let actions=[raw("Caption.btnDeleteAction","< &Delete"),raw("Caption.btnUp","Up"),raw("Caption.btnDown","Down")];
+    let rule_width=(right.width()-20.0)/3.0;let rule_h=compact_button_height(ui,&actions,rule_width).max(26.0);
+    let macro_h=28.0;let macro_y=right.bottom()-macro_h-6.0;let button_y=macro_y-rule_h-6.0;
+    let list=egui::Rect::from_min_max(right.min+egui::vec2(6.0,right_h),egui::pos2(right.right()-6.0,button_y-6.0));
+    ui.painter().rect(list,3,ui.visuals().extreme_bg_color,stroke,egui::StrokeKind::Inside);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list.shrink(2.0)),|ui|{
+        ui.set_clip_rect(ui.clip_rect().intersect(list.shrink(2.0)));
+        egui::ScrollArea::vertical().id_salt("rename-rules").max_height(list.height()-4.0).max_width(list.width()-4.0).auto_shrink([false,false]).show(ui,|ui|{
+            ui.set_width((list.width()-16.0).max(1.0));
+            for (i,rule) in form.rules.iter().enumerate(){let desc=rule_display(rule,language);let job=wrapped_job(ui,&desc,ui.available_width()-20.0,ui.visuals().text_color());if ui.add(egui::Button::selectable(form.selected_rule==Some(i),job).wrap()).on_hover_text(&desc).clicked(){form.selected_rule=Some(i);}}
         });
     });
-    if clicked_row.is_some() {
-        form.preview_selected = clicked_row;
+    let selected=form.selected_rule.filter(|i|*i<form.rules.len());
+    for (i,caption) in actions.iter().enumerate(){
+        let enabled=selected.is_some_and(|n|match i{0=>true,1=>n>0,_=>n+1<form.rules.len()});
+        let rect=egui::Rect::from_min_size(egui::pos2(right.left()+6.0+i as f32*(rule_width+4.0),button_y),egui::vec2(rule_width,rule_h));
+        if vcl_wrapped_button(ui,rect,enabled,caption).1{if let Some(index)=selected{if i==0{form.rules.remove(index);form.selected_rule=selection_after_remove(index,form.rules.len());}else{let next=if i==1{index-1}else{index+1};form.rules.swap(index,next);form.selected_rule=Some(next);}}}
     }
-    if super::original_dialogs::access_button(ui, at(409.0, 522.0, 114.0, 25.0), &r("Caption.btnRun", "&Rename")) {
-        choice = Some(0);
+    let macro_row=egui::Rect::from_min_size(egui::pos2(right.left()+6.0,macro_y),egui::vec2(right.width()-12.0,macro_h));
+    let macro_rects=macro_slots(macro_row);let combo_rect=macro_rects[0];
+    let custom=text(language,"ComboBox.cbMacroList","Custom");let shown=form.macro_name.clone().unwrap_or_else(||custom.clone());let mut picked=None;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(combo_rect).layout(egui::Layout::top_down(egui::Align::Min)),|ui|{
+        ui.set_clip_rect(ui.clip_rect().intersect(combo_rect));ui.set_max_width(combo_rect.width());ui.spacing_mut().interact_size.y=macro_h;
+        egui::ComboBox::from_id_salt("rename-macros").width(combo_rect.width()).selected_text(&shown).truncate().show_opaque(ui,|ui|{
+            if ui.selectable_label(form.macro_name.is_none(),&custom).clicked(){picked=Some(None);}
+            for item in &form.macros{if ui.selectable_label(form.macro_name.as_deref()==Some(item.name.as_str()),&item.name).clicked(){picked=Some(Some(item.name.clone()));}}
+        }).response.on_hover_text(&shown);
+    });
+    if let Some(name)=picked{if let Some(found)=name.as_ref().and_then(|n|form.macros.iter().find(|m|m.name.eq_ignore_ascii_case(n))){form.rules=found.rules.clone();form.selected_rule=None;}form.macro_name=name;}
+    let ctx=ui.ctx().clone();
+    for (i,(key,bmp,fallback,tip,enabled)) in [("advrename-save",SAVE_GLYPH,"S",t("Caption.macroSaveTitle","Save Rename Macro"),!form.rules.is_empty()),("advrename-delete",DELETE_GLYPH,"X",t("Caption.macroDeleteTitle","Delete Rename Macro"),form.macro_name.is_some())].into_iter().enumerate(){
+        let image=glyph_texture(&ctx,key,bmp).map(|t|egui::Image::new(&t).fit_to_exact_size(egui::vec2(16.0,16.0)));
+        let button=image.map_or_else(||egui::Button::new(fallback),egui::Button::image);
+        let rect=macro_rects[i+1];
+        let response=super::original_dialogs::put_enabled(ui,rect,enabled,button);
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,enabled&&ui.is_enabled(),&tip));
+        if response.on_hover_text(tip).clicked(){choice=Some(3+i);}
     }
-    if ui.put(at(529.0, 522.0, 114.0, 25.0), egui::Button::new(t("Caption.btnCancel", "Cancel"))).clicked() {
-        choice = Some(1);
-    }
+    let label=at(6.0,preview_top,width-12.0,preview_title_h);title(ui,label,&preview_title);
+    rename_preview(ui,form,language,at(6.0,preview_top+preview_title_h,width-12.0,preview_h));
+    let y=height-footer_h-5.0;
+    if vcl_wrapped_button(ui,at(width-12.0-2.0*footer_w-6.0,y,footer_w,footer_h),true,&footer[0]).1{choice=Some(0);}
+    if vcl_wrapped_button(ui,at(width-12.0-footer_w,y,footer_w,footer_h),true,&footer[1]).1{choice=Some(1);}
     choice
 }
+
 /// Original btnDeleteActionClick (0x4187bc) selection after removing the action at `index` (`remaining` actions left):
 /// the item now at that index, the new last item when the last was removed, nothing when the list is empty.
 pub(super) fn selection_after_remove(index: usize, remaining: usize) -> Option<usize> {
@@ -946,6 +835,16 @@ mod glyph_tests {
         assert_eq!(selection_after_remove(1, 3), Some(1), "the next item moves into the removed slot");
         assert_eq!(selection_after_remove(3, 3), Some(2), "the last one was removed");
         assert_eq!(selection_after_remove(0, 0), None, "nothing left");
+    }
+
+    #[test]
+    fn responsive_rename_slots_fill_preview_and_reserve_macro_icons(){
+        for width in [180.0,240.0,320.0,400.0,630.0,780.0,900.0]{
+            let row=egui::Rect::from_min_size(egui::pos2(12.0,20.0),egui::vec2(width,28.0));
+            let slots=macro_slots(row);assert!(slots.iter().all(|r|row.contains_rect(*r)&&r.is_positive()));
+            assert!(slots.windows(2).all(|r|r[0].right()+3.9<=r[1].left()));assert_eq!(slots[2].right(),row.right());
+            for number in [32.0,48.0,120.0,500.0]{let w=preview_widths(width,number);assert!((w.iter().sum::<f32>()-width).abs()<0.001);assert!(w.iter().all(|w|*w>0.0));assert!((w[1]-w[2]).abs()<=1.0);}
+        }
     }
 
     /// NDR action glyphs retain the 16px sizing and bitmap transparency convention.

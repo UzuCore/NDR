@@ -23,7 +23,7 @@ pub(super) fn contrast_ink(fill: egui::Color32) -> egui::Color32 {
 }
 pub(super) fn option(ui:&mut egui::Ui,rect:egui::Rect,title:&str,checked:bool,radio:bool,id:egui::Id)->egui::Response {
     let r=ui.interact(rect,id,egui::Sense::click());
-    paint_option(ui,rect,r,title,egui::WidgetText::from(egui::RichText::new(title).color(muted_ink(ui))),checked,radio)
+    paint_option(ui,rect,r,title,egui::WidgetText::from(egui::RichText::new(title).color(muted_ink(ui))),checked,radio,false)
 }
 
 /// Fixed-position original forms keep their auto ID, mnemonics and layout
@@ -32,10 +32,10 @@ pub(super) fn mnemonic_option(ui:&mut egui::Ui,rect:egui::Rect,caption:&str,chec
     let title=ndr::msgbox::display_caption(caption).0;
     let (job,access)=super::original_dialogs::access_job_colored(ui,caption,Some(muted_ink(ui)));
     let response=ui.allocate_rect(rect,egui::Sense::click());
-    (paint_option(ui,rect,response,&title,egui::WidgetText::from(job),checked,radio),access)
+    (paint_option(ui,rect,response,&title,egui::WidgetText::from(job),checked,radio,false),access)
 }
 
-fn paint_option(ui:&egui::Ui,rect:egui::Rect,r:egui::Response,title:&str,text:egui::WidgetText,checked:bool,radio:bool)->egui::Response {
+fn paint_option(ui:&egui::Ui,rect:egui::Rect,r:egui::Response,title:&str,text:egui::WidgetText,checked:bool,radio:bool,wrap:bool)->egui::Response {
     let kind=if radio{egui::WidgetType::RadioButton}else{egui::WidgetType::Checkbox};
     r.widget_info(||egui::WidgetInfo::selected(kind,ui.is_enabled(),checked,title));
     let a=accent(ui);
@@ -59,8 +59,11 @@ fn paint_option(ui:&egui::Ui,rect:egui::Rect,r:egui::Response,title:&str,text:eg
         }
     }
     let label_rect=egui::Rect::from_min_max(egui::pos2((rect.left()+24.0).min(rect.right()),rect.top()),rect.max);
-    let galley=text.into_galley(ui,Some(egui::TextWrapMode::Truncate),label_rect.width().max(1.0),egui::TextStyle::Body);
-    ui.painter_at(label_rect).galley(egui::pos2(label_rect.left(),label_rect.center().y-galley.size().y*0.5),galley,fg);
+    // Some localized glyphs have a negative left bearing. Give wrapped
+    // captions explicit ink margins so those pixels stay inside the slot.
+    let pad=if wrap{3.0}else{0.0};
+    let galley=text.into_galley(ui,Some(if wrap{egui::TextWrapMode::Wrap}else{egui::TextWrapMode::Truncate}),(label_rect.width()-2.0*pad).max(1.0),egui::TextStyle::Body);
+    ui.painter_at(label_rect).galley(egui::pos2(label_rect.left()+pad,label_rect.center().y-galley.size().y*0.5),galley,fg);
     if r.gained_focus(){r.scroll_to_me(None);}
     r.on_hover_text(title)
 }
@@ -109,4 +112,60 @@ pub(super) fn radio_value<T:PartialEq>(ui:&mut egui::Ui,value:&mut T,choice:T,ti
     let (id,rect)=ui.allocate_space(egui::vec2(ui.available_width(),ui.spacing().interact_size.y));
     let mut response=option(ui,rect,title.as_ref(),*value==choice,true,id);
     if response.clicked()&&*value!=choice{*value=choice;response.mark_changed();}response
+}
+
+/// Shared measurement uses the active UI font and DPI, not character
+/// counts or a language-specific guess. Long unbroken words may wrap.
+pub(super) fn measured_text(ui:&egui::Ui,text:&str,width:f32,font:egui::FontId)->egui::Vec2{
+    let mut job=egui::text::LayoutJob::simple(text.to_owned(),font,egui::Color32::WHITE,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    ui.fonts_mut(|f|f.layout_job(job).size())
+}
+pub(super) fn text_width(ui:&egui::Ui,text:&str)->f32{
+    ui.fonts_mut(|f|f.layout_no_wrap(text.to_owned(),egui::TextStyle::Body.resolve(ui.style()),egui::Color32::WHITE).size().x)
+}
+pub(super) fn wrap_height(ui:&egui::Ui,text:&str,width:f32)->f32{
+    measured_text(ui,text,width,egui::TextStyle::Body.resolve(ui.style())).y.ceil()
+}
+pub(super) fn wrapped_job(ui:&egui::Ui,text:&str,width:f32,color:egui::Color32)->egui::text::LayoutJob{
+    let mut job=egui::text::LayoutJob::simple(text.to_owned(),egui::TextStyle::Body.resolve(ui.style()),color,width.max(1.0));
+    job.wrap.break_anywhere=true;job
+}
+/// Pack natural-width buttons into as many rows as needed. The last row
+/// is not stretched and every slot is inside the supplied content width.
+pub(super) fn flow_buttons(ui:&egui::Ui,labels:&[String],width:f32,min_width:f32,min_height:f32,gap:f32)->(Vec<egui::Rect>,f32){
+    let pad=2.0*ui.spacing().button_padding.x+4.0;
+    flow_slots(ui,labels,width,min_width,min_height,gap,pad,2.0*ui.spacing().button_padding.y+4.0)
+}
+pub(super) fn flow_options(ui:&egui::Ui,labels:&[String],width:f32)->(Vec<egui::Rect>,f32){
+    flow_slots(ui,labels,width,56.0,22.0,4.0,34.0,4.0)
+}
+fn flow_slots(ui:&egui::Ui,labels:&[String],width:f32,min_width:f32,min_height:f32,gap:f32,pad:f32,vertical_pad:f32)->(Vec<egui::Rect>,f32){
+    let width=width.max(1.0);let mut out=Vec::with_capacity(labels.len());
+    let mut x=0.0;let mut y=0.0;let mut row_height=0.0;let mut start=0;
+    for text in labels{
+        let w=(text_width(ui,text)+pad).max(min_width).min(width).ceil().min(width);
+        let h=(wrap_height(ui,text,w-pad)+vertical_pad).max(min_height);
+        if x>0.0&&x+w>width+0.01{
+            for r in &mut out[start..]{let r:&mut egui::Rect=r;r.max.y=r.min.y+row_height;}
+            y+=row_height+gap;x=0.0;row_height=0.0;start=out.len();
+        }
+        out.push(egui::Rect::from_min_size(egui::pos2(x,y),egui::vec2(w,h)));x+=w+gap;row_height=row_height.max(h);
+    }
+    for r in &mut out[start..]{r.max.y=r.min.y+row_height;}
+    (out,y+row_height)
+}
+pub(super) fn wrapped_option(ui:&mut egui::Ui,rect:egui::Rect,title:&str,checked:bool,radio:bool,id:egui::Id)->egui::Response{
+    let r=ui.interact(rect,id,egui::Sense::click());
+    let job=wrapped_job(ui,title,(rect.width()-30.0).max(1.0),muted_ink(ui));
+    paint_option(ui,rect,r,title,egui::WidgetText::from(job),checked,radio,true)
+}
+
+pub(super) fn wrapped_mnemonic_option(ui:&mut egui::Ui,rect:egui::Rect,caption:&str,checked:bool,radio:bool)->bool{
+    let title=ndr::msgbox::display_caption(caption).0;
+    let (mut job,access)=super::original_dialogs::access_job_colored(ui,caption,Some(muted_ink(ui)));
+    job.wrap.max_width=(rect.width()-30.0).max(1.0);job.wrap.break_anywhere=true;
+    let response=ui.allocate_rect(rect,egui::Sense::click());
+    let response=paint_option(ui,rect,response,&title,egui::WidgetText::from(job),checked,radio,true);
+    response.clicked()||(ui.is_enabled()&&super::original_dialogs::take_dialog_char(ui.ctx(),access))
 }

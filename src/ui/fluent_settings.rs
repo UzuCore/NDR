@@ -210,13 +210,17 @@ use super::super::original_dialogs::{put_left_centered, take_dialog_char};
 // Settings-only Fluent metrics: draw within the exact legacy slots rather than
 // allowing widget minimum sizes to enlarge or misalign neighbouring controls.
 const FIELD_HEIGHT: f32 = 30.0;
-use super::super::form_widgets::{mix, ink, accent, outline, panel, muted_ink, contrast_ink, option};
+use super::super::form_widgets::{mix, ink, accent, outline, panel, muted_ink, contrast_ink, text_width, wrap_height, wrapped_job, wrapped_option, flow_buttons};
+
+#[cfg(test)]
+use super::super::form_widgets::option;
 
 fn centered_height(rect:egui::Rect,h:f32)->egui::Rect {
     egui::Rect::from_center_size(rect.center(),egui::vec2(rect.width(),rect.height().min(h)))
 }
 /// Keep the full tab strip within normal-size dialogs. Long translations
 /// share available space proportionally; compact screens still scroll.
+#[cfg(test)]
 fn tab_widths(measured:&[f32],width:f32)->Vec<f32>{
     if measured.is_empty(){return Vec::new();}
     let min=42.0_f32;
@@ -284,11 +288,6 @@ fn chevron(ui:&egui::Ui,center:egui::Pos2,color:egui::Color32) {
         center+egui::vec2(-5.0,-2.5),center+egui::vec2(0.0,2.5),center+egui::vec2(5.0,-2.5)
     ],stroke));
 }
-fn text_at(ui:&egui::Ui,rect:egui::Rect,text:&str,color:egui::Color32,align:egui::Align) {
-    let galley=egui::WidgetText::from(egui::RichText::new(text).color(color)).into_galley(ui,Some(egui::TextWrapMode::Truncate),rect.width().max(1.0),egui::TextStyle::Body);
-    let x=match align {egui::Align::Min=>rect.left(),egui::Align::Center=>rect.center().x-galley.size().x*0.5,egui::Align::Max=>rect.right()-galley.size().x};
-    ui.painter_at(rect).galley(egui::pos2(x,rect.center().y-galley.size().y*0.5),galley,color);
-}
 fn label(ui: &mut egui::Ui, rect: egui::Rect, text: &str) -> egui::Response {
     put_left_centered(ui, rect, egui::Label::new(text).truncate()).on_hover_text(text)
 }
@@ -307,7 +306,8 @@ fn button(ui: &mut egui::Ui, rect: egui::Rect, text: &str, primary: bool) -> egu
     let border=if enabled&&(r.has_focus()||primary){a}else{outline(ui)};
     ui.painter().rect(rect,4,fill,egui::Stroke::new(1.0_f32,border),egui::StrokeKind::Inside);
     let fg=if primary&&enabled{contrast_ink(fill)}else{muted_ink(ui)};
-    text_at(ui,rect.shrink2(egui::vec2(7.0,1.0)),text,fg,egui::Align::Center);
+    let job=wrapped_job(ui,text,(rect.width()-14.0).max(1.0),fg);let galley=ui.fonts_mut(|f|f.layout_job(job));
+    ui.painter_at(rect).galley(rect.center()-galley.size()*0.5,galley,fg);
     r.on_hover_text(text)
 }
 /// Keep keyboard navigation in the opened menu and commit only on selection.
@@ -396,7 +396,9 @@ fn batch8641_settings_lists_fit_complete_rows_without_changing_outer_geometry(){
 }
 
 fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Option<SettingsAction>) {
-    let header = if item.presentation == 3 { 27.0 } else { 23.0 };
+    let header=if item.presentation==3{
+        item.headers.iter().take(3).zip([0.16,0.28,0.56]).map(|(s,f)|wrap_height(ui,s,(rect.width()-20.0)*f-10.0)+8.0).fold(27.0,f32::max)
+    }else{(wrap_height(ui,&item.label,rect.width()-8.0)+6.0).max(23.0)};
     let viewport_height=complete_row_viewport(rect.height()-header-4.0,23.0);
     let row_width=(rect.width()-4.0-if item.choices.len() as f32*23.0>viewport_height{12.0}else{0.0}).max(12.0);
     if item.presentation == 3 {
@@ -405,11 +407,11 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
             let w = row_width * [0.16,0.28,0.56][i];
             let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()),egui::vec2(w,header));
             ui.painter().rect(r, 0, ui.visuals().widgets.inactive.bg_fill, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
-            label(ui, r.shrink2(egui::vec2(5.0,0.0)), title);
+            let r=r.shrink2(egui::vec2(5.0,0.0));put_left_centered(ui,r,bounded_wrap(ui,r,title)).on_hover_text(title);
             x += w;
         }
     } else {
-        label(ui, egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),header)), &item.label);
+        let r=egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),header));put_left_centered(ui,r,bounded_wrap(ui,r,&item.label)).on_hover_text(&item.label);
     }
     let body = egui::Rect::from_min_max(rect.min+egui::vec2(0.0,header),rect.max);
     ui.painter().rect(body, 3, panel(ui),ui.visuals().widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
@@ -485,10 +487,143 @@ fn list(ui: &mut egui::Ui, rect: egui::Rect, item: &mut Item, action: &mut Optio
     }
 }
 
-fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, action: &mut Option<SettingsAction>) {
+/// A page is measured before any widget is drawn. Original group membership
+/// and paired columns are retained on wide screens; on narrow screens the
+/// same items become vertical rows rather than a horizontally clipped page.
+#[derive(Clone,Copy,Debug)]
+struct Slot{rect:egui::Rect,split:f32,label_h:f32,aux_w:f32,aux_h:f32}
+impl Slot{
+    fn size(w:f32,h:f32)->Self{Self{rect:egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h)),split:0.0,label_h:0.0,aux_w:0.0,aux_h:0.0}}
+    fn placed(mut self,x:f32,y:f32)->Self{self.rect=self.rect.translate(egui::vec2(x,y));self}
+}
+fn item_slot(ui:&egui::Ui,item:&Item,width:f32,base:f32,split:f32)->Slot{
+    let w=width.max(1.0);let title=super::numeric_caption(&item.key,&item.label);
+    let mut slot=Slot::size(w,base.max(20.0));let mut h=slot.rect.height();
+    match item.kind{
+        0|1|10=>{h=h.max(wrap_height(ui,&title,w-6.0)+6.0);}
+        2=>{h=h.max(wrap_height(ui,&title,w-32.0)+6.0).max(24.0);}
+        3 if item.presentation==4=>{
+            let unit=super::numeric_unit(&item.key);let text=format!("{} {} {}",title,item.value,unit);
+            h=h.max(wrap_height(ui,&text,w-6.0)+6.0);
+        }
+        4 if item.presentation==1=>{
+            let row_h=item.choices.iter().map(|s|wrap_height(ui,s,w-32.0)+6.0).fold(24.0,f32::max);
+            h=h.max(row_h*item.choices.len().max(1) as f32);
+        }
+        3|5|4 if item.kind!=4||item.presentation==0=>{
+            let label=item.presentation==0&&!title.is_empty();
+            let min_control=if item.kind==3&&item.step_max>item.step_min{104.0}else{100.0};
+            if label{
+                // Prefer aligned label/field columns. A long label may use
+                // two lines, or move above the input without shrinking it.
+                let desired=(text_width(ui,&title)+10.0).max(split);
+                let side=desired.min((w-min_control-6.0).max(0.0));
+                let label_height=wrap_height(ui,&title,(side-6.0).max(1.0))+6.0;
+                if split>0.0&&side>=72.0&&label_height<=2.0*ui.text_style_height(&egui::TextStyle::Body)+7.0{slot.split=side;}
+                else{slot.label_h=wrap_height(ui,&title,w-4.0)+7.0;}
+            }
+            let control_w=w-slot.split;
+            let mut control_h=FIELD_HEIGHT;
+            if item.kind==3&&!item.auxiliary.is_empty(){
+                let desired=(text_width(ui,&item.auxiliary)+20.0).max(74.0);
+                if desired+106.0+5.0<=control_w{slot.aux_w=desired;}
+                else{slot.aux_h=(wrap_height(ui,&item.auxiliary,control_w-14.0)+8.0).max(30.0);control_h+=slot.aux_h+5.0;}
+            }
+            h=h.max(slot.label_h+control_h);
+            if slot.split>0.0{h=h.max(wrap_height(ui,&title,slot.split-6.0)+6.0);}
+        }
+        6=>{h=h.max(wrap_height(ui,&title,w-14.0)+10.0).max(30.0);}
+        7=>{slot.label_h=wrap_height(ui,&title,w-20.0)+8.0;h=h.max(slot.label_h+8.0);}
+        8|4=>{h=h.max(135.0);}
+        _=>{}
+    }
+    slot.rect.max.y=h.ceil();slot
+}
+struct PageBlock{index:usize,slot:Slot,children:Vec<(usize,Slot)>,nominal:egui::Pos2}
+/// Insert a row below any prior row that shares its horizontal interval.
+/// This shifts following rows by the measured overflow, not an arbitrary
+/// language-dependent constant. Side-by-side groups don't collide.
+fn pack_blocks(mut blocks:Vec<PageBlock>,stacked:bool,column_order:bool)->Vec<PageBlock>{
+    blocks.sort_by(|a,b|{
+        if column_order{a.nominal.x.total_cmp(&b.nominal.x).then(a.nominal.y.total_cmp(&b.nominal.y))}
+        else{a.nominal.y.total_cmp(&b.nominal.y).then(a.nominal.x.total_cmp(&b.nominal.x))}
+    });
+    let mut placed:Vec<PageBlock>=Vec::with_capacity(blocks.len());
+    let mut remaining=blocks.into_iter().peekable();
+    while let Some(first)=remaining.next(){
+        let y=first.nominal.y;let mut band=vec![first];
+        if !stacked{
+            while remaining.peek().is_some_and(|b|(b.nominal.y-y).abs()<0.01&&band.iter().all(|a|a.nominal.x+a.slot.rect.width()<=b.nominal.x+0.1||b.nominal.x+b.slot.rect.width()<=a.nominal.x+0.1)){
+                band.push(remaining.next().unwrap());
+            }
+        }
+        let mut top=if stacked{0.0}else{y};
+        for b in &band{let x=b.nominal.x;for other in &placed{
+            let r=other.slot.rect;
+            if stacked||(x<r.right()-0.1&&x+b.slot.rect.width()>r.left()+0.1){top=top.max(r.bottom()+3.0);}
+        }}
+        for mut b in band{let x=b.nominal.x;b.slot=b.slot.placed(x,top);for (_,child) in &mut b.children{*child=child.placed(x,top);}placed.push(b);}
+    }
+    placed
+}
+fn responsive_page(ui:&egui::Ui,items:&[Item],width:f32,page:usize)->(Vec<Option<Slot>>,f32){
+    let stacked=width<680.0;let xs=page_scale(width).min((width-6.0).max(1.0)/553.0);
+    let mut owners=vec![None;items.len()];let groups:Vec<_>=items.iter().enumerate().filter(|(_,i)|i.kind==7).map(|(n,_)|n).collect();
+    for (i,item) in items.iter().enumerate(){
+        if matches!(item.kind,7|9){continue;}
+        let [x,y,w,h,_]=item.geometry;
+        owners[i]=groups.iter().copied().find(|&g|{let [gx,gy,gw,gh,_]=items[g].geometry;x>=gx-0.1&&y>=gy&&x+w<=gx+gw+0.1&&y+h<=gy+gh+0.1});
+    }
+    let mut blocks=Vec::new();
+    for (i,item) in items.iter().enumerate(){
+        if owners[i].is_some()||item.kind==9{continue;}
+        let [x,y,w,h,label]=item.geometry;
+        let target_w=if stacked{(width-12.0).max(1.0)}else{w*xs};
+        let mut slot=item_slot(ui,item,target_w,h*1.30,label*xs);let mut children=Vec::new();
+        if item.kind==7{
+            let heading=slot.label_h+7.0;
+            let child_blocks:Vec<_>=items.iter().enumerate().filter(|(n,_)|owners[*n]==Some(i)).map(|(n,c)|{
+                let [cx,cy,cw,ch,cl]=c.geometry;
+                let w=if stacked{(target_w-16.0).max(1.0)}else{cw*xs};
+                PageBlock{index:n,slot:item_slot(ui,c,w,ch*1.30,cl*xs),children:Vec::new(),nominal:egui::pos2(if stacked{8.0}else{(cx-x)*xs},if stacked{cy-y}else{((cy-y)*1.30-heading).max(0.0)})}
+            }).collect();
+            let packed=pack_blocks(child_blocks,stacked,false);
+            let mut bottom=heading;
+            for b in packed{let child=b.slot.placed(0.0,heading);bottom=bottom.max(child.rect.bottom());children.push((b.index,child));}
+            slot.rect.max.y=(bottom+8.0).max(if stacked{0.0}else{slot.rect.height()});
+        }
+        blocks.push(PageBlock{index:i,slot,children,nominal:egui::pos2(if stacked{6.0}else{x*xs},if stacked{0.0}else{y*1.30})});
+    }
+    // Stack the file-list page's three left groups before its right group.
+    // Other pages retain the original top-to-bottom order.
+    if stacked&&page==0{for b in &mut blocks{b.nominal.y=items[b.index].geometry[0]*1000.0+items[b.index].geometry[1];}}
+    else if stacked{for b in &mut blocks{b.nominal.y=items[b.index].geometry[1];}}
+    let packed=pack_blocks(blocks,stacked,false);let mut slots=vec![None;items.len()];let mut bottom=0.0_f32;
+    for b in packed{bottom=bottom.max(b.slot.rect.bottom());slots[b.index]=Some(b.slot);for (i,child) in b.children{slots[i]=Some(child);}}
+    (slots,bottom+8.0)
+}
+
+/// Lists already have their own row viewport. On the two list-centric
+/// pages, give back some of that height before requiring a second page
+/// scroll, so translated edit/import/export controls remain accessible.
+fn responsive_page_for_view(ui:&egui::Ui,items:&mut [Item],width:f32,page:usize,height:f32)->(Vec<Option<Slot>>,f32){
+    let initial=responsive_page(ui,items,width,page);
+    if width<680.0||!matches!(page,2|6)||initial.1<=height{return initial;}
+    let is_list=|i:&Item|i.kind==8||(i.kind==4&&matches!(i.presentation,2|3));
+    let capacity=items.iter().filter(|i|is_list(i)).map(|i|(i.geometry[3]-175.0).max(0.0)).fold(f32::INFINITY,f32::min);
+    if !capacity.is_finite()||capacity<=0.0{return initial;}
+    let reduction=((initial.1-height+6.0)/1.30).min(capacity);
+    let threshold=if page==2{277.0}else{391.0};
+    for item in items.iter_mut(){
+        if is_list(item){item.geometry[3]-=reduction;}
+        else if item.geometry[1]>=threshold{item.geometry[1]-=reduction;}
+    }
+    responsive_page(ui,items,width,page)
+}
+
+fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, slot:Slot, item: &mut Item, action: &mut Option<SettingsAction>) {
     let title = super::numeric_caption(&item.key, &item.label);
-    let [_,_,_,_,label_units] = item.geometry;
-    let split = label_units*xs;
+    let split=slot.split;
     let mut control=rect;
     let mut label_id=None;
     if (3..=5).contains(&item.kind) && item.presentation == 0 {
@@ -498,8 +633,9 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
             label_id=Some(put_left_centered(ui,text_rect,widget).on_hover_text(&title).id);
             control.min.x += split;
         } else {
-            label_id=Some(label(ui,egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),18.0)),&title).id);
-            control.min.y += 18.0;
+            let label_rect=egui::Rect::from_min_size(rect.min,egui::vec2(rect.width(),slot.label_h));
+            if slot.label_h>0.0{label_id=Some(put_left_centered(ui,label_rect,bounded_wrap(ui,label_rect,&title)).on_hover_text(&title).id);}
+            control.min.y += slot.label_h;
         }
     }
     let mnemonic = ui.is_enabled() && item.enabled && take_dialog_char(ui.ctx(),item.mnemonic);
@@ -515,22 +651,26 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
         }
         2 => {
             if mnemonic { item.checked = !item.checked; }
-            let r=option(ui,rect,&title,item.checked,false,ui.make_persistent_id("check"));
+            let r=wrapped_option(ui,rect,&title,item.checked,false,ui.make_persistent_id("check"));
             if r.clicked(){item.checked=!item.checked;}
         }
         3 if item.presentation==4 => {
             let unit=super::numeric_unit(&item.key);
             let text=if unit.is_empty(){format!("{} {}",title,item.value)}else{format!("{} {} {}",title,item.value,unit)};
-            centered_label(ui,rect,egui::RichText::new(&text),false).on_hover_text(&text);
+            centered_label(ui,rect,egui::RichText::new(&text),true).on_hover_text(&text);
         }
         3 => {
             if item.presentation==5 {control=rect;}
             let mut field=centered_height(control,FIELD_HEIGHT);
-            if !item.auxiliary.is_empty() {
-                let text_width=ui.fonts_mut(|f|f.layout_no_wrap(item.auxiliary.clone(),egui::FontId::proportional(12.0),egui::Color32::WHITE).size().x);
-                let w=(text_width+26.0).max(86.0).min(field.width()*0.38);
-                let browse=egui::Rect::from_min_max(egui::pos2(field.right()-w,field.top()),field.max);
-                field.max.x-=w+5.0;
+            if !item.auxiliary.is_empty(){
+                let browse=if slot.aux_w>0.0{
+                    let r=egui::Rect::from_min_max(egui::pos2(field.right()-slot.aux_w,field.top()),field.max);field.max.x-=slot.aux_w+5.0;r
+                }else{
+                    let height=FIELD_HEIGHT+5.0+slot.aux_h;
+                    let top=control.center().y-height*0.5;
+                    field=egui::Rect::from_min_size(egui::pos2(control.left(),top),egui::vec2(control.width(),FIELD_HEIGHT));
+                    egui::Rect::from_min_size(egui::pos2(control.left(),field.bottom()+5.0),egui::vec2(control.width(),slot.aux_h))
+                };
                 if button(ui,browse,&item.auxiliary,false).clicked(){*action=item.action;}
             }
             if item.step_max>item.step_min {
@@ -576,7 +716,7 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
             for (i,choice) in item.choices.iter().enumerate(){
                 let r=egui::Rect::from_min_size(rect.min+egui::vec2(0.0,h*i as f32),egui::vec2(rect.width(),h));
                 let id=ui.make_persistent_id(("radio",i));
-                let response=option(ui,r,choice,item.selected==i as i32,true,id);
+                let response=wrapped_option(ui,r,choice,item.selected==i as i32,true,id);
                 if response.clicked(){item.selected=i as i32;}
                 if response.has_focus()&&ui.is_enabled(){
                     let delta=ui.input_mut(|input|if input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowUp)||input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowLeft){-1}else if input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowDown)||input.consume_key(egui::Modifiers::NONE,egui::Key::ArrowRight){1}else{0});
@@ -607,14 +747,14 @@ fn draw_item(ui: &mut egui::Ui, rect: egui::Rect, xs: f32, item: &mut Item, acti
             let r=ui.put(control,egui::Slider::new(&mut item.amount,minimum..=255.0).integer().show_value(false).trailing_fill(true));
             if let Some(id)=label_id{r.labelled_by(id);}
         }
-        6 => { if button(ui,centered_height(rect,32.0),&title,false).clicked() || mnemonic {*action=item.action;} }
-        7 => {
-            let outline=egui::Rect::from_min_max(rect.min+egui::vec2(0.0,7.0),rect.max);
+        6 => { if button(ui,rect,&title,false).clicked() || mnemonic {*action=item.action;} }
+        7=>{
+            let outline=egui::Rect::from_min_max(rect.min+egui::vec2(0.0,slot.label_h*0.5),rect.max);
             ui.painter().rect_stroke(outline,3,ui.visuals().widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
-            let galley=ui.painter().layout_no_wrap(title.clone(),egui::TextStyle::Body.resolve(ui.style()),ui.visuals().text_color());
-            let cap=egui::Rect::from_min_size(rect.min+egui::vec2(9.0,0.0),egui::vec2((galley.size().x+10.0).min(rect.width()-18.0).max(1.0),16.0));
+            let fg=ui.visuals().text_color();let job=wrapped_job(ui,&title,rect.width()-20.0,fg);let galley=ui.fonts_mut(|f|f.layout_job(job));
+            let cap=egui::Rect::from_min_size(rect.min+egui::vec2(7.0,0.0),egui::vec2((galley.size().x+10.0).min(rect.width()-14.0).max(1.0),slot.label_h));
             ui.painter().rect_filled(cap,0,ui.visuals().window_fill());
-            label(ui,cap.shrink2(egui::vec2(5.0,0.0)),&title);
+            ui.painter_at(cap).galley(egui::pos2(cap.left()+5.0,cap.center().y-galley.size().y*0.5),galley,fg);
         }
         8 | 4 => list(ui,rect,item,action),
         9 => {ui.painter().rect_filled(rect,0,ui.visuals().widgets.noninteractive.bg_stroke.color);}
@@ -662,7 +802,7 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
     else if next {form.tab=(form.tab+1)%count;}
     let screen=ui.ctx().content_rect();
     let width=(screen.width()-36.0).clamp(120.0,840.0);
-    let height=(screen.height()-145.0).clamp(64.0,590.0);
+    let base_height=(screen.height()-145.0).clamp(64.0,590.0);
     super::super::form_widgets::apply_style(ui,true);
     ui.set_width(width);
     ui.set_max_width(width);
@@ -681,24 +821,35 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
         d.insert_temp(reveal_id,current);
         old!=Some(current)
     });
-    let measured:Vec<_>=form.tab_titles.iter().map(|title|ui.fonts_mut(|f|f.layout_no_wrap(caption(title),egui::FontId::proportional(12.0),egui::Color32::WHITE).size().x)).collect();
-    let widths=tab_widths(&measured,width);
-    egui::ScrollArea::horizontal().id_salt("fluent-tabs").max_width(width).max_height(34.0).auto_shrink([false,true]).animated(false).show(ui,|ui|{
-        ui.horizontal(|ui|{
-            ui.spacing_mut().item_spacing.x=2.0;
-            for (i,title) in form.tab_titles.iter().enumerate(){
-                let text=caption(title);
-                let (rect,_)=ui.allocate_exact_size(egui::vec2(widths[i],30.0),egui::Sense::hover());
-                let r=ui.push_id(("tab",i),|ui|button(ui,rect,&text,i==form.tab)).inner;
-                if (reveal&&i==selected)||r.gained_focus(){r.scroll_to_me(Some(egui::Align::Center));}
-                if r.clicked(){form.tab=i;}
-            }
+    let captions:Vec<_>=form.tab_titles.iter().map(|s|caption(s)).collect();
+    let measured:Vec<_>=captions.iter().map(|s|text_width(ui,s)).collect();
+    let tabs_height;
+    if width>=620.0{
+        let (slots,h)=flow_buttons(ui,&captions,width,42.0,30.0,3.0);tabs_height=h;
+        let (area,_)=ui.allocate_exact_size(egui::vec2(width,h),egui::Sense::hover());
+        for (i,r) in slots.into_iter().enumerate(){let r=r.translate(area.min.to_vec2());if ui.push_id(("tab",i),|ui|button(ui,r,&captions[i],i==form.tab)).inner.clicked(){form.tab=i;}}
+    }else{
+        let widths:Vec<_>=measured.iter().map(|w|(w+22.0).max(42.0).min((width-12.0).max(42.0))).collect();
+        tabs_height=captions.iter().zip(&widths).map(|(s,w)|(wrap_height(ui,s,*w-14.0)+8.0).max(30.0)).fold(30.0,f32::max);
+        egui::ScrollArea::horizontal().id_salt("fluent-tabs").max_width(width).max_height(tabs_height+4.0).auto_shrink([false,true]).animated(false).show(ui,|ui|{
+            ui.horizontal(|ui|{ui.spacing_mut().item_spacing.x=2.0;
+                for (i,text) in captions.iter().enumerate(){
+                    let (rect,_)=ui.allocate_exact_size(egui::vec2(widths[i],tabs_height),egui::Sense::hover());
+                    let r=ui.push_id(("tab",i),|ui|button(ui,rect,text,i==form.tab)).inner;
+                    if (reveal&&i==selected)||r.gained_focus(){r.scroll_to_me(Some(egui::Align::Center));}if r.clicked(){form.tab=i;}
+                }
+            });
         });
-    });
+    }
+    let footer_captions=[caption(&cancel),caption(&ok),caption(&apply)];
+    let footer_measured=std::array::from_fn(|i|text_width(ui,&footer_captions[i]));
+    let footer_sizes=footer_widths(footer_measured,width);
+    let footer_h=footer_captions.iter().zip(footer_sizes).map(|(s,w)|wrap_height(ui,s,w-14.0)+10.0).fold(33.0,f32::max);
+    let height=(base_height-(tabs_height-30.0).max(0.0)-(footer_h-33.0).max(0.0)).max(48.0);
     let page=form.tab;
     let mut items=project_page(form,page,&form.tabs[page]);
-    let xs=page_scale(width);
-    let content_height=items.iter().map(|i|i.geometry[1]+i.geometry[3]+4.0).fold(437.0,f32::max)*1.30;
+    let content_width=(width-24.0).max(1.0);
+    let (slots,content_height)=responsive_page_for_view(ui,&mut items,content_width,page,height);
     let frame=egui::Frame::new().fill(ui.visuals().window_fill()).stroke(ui.visuals().widgets.noninteractive.bg_stroke).corner_radius(3).inner_margin(2);
     frame.show(ui,|ui|{
         // Area uses the preceding frame's size as its maximum rect.
@@ -708,16 +859,16 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
         let body_size=egui::vec2((width-6.0).max(1.0),height);
         ui.set_min_size(body_size);
         ui.set_max_size(body_size);
-        egui::ScrollArea::both().id_salt(("fluent-page",page)).max_width(body_size.x).max_height(body_size.y).auto_shrink([false,false]).show(ui,|ui|{
-            let (area,_)=ui.allocate_exact_size(egui::vec2(553.0*xs,content_height),egui::Sense::hover());
+        egui::ScrollArea::vertical().id_salt(("fluent-page",page)).max_width(body_size.x).max_height(body_size.y).auto_shrink([false,false]).show(ui,|ui|{
+            let (area,_)=ui.allocate_exact_size(egui::vec2(content_width,content_height),egui::Sense::hover());
             for (i,item) in items.iter_mut().enumerate(){
-                let [x,y,w,h,_]=item.geometry;
-                let r=egui::Rect::from_min_size(area.min+egui::vec2(x*xs,y*1.30),egui::vec2(w*xs,h*1.30));
+                let Some(slot)=slots[i]else{continue;};
+                let r=slot.rect.translate(area.min.to_vec2());
                 let mut child=ui.new_child(egui::UiBuilder::new().id_salt(("setting",page,i)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
                 child.set_clip_rect(ui.clip_rect().intersect(r));
                 if !item.enabled{child.disable();}
                 child.spacing_mut().interact_size.y=child.spacing().interact_size.y.min(r.height().max(16.0));
-                draw_item(&mut child,r,xs,item,&mut action);
+                draw_item(&mut child,r,slot,item,&mut action);
             }
         });
     });
@@ -727,15 +878,11 @@ pub(super) fn render(ui: &mut egui::Ui, form: &mut SettingsForm, enter: bool, de
         let answer=Answer{page,edits,action};
         if let Err(e)=apply_answer(form,&answer){log::error!("Invalid preferences edit: {e}");}
     }
-    ui.allocate_ui_with_layout(egui::vec2(width,33.0),egui::Layout::right_to_left(egui::Align::Center),|ui|{
+    ui.allocate_ui_with_layout(egui::vec2(width,footer_h),egui::Layout::right_to_left(egui::Align::Center),|ui|{
         ui.spacing_mut().item_spacing.x=6.0;
-        let captions=[caption(&cancel),caption(&ok),caption(&apply)];
-        let font=egui::TextStyle::Body.resolve(ui.style());
-        let measured=std::array::from_fn(|i|ui.fonts_mut(|f|f.layout_no_wrap(captions[i].clone(),font.clone(),egui::Color32::WHITE).size().x));
-        let widths=footer_widths(measured,width);
         for (i,(act,primary)) in [(SettingsAction::Cancel,false),(SettingsAction::Ok,true),(SettingsAction::Apply,false)].into_iter().enumerate(){
-            let (r,_)=ui.allocate_exact_size(egui::vec2(widths[i],33.0),egui::Sense::hover());
-            if button(ui,r,&captions[i],primary).clicked(){action=Some(act);}
+            let (r,_)=ui.allocate_exact_size(egui::vec2(footer_sizes[i],footer_h),egui::Sense::hover());
+            if button(ui,r,&footer_captions[i],primary).clicked(){action=Some(act);}
         }
     });
     if interactive && action.is_none() && !popup_at_start && !egui::Popup::is_any_open(ui.ctx()){
@@ -946,6 +1093,40 @@ mod tests { use super::*;
             });
         });
     }
+    #[test]
+    fn responsive_settings_slots_do_not_overlap_or_drop_controls_all_locales(){
+        for &(locale,_) in ndr::compat::BUILTIN_LANGUAGES{
+            let form=form(locale);let ctx=egui::Context::default();super::super::super::set_app_fonts(&ctx,None,false,1.0,locale);
+            let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1400.0,850.0))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    super::super::super::form_widgets::apply_style(ui,true);
+                    let captions:Vec<_>=form.tab_titles.iter().map(|s|caption(s)).collect();
+                    for width in [272.0,420.0,576.0,704.0,816.0]{
+                        let (tabs,h)=flow_buttons(ui,&captions,width,42.0,30.0,3.0);
+                        for (i,r) in tabs.iter().enumerate(){assert!(r.left()>=0.0&&r.right()<=width+0.1&&r.bottom()<=h+0.1);assert!(r.height()+0.1>=wrap_height(ui,&captions[i],r.width()-14.0)+4.0);for q in &tabs[..i]{assert!(!q.intersect(*r).is_positive());}}
+                        for page in 0..form.tabs.len(){
+                            let mut items=project_page(&form,page,&form.tabs[page]);let (slots,height)=responsive_page_for_view(ui,&mut items,width,page,550.0);
+                            for (i,item) in items.iter().enumerate(){
+                                if item.kind==9{continue;}let slot=slots[i].unwrap();let r=slot.rect;
+                                assert!(r.is_positive()&&r.left()>=0.0&&r.right()<=width+0.1&&r.bottom()<=height+0.1,"{locale}:{page}:{width} {} {r:?}",item.key);
+                                for j in 0..i{let Some(other)=slots[j]else{continue;};let overlap=r.intersect(other.rect);
+                                    if overlap.width()>0.1&&overlap.height()>0.1{
+                                        assert!((item.kind==7&&r.contains_rect(other.rect))||(items[j].kind==7&&other.rect.contains_rect(r)),"{locale}:{page}:{width} {} {} {r:?} {:?}",item.label,items[j].label,other.rect);
+                                    }
+                                }
+                                if slot.split>0.0{assert!(r.width()-slot.split>=99.0);}
+                                if slot.aux_w>0.0{assert!(r.width()-slot.split-slot.aux_w>=111.0);}
+                                if item.kind==2{assert!(r.height()+0.1>=wrap_height(ui,&item.label,r.width()-30.0)+2.0);}
+                            }
+                        }
+                    }
+                    let long=Item{kind:3,label:"An exceptionally long translated settings label with an unbroken word ".repeat(6),auxiliary:"Browse for a translated directory path ".repeat(3),geometry:[0.0,0.0,145.0,19.0,70.0],..Default::default()};
+                    let slot=item_slot(ui,&long,200.0,25.0,70.0);assert_eq!(slot.split,0.0);assert!(slot.label_h>50.0&&slot.aux_h>30.0&&slot.rect.height()>=slot.label_h+FIELD_HEIGHT+slot.aux_h+5.0);
+                });
+            });
+        }
+    }
+
     #[test]
     fn settings_control_geometry_is_balanced() {
         let form=form("en");

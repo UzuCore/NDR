@@ -1698,8 +1698,15 @@ fn advanced_rename_keys_follow_the_original() {
     let alt = egui::Modifiers::ALT;
     run(&mut form, vec![egui::Event::Key { key: egui::Key::Num3, physical_key: None, pressed: true, repeat: false, modifiers: alt }], alt);
     assert_eq!(form.editor.action, "Delete", "Alt+3 = the third page (tsDelete)");
-    // Click the first preview row (322-340 below the header) and press Ctrl+C.
-    let at = egui::pos2(100.0, 330.0);
+    // Locate the actual preview row from the new measured layout, not
+    // the retired desktop fixed Y coordinate. Choose the original-name
+    // cell (first of the two matching before/after text shapes).
+    let first=form.paths[0].file_name().unwrap().to_string_lossy().into_owned();
+    let output=run(&mut form,vec![],egui::Modifiers::NONE);
+    fn locate(shape:&egui::epaint::Shape,name:&str)->Option<egui::Rect>{
+        match shape{egui::epaint::Shape::Text(t) if t.galley.job.text==name=>Some(t.visual_bounding_rect()),egui::epaint::Shape::Vec(items)=>items.iter().find_map(|s|locate(s,name)),_=>None}
+    }
+    let at=output.shapes.iter().find_map(|s|locate(&s.shape,&first).filter(|r|s.clip_rect.contains_rect(*r))).expect("visible original name in preview").center();
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     run(&mut form, vec![egui::Event::PointerMoved(at)], egui::Modifiers::NONE);
     run(&mut form, vec![button(true)], egui::Modifiers::NONE);
@@ -2522,6 +2529,26 @@ fn compact_folder_compare_clicks_compare_save_and_close() {
     assert_eq!(fs::read(root.join("left/beta.txt")).unwrap(), before);
     assert_eq!(fs::read(root.join("right/beta.txt")).unwrap(), other);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn responsive_wide_rename_clicks_and_resize_preserve_rules(){
+    let (root,ctx,mut app)=fixture("responsive-wide-rename","de");
+    app.panes[0].selected=[row(&app,0,"alpha.txt"),row(&app,0,"beta.txt")].into_iter().collect();
+    app.dispatch("advancedRename",&ctx);
+    let mut flow=CompactFlow::new(&ctx,960.0,720.0);flow.settled(&mut app);
+    let replace=app.language_pack.text("formAdvRename.TabSheet.tsReplace","Find/Replace").replace('&',"");
+    flow.click(&mut app,&replace);assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::AdvancedRename(f)) if f.editor.action=="Replace"));
+    app.edit_dialog_kind(|k|if let DialogKind::AdvancedRename(f)=k{f.editor.find="alpha".into();f.editor.replace="new".into();f.editor.position="All".into();});
+    let add=compact_caption(&app,"formAdvRename.Caption.btnAddAction");flow.click(&mut app,&add);
+    let labels=flow.settled(&mut app);assert!(labels.iter().any(|(s,_)|s=="new.txt"));
+    flow.size=egui::vec2(480.0,360.0);let preview=app.language_pack.text("formAdvRename.Caption.lPreview","Preview").replace('&',"");flow.click(&mut app,&preview);
+    assert!(flow.settled(&mut app).iter().any(|(s,_)|s.contains("new.txt")));
+    flow.size=egui::vec2(960.0,720.0);assert!(flow.settled(&mut app).iter().any(|(s,_)|s=="new.txt"));
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::AdvancedRename(f)) if f.rules.len()==1));
+    let run=compact_caption(&app,"formAdvRename.Caption.btnRun");flow.click(&mut app,&run);assert!(!app.msgboxes.is_empty());
+    app.answer_message_box(ndr::msgbox::IDNO,&ctx);assert!(root.join("left/alpha.txt").is_file());assert!(!root.join("left/new.txt").exists());
+    drop(app);fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
