@@ -1755,13 +1755,13 @@ impl App {
             // has a gray (0x808080) background with white text. The icon (small shell icon) at left + 4, text at left + 4 + 0x14 (DT_SINGLELINE | DT_VCENTER),
             // width = text width + 0x1C. The border is the Windows menu border.
             let font = egui::TextStyle::Button.resolve(ui.style());
-            let widest = ui.fonts_mut(|f| children.iter().map(|(_, h)| f.layout_no_wrap(h.clone(), font.clone(), Color32::BLACK).size().x).fold(0.0f32, f32::max));
+            let widest = children.menu_width(ui,&font);
             let item_width = (widest + 28.0).ceil();
             let item_height = (ui.fonts_mut(|f| f.row_height(&font)) + 6.0).ceil().max(20.0);
             egui::Frame::new().fill(Color32::WHITE).stroke(egui::Stroke::new(1.0_f32, Color32::from_gray(0xA0))).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                    for (child, header) in &children {
+                egui::ScrollArea::vertical().max_height(400.0).show_rows(ui,item_height,children.len(),|ui,range| {
+                    for (child, header) in &children[range] {
                         let (rect, response) = ui.allocate_exact_size(egui::vec2(item_width, item_height), egui::Sense::click());
                         let selected = response.hovered();
                         let (back, fore) = if selected { (Color32::from_gray(0x80), Color32::WHITE) } else { (Color32::WHITE, Color32::from_gray(0x0A)) };

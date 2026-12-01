@@ -1084,7 +1084,7 @@ pub struct App {
     // Only an in-app selection, never a CF_HDROP pointing at the .ndr file.
     vault_clipboard: Option<(usize, PathBuf, i64, Vec<String>, bool, u32)>,
     /// Subfolders of the address bar's chevron menu (path, whether it is a drive list) -> (path, text). Cleared when a new listing arrives.
-    crumb_cache: HashMap<(PathBuf, bool), Vec<(PathBuf, String)>>,
+    crumb_cache: pane_chrome::CrumbCache,
     /// The panel item being dragged, the folder row under it (panel, folder), and this frame's two panel areas.
     file_drag: Option<drag_drop::FileDrag>,
     // OLE's modal loop can consume the mouse-up before winit sees it.
@@ -1471,7 +1471,7 @@ impl App {
             vault_trees: Vec::new(),
             vault_transfer: None,
             vault_clipboard: None,
-            crumb_cache: HashMap::new(),
+            crumb_cache: Default::default(),
             folder_size_queue: Arc::new((Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new(),Mutex::new(HashMap::new()))),
             folder_size_workers: false,
             folder_size_owner:None,
@@ -1953,6 +1953,7 @@ impl App {
             if let Some(local)=listing.folder_auto_volume{self.panes[index].folder_auto_volume=Some(local);}
             // Any ambiguity initiates a full enumeration inside this helper.
             if self.try_apply_partial_listing(listing){
+                self.crumb_cache.clear();
                 self.record_listing_timing(index,timing,applying);
             }
             return;

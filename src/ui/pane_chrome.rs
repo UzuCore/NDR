@@ -18,6 +18,95 @@ fn is_archive(path: &Path) -> bool {
 
 use super::ftp_pane::{self, RemoteTabState};
 
+type CrumbKey = (PathBuf, bool, bool, Option<usize>);
+type CrumbOwner = std::sync::Weak<Mutex<Box<dyn ftp_pane::PaneFs>>>;
+
+#[derive(Default)]
+pub(super) struct CrumbListing {
+    rows: Vec<(PathBuf, String)>,
+    width: Mutex<Option<(egui::FontId, u32, f32)>>,
+}
+impl std::ops::Deref for CrumbListing {
+    type Target = [(PathBuf, String)];
+    fn deref(&self) -> &Self::Target { &self.rows }
+}
+impl CrumbListing {
+    fn new(rows: Vec<(PathBuf, String)>) -> Self { Self { rows, width: Default::default() } }
+    fn bytes(&self) -> usize {
+        self.rows.capacity().saturating_mul(std::mem::size_of::<(PathBuf,String)>())
+            .saturating_add(self.rows.iter().map(|(p,n)|p.capacity().saturating_add(n.capacity())).sum::<usize>())
+    }
+    pub(super) fn menu_width(&self, ui:&egui::Ui, font:&egui::FontId)->f32 {
+        let scale=ui.pixels_per_point().to_bits();
+        let mut width=self.width.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some((old_font,old_scale,value))=width.as_ref(){
+            if old_font==font&&*old_scale==scale{return *value;}
+        }
+        let value=ui.fonts_mut(|f|self.rows.iter().map(|(_,h)|f.layout_no_wrap(h.clone(),font.clone(),Color32::BLACK).size().x)
+            .fold(0.0f32,f32::max));
+        *width=Some((font.clone(),scale,value));
+        value
+    }
+}
+struct CrumbCacheEntry {
+    rows: Arc<CrumbListing>,
+    owner: Option<CrumbOwner>,
+    bytes: usize,
+}
+#[derive(Default)]
+pub(super) struct CrumbCache {
+    entries: HashMap<CrumbKey, CrumbCacheEntry>,
+    bytes: usize,
+}
+impl CrumbCache {
+    const MAX_ENTRIES:usize=64;
+    const MAX_BYTES:usize=8*1024*1024;
+    pub(super) fn clear(&mut self){self.entries.clear();self.bytes=0;}
+    fn get(&self,key:&CrumbKey,owner:Option<&CrumbOwner>)->Option<Arc<CrumbListing>>{
+        let entry=self.entries.get(key)?;
+        let matches=match (entry.owner.as_ref(),owner){
+            (None,None)=>true,
+            (Some(a),Some(b))=>a.ptr_eq(b),
+            _=>false,
+        };
+        matches.then(||entry.rows.clone())
+    }
+    fn insert(&mut self,key:CrumbKey,owner:Option<CrumbOwner>,rows:Vec<(PathBuf,String)>)->Arc<CrumbListing>{
+        let rows=Arc::new(CrumbListing::new(rows));
+        let bytes=rows.bytes().saturating_add(key.0.capacity()).saturating_add(std::mem::size_of::<CrumbCacheEntry>());
+        if let Some(old)=self.entries.remove(&key){self.bytes=self.bytes.saturating_sub(old.bytes);}
+        // Keep at most one oversized snapshot, rather than enumerating it
+        // again on every paint. All other menu snapshots share a fixed cap.
+        if self.entries.len()>=Self::MAX_ENTRIES||self.bytes.saturating_add(bytes)>Self::MAX_BYTES{self.clear();}
+        self.bytes=self.bytes.saturating_add(bytes);
+        self.entries.insert(key,CrumbCacheEntry{rows:rows.clone(),owner,bytes});
+        rows
+    }
+}
+
+#[test]
+fn crumb_cache_shares_large_rows_and_keeps_hidden_modes_and_owners_separate(){
+    let mut cache=CrumbCache::default();
+    let key=(PathBuf::from("folder"),false,false,None);
+    let rows=(0..20_000).map(|i|(PathBuf::from(format!("folder/{i}")),format!("child-{i}"))).collect();
+    let first=cache.insert(key.clone(),None,rows);
+    for _ in 0..1000{assert!(Arc::ptr_eq(&first,&cache.get(&key,None).unwrap()));}
+    let hidden=(key.0.clone(),false,true,None);
+    assert!(cache.get(&hidden,None).is_none());
+    for i in 0..100 {
+        cache.insert((PathBuf::from(format!("item-{i}")),false,false,None),None,vec![(PathBuf::from("name"),"n".into())]);
+        assert!(cache.entries.len()<=CrumbCache::MAX_ENTRIES);
+        assert!(cache.bytes<=CrumbCache::MAX_BYTES);
+    }
+    let large=cache.insert(key.clone(),None,vec![(PathBuf::from("huge"),"x".repeat(CrumbCache::MAX_BYTES+1))]);
+    assert_eq!(cache.entries.len(),1);
+    assert!(Arc::ptr_eq(&large,&cache.get(&key,None).unwrap()));
+    cache.clear();
+    assert_eq!(cache.bytes,0);
+    assert!(cache.get(&key,None).is_none());
+    assert_eq!(first.len(),20_000,"a painting snapshot may outlive invalidation");
+}
+
 impl Pane {
     pub(super) fn active_network_tab(&self) -> bool {
         self.tabs.get(self.tab).and_then(|key| self.remote_tabs.get(key))
@@ -646,9 +735,9 @@ impl App {
                     ui.add_enabled(false, egui::Button::new(pane_text(&self.language_pack, "NDR.UI_PANE_NO_SUBFOLDERS", "No subfolders", "하위 폴더 없음")));
                 }
                 egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
-                    for (child, header) in children {
+                    for (child, header) in children.iter() {
                         if ui.button(header).clicked() {
-                            chosen = Some(AddressAction::Navigate(CrumbTarget::Local(child)));
+                            chosen = Some(AddressAction::Navigate(CrumbTarget::Local(child.clone())));
                             ui.close();
                         }
                     }
@@ -665,23 +754,20 @@ impl App {
     /// ">" asks the enumerator for the remote folder's subfolders (FUN_0045c948, body 0x45c94e: hourglass cursor; FTP changes to the folder,
     /// lists with "AList" and keeps entries that are not files, then returns to the pane folder; SFTP SetCurrentDir + ListDir keeps type 2,
     /// then TStringList Sorted); archive = nothing. An empty list shows no menu. Fixed: "." and ".." from servers that list them are dropped.
-    pub(super) fn crumb_children(&mut self, index: usize, path: &Path, drives: bool) -> Vec<(PathBuf, String)> {
-        // Remote paths are per connection, so their cache key carries the pane (the cache is cleared whenever a listing arrives).
-        let key = match &self.panes[index].remote {
-            Some(_) => (PathBuf::from(format!("\u{1}ftp{index}{}", path.to_string_lossy())), drives),
-            None => (path.to_path_buf(), drives),
-        };
-        if let Some(cached) = self.crumb_cache.get(&key) {
-            return cached.clone();
-        }
-        if self.panes[index].archive.is_some() || (drives && self.panes[index].remote.is_some()) {
-            return Vec::new();
-        }
+    pub(super) fn crumb_children(&mut self, index: usize, path: &Path, drives: bool) -> Arc<CrumbListing> {
+        let empty=||Arc::new(CrumbListing::default());
+        let pane=&self.panes[index];
+        if pane.archive.is_some() || (drives && pane.remote.is_some()) { return empty(); }
+        // Include the exact session owner as well as pane/hidden mode.
+        // A remote tab switch can occur before its listing is delivered.
+        let owner=pane.remote.as_ref().map(|remote|Arc::downgrade(&remote.fs));
+        let key=(path.to_path_buf(),drives,pane.show_hidden,owner.as_ref().map(|_|index));
+        if let Some(cached)=self.crumb_cache.get(&key,owner.as_ref()){return cached;}
         if let Some(remote) = &self.panes[index].remote {
             let folder = path.to_string_lossy().replace('\\', "/");
             // The listing shares the pane's connection; while a transfer holds it the menu stays closed instead of freezing the window.
-            let Ok(mut fs) = remote.fs.try_lock() else { return Vec::new() };
-            let Ok(items) = fs.list(&folder) else { return Vec::new() };
+            let Ok(mut fs) = remote.fs.try_lock() else { return empty() };
+            let Ok(items) = fs.list(&folder) else { return empty() };
             drop(fs);
             let mut children: Vec<(PathBuf, String)> = items
                 .into_iter()
@@ -689,8 +775,7 @@ impl App {
                 .map(|e| (PathBuf::from(super::ftp_pane::join_remote(&folder, &e.name)), e.name))
                 .collect();
             children.sort_by_cached_key(|child| child.1.to_uppercase());
-            self.crumb_cache.insert(key, children.clone());
-            return children;
+            return self.crumb_cache.insert(key,owner,children);
         }
         let children: Vec<(PathBuf, String)> = if drives {
             native::drives()
@@ -726,11 +811,7 @@ impl App {
                 })
                 .unwrap_or_default()
         };
-        if self.crumb_cache.len() > 64 {
-            self.crumb_cache.clear();
-        }
-        self.crumb_cache.insert(key, children.clone());
-        children
+        self.crumb_cache.insert(key,owner,children)
     }
 
     pub(super) fn go_crumb(&mut self, index: usize, target: CrumbTarget) {

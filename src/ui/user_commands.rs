@@ -308,6 +308,8 @@ impl App {
         let _ = (self.shell_runner)(Path::new(program), arguments, &directory);
     }
     pub(super) fn apply_preferences(&mut self, ctx: &egui::Context) {
+        // Menu width snapshots must not outlive a font or theme change.
+        self.crumb_cache.clear();
         let theme = self.settings.text("Theme", ndr::styles::DEFAULT_THEME);
         // Skin base color table -> skin colors -> color table.
         let palette = super::system_commands::theme_palette(&theme);

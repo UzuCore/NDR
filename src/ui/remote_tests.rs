@@ -1242,6 +1242,24 @@ fn network_tabs_preserve_independent_sessions_local_tabs_and_history() {
 }
 
 #[test]
+fn crumb_menu_cache_cannot_leak_between_remote_session_owners(){
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,ctx,mut app)=network_tab_fixture("crumb-session-owner");
+    app.ftp_connect(0,tab_site("tree-one","FTP"),"owned".into());
+    wait_tab_active(&mut app,&ctx,0,"tree-one");
+    let old=app.crumb_children(0,Path::new("/"),false);
+    assert!(old.iter().any(|(_,name)|name=="Docs"));
+    assert!(Arc::ptr_eq(&old,&app.crumb_children(0,Path::new("/"),false)));
+    // Emulate the new connection before its first full listing event.
+    app.panes[0].remote.as_mut().unwrap().fs=Arc::new(Mutex::new(Box::new(TabTestFs{name:"tree-two".into()})));
+    let new=app.crumb_children(0,Path::new("/"),false);
+    assert_eq!(new.len(),1);
+    assert_eq!(new[0].1,"other");
+    assert!(!Arc::ptr_eq(&old,&new));
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn parked_network_tabs_release_expired_browse_snapshots_without_waiting() {
     use super::ftp_pane::{CachedPaneFs, PaneFs};
     let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());

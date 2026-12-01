@@ -67,6 +67,14 @@ impl<'a> VaultListKey<'a> {
     }
 }
 
+impl PartialEq for VaultListKey<'_> {
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+impl Eq for VaultListKey<'_> {}
+impl std::hash::Hash for VaultListKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { std::hash::Hash::hash(self.as_str(), state); }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Block { offset: u64, size: u32 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,7 +136,7 @@ impl Index {
             if item.id == 1 { continue; }
             valid_name(&item.name)?;
             if !self.items.get(&item.parent).is_some_and(|p| p.folder) { return Err("Invalid encrypted parent reference".into()); }
-            if !pairs.insert((item.parent, item.name.to_lowercase())) { return Err("Duplicate encrypted names".into()); }
+            if !pairs.insert((item.parent, VaultListKey::new(&item.name))) { return Err("Duplicate encrypted names".into()); }
             if item.folder && (item.size != 0 || !item.blocks.is_empty()) { return Err("Invalid encrypted folder contents".into()); }
             if !item.folder {
                 let mut sum = 0u64;
@@ -809,6 +817,13 @@ impl Vault {
     fn new_item(&mut self,parent:i64,name:&str,folder:bool) -> Result<i64,String> {
         valid_name(name)?;self.folder(parent)?;
         if self.child(parent,name).is_some(){return Err(format!("Destination already exists: {name}"));}
+        self.insert_unique_item(parent, name, folder)
+    }
+    // Call only after proving uniqueness. Nested children copied from a
+    // checked index into a newly created parent have no competing entries.
+    // Still validate the name and parent, and retain commit_index's checks.
+    fn insert_unique_item(&mut self,parent:i64,name:&str,folder:bool) -> Result<i64,String> {
+        valid_name(name)?; self.folder(parent)?;
         let id=self.index.next_id;
         self.index.next_id=id.checked_add(1).ok_or("Encrypted item ID overflow")?;
         let now = current_filetime();
@@ -935,35 +950,40 @@ impl Vault {
         }
         Ok(id)
     }
-    fn clone_tree(&mut self,source_id:i64,to:i64,name:&str,depth:usize)->Result<usize,String>{
+    fn child_ids(&self) -> HashMap<i64, Vec<i64>> {
+        let mut children=HashMap::<i64,Vec<i64>>::new();
+        for entry in self.index.items.values(){ children.entry(entry.parent).or_default().push(entry.id); }
+        children
+    }
+    fn clone_tree(&mut self,source_id:i64,to:i64,name:&str,depth:usize,children:&HashMap<i64,Vec<i64>>)->Result<usize,String>{
         if depth>64{return Err("Encrypted folder depth exceeded".into());}
-        let source=self.item(source_id)?.clone();
-        let id=self.new_item(to,name,source.folder)?;
+        // Copy metadata and block references without cloning decrypted names.
+        let source=self.item(source_id)?;
+        let (folder,size,blocks,attributes,created,accessed,written,changed)=(source.folder,source.size,source.blocks.clone(),
+            source.attributes,source.creation_time,source.last_access_time,source.last_write_time,source.change_time);
+        let id=if depth==0 { self.new_item(to,name,folder)? } else { self.insert_unique_item(to,name,folder)? };
         {
             let item=self.index.items.get_mut(&id).unwrap();
-            item.attributes=source.attributes;
-            item.creation_time=source.creation_time;
-            item.last_access_time=source.last_access_time;
-            item.last_write_time=source.last_write_time;
-            item.change_time=source.change_time;
+            item.attributes=attributes;
+            item.creation_time=created;
+            item.last_access_time=accessed;
+            item.last_write_time=written;
+            item.change_time=changed;
+            item.size=size;
+            item.blocks=blocks;
         }
-        if !source.folder{
-            let item=self.index.items.get_mut(&id).unwrap();
-            item.size=source.size;
-            // Immutable authenticated ciphertext is safely shared within one container.
-            item.blocks=source.blocks;
-            return Ok(1);
-        }
-        let children:Vec<_>=self.index.items.values().filter(|i|i.parent==source_id)
-            .map(|i|(i.id,i.name.clone())).collect();
+        if !folder { return Ok(1); }
         let mut count=1;
-        for (child,name) in children{count+=self.clone_tree(child,id,&name,depth+1)?;}
+        for &child in children.get(&source_id).into_iter().flatten(){
+            let name=Zeroizing::new(self.item(child)?.name.clone());
+            count+=self.clone_tree(child,id,&name,depth+1,children)?;
+        }
         Ok(count)
     }
-    fn other_tree(&mut self,source:&Vault,source_id:i64,to:i64,name:&str,depth:usize,reader:&mut RecordReader<'_>)->Result<usize,String>{
+    fn other_tree(&mut self,source:&Vault,source_id:i64,to:i64,name:&str,depth:usize,reader:&mut RecordReader<'_>,children:&HashMap<i64,Vec<&Item>>)->Result<usize,String>{
         if depth>64{return Err("Encrypted folder depth exceeded".into());}
         let entry=source.item(source_id)?;
-        let id=self.new_item(to,name,entry.folder)?;
+        let id=if depth==0 {self.new_item(to,name,entry.folder)?} else {self.insert_unique_item(to,name,entry.folder)?};
         {
             let copy=self.index.items.get_mut(&id).unwrap();
             copy.attributes=entry.attributes;
@@ -982,7 +1002,7 @@ impl Vault {
             return Ok(1);
         }
         let mut count=1;
-        for child in source.index.items.values().filter(|i|i.parent==source_id){count+=self.other_tree(source,child.id,id,&child.name,depth+1,reader)?;}
+        for child in children.get(&source_id).into_iter().flatten(){count+=self.other_tree(source,child.id,id,&child.name,depth+1,reader,children)?;}
         Ok(count)
     }
     pub fn transfer_items(&mut self,from:i64,names:&[String],to:i64,moving:bool)->Result<usize,String>{
@@ -992,6 +1012,7 @@ impl Vault {
             .ok_or_else(||format!("Encrypted source item is missing: {name}"))).collect::<Result<_,_>>()?;
         if ids.iter().collect::<HashSet<_>>().len()!=ids.len(){return Err("Duplicate encrypted selection".into());}
         self.transaction(|this|{
+            let children=if !moving && ids.iter().any(|id|this.index.items.get(id).is_some_and(|i|i.folder)){this.child_ids()}else{HashMap::new()};
             let mut count=0;
             for (id,name) in ids.iter().zip(names){
                 if moving && from==to{continue;}
@@ -1001,7 +1022,7 @@ impl Vault {
                 }
                 if moving{
                     let item=this.index.items.get_mut(id).unwrap();item.parent=to;count+=1;
-                }else{count+=this.clone_tree(*id,to,name,0)?;}
+                }else{count+=this.clone_tree(*id,to,name,0,&children)?;}
             }
             Ok(count)
         })
@@ -1020,7 +1041,10 @@ impl Vault {
             if moving{
                 let entry=this.index.items.get_mut(&id).ok_or("Source disappeared")?;
                 entry.parent=to;entry.name=target_name.into();Ok(1)
-            }else{this.clone_tree(id,to,target_name,0)}
+            }else{
+                let children=if this.item(id)?.folder{this.child_ids()}else{HashMap::new()};
+                this.clone_tree(id,to,target_name,0,&children)
+            }
         })
     }
     pub fn copy_from_vault(&mut self,source:&mut Vault,from:i64,names:&[String],to:i64)->Result<usize,String>{
@@ -1029,12 +1053,13 @@ impl Vault {
             return Err("Use internal transfer for same container".into());
         }
         self.folder(to)?;source.folder(from)?;
+        let selected:Vec<_>=names.iter().map(|name|source.child(from,name).ok_or("Encrypted source item is missing")).collect::<Result<_,_>>()?;
+        let children=if selected.iter().any(|item|item.folder){source.export_children()}else{HashMap::new()};
         let mut reader=RecordReader::new(&source.read_handle,&source.key)?;
         self.transaction(|this|{
             let mut count=0;
-            for name in names{
-                let id=source.child(from,name).ok_or("Encrypted source item is missing")?.id;
-                count+=this.other_tree(source,id,to,name,0,&mut reader)?;
+            for (item,name) in selected.iter().zip(names){
+                count+=this.other_tree(source,item.id,to,name,0,&mut reader,&children)?;
             }
             Ok(count)
         })
@@ -1044,9 +1069,11 @@ impl Vault {
         if fs::canonicalize(&self.file).map_err(|e|e.to_string())? == fs::canonicalize(&source.file).map_err(|e|e.to_string())?{
             return Err("Use same-container transfer for same encrypted file".into());
         }
-        let id=source.child(from,name).ok_or("Encrypted source item is missing")?.id;
+        let item=source.child(from,name).ok_or("Encrypted source item is missing")?;
+        let id=item.id;
+        let children=if item.folder{source.export_children()}else{HashMap::new()};
         let mut reader=RecordReader::new(&source.read_handle,&source.key)?;
-        self.transaction(|this|{this.replace(to,target_name,replace)?;this.other_tree(source,id,to,target_name,0,&mut reader)})
+        self.transaction(|this|{this.replace(to,target_name,replace)?;this.other_tree(source,id,to,target_name,0,&mut reader,&children)})
     }
     pub fn add_folder(&mut self,parent:i64,name:&str)->Result<i64,String>{self.transaction(|this|this.new_item(parent,name,true))}
     pub fn add_mounted_entry(&mut self,parent:i64,name:&str,folder:bool,attributes:u32)->Result<i64,String>{
@@ -1188,16 +1215,20 @@ impl Vault {
         let meta=fs::symlink_metadata(path).map_err(|e|e.to_string())?;
         if is_reparse(&meta){return Err("Cannot import symbolic links, junctions or reparse points".into());}
         if meta.is_dir(){
-            let id=self.new_item(parent,name,true)?;
+            let id=if depth==0{self.new_item(parent,name,true)?}else{self.insert_unique_item(parent,name,true)?};
             let mut count=1;
+            let mut siblings=HashSet::<VaultListKey<'static>>::new();
             for child in fs::read_dir(path).map_err(|e|e.to_string())?{
                 let child=child.map_err(|e|e.to_string())?;
-                let name=child.file_name().to_string_lossy().into_owned();
+                let name=Zeroizing::new(child.file_name().to_string_lossy().into_owned());
+                if !siblings.insert(VaultListKey::Owned(Zeroizing::new(name.to_lowercase()))){
+                    return Err(format!("Destination already exists: {}",name.as_str()));
+                }
                 count+=self.import_tree(id,&child.path(),&name,depth+1,buffer)?;
             }
             Ok(count)
         }else if meta.is_file(){
-            let id=self.new_item(parent,name,false)?;
+            let id=if depth==0{self.new_item(parent,name,false)?}else{self.insert_unique_item(parent,name,false)?};
             let mut source=File::open(path).map_err(|e|e.to_string())?;
             // Reuse one scratch buffer for the whole import. Small files no
             // longer allocate and wipe an entire 8 MiB page individually.
@@ -2142,6 +2173,52 @@ mod tests {
         b.verify_integrity().unwrap();
         drop(a);drop(b);fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn indexed_bulk_folder_copy_import_preserves_content_and_rollback(){
+        let root=fixture("indexed-copy");
+        let input=root.join("input");
+        let subdirs=24;
+        let files=16;
+        for d in 0..subdirs{
+            let dir=input.join(format!("dir-{d:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..files{fs::write(dir.join(format!("FiLe-{f:02}.bin")), [d as u8,f as u8,0x55]).unwrap();}
+        }
+        let expected=1+subdirs*(1+files);
+        let a_path=root.join("a.ndr");let b_path=root.join("b.ndr");
+        let mut a=Vault::create(&a_path,"correct secret".into()).unwrap();
+        let started=Instant::now();
+        assert_eq!(a.import_one(1,&input,"Input",false).unwrap(),expected);
+        let import_ms=started.elapsed().as_secs_f64()*1000.0;
+        let source=a.find_child(1,"input").unwrap().unwrap().id;
+        let output=a.add_folder(1,"Target").unwrap();
+        let started=Instant::now();
+        assert_eq!(a.transfer_items(1,&["Input".into()],output,false).unwrap(),expected);
+        let clone_ms=started.elapsed().as_secs_f64()*1000.0;
+        let cloned=a.find_child(output,"Input").unwrap().unwrap().id;
+        assert_ne!(source,cloned);
+        assert_eq!(a.list(cloned).unwrap().len(),subdirs);
+        let mut b=Vault::create(&b_path,"another secret".into()).unwrap();
+        let started=Instant::now();
+        assert_eq!(b.copy_from_vault(&mut a,1,&["Input".into()],1).unwrap(),expected);
+        let cross_ms=started.elapsed().as_secs_f64()*1000.0;
+        let before=b.list(1).unwrap();
+        assert!(b.copy_from_vault(&mut a,1,&["Target".into(),"Input".into()],1).is_err());
+        assert_eq!(b.list(1).unwrap(),before,"later collision rolls back earlier folder");
+        assert!(a.transfer_one(1,"Input",source,"inside",false,false).is_err());
+        a.verify_integrity().unwrap();b.verify_integrity().unwrap();
+        drop(a);drop(b);
+        let mut b=Vault::unlock(&b_path,"another secret".into()).unwrap();
+        let export=root.join("export");fs::create_dir(&export).unwrap();
+        assert_eq!(b.export_items(1,&["Input".into()],&export).unwrap(),expected);
+        for d in 0..subdirs{for f in 0..files{
+            let name=format!("dir-{d:02}/FiLe-{f:02}.bin");
+            assert_eq!(fs::read(export.join("Input").join(&name)).unwrap(),fs::read(input.join(name)).unwrap());
+        }}
+        println!("VAULT_INDEXED_TREE {expected} nodes import={import_ms:.3}ms clone={clone_ms:.3}ms cross={cross_ms:.3}ms");
+        drop(b);fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn indexed_folder_export_preserves_nested_payloads_and_rolls_back_conflicts(){
         let root=fixture("indexed-export");

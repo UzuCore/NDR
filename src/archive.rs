@@ -1858,18 +1858,24 @@ pub fn validate_same_archive_transfer(keys: &[String], target_prefix: &str) -> R
         Ok::<_, String>(source.to_lowercase())
     }).collect::<Result<_, _>>()?;
     let prefix = prefix.to_lowercase();
-    let mut destinations = HashSet::new();
+    let source_set: HashSet<&str> = sources.iter().map(String::as_str).collect();
+    let mut sorted: Vec<&str> = source_set.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut destinations = HashSet::with_capacity(sources.len());
     for source in &sources {
         let name = source.rsplit('/').next().ok_or("Archive entry missing filename")?;
         let target = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
         if !destinations.insert(target.clone()) {
             return Err(format!("Several selected entries would overwrite the same archive destination: {target}"));
         }
-        if sources.iter().any(|original| {
-            original == &target
-                || target.starts_with(&format!("{original}/"))
-                || original.starts_with(&format!("{target}/"))
-        }) {
+        // Exact/ancestor checks use the component-aware set lookup. A
+        // descendant, if any, is the first sorted key at target + '/'.
+        // This avoids quadratic scans and temporary strings per source pair.
+        let descendant_prefix = format!("{target}/");
+        let first = sorted.partition_point(|s| *s < descendant_prefix.as_str());
+        if selected_owner(&target, &source_set).is_some()
+            || sorted.get(first).is_some_and(|s| s.starts_with(&descendant_prefix))
+        {
             return Err(format!("Cannot copy or move an archive item onto itself or a selected ancestor/descendant: {target}"));
         }
     }
@@ -4467,6 +4473,45 @@ mod entry_tests {
         }
         assert!(reject_edit_if_device_entries(&skipped).is_err(), "editing an archive with unrepresentable names must be blocked");
         assert!(reject_edit_if_device_entries(&[]).is_ok());
+    }
+
+    #[test]
+    fn indexed_archive_transfer_matches_reference_and_scales() {
+        fn old(keys:&[String],target_prefix:&str)->Result<(),String>{
+            if keys.is_empty(){return Err("No archive entries selected".into());}
+            let raw=target_prefix.replace('\\',"/");let prefix=raw.trim_matches('/');
+            if !prefix.is_empty(){validate_key(prefix)?;}
+            let sources:Vec<String>=keys.iter().map(|key|{
+                let raw=key.replace('\\',"/");let source=raw.trim_end_matches('/');
+                validate_key(source)?;Ok::<_,String>(source.to_lowercase())
+            }).collect::<Result<_,_>>()?;
+            let prefix=prefix.to_lowercase();let mut destinations=HashSet::new();
+            for source in &sources{
+                let name=source.rsplit('/').next().unwrap();
+                let target=if prefix.is_empty(){name.to_owned()}else{format!("{prefix}/{name}")};
+                if !destinations.insert(target.clone()){return Err(format!("Several selected entries would overwrite the same archive destination: {target}"));}
+                if sources.iter().any(|original|original==&target||target.starts_with(&format!("{original}/"))||original.starts_with(&format!("{target}/"))){
+                    return Err(format!("Cannot copy or move an archive item onto itself or a selected ancestor/descendant: {target}"));
+                }
+            }
+            Ok(())
+        }
+        let paths=["a","A/b","a0/x","src/a","src/b","x\\a\\","x/a/b","x/a0","x/a-foo",
+            "\u{0130}/z","\u{212a}/n","../escape","dir/foo","dir/foo/child","dir/foo2"];
+        let mut seed=7u32;
+        for _ in 0..2000{
+            let mut pick=||{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223); paths[(seed>>16) as usize%paths.len()]};
+            let keys:Vec<_>=(0..5).map(|_|pick().to_owned()).collect();
+            let prefix=pick();
+            assert_eq!(validate_same_archive_transfer(&keys,prefix),old(&keys,prefix),"{keys:?} {prefix}");
+        }
+        let keys:Vec<_>=(0..25_000).map(|i|format!("source/nested/file-{i:05}.dat")).collect();
+        let start=std::time::Instant::now();
+        validate_same_archive_transfer(&keys,"output").unwrap();
+        println!("ARCHIVE_PREFLIGHT 25000 distinct entries {:.3}ms",start.elapsed().as_secs_f64()*1000.0);
+        let mut conflict=keys;
+        conflict.push("output/file-24999.dat/subdir".into());
+        assert!(validate_same_archive_transfer(&conflict,"output").is_err());
     }
 
     #[test]

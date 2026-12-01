@@ -1808,7 +1808,7 @@ pub fn ensure_plain_path(path: &Path) -> Result<(), String> {
 pub(crate) fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     let mut metadata = None;
     #[cfg(windows)]
-    let mut wide = Vec::new();
+    let mut wide = AncestorPathBuffer::default();
     for (index, p) in path.ancestors().enumerate() {
         // Only the leaf needs full Metadata (size, timestamps, permissions).
         // On Windows, querying every existing ancestor with symlink_metadata
@@ -1839,12 +1839,56 @@ pub(crate) fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, String
 }
 
 #[cfg(windows)]
-fn check_plain_ancestor_windows(path: &Path, wide: &mut Vec<u16>) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
+struct AncestorPathBuffer {
+    inline: [u16; 260],
+    overflow: Vec<u16>,
+}
+#[cfg(windows)]
+impl Default for AncestorPathBuffer {
+    fn default()->Self { Self{inline:[0;260],overflow:Vec::new()} }
+}
+#[cfg(windows)]
+impl AncestorPathBuffer {
+    fn encode(&mut self, path:&Path)->&[u16] {
+        use std::os::windows::ffi::OsStrExt;
+        // OsStr::len is an upper bound on the number of UTF-16 units.
+        // Long/WTF-8 paths use the unchanged, reusable Vec fallback.
+        if path.as_os_str().len()<self.inline.len() {
+            let mut count=0;
+            for unit in path.as_os_str().encode_wide() {
+                self.inline[count]=unit;count+=1;
+            }
+            self.inline[count]=0;
+            &self.inline[..=count]
+        } else {
+            self.overflow.clear();
+            self.overflow.extend(path.as_os_str().encode_wide().chain(Some(0)));
+            &self.overflow
+        }
+    }
+}
+#[cfg(windows)]
+#[test]
+fn short_ancestor_paths_use_inline_storage_and_long_paths_preserve_utf16(){
+    use std::os::windows::ffi::{OsStrExt,OsStringExt};
+    let mut buffer=AncestorPathBuffer::default();
+    let short=PathBuf::from("C:\\folder\\\u{ac00}\u{1f600}");
+    let long=PathBuf::from(format!("C:\\{}", "long-path\\".repeat(40)));
+    let lone=PathBuf::from(std::ffi::OsString::from_wide(&[67,58,92,0xd800,120]));
+    for path in [&short,&lone,&long,&short,&long]{
+        let expected:Vec<_>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+        assert_eq!(buffer.encode(path),expected);
+        if path==&long{assert!(buffer.overflow.capacity()>=expected.len());}
+    }
+    let mut inline=AncestorPathBuffer::default();
+    let _=inline.encode(&short);
+    assert_eq!(inline.overflow.capacity(),0);
+}
+#[cfg(windows)]
+fn check_plain_ancestor_windows(path: &Path, buffer: &mut AncestorPathBuffer) -> Result<(), String> {
     use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 
-    wide.clear();
-    wide.extend(path.as_os_str().encode_wide().chain(Some(0)));
+    let wide=buffer.encode(path);
     // SAFETY: wide is NUL-terminated and valid until the synchronous API
     // returns. Do not follow/reuse a previously validated ancestor.
     let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
@@ -2822,7 +2866,7 @@ impl Job {
         }
         #[cfg(windows)]
         {
-            let mut wide = Vec::new();
+            let mut wide = AncestorPathBuffer::default();
             for parent in p.ancestors().skip(1) { check_plain_ancestor_windows(parent, &mut wide)?; }
         }
         #[cfg(not(windows))]

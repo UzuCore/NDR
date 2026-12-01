@@ -2241,7 +2241,7 @@ fn my_computer_info_bar_and_crumb_children_follow_the_original() {
     for name in ["beta", "Alpha", "gamma"] {
         fs::create_dir_all(folder.join(name)).unwrap();
     }
-    let names: Vec<String> = app.crumb_children(0, &folder, false).into_iter().map(|(_, n)| n).collect();
+    let names: Vec<String> = app.crumb_children(0, &folder, false).iter().map(|(_, n)| n.clone()).collect();
     assert_eq!(names, vec!["Alpha", "beta", "gamma"]);
     let _ = fs::remove_dir_all(root);
 }
