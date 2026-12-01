@@ -1237,7 +1237,7 @@ impl App {
             let endpoint = format!("{}://{}:{}", protocol.to_ascii_lowercase(), authority, port);
             let caption = if site.name.trim().is_empty() { host.clone() } else { site.name.clone() };
             pane.remote_tabs.insert(key.clone(), RemoteTab {
-                caption: format!("{protocol} ? {caption}"), endpoint,
+                caption: format!("{protocol} \u{00b7} {caption}"), endpoint,
                 local_path: pane.path.clone(), state: RemoteTabState::Connecting { activate: true },
             });
             pane.tab_history.resize(pane.tabs.len(), Default::default());
@@ -1249,7 +1249,7 @@ impl App {
         let initial = site.remote_directory.clone();
         let tx = self.async_tx.clone();
         let log = (protocol != "SFTP").then(Arc::default);
-        self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}?"), &[("host", &host)]);
+        self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}\u{2026}"), &[("host", &host)]);
         let worker = thread::Builder::new().name("ndr-network-login".into()).spawn(move || {
             let result = ndr::remote::with_protocol_log(log.as_ref(), || connect(&config)).and_then(|fs| {
                 let mut fs: Box<dyn PaneFs> = match &log {
@@ -1356,7 +1356,7 @@ impl App {
         pane.ftp_connect_serial = pane.ftp_connect_serial.wrapping_add(1);
         let key = remote_tab_key(pane.ftp_connect_serial);
         pane.remote_tabs.insert(key.clone(), RemoteTab {
-            caption: format!("{} ? {}", remote.protocol, remote.host), endpoint: remote.address(),
+            caption: format!("{} \u{00b7} {}", remote.protocol, remote.host), endpoint: remote.address(),
             local_path: pane.path.clone(), state: RemoteTabState::Parked { remote, log_height: FTP_LOG_HEIGHT, focus: None },
         });
         pane.tab_history.resize(pane.tabs.len(), Default::default());

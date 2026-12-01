@@ -46,7 +46,7 @@ impl Pane {
     pub(super) fn network_tab_caption(&self, tab: usize, my_computer: &str) -> String {
         let path = &self.tabs[tab];
         if let Some(slot) = self.remote_tabs.get(path) {
-            if slot.connecting() { format!("{} ?", slot.caption) } else { slot.caption.clone() }
+            if slot.connecting() { format!("{} \u{2026}", slot.caption) } else { slot.caption.clone() }
         } else { tab_name(path, my_computer) }
     }
 
@@ -109,7 +109,7 @@ impl App {
         if self.panes[index].pending_network_tab(tab) {
             if let Some(slot) = self.panes[index].remote_tabs.get_mut(&key) {
                 slot.state = RemoteTabState::Connecting { activate: true };
-                self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}?"), &[("host", &slot.caption)]);
+                self.status = super::remote_window::net_template(self.language_pack.text("NDR.NET_FTP_CONNECTING", "Connecting to {host}\u{2026}"), &[("host", &slot.caption)]);
             }
             self.active = index;
             return false;
