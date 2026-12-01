@@ -269,6 +269,9 @@ impl App {
                 let message = text(self, "RES.MSG_DELETEITEM");
                 self.push_original_dialog(text(self, "formDelWarning.Form.Caption"), DialogKind::DeleteWarning { message, show_delete: true, default_button: 1 }, |_, _, _| {});
             }
+            "archive-delwarning" => {
+                self.delete_warning(super::original_dialogs::DeleteWarningMode::NetworkDelete,1,"document.txt",|_,_,_|{});
+            }
             "delconfirm" => {
                 self.push_original_dialog(text(self, "formDelConfirm.Form.Caption"), DialogKind::DeleteConfirm { message: ndr::markup::substitute(&text(self, "RES.QUE_DELCONFIRM"), &["document.txt"]), attributes: "R  A".into() }, |_, _, _| {});
             }
@@ -352,7 +355,7 @@ impl App {
                 let form = super::list_export_dialog::ListExportForm::new(rows);
                 self.push_original_dialog(text(self, "formSaveList.Form.Caption"), DialogKind::ListExport(Box::new(form)), |_, _, _| {});
             }
-            "foldertree" | "foldertree-search" | "foldertree-search-many" | "foldertree-favorites" => {
+            "foldertree" | "foldertree-search" | "foldertree-search-many" | "foldertree-favorites" | "foldertree-quickfind" => {
                 let mut lines: Vec<ndr::folder_tree::Line> = [
                     (true, 0, "C:\\"), (true, 1, "Program Files"), (true, 2, "Common Files"), (false, 2, "Internet Explorer"), (true, 2, "Windows NT"),
                     (true, 3, "Accessories"), (true, 1, "Users"), (true, 2, "user"), (true, 3, "Documents"), (true, 3, "Downloads"), (true, 3, "Pictures"),
@@ -367,6 +370,7 @@ impl App {
                 form.drive = "C:\\".into();
                 let target = form.tree.find_path("C:\\Users\\user\\Pictures");
                 form.focus(target, 1);
+                if kind=="foldertree-quickfind"{form.find="down".into();form.quick_search(true);}
                 if kind == "foldertree-search" || kind == "foldertree-search-many" {
                     let mut search = super::folder_tree_dialog::SearchFolder::with_query(if kind == "foldertree-search-many" { "needle".into() } else { "user".into() });
                     search.run(&form.tree);

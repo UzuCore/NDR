@@ -711,6 +711,54 @@ impl Tree {
     }
 }
 
+/// A resumable, allocation-bounded preorder prefix lookup. The caller
+/// must discard it when the tree is replaced or its membership changes.
+/// This preserves the all-items QuickSearch order, including wraparound,
+/// without copying the tree or blocking a UI frame on a million entries.
+pub struct PrefixSearch {
+    origin: usize,
+    next: Option<usize>,
+    wrapped: bool,
+    prefix: String,
+    lower: String,
+    ascii: bool,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PrefixResult { Pending, Found(usize), Missing }
+
+impl PrefixSearch {
+    pub fn new(tree:&Tree,from:usize,prefix:&str,include_from:bool)->Self{
+        let next=if tree.is_live(from){if include_from{Some(from)}else{tree.next_any(from)}}else{None};
+        Self{origin:from,next,wrapped:false,prefix:prefix.to_owned(),lower:prefix.to_lowercase(),ascii:prefix.is_ascii()}
+    }
+    fn matches(&self,name:&str)->bool{
+        // Only examine the relevant prefix bytes on the common ASCII
+        // path; preserve Unicode lowercase semantics for other names.
+        if self.ascii{
+            if let Some(head)=name.get(..self.prefix.len()).filter(|h|h.is_ascii()){
+                return head.eq_ignore_ascii_case(&self.prefix);
+            }
+            if name.is_ascii(){return false;}
+        }
+        name.to_lowercase().starts_with(&self.lower)
+    }
+    pub fn advance(&mut self,tree:&Tree,limit:usize,budget:std::time::Duration)->PrefixResult{
+        let started=std::time::Instant::now();
+        for visited in 0..limit{
+            if self.next.is_none()&&!self.wrapped{
+                self.wrapped=true;self.next=tree.root;
+            }
+            let Some(i)=self.next else{return PrefixResult::Missing;};
+            if self.wrapped&&i==self.origin{return PrefixResult::Missing;}
+            self.next=tree.next_any(i);
+            if Some(i)!=tree.root&&self.matches(&tree.items[i].name){return PrefixResult::Found(i);}
+            if visited%64==63&&started.elapsed()>=budget{return PrefixResult::Pending;}
+        }
+        PrefixResult::Pending
+    }
+}
+
 /// TNXFolderTreeView scan settings.
 #[derive(Clone, Debug, Default)]
 pub struct ScanOptions {
@@ -1315,6 +1363,37 @@ mod tests {
         assert_eq!(path_level("C:\\"), 0);
         assert_eq!(path_level("C:\\Windows"), 1);
         assert_eq!(path_level("C:\\Windows\\System32\\"), 2);
+    }
+
+    #[test]
+    fn prefix_search_slices_match_original_preorder_and_unicode(){
+        let tree=Tree::from_owned_lines(vec![(true,0,"D:\\".into()),(false,1,"alpha".into()),(false,2,"Alpha-child".into()),(false,1,"Beta".into()),(false,1,"\u{212a}elvin".into()),(false,1,"\u{d55c}\u{ae00}".into()),(false,1,"zeta".into())]).unwrap();
+        for from in 0..tree.items.len(){for prefix in ["a","ALPHA","beta","kel","\u{212a}","\u{d55c}","zeta","unmatched",""]{for include in [true,false]{
+            let expected=tree.quick_search(from,prefix,include,true);
+            let mut cursor=PrefixSearch::new(&tree,from,prefix,include);let mut actual=None;
+            for _ in 0..tree.items.len()+2{match cursor.advance(&tree,1,std::time::Duration::ZERO){
+                PrefixResult::Pending=>{},PrefixResult::Found(i)=>{actual=Some(i);break;},PrefixResult::Missing=>break,
+            }}
+            assert_eq!(actual,expected,"{from}: {prefix} {include}");
+        }}}
+    }
+
+    #[test]
+    #[ignore="synthetic million-node quick-prefix latency comparison"]
+    fn batch45584_prefix_search_bounded_million_node_benchmark(){
+        use std::time::{Duration,Instant};
+        let mut lines=Vec::with_capacity(1_000_002);lines.push((true,0,"D:\\".to_owned()));
+        lines.extend((0..1_000_000).map(|i|(false,1,format!("folder-{i:07}"))));
+        lines.push((false,1,"zzz-target".to_owned()));let tree=Tree::from_owned_lines(lines).unwrap();let root=tree.root.unwrap();
+        for query in ["zzz-target","missing"]{
+            let start=Instant::now();let expected=tree.quick_search(root,query,true,true);let old=start.elapsed();
+            let mut cursor=PrefixSearch::new(&tree,root,query,true);let start=Instant::now();let mut slices=0;let mut max=Duration::ZERO;
+            let actual=loop{let began=Instant::now();let result=cursor.advance(&tree,4096,Duration::from_millis(3));max=max.max(began.elapsed());slices+=1;
+                match result{PrefixResult::Pending=>{},PrefixResult::Found(i)=>break Some(i),PrefixResult::Missing=>break None}
+            };
+            assert_eq!(actual,expected);assert!(slices>200);assert!(slices<20000);
+            eprintln!("PREFIX_BENCH nodes={} query={} old_ms={:.3} sliced_total_ms={:.3} slices={} max_slice_ms={:.3}",tree.items.len(),query,old.as_secs_f64()*1000.,start.elapsed().as_secs_f64()*1000.,slices,max.as_secs_f64()*1000.);
+        }
     }
 
     #[test]

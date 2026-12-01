@@ -1078,7 +1078,7 @@ fn to_entry(remote: &PaneRemote, item: &RemoteEntry) -> Entry {
         path: remote.item_path(&item.name),
         is_dir: item.is_dir,
         size: if item.is_dir { 0 } else { item.size },
-        modified: item.modified.filter(|s| *s >= 0).map(|s| std::time::UNIX_EPOCH + Duration::from_secs(s as u64)),
+        modified: item.modified.filter(|s| *s >= 0).and_then(|s| std::time::UNIX_EPOCH.checked_add(Duration::from_secs(s as u64))),
         hidden: dot,
         attributes: if item.is_dir { 0x10 } else { 0 } | if dot { 0x2 } else { 0 },
         drive: false,
@@ -1135,6 +1135,9 @@ pub(super) fn list_remote(remote: &PaneRemote, show_hidden: bool, reuse: bool, c
         }
     }
     if cancelled() { return Err("Transfer cancelled".into()); }
+    // Do not keep space for every server row in a hidden-heavy folder.
+    // The common fully visible case and authoritative snapshot are intact.
+    if entries.capacity()>4096&&entries.len().saturating_mul(2)<entries.capacity(){entries.shrink_to_fit();}
     super::remote_tree::sort_directory_names(&mut directories);
     if cancelled() { return Err("Transfer cancelled".into()); }
     if let Ok(mut tree) = remote.tree.lock() { tree.record_listing(&remote.path, directories, cancel); }

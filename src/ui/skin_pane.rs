@@ -148,6 +148,10 @@ impl<T:std::hash::Hash+Clone> MenuChoices<T>{
             self.items.push((key,value));
         }
     }
+    pub(super) fn block(&mut self,response:&egui::Response){
+        let rect=response.rect.intersect(response.interact_rect);
+        if rect.is_positive(){self.gap.block(rect);}
+    }
     pub(super) fn finish(self,ui:&mut egui::Ui)->Option<T>{
         let gap=self.gap.finish(ui,true,self.chosen.is_some());
         let chosen=self.chosen.or_else(||gap.and_then(|id|self.items.into_iter().find(|(key,_)|*key==id).map(|(_,value)|value)));

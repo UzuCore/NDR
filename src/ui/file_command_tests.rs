@@ -3043,6 +3043,35 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
 
 /// User request: inside an archive new folder, empty file, rename and delete; copy and move into the archive; move out of the archive; copy from a subfolder.
 #[test]
+fn batch45085_archive_delete_uses_three_button_fallback_and_preserves_cancel(){
+    let (root,ctx,mut app)=fixture("archive-delete-fallback","ko");
+    let source=root.join("source");fs::create_dir_all(source.join("nested")).unwrap();
+    for name in ["yes.txt","delete.txt","keep.txt"]{fs::write(source.join("nested").join(name),name).unwrap();}
+    let zip=root.join("left/owned.zip");let cancel=std::sync::atomic::AtomicBool::new(false);
+    ndr::archive::create(&[source.join("nested")],&zip,None,&cancel).unwrap();
+    app.refresh(0);wait_listing(&mut app,&ctx);app.active=0;app.panes[0].cursor=row(&app,0,"owned.zip");app.open_current();wait_listing(&mut app,&ctx);
+    app.panes[0].cursor=row(&app,0,"nested");app.open_current();wait_listing(&mut app,&ctx);
+    let original=fs::read(&zip).unwrap();
+    app.settings.set_flag("ShowDeleteButton",false);app.settings.set_flag("ConfirmDelete",false);
+    let confirm=|app:&App,name:&str|{
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,DialogKind::DeleteWarning{message,show_delete:true,default_button:2} if *message==app.delete_warning_message(DeleteWarningMode::NetworkDelete,1,name)));
+    };
+    app.panes[0].cursor=row(&app,0,"keep.txt");app.delete_items(true);confirm(&app,"keep.txt");
+    answer_warning(&mut app,&ctx,DeleteWarningChoice::No);assert_eq!(fs::read(&zip).unwrap(),original);
+    app.delete_items(false);confirm(&app,"keep.txt");frame(&mut app,&ctx,vec![]);frame(&mut app,&ctx,vec![key(egui::Key::Escape)]);
+    assert!(app.original_dialogs.is_empty());assert_eq!(fs::read(&zip).unwrap(),original);
+    app.panes[0].cursor=row(&app,0,"yes.txt");app.delete_items(true);confirm(&app,"yes.txt");
+    answer_warning(&mut app,&ctx,DeleteWarningChoice::Yes);wait_job(&mut app,&ctx);
+    assert!(app.panes[0].entries.iter().all(|e|e.name!="yes.txt"));
+    app.panes[0].cursor=row(&app,0,"delete.txt");app.delete_items(true);confirm(&app,"delete.txt");
+    frame(&mut app,&ctx,vec![]);frame(&mut app,&ctx,vec![key(egui::Key::D)]);wait_job(&mut app,&ctx);
+    let keys:Vec<_>=ndr::archive::list(&zip,None).unwrap().into_iter().map(|e|e.key.replace('\\', "/")).collect();
+    assert!(keys.iter().any(|k|k=="nested/keep.txt"));assert!(!keys.iter().any(|k|k.ends_with("yes.txt")||k.ends_with("delete.txt")));
+    for name in ["yes.txt","delete.txt","keep.txt"]{assert_eq!(fs::read(source.join("nested").join(name)).unwrap(),name.as_bytes());}
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn archive_items_can_be_created_renamed_deleted_added_and_moved() {
     let (root, ctx, mut app) = fixture("archive-edit", "ko");
     let (left, right) = (root.join("left"), root.join("right"));

@@ -647,6 +647,25 @@ fn wait_ftp_clipboard(app: &mut App, ctx: &egui::Context) {
 }
 
 #[test]
+fn batch46584_remote_hidden_heavy_projection_releases_unused_capacity(){
+    let _guard=REMOTE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let (root,_ctx,app)=ftp_clipboard_fixture("remote-hidden-heavy");
+    {
+        let mut store=FAKE_FTP.lock().unwrap();
+        for i in 0..12_000{store.insert(format!("/pub/.hidden-{i:05}"),(false,Vec::new()));}
+        store.insert("/pub/visible.txt".into(),(false,b"owned".to_vec()));
+        store.insert("/pub/.hidden-folder".into(),(true,Vec::new()));
+    }
+    let remote=app.panes[1].remote.as_ref().unwrap();let cancel=AtomicBool::new(false);
+    let visible=super::ftp_pane::list_remote(remote,false,false,&cancel).unwrap();
+    assert_eq!(visible.len(),1);assert_eq!(visible[0].name,"visible.txt");assert!(visible.capacity()<4096);
+    let all=super::ftp_pane::list_remote(remote,true,false,&cancel).unwrap();
+    assert_eq!(all.len(),12_002);assert!(all.iter().any(|e|e.name==".hidden-folder"&&e.is_dir));
+    assert!(remote.modes.lock().unwrap().for_directory("/pub").unwrap().contains_key(".hidden-folder"));
+    FAKE_FTP.lock().unwrap().clear();drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn ftp_copy_waits_for_committed_local_destination() {
     let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, ctx, mut app) = ftp_clipboard_fixture("pending-download-destination");

@@ -10,6 +10,9 @@ pub(super) const INVALID_NAME_CHARACTERS: &str = "\\/:*?\"<>|";
 pub(super) enum DeleteWarningMode {
     Recycle,
     Delete,
+    /// Three-button fallback for a provider without Recycle Bin support
+    /// (remote, network, or virtual archive members). Both affirmative
+    /// buttons explicitly confirm permanent deletion.
     NetworkDelete,
     Shred,
 }

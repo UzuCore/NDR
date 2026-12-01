@@ -34,6 +34,7 @@ pub(super) struct RemoteTree {
     open: HashSet<String>,
     collapsed: HashSet<String>,
     branches: HashMap<String, Branch>,
+    branch_bytes: usize,
     pending: Option<Request>,
     closed: bool,
     clock: u64,
@@ -57,7 +58,7 @@ impl Default for RemoteTree {
     fn default() -> Self {
         Self {
             visible: true, open: HashSet::from(["/".into()]), collapsed: HashSet::new(), branches: HashMap::new(),
-            pending: None, closed: false, clock: 0, current: String::new(),
+            branch_bytes:0,pending: None, closed: false, clock: 0, current: String::new(),
             hidden: false, caption: String::new(), dirty: true, request_scan_needed: true, rows: Arc::from([]),
             offset: egui::Vec2::ZERO, viewport: egui::Vec2::ZERO, stride: 0.0, width: 0.0,
             width_key: (0,0), reveal: true,
@@ -116,7 +117,7 @@ impl RemoteTree {
     pub(super) fn close(&mut self) {
         self.closed = true;
         self.invalidate();
-        self.branches.clear();
+        self.branches.clear();self.branch_bytes=0;
         self.open.clear();
         self.collapsed.clear();
         self.rows = Arc::from([]);
@@ -139,6 +140,7 @@ impl RemoteTree {
             self.reveal = true;
             self.dirty = true;
             self.request_scan_needed = true;
+            self.prune();
         }
         if self.hidden != hidden || self.caption != caption {
             self.hidden = hidden;
@@ -168,9 +170,12 @@ impl RemoteTree {
                 return;
             }
         }
-        let bytes = path.len() + names.iter().map(|s|s.capacity()+std::mem::size_of::<String>()).sum::<usize>()
+        let bytes = path.capacity() + names.capacity()*std::mem::size_of::<String>() + names.iter().map(|s|s.capacity()).sum::<usize>()
             + error.as_ref().map_or(0, |s|s.len());
-        self.branches.insert(path, Branch { names, error, touched:self.clock, bytes, stale:false });
+        if let Some(old)=self.branches.insert(path, Branch { names, error, touched:self.clock, bytes, stale:false }){
+            self.branch_bytes=self.branch_bytes.saturating_sub(old.bytes);
+        }
+        self.branch_bytes=self.branch_bytes.saturating_add(bytes);
         self.dirty = true;
         self.request_scan_needed = true;
         self.prune();
@@ -179,21 +184,20 @@ impl RemoteTree {
         // Expanded/selected branches remain visible even if a directory
         // has many thousands of children. Only evict disposable snapshots.
         let mut count = self.branches.len();
-        let mut bytes = self.branches.values().map(|b|b.bytes).sum::<usize>();
-        if count <= RETAIN_BRANCHES && bytes <= RETAIN_BYTES { return; }
+        if count <= RETAIN_BRANCHES && self.branch_bytes <= RETAIN_BYTES { return; }
         let mut candidates: Vec<_> = self.branches.iter()
             .filter(|(path,_)|!under(&self.current,path) &&
                 (!self.open.contains(*path) || ancestors(path).iter().any(|ancestor|!self.open.contains(ancestor))))
             .map(|(path,b)|(b.touched,path.clone(),b.bytes)).collect();
         candidates.sort_unstable();
         for (_,path,weight) in candidates {
-            if count <= RETAIN_BRANCHES && bytes <= RETAIN_BYTES { break; }
+            if count <= RETAIN_BRANCHES && self.branch_bytes <= RETAIN_BYTES { break; }
             self.branches.remove(&path);
             self.open.remove(&path);
             self.collapsed.remove(&path);
             self.dirty = true;
             self.request_scan_needed = true;
-            count -= 1; bytes = bytes.saturating_sub(weight);
+            count -= 1; self.branch_bytes = self.branch_bytes.saturating_sub(weight);
         }
     }
 
@@ -592,6 +596,10 @@ mod tests {
         assert_eq!(tree.rows().len(),50_001);
         for i in 0..300{tree.record(format!("/folder-{i:05}"),Ok(vec!["child".into()]));}
         assert!(tree.branches.len()<=RETAIN_BRANCHES);
+        assert_eq!(tree.branch_bytes,tree.branches.values().map(|b|b.bytes).sum::<usize>());
         assert_eq!(tree.rows().len(),50_001);
+        tree.record("/".into(),Ok(vec!["one".into()]));
+        assert_eq!(tree.branch_bytes,tree.branches.values().map(|b|b.bytes).sum::<usize>());
+        tree.close();assert_eq!(tree.branch_bytes,0);
     }
 }

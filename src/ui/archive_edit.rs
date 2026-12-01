@@ -180,12 +180,13 @@ impl App {
         self.start_progress_task(title, progress, move |events, cancel| task(&events, &cancel));
     }
 
-    /// Deletes archive items (immediately, no Recycle Bin; asks with the original TfDelWarning "delete" text).
+    /// Virtual members cannot be sent to the Windows Recycle Bin. Reuse
+    /// the same three-button permanent-delete fallback as remote files.
     pub(super) fn archive_delete(&mut self, pane: usize) {
         let Some((file, _, password)) = self.editable_archive(pane) else { return self.archive_read_only_notice() };
         let keys = self.archive_target_keys(pane);
         let Some(first) = keys.first().map(|k| k.rsplit('/').next().unwrap_or(k).to_owned()) else { return };
-        self.delete_warning(DeleteWarningMode::Delete, keys.len(), &first, move |app, choice, _| {
+        self.delete_warning(DeleteWarningMode::NetworkDelete, keys.len(), &first, move |app, choice, _| {
             if choice == DeleteWarningChoice::No {
                 return;
             }
