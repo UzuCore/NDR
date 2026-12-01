@@ -1174,7 +1174,10 @@ impl App {
         if let Some(action) = favorites_action {
             return self.favorites_action(action, ctx);
         }
-        for path in folder_tree_changed{self.refresh_tree_children(&path);}
+        for path in folder_tree_changed{
+            self.crumb_cache.invalidate_local_branch(&path);
+            self.refresh_tree_children(&path);
+        }
         if let Some(action) = folder_tree_action {
             return self.folder_tree_action(action, ctx);
         }

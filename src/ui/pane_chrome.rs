@@ -90,6 +90,17 @@ impl CrumbCache {
     pub(super) fn cancel_read(&mut self){for lane in 0..2{self.cancel_lane(lane);}}
     pub(super) fn reading(&self)->bool{self.pending.iter().any(Option::is_some)}
     pub(super) fn clear(&mut self){self.cancel_read();self.entries.clear();self.bytes=0;}
+    pub(super) fn invalidate_local_branch(&mut self,path:&Path){
+        // A parent mutation may also retire cached descendants. Keep
+        // other roots, remote sessions, and the drive-list cache intact.
+        let affected=|key:&CrumbKey|matches!(&key.0,CrumbPath::Local(p) if !key.1&&(p==path||p.starts_with(path)));
+        let mut retired=0usize;
+        self.entries.retain(|key,entry|{
+            if affected(key){retired=retired.saturating_add(entry.bytes);false}else{true}
+        });
+        self.bytes=self.bytes.saturating_sub(retired);
+        if self.pending[0].as_ref().is_some_and(|r|affected(&r.key)){self.cancel_lane(0);}
+    }
     // Outer None means the lane is available for a new read; Some(None)
     // means a worker is still draining and the menu must remain pending.
     fn poll_existing(&mut self,lane:usize,key:&CrumbKey,owner:Option<&CrumbOwner>)->Option<Option<Arc<CrumbListing>>>{
@@ -267,6 +278,22 @@ fn local_crumb_worker_is_bounded_and_discards_cancelled_reads(){
         assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));
     }
     assert!(cache.get(&a,None).is_none());
+}
+
+#[test]
+fn f10_branch_invalidation_keeps_unrelated_crumbs_and_remote_sessions(){
+    let mut cache=CrumbCache::default();
+    let rows=||vec![(PathBuf::from("child"),"child".into())];
+    let local=|p:&str,hidden| (CrumbPath::Local(PathBuf::from(p)),false,hidden,None);
+    let parent=local(r"C:\owned",false);let hidden=local(r"C:\owned",true);
+    let child=local(r"C:\owned\sub",false);let sibling=local(r"C:\owned-other",false);
+    let drive=(CrumbPath::Local(PathBuf::from(r"C:\")),true,false,None);
+    let remote=(CrumbPath::Remote("/owned".into()),false,false,Some(0));
+    for key in [&parent,&hidden,&child,&sibling,&drive,&remote]{cache.insert(key.clone(),None,rows());}
+    cache.invalidate_local_branch(Path::new(r"C:\owned"));
+    for key in [&parent,&hidden,&child]{assert!(cache.get(key,None).is_none());}
+    for key in [&sibling,&drive,&remote]{assert!(cache.get(key,None).is_some());}
+    assert_eq!(cache.bytes,cache.entries.values().map(|v|v.bytes).sum::<usize>());
 }
 
 #[test]

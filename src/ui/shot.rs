@@ -368,7 +368,7 @@ impl App {
                 let target = form.tree.find_path("C:\\Users\\user\\Pictures");
                 form.focus(target, 1);
                 if kind == "foldertree-search" || kind == "foldertree-search-many" {
-                    let mut search = super::folder_tree_dialog::SearchFolder { query: if kind == "foldertree-search-many" { "needle".into() } else { "user".into() }, ..Default::default() };
+                    let mut search = super::folder_tree_dialog::SearchFolder::with_query(if kind == "foldertree-search-many" { "needle".into() } else { "user".into() });
                     search.run(&form.tree);
                     if kind == "foldertree-search-many" { search.top_result = 16; }
                     form.search = Some(search);

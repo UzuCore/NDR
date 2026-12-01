@@ -60,6 +60,7 @@ struct TreeLoad {
     preview:bool,
     observed: Observations,
     view: Option<(String,usize,f32)>,
+    parked:Option<ParkedRefresh>,
 }
 
 /// A bounded in-process cache. On-disk snapshots remain under the
@@ -74,6 +75,7 @@ pub(super) struct WarmTree {
     bytes: usize,
     observed: Observations,
     view: (String,usize,f32),
+    parked:Option<ParkedRefresh>,
 }
 impl WarmTree {
     pub(super) fn expired(&self)->bool{self.at.elapsed()>Duration::from_secs(300)}
@@ -81,18 +83,40 @@ impl WarmTree {
 const WARM_TREE_BYTES:usize=32*1024*1024;
 const WARM_TOTAL_BYTES:usize=64*1024*1024;
 const WARM_TREE_COUNT:usize=8;
+const PARKED_WATCH_COUNT:usize=2;
+const PARKED_WATCH_AGE:Duration=Duration::from_secs(300);
 const OBSERVATION_COUNT:usize=512;
 
 #[derive(Default)]
 pub(super) struct WarmTrees { entries:Vec<WarmTree> }
 impl WarmTrees {
     pub(super) fn is_empty(&self)->bool{self.entries.is_empty()}
-    pub(super) fn prune(&mut self){self.entries.retain(|t|!t.expired());}
+    pub(super) fn prune(&mut self){
+        self.entries.retain(|t|!t.expired());
+        for tree in &mut self.entries{
+            if let Some(parked)=&mut tree.parked{
+                if parked.monitor.as_ref().is_some_and(|m|m.finished.load(Ordering::Acquire)){
+                    // Retain already queued changes even if observation
+                    // failed. Reopen must audit the visible working set.
+                    parked.retire_monitor();
+                }
+            }
+        }
+    }
     fn insert(&mut self,tree:WarmTree){
         self.prune();
         if tree.bytes>WARM_TREE_BYTES{return;}
         self.entries.retain(|t|t.key!=tree.key);
         self.entries.push(tree);
+        let mut watching=0;
+        for tree in self.entries.iter_mut().rev(){
+            if let Some(parked)=&mut tree.parked{
+                if parked.monitor.is_some(){
+                    watching+=1;
+                    if watching>PARKED_WATCH_COUNT{parked.retire_monitor();}
+                }
+            }
+        }
         while self.entries.len()>WARM_TREE_COUNT||self.entries.iter().map(|t|t.bytes).sum::<usize>()>WARM_TOTAL_BYTES {
             self.entries.remove(0);
         }
@@ -246,14 +270,69 @@ impl ChangeInbox{
         if self.resync{self.parents.clear();}
     }
 }
+// Watch handles have a separate global budget. Parked observers must
+// never consume the slots for visible directory reads or path validation.
+static MONITOR_READERS:AtomicUsize=AtomicUsize::new(0);
+struct MonitorReader;
+impl MonitorReader{
+    fn acquire()->Option<Self>{
+        MONITOR_READERS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|
+            (n<PARKED_WATCH_COUNT+1).then_some(n+1)).ok()?;
+        Some(Self)
+    }
+}
+impl Drop for MonitorReader{
+    fn drop(&mut self){MONITOR_READERS.fetch_sub(1,Ordering::AcqRel);}
+}
 struct BranchWatch{
+    root:PathBuf,
     stop:Arc<AtomicBool>,
     inbox:Arc<Mutex<ChangeInbox>>,
     ready:Arc<AtomicBool>,
     finished:Arc<AtomicBool>,
+    parked_until:Arc<Mutex<Option<Instant>>>,
+}
+impl BranchWatch{
+    fn take_changes(&self)->Option<ChangeInbox>{
+        self.inbox.lock().ok().map(|mut m|std::mem::take(&mut *m))
+    }
+    fn park(&self)->bool{
+        if !self.ready.load(Ordering::Acquire)||self.finished.load(Ordering::Acquire){return false;}
+        self.parked_until.lock().is_ok_and(|mut at|{*at=Some(Instant::now()+PARKED_WATCH_AGE);true})
+    }
+    fn resume(&self)->bool{
+        if !self.ready.load(Ordering::Acquire)||self.finished.load(Ordering::Acquire){return false;}
+        self.parked_until.lock().is_ok_and(|mut at|{
+            if at.is_some_and(|at|at<=Instant::now()){return false;}
+            *at=None;true
+        })
+    }
 }
 impl Drop for BranchWatch{
     fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);}
+}
+struct ParkedRefresh{
+    monitor:Option<BranchWatch>,
+    dirty:std::collections::VecDeque<PathBuf>,
+    resync:bool,
+}
+impl ParkedRefresh{
+    fn drain_monitor(&mut self){
+        let Some(monitor)=self.monitor.as_ref()else{return;};
+        let Some(batch)=monitor.take_changes()else{self.resync=true;return;};
+        self.resync|=batch.resync;
+        for relative in batch.parents{
+            let path=monitor.root.join(relative);
+            if self.dirty.contains(&path){continue;}
+            if self.dirty.len()>=AUTO_DIRTY_LIMIT{self.resync=true;break;}
+            self.dirty.push_back(path);
+        }
+    }
+    fn retire_monitor(&mut self){
+        if let Some(monitor)=self.monitor.as_ref(){monitor.stop.store(true,Ordering::Relaxed);}
+        self.drain_monitor();
+        self.monitor=None;self.resync=true;
+    }
 }
 struct AutoRead{
     cancel:Arc<AtomicBool>,
@@ -277,6 +356,7 @@ struct AutoRefresh{
     next_audit:Option<Instant>,
     next_read:Option<Instant>,
     watch_retry:Option<Instant>,
+    continuous_warm:bool,
 }
 impl AutoRefresh{
     fn queue_dirty(&mut self,path:PathBuf){
@@ -295,17 +375,45 @@ impl AutoRefresh{
         }
     }
     fn invalidate_view(&mut self){self.view=None;}
+    fn park(&mut self)->ParkedRefresh{
+        self.cancel_read();
+        let monitor=self.monitor.take();
+        let dirty=std::mem::take(&mut self.dirty);
+        let resync=monitor.is_none();
+        let mut parked=ParkedRefresh{monitor,dirty,resync};
+        if parked.monitor.as_ref().is_some_and(|m|!m.park()){parked.retire_monitor();}
+        parked
+    }
+    fn restore(&mut self,mut parked:ParkedRefresh,observed:&mut Observations){
+        if parked.monitor.as_ref().is_some_and(BranchWatch::resume){
+            parked.drain_monitor();
+            self.monitor=parked.monitor.take();
+            self.watch_retry=None;
+        }else{parked.retire_monitor();}
+        for path in parked.dirty{
+            observed.remove(&path);self.queue_dirty(path);
+        }
+        self.continuous_warm=self.monitor.is_some()&&!parked.resync;
+        self.invalidate_view();
+        if parked.resync{self.next_audit=Some(Instant::now());}
+    }
     fn start_monitor(&mut self,root:&Path,ctx:&egui::Context){
         let now=Instant::now();
         if self.monitor.as_ref().is_some_and(|m|m.finished.load(Ordering::Acquire)){
-            self.monitor=None;self.watch_retry=Some(now+Duration::from_secs(30));
+            if let Some(monitor)=self.monitor.take(){
+                if let Some(batch)=monitor.take_changes(){
+                    for relative in batch.parents{self.queue_dirty(monitor.root.join(relative));}
+                }
+            }
+            self.continuous_warm=false;
+            self.watch_retry=Some(now+Duration::from_secs(30));
             self.next_audit=Some(now);
         }
         if self.monitor.is_some()||self.watch_retry.is_some_and(|at|now<at){return;}
         // QueryDosDevice is a local namespace hint, not a remote round trip.
         // The worker still proves fixed-volume support and path safety.
         if !native::direct_disk_hint(root){self.watch_retry=Some(now+Duration::from_secs(60));return;}
-        let Some(slot)=AutomaticReader::acquire()else{
+        let Some(slot)=MonitorReader::acquire()else{
             self.watch_retry=Some(now+Duration::from_secs(1));
             ctx.request_repaint_after(Duration::from_secs(1));return;
         };
@@ -314,7 +422,8 @@ impl AutoRefresh{
         let finished=Arc::new(AtomicBool::new(false));
         let ready=Arc::new(AtomicBool::new(false));
         let (flag,mailbox,done,armed)=(stop.clone(),inbox.clone(),finished.clone(),ready.clone());
-        let root=root.to_owned();let wake=ctx.clone();
+        let parked_until=Arc::new(Mutex::new(None::<Instant>));let parked=parked_until.clone();
+        let root=root.to_owned();let owned_root=root.clone();let wake=ctx.clone();
         let worker=thread::Builder::new().name("ndr-f10-subtree-watch".into()).spawn(move||{
             let _slot=slot;
             let identity=native::folder_size_identity(&root);
@@ -326,19 +435,28 @@ impl AutoRefresh{
                 let mut last_wake=Instant::now()-AUTO_DEBOUNCE;
                 let mut identity_check=Instant::now();
                 while !flag.load(Ordering::Relaxed){
-                    if !watch.wait(150){break;}
+                    let until=parked.lock().ok().and_then(|at|*at);
+                    if until.is_some_and(|at|at<=Instant::now()){break;}
+                    let Some(signalled)=watch.wait_signalled(if until.is_some(){500}else{150})else{break;};
                     if identity_check.elapsed()>=Duration::from_secs(30){
                         if native::folder_size_identity(&root)!=identity{break;}
                         identity_check=Instant::now();
                     }
-                    match watch.poll(){
-                        Ok(Some(batch))=>{
-                            if let Ok(mut m)=mailbox.lock(){m.add(batch);}
+                    if signalled{
+                        match watch.poll(){
+                            Ok(Some(batch))=>{
+                                if let Ok(mut m)=mailbox.lock(){m.add(batch);}
+                            }
+                            Ok(None)=>{}
+                            Err(())=>break,
                         }
-                        Ok(None)=>{}
-                        Err(())=>break,
                     }
-                    if last_wake.elapsed()>=AUTO_DEBOUNCE{
+                    let is_parked=parked.lock().is_ok_and(|at|at.is_some());
+                    // A closed dialog receives no repaint requests or
+                    // filesystem enumerations. An overflowed parked watch
+                    // is no longer useful; fall back to the bounded audit.
+                    if is_parked&&mailbox.lock().is_ok_and(|m|m.resync){break;}
+                    if !is_parked&&last_wake.elapsed()>=AUTO_DEBOUNCE{
                         let notify=mailbox.lock().is_ok_and(|mut m|{
                             if m.wake_pending||(!m.resync&&m.parents.is_empty()){return false;}
                             m.wake_pending=true;true
@@ -347,9 +465,10 @@ impl AutoRefresh{
                     }
                 }
             }
-            armed.store(false,Ordering::Release);done.store(true,Ordering::Release);wake.request_repaint();
+            armed.store(false,Ordering::Release);done.store(true,Ordering::Release);
+            if parked.lock().is_ok_and(|at|at.is_none()){wake.request_repaint();}
         });
-        if worker.is_ok(){self.monitor=Some(BranchWatch{stop,inbox,ready,finished});}
+        if worker.is_ok(){self.monitor=Some(BranchWatch{root:owned_root,stop,inbox,ready,finished,parked_until});}
         else{self.watch_retry=Some(now+Duration::from_secs(30));}
     }
 }
@@ -409,7 +528,44 @@ pub(super) struct FolderTreeForm {
     pub drive_icons: Vec<Option<egui::TextureHandle>>,
 }
 
-/// Original TfSearchFolder (ClientWidth 545 × ClientHeight 226): cbSearch (4,8 441×21), btnSearch (462,6 75×25), lbResult (4,37 533×181).
+/// Original TfSearchFolder layout; live filtering replaces a blocking
+/// whole-tree search on the GUI thread. Work is scoped to this dialog.
+#[derive(Clone,Debug)]
+enum SearchCandidates{
+    Tree(Option<usize>),
+    Matches{ids:Vec<usize>,next:usize},
+}
+impl SearchCandidates{
+    fn take(&mut self,tree:&Tree)->Option<usize>{
+        match self{
+            Self::Tree(at)=>{
+                let i=(*at)?;*at=tree.next_any(i);Some(i)
+            }
+            Self::Matches{ids,next}=>{
+                let i=*ids.get(*next)?;*next+=1;Some(i)
+            }
+        }
+    }
+    fn exhausted(&self)->bool{
+        match self{Self::Tree(at)=>at.is_none(),Self::Matches{ids,next}=>*next>=ids.len()}
+    }
+}
+#[derive(Clone,Debug)]
+struct SearchWork{
+    candidates:SearchCandidates,
+    terms:Vec<String>,
+    path_mode:bool,
+}
+fn path_query(query:&str)->bool{
+    query.contains('\\')||query.split_whitespace().nth(1).is_some()
+}
+fn normalized_query(query:&str)->String{
+    query.trim().replace('/',"\\").to_lowercase()
+}
+const SEARCH_DEBOUNCE:Duration=Duration::from_millis(80);
+const SEARCH_FRAME_BUDGET:Duration=Duration::from_millis(3);
+const SEARCH_FRAME_NODES:usize=4096;
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SearchFolder {
     pub query: String,
@@ -417,38 +573,87 @@ pub(super) struct SearchFolder {
     pub selected: Option<usize>,
     /// Scrolling the list must not change the item that Enter accepts.
     pub top_result: usize,
-    /// Focus on the result list (otherwise cbSearch).
     pub list_focus: bool,
     pub first_frame: bool,
+    active_query:String,
+    work:Option<SearchWork>,
+    due:Option<Instant>,
+    matches:Vec<usize>,
+    focus_when_ready:bool,
 }
-
 impl SearchFolder {
-    /// btnSearchClick 0x452204: if there is text, clear the list and add the full path of every item (in forward order) whose name contains the text (StrStrIW).
-    /// If there is at least one, select the first row and focus the list.
-    pub(super) fn run(&mut self, tree: &Tree) {
-        self.results.clear();
-        self.selected = None;
-        self.top_result = 0;
-        self.list_focus = false;
-        if self.query.is_empty() {
+    pub(super) fn with_query(query:String)->Self{Self{query,..Default::default()}}
+    fn schedule(&mut self,tree:&Tree,now:Instant,immediate:bool){
+        let query=normalized_query(&self.query);
+        if query==self.active_query{
+            if immediate{
+                if self.work.is_some(){self.due=Some(now);}
+                self.focus_when_ready=true;
+            }
             return;
         }
-        let needle = self.query.to_lowercase();
-        let mut at = tree.root;
-        while let Some(i) = at {
-            let name=&tree.items[i].name;
-            let matched=if name.is_ascii()&&needle.is_ascii(){
-                name.as_bytes().windows(needle.len()).any(|w|w.eq_ignore_ascii_case(needle.as_bytes()))
-            }else{name.to_lowercase().contains(&needle)};
-            if matched {
-                self.results.push(tree.full_path(i));
+        let narrow=self.work.is_none()&&!self.active_query.is_empty()
+            &&!path_query(&self.active_query)&&!path_query(&query)
+            &&query.starts_with(&self.active_query);
+        let old_matches=std::mem::take(&mut self.matches);
+        self.results.clear();self.selected=None;self.top_result=0;self.list_focus=false;
+        self.active_query=query;
+        self.focus_when_ready=immediate;
+        if self.active_query.is_empty(){self.work=None;self.due=None;return;}
+        let path_mode=path_query(&self.active_query);
+        let terms=if path_mode{self.active_query.split_whitespace().map(str::to_owned).collect()}
+            else{vec![self.active_query.clone()]};
+        let candidates=if narrow{SearchCandidates::Matches{ids:old_matches,next:0}}else{SearchCandidates::Tree(tree.root)};
+        self.work=Some(SearchWork{candidates,terms,path_mode});
+        self.due=Some(now+if immediate{Duration::ZERO}else{SEARCH_DEBOUNCE});
+    }
+    /// Incrementally search a stable tree. Bound both node count and
+    /// elapsed time, checking the timer in small groups of nodes. Never
+    /// keep a copy of the whole tree or perform filesystem I/O here.
+    fn advance(&mut self,tree:&Tree,now:Instant,limit:usize,budget:Duration)->usize{
+        if self.due.is_some_and(|at|at>now){return 0;}
+        self.due=None;
+        let Some(work)=self.work.as_mut()else{return 0;};
+        let started=Instant::now();
+        let mut visited=0;
+        while visited<limit{
+            let Some(i)=work.candidates.take(tree)else{break;};
+            visited+=1;
+            if tree.is_live(i){
+                let name=&tree.items[i].name;
+                let mut path=None;
+                let matched=if work.path_mode{
+                    let full=tree.full_path(i);
+                    let lower=full.to_lowercase();
+                    let matched=work.terms.iter().all(|term|lower.contains(term));
+                    if matched{path=Some(full);}
+                    matched
+                }else{
+                    let needle=&work.terms[0];
+                    if name.is_ascii()&&needle.is_ascii(){
+                        name.as_bytes().windows(needle.len()).any(|w|w.eq_ignore_ascii_case(needle.as_bytes()))
+                    }else{name.to_lowercase().contains(needle)}
+                };
+                if matched{
+                    self.matches.push(i);
+                    self.results.push(path.unwrap_or_else(||tree.full_path(i)));
+                    if self.selected.is_none(){self.selected=Some(0);}
+                }
             }
-            at = tree.next_any(i);
+            if visited%16==0&&started.elapsed()>=budget{break;}
         }
-        if !self.results.is_empty() {
-            self.selected = Some(0);
-            self.list_focus = true;
-        }
+        if work.candidates.exhausted(){self.work=None;}
+        visited
+    }
+    fn pending(&self)->bool{self.work.is_some()}
+    /// Synchronous reference/diagnostic path used by layout fixtures.
+    /// The interactive dialog always uses schedule + bounded advance.
+    pub(super) fn run(&mut self,tree:&Tree){
+        self.active_query.clear();self.matches.clear();self.work=None;self.due=None;
+        self.results.clear();self.selected=None;self.top_result=0;self.list_focus=false;
+        self.schedule(tree,Instant::now(),true);
+        while self.pending(){self.advance(tree,Instant::now(),usize::MAX,Duration::MAX);}
+        self.list_focus=!self.results.is_empty();self.focus_when_ready=false;
     }
 }
 
@@ -570,8 +775,10 @@ impl FolderTreeForm {
     }
     fn make_warm(&mut self,saved:Option<Arc<AtomicBool>>,tree:Arc<Tree>,bytes:usize)->Option<WarmTree>{
         let file=self.cache_file.clone()?;
+        let parked=self.auto.park();
+        self.auto=AutoRefresh::default();
         Some(WarmTree{file,key:self.warm_key(),tree,dirty:self.dirty,saved,at:Instant::now(),bytes,
-            observed:std::mem::take(&mut self.observed),view:(self.address.clone(),self.top_row,self.scroll_x)})
+            observed:std::mem::take(&mut self.observed),view:(self.address.clone(),self.top_row,self.scroll_x),parked:Some(parked)})
     }
     #[cfg(test)]
     pub(super) fn take_warm(&mut self)->Option<WarmTree>{
@@ -584,10 +791,9 @@ impl FolderTreeForm {
     /// Preserve the last complete snapshot when a refresh is cancelled.
     /// All cache writes are ordered and remain inside the NDR profile.
     pub(super) fn finish_tree(&mut self)->Option<WarmTree>{
-        self.auto=AutoRefresh::default();
         self.cancel_validation();
         self.scan=None;
-        if self.tree.is_empty(){return None}
+        if self.tree.is_empty()||self.cache_file.is_none(){self.auto=AutoRefresh::default();return None;}
         let file=self.cache_file.clone()?;
         let bytes=self.tree.estimated_bytes();
         let tree=Arc::new(std::mem::take(&mut self.tree));
@@ -600,7 +806,7 @@ impl FolderTreeForm {
                 folder_tree::prune_cache(&self.tree_folder,&file);
             }
         }
-        if bytes>WARM_TREE_BYTES{return None;}
+        if bytes>WARM_TREE_BYTES{self.auto=AutoRefresh::default();return None;}
         self.make_warm(Some(saved),tree,bytes)
     }
     fn stash_tree(&mut self){
@@ -699,12 +905,12 @@ impl FolderTreeForm {
                     let file=folder_tree::cache_file(&cache_folder,&root,serial,&options);
                     let memory=warm.filter(|m|!m.expired()&&m.file==file);
                     let loaded=if let Some(m)=memory{
-                        Some((Arc::try_unwrap(m.tree).unwrap_or_else(|tree|(*tree).clone()),m.dirty&&!m.saved.as_ref().is_some_and(|s|s.load(Ordering::Acquire)),m.observed,Some(m.view)))
+                        Some((Arc::try_unwrap(m.tree).unwrap_or_else(|tree|(*tree).clone()),m.dirty&&!m.saved.as_ref().is_some_and(|s|s.load(Ordering::Acquire)),m.observed,Some(m.view),m.parked))
                     }else{
-                        load_cached.then(||folder_tree::load_file(&file)).flatten().map(|t|(t,false,Observations::new(),None))
+                        load_cached.then(||folder_tree::load_file(&file)).flatten().map(|t|(t,false,Observations::new(),None,None))
                     };
                     let loaded=loaded.filter(|(t,..)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
-                    if let Some((mut tree,dirty,observed,view))=loaded{
+                    if let Some((mut tree,dirty,observed,view,parked))=loaded{
                         if !save_state{
                             let mut changed=false;
                             for item in &mut tree.items{
@@ -717,12 +923,12 @@ impl FolderTreeForm {
                         tree.compact_retired();
                         // Publish the complete cached tree before any path
                         // enumeration. Validation merges into the live tree.
-                        TreeLoad{tree,file:Some(file),dirty,cached:true,preview:false,observed,view:if save_state{view}else{None}}
+                        TreeLoad{tree,file:Some(file),dirty,cached:true,preview:false,observed,view:if save_state{view}else{None},parked}
                     }else{
                         if load_cached {
                             let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
                             if let Some(tree)=folder_tree::preview_path(&root,target,&options,&flag,listing_cache.as_deref()){
-                                if tx.send(TreeLoad{tree,file:None,dirty:false,cached:false,preview:true,observed:Observations::new(),view:None}).is_err(){return;}
+                                if tx.send(TreeLoad{tree,file:None,dirty:false,cached:false,preview:true,observed:Observations::new(),view:None,parked:None}).is_err(){return;}
                                 if let Some(ctx)=&wake{ctx.request_repaint();}
                             }
                         }
@@ -733,12 +939,12 @@ impl FolderTreeForm {
                             let covered=tree.find_path(path).is_some_and(|i|options.max_level.is_none_or(|d|d==0||tree.items[i].level<d));
                             if !covered{tree.refresh_path_with_cache(&root,Path::new(path),&options,&flag,listing_cache.as_deref());}
                         }
-                        TreeLoad{tree,file:Some(file),dirty:true,cached:false,preview:false,observed:Observations::new(),view:None}
+                        TreeLoad{tree,file:Some(file),dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None}
                     }
                 }
                 Some(path)=>{
                     let Some(tree)=folder_tree::scan_checked(Path::new(&path),&options,&flag,&mut progress)else{return;};
-                    TreeLoad{tree,file:None,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None}
+                    TreeLoad{tree,file:None,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None}
                 },
             };
             if !flag.load(Ordering::Relaxed){let _=tx.send(result);}
@@ -758,7 +964,7 @@ impl FolderTreeForm {
         }
         let Some(scan) = &mut self.scan else { return false };
         scan.launch();
-        let TreeLoad{tree:mut result,file,dirty,cached,preview,observed,view}=match scan.receiver.try_recv(){
+        let TreeLoad{tree:mut result,file,dirty,cached,preview,observed,view,parked}=match scan.receiver.try_recv(){
             Ok(value)=>value,
             Err(mpsc::TryRecvError::Empty)=>return false,
             Err(mpsc::TryRecvError::Disconnected)=>{
@@ -793,6 +999,7 @@ impl FolderTreeForm {
                 self.tree = result;
                 self.cache_file=file;
                 self.observed=observed;
+                if let Some(parked)=parked{self.auto.restore(parked,&mut self.observed);}
                 if self.tree.is_empty() {
                     self.tree = Tree::with_root(&self.drive);
                 }
@@ -1020,6 +1227,7 @@ impl FolderTreeForm {
         let batch=self.auto.monitor.as_ref().and_then(|m|m.inbox.lock().ok().map(|mut m|std::mem::take(&mut *m)));
         if let Some(batch)=batch{
             if batch.resync{
+                self.auto.continuous_warm=false;
                 self.auto.invalidate_view();self.auto.next_audit=Some(now);
             }else{
                 for relative in batch.parents{
@@ -1044,7 +1252,9 @@ impl FolderTreeForm {
         if self.auto.view!=Some(view){
             let demand=self.auto_visible_paths();
             let initial=self.auto.demand.is_empty();
-            self.auto.visible=demand.iter().filter(|p|initial||self.auto.visible.contains(p)||(!self.auto.demand.contains(p)&&!fresh(&self.observed,p))).cloned().collect();
+            let force_initial=initial&&!self.auto.continuous_warm;
+            self.auto.visible=demand.iter().filter(|p|force_initial||self.auto.visible.contains(p)||(!self.auto.demand.contains(p)&&!fresh(&self.observed,p))).cloned().collect();
+            self.auto.continuous_warm=false;
             self.auto.demand=demand;self.auto.view=Some(view);
             self.auto.view_due=Some(now+AUTO_DEBOUNCE);
         }
@@ -1073,28 +1283,33 @@ impl FolderTreeForm {
         let Some(slot)=AutomaticReader::acquire()else{
             ctx.request_repaint_after(Duration::from_millis(250));return;
         };
-        let mut paths=Vec::with_capacity(AUTO_READ_BATCH);
-        while paths.len()<AUTO_READ_BATCH{
-            let path=self.auto.dirty.pop_front().or_else(||if visible_ready{self.auto.visible.pop_front()}else{None});
-            let Some(path)=path else{break;};
-            if self.auto_parent(&path).is_some()&&!paths.contains(&path){paths.push(path);}
+        let mut work=Vec::with_capacity(AUTO_READ_BATCH);
+        while work.len()<AUTO_READ_BATCH{
+            let next=self.auto.dirty.pop_front().map(|p|(p,true))
+                .or_else(||if visible_ready{self.auto.visible.pop_front().map(|p|(p,false))}else{None});
+            let Some((path,dirty))=next else{break;};
+            if self.auto_parent(&path).is_some()&&!work.iter().any(|(p,_)|p==&path){work.push((path,dirty));}
         }
-        if paths.is_empty(){return;}
-        paths.sort_by_key(|p|p.components().count());
+        if work.is_empty(){return;}
+        work.sort_by_key(|(p,_)|p.components().count());
+        let paths:Vec<_>=work.iter().map(|(p,_)|p.clone()).collect();
         self.auto.visible.retain(|p|!paths.contains(p));
         self.auto.dirty.retain(|p|!paths.contains(p));
         let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();
         let (tx,rx)=mpsc::channel();
-        let options=self.options.clone();let wake=ctx.clone();let work=paths.clone();
+        let options=self.options.clone();let wake=ctx.clone();let cache=self.listing_cache.clone();
         let worker=thread::Builder::new().name("ndr-f10-auto-refresh".into()).spawn(move||{
             let _slot=slot;
             let mut observations=Vec::with_capacity(work.len());
-            for path in work{
+            for (path,dirty) in work{
                 if flag.load(Ordering::Relaxed){return;}
                 let at=Instant::now();
-                // Read fresh on notification/reopen. A failed or partial
-                // enumeration never deletes any part of the cached tree.
-                if let Some(names)=folder_tree::read_child_names(&path,&options,&flag,None){
+                // A signalled branch always gets a fresh physical read.
+                // Ordinary viewport demand can reuse the main listing's
+                // exact identity/access/revision-checked observation.
+                // Remote and unsupported providers fall back to fresh I/O.
+                let shared=if dirty{None}else{cache.as_deref()};
+                if let Some(names)=folder_tree::read_child_names(&path,&options,&flag,shared){
                     observations.push(BranchObservation{path,names,at});
                 }
             }
@@ -2139,12 +2354,21 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
                 }
             }
         }
-        if run {
-            search.run(&form.tree);
-            if search.list_focus {
-                ui.memory_mut(|m| m.surrender_focus(edit_id));
-            } else {
-                edit.request_focus();
+        if input{
+            let now=Instant::now();
+            search.schedule(&form.tree,now,run);
+            search.advance(&form.tree,now,SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);
+            if search.focus_when_ready{
+                if !search.results.is_empty(){
+                    search.list_focus=true;search.focus_when_ready=false;
+                    ui.memory_mut(|m|m.surrender_focus(edit_id));
+                }else if !search.pending(){
+                    search.focus_when_ready=false;edit.request_focus();
+                }
+            }
+            if search.pending(){
+                let delay=search.due.map_or(Duration::ZERO,|at|at.saturating_duration_since(Instant::now()));
+                ui.ctx().request_repaint_after(delay);
             }
         }
         // lbResultDrawItem 0x452660: row height = text height + 6, parent folder (gray) + name (black); the selected row is light text on a dark background.
@@ -2848,6 +3072,176 @@ mod tests {
         assert_eq!(form.focused,Some(selected));assert_eq!(form.address,typed);assert!(form.scan.is_none());
         assert!(form.auto.demand.len()<=AUTO_BRANCH_LIMIT);
         drop(form);thread::sleep(Duration::from_millis(200));fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_closed_warm_tree_observes_offscreen_changes_and_resumes_same_monitor(){
+        let root=owned_root("parked-watch");let drive=root.join("drive");
+        let target=drive.join("a/selected");let offscreen=drive.join("b/deep");
+        let profile=root.join("profile");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(offscreen.join("old/sub")).unwrap();
+        let ctx=egui::Context::default();let mut form=new_form(&drive,&profile);
+        form.wake=Some(ctx.clone());form.rows_visible=2;
+        form.start_scan_cached(None,Some(target.to_string_lossy().into_owned()),true);
+        wait_scan(&mut form);wait_validation(&mut form);
+        let b=form.tree.find_path(&drive.join("b").to_string_lossy()).unwrap();
+        form.tree.set_expanded(b,false,true);
+        pump_auto(&mut form,&ctx,|f|f.auto.monitor.as_ref().is_some_and(|m|m.ready.load(Ordering::Acquire))&&auto_idle(f));
+        assert!(!form.auto.demand.contains(&offscreen));
+        let stop=form.auto.monitor.as_ref().unwrap().stop.clone();
+        let done=form.auto.monitor.as_ref().unwrap().finished.clone();
+        let mailbox=form.auto.monitor.as_ref().unwrap().inbox.clone();
+        let mut pool=form.finish_cache();drop(form);
+        assert!(!stop.load(Ordering::Relaxed),"closing transfers a live observer");
+        assert!(pool.entries[0].parked.as_ref().unwrap().monitor.as_ref().unwrap().parked_until.lock().unwrap().is_some());
+        let start=Instant::now();
+        fs::rename(offscreen.join("old"),offscreen.join("renamed")).unwrap();
+        fs::create_dir_all(offscreen.join("created/sub")).unwrap();
+        let until=Instant::now()+Duration::from_secs(5);
+        while !mailbox.lock().unwrap().parents.contains(Path::new(r"b\deep")){
+            assert!(Instant::now()<until,"parked watcher did not record notification");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let captured=start.elapsed();
+        let mut reopened=new_form(&drive,&profile);reopened.warm=pool;
+        reopened.wake=Some(ctx.clone());reopened.rows_visible=2;
+        let start=Instant::now();
+        reopened.start_scan_cached(None,Some(target.to_string_lossy().into_owned()),true);
+        wait_scan(&mut reopened);let display=start.elapsed();
+        assert!(reopened.auto.monitor.as_ref().is_some_and(|m|Arc::ptr_eq(&m.stop,&stop)));
+        assert!(reopened.tree.find_path(&offscreen.join("old/sub").to_string_lossy()).is_some(),"warm display precedes refresh");
+        pump_auto(&mut reopened,&ctx,|f|f.tree.find_path(&offscreen.join("renamed/sub").to_string_lossy()).is_some()
+            &&f.tree.find_path(&offscreen.join("created/sub").to_string_lossy()).is_some()
+            &&f.tree.find_path(&offscreen.join("old").to_string_lossy()).is_none()&&auto_idle(f));
+        assert_eq!(Path::new(&reopened.address),target);assert!(reopened.scan.is_none());
+        println!("F10_PARKED capture_ms={:.3} warm_display_ms={:.3} reopen_reconcile_ms={:.3}",captured.as_secs_f64()*1000.,display.as_secs_f64()*1000.,start.elapsed().as_secs_f64()*1000.);
+        pool=reopened.finish_cache();drop(reopened);
+        assert!(!stop.load(Ordering::Relaxed));
+        drop(pool);assert!(stop.load(Ordering::Relaxed));
+        let until=Instant::now()+Duration::from_secs(5);
+        while !done.load(Ordering::Acquire){assert!(Instant::now()<until);thread::sleep(Duration::from_millis(10));}
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_parked_watch_budget_evicts_oldest_and_keeps_known_dirty_paths(){
+        let root=owned_root("parked-budget");let mut pool=WarmTrees::default();
+        let mut stops=Vec::new();
+        for n in 0..3{
+            let drive=root.join(format!("drive-{n}"));
+            let mut form=new_form(&drive,&root);
+            form.tree=Tree::with_root(&form.drive);form.tree.assign_rows();
+            form.cache_file=Some(folder_tree::cache_file(&form.tree_folder,&drive,Some(n),&form.options));
+            let mut snapshot=form.take_warm().unwrap();
+            let stop=Arc::new(AtomicBool::new(false));stops.push(stop.clone());
+            let mut inbox=ChangeInbox::default();inbox.parents.insert(PathBuf::from("changed"));
+            snapshot.parked=Some(ParkedRefresh{monitor:Some(BranchWatch{
+                root:drive,stop,inbox:Arc::new(Mutex::new(inbox)),ready:Arc::new(AtomicBool::new(true)),
+                finished:Arc::new(AtomicBool::new(false)),parked_until:Arc::new(Mutex::new(Some(Instant::now()+PARKED_WATCH_AGE)))
+            }),dirty:Default::default(),resync:false});
+            pool.insert(snapshot);
+        }
+        assert!(stops[0].load(Ordering::Relaxed)&&!stops[1].load(Ordering::Relaxed)&&!stops[2].load(Ordering::Relaxed));
+        let evicted=pool.entries[0].parked.as_ref().unwrap();
+        assert!(evicted.resync&&evicted.monitor.is_none());assert_eq!(evicted.dirty.front(),Some(&root.join("drive-0/changed")));
+        drop(pool);assert!(stops.iter().all(|s|s.load(Ordering::Relaxed)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_live_search_debounces_refines_and_matches_paths(){
+        let tree=Tree::from_owned_lines(vec![
+            (true,0,"D:\\".into()),(true,1,"Projects".into()),(true,2,"NDR".into()),
+            (true,3,"Assets".into()),(true,3,"Sources".into()),(true,2,"NSRP".into()),
+            (true,2,"\u{d55c}\u{ae00}\u{c790}\u{b8cc}".into()),(true,1,"NDR-other".into())
+        ]).unwrap();
+        let now=Instant::now();
+        let mut search=SearchFolder::with_query("ndr".into());
+        search.schedule(&tree,now,false);
+        assert_eq!(search.advance(&tree,now,4096,Duration::MAX),0);
+        let later=now+SEARCH_DEBOUNCE;
+        assert_eq!(search.advance(&tree,later,2,Duration::MAX),2);
+        assert!(search.pending());
+        while search.pending(){search.advance(&tree,later,2,Duration::MAX);}
+        assert_eq!(search.results,["D:\\NDR-other","D:\\Projects\\NDR"]);
+        assert!(!search.list_focus,"live input keeps edit focus");
+        search.query="ndr-o".into();search.schedule(&tree,later,true);
+        assert!(matches!(search.work.as_ref().unwrap().candidates,SearchCandidates::Matches{..}));
+        assert_eq!(search.advance(&tree,later,4096,Duration::MAX),2);
+        assert_eq!(search.results,["D:\\NDR-other"]);
+        search.query="Projects NDR assets".into();search.schedule(&tree,later,true);
+        assert!(matches!(search.work.as_ref().unwrap().candidates,SearchCandidates::Tree(_)));
+        search.advance(&tree,later,4096,Duration::MAX);
+        assert_eq!(search.results,["D:\\Projects\\NDR\\Assets"]);
+        search.query="Projects/NSRP".into();search.run(&tree);
+        assert_eq!(search.results,["D:\\Projects\\NSRP"]);
+        search.query="\u{d55c}\u{ae00}".into();search.run(&tree);
+        assert_eq!(search.results,["D:\\Projects\\\u{d55c}\u{ae00}\u{c790}\u{b8cc}"]);
+        search.query="old".into();search.schedule(&tree,later,true);
+        search.advance(&tree,later,1,Duration::MAX);
+        search.query="".into();search.schedule(&tree,later,false);
+        assert!(!search.pending()&&search.results.is_empty()&&search.selected.is_none());
+    }
+
+    #[test]
+    fn f10_live_search_typing_populates_existing_dialog_without_search_button(){
+        let root=owned_root("search-input");let mut form=new_form(&root,&root);
+        form.tree=Tree::from_owned_lines(vec![(true,0,"D:\\".into()),(false,1,"needle-one".into()),(false,1,"other".into())]).unwrap();
+        form.drive="D:\\".into();form.focus(form.tree.root,0);
+        form.search=Some(SearchFolder{first_frame:true,..Default::default()});
+        let ctx=egui::Context::default();
+        let mut fonts=egui::FontDefinitions::default();
+        let proportional=fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(egui::FontFamily::Name(crate::ui::TREE_FONT_FAMILY.into()),proportional);
+        ctx.set_fonts(fonts);
+        let lang=compat::Language::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages"),"en");
+        let colors=TreeColors::read(&ndr::settings::Settings::default());
+        let paint=|form:&mut FolderTreeForm,events:Vec<egui::Event>|{
+            let raw=egui::RawInput{events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0))),..Default::default()};
+            let _=ctx.run(raw,|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
+                let action=folder_tree_ui(ui,form,&lang,&colors,egui::vec2(850.0,620.0),true,&[]);
+                assert!(action.is_none());
+            });});
+        };
+        paint(&mut form,vec![]);paint(&mut form,vec![]);
+        paint(&mut form,vec![egui::Event::Text("needle".into())]);
+        let search=form.search.as_mut().unwrap();
+        assert_eq!(search.query,"needle");assert!(search.pending());
+        search.due=Some(Instant::now());
+        paint(&mut form,vec![]);
+        let search=form.search.as_ref().unwrap();
+        assert_eq!(search.results,["D:\\needle-one"]);assert!(!search.list_focus);
+        assert!(!search.pending());
+        drop(form);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_live_search_large_tree_is_budgeted_and_refinement_matches_reference(){
+        let mut lines=vec![(true,0,"D:\\".into())];
+        for i in 0..100_000{
+            lines.push((false,1,if i%101==0{format!("needle-{i:06}")}else{format!("folder-{i:06}")}));
+        }
+        let tree=Tree::from_owned_lines(lines).unwrap();
+        let now=Instant::now();let mut search=SearchFolder::with_query("needle".into());
+        search.schedule(&tree,now,true);
+        let start=Instant::now();let mut visits=0;let mut frames=0;let mut max=Duration::ZERO;
+        while search.pending(){
+            let at=Instant::now();
+            let n=search.advance(&tree,at,SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);
+            max=max.max(at.elapsed());visits+=n;frames+=1;
+            assert!(n<=SEARCH_FRAME_NODES);
+        }
+        let elapsed=start.elapsed();assert_eq!(visits,100_001);
+        let expected=(0..100_000).filter(|i|i%101==0).map(|i|format!("D:\\needle-{i:06}")).collect::<Vec<_>>();
+        assert_eq!(search.results,expected);
+        assert!(frames>1);
+        search.query="needle-000".into();search.schedule(&tree,Instant::now(),true);
+        let start=Instant::now();let mut narrow_visits=0;
+        while search.pending(){narrow_visits+=search.advance(&tree,Instant::now(),SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);}
+        assert_eq!(narrow_visits,expected.len());
+        assert_eq!(search.results,expected.iter().filter(|p|p.contains("needle-000")).cloned().collect::<Vec<_>>());
+        println!("F10_SEARCH nodes={visits} frames={frames} elapsed_ms={:.3} max_slice_ms={:.3} refined_nodes={narrow_visits} refine_ms={:.3}",elapsed.as_secs_f64()*1000.,max.as_secs_f64()*1000.,start.elapsed().as_secs_f64()*1000.);
     }
 
     #[test]

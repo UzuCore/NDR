@@ -208,9 +208,11 @@ impl TreeChangeWatch{
     pub fn poll(&mut self)->Result<Option<TreeChanges>,()>{
         self.0.poll_with(parse_tree_changes)
     }
-    pub fn wait(&self,millis:u32)->bool{
+    pub fn wait_signalled(&self,millis:u32)->Option<bool>{
         use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0,WAIT_TIMEOUT},System::Threading::WaitForSingleObject};
-        matches!(unsafe{WaitForSingleObject(self.0.event,millis)},WAIT_OBJECT_0|WAIT_TIMEOUT)
+        match unsafe{WaitForSingleObject(self.0.event,millis)}{
+            WAIT_OBJECT_0=>Some(true),WAIT_TIMEOUT=>Some(false),_=>None,
+        }
     }
 }
 #[test]
