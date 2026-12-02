@@ -7,12 +7,12 @@ use std::os::windows::fs::MetadataExt;
 
 const VERSION:u32=3;
 // Separate coverage capacity from expensive native identity proofs.
-const MAX_BYTES:usize=64*1024*1024;
+const MAX_BYTES:usize=128*1024*1024;
 const MAX_NODES:usize=500_000;
-const MAX_PARENTS:usize=65_536; // proof/journal budget, not tree coverage
+const MAX_PARENTS:usize=200_000; // proof/journal budget, not tree coverage
 const MAX_COVERED_PARENTS:usize=MAX_NODES;
 const MAX_STAMP_BYTES:usize=8*1024*1024;
-const MAX_PROOF_BYTES:usize=32*1024*1024;
+const MAX_PROOF_BYTES:usize=96*1024*1024;
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 struct MetadataStamp { identity:folder_journal::Identity, modified:u64, attributes:u32 }
@@ -337,6 +337,15 @@ pub fn save(tree:&Tree,partial:Option<&HashSet<usize>>,state:&State,options:&Sca
 
 pub struct Restored { pub tree:Tree,pub partial:Option<HashSet<usize>>,pub state:State }
 pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Option<Restored>{
+    load_with_hint(legacy,root,options,cancel,&mut |_|{})
+}
+pub fn load_with_hint(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,hint:&mut dyn FnMut(&Tree))->Option<Restored>{
+    let mut restored=decode_snapshot(legacy,root,options,cancel)?;
+    hint(&restored.tree);
+    reconcile(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel)?;
+    Some(restored)
+}
+fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Option<Restored>{
     let file=file(legacy);crate::fsops::ensure_plain_path(&file).ok()?;
     if cancel.load(Ordering::Relaxed){return None;}
     let mut bytes=Vec::new();fs::File::open(&file).ok()?.take((MAX_BYTES+1)as u64).read_to_end(&mut bytes).ok()?;
@@ -366,7 +375,12 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
         if known.len()!=count{return None;}
     }
     // No expensive full-path projection when no proof was retained.
-    let paths:HashSet<_>=if data.stamps.is_empty(){HashSet::new()}else{known.iter().map(|&i|PathBuf::from(tree.full_path(i))).collect()};
+    let mut paths=HashSet::new();
+    if !data.stamps.is_empty(){
+        let mut path=PathBuf::new();let mut ancestors=Vec::new();
+        paths.reserve(known.len());
+        for &i in &known{if cancel.load(Ordering::Relaxed){return None;}tree.write_full_path(i,&mut path,&mut ancestors);paths.insert(path.clone());}
+    }
     let mut state=State{root_identity:identity,cursor:data.cursor,..Default::default()};
     let mut seen_stamps=HashSet::new();
     for (path,stamp) in data.stamps{
@@ -375,9 +389,7 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
         state.record(path,Some(stamp));
     }
     if cancel.load(Ordering::Relaxed){return None;}
-    let mut restored=Restored{tree,partial:(!data.complete).then_some(known),state};
-    reconcile(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel)?;
-    Some(restored)
+    Some(Restored{tree,partial:(!data.complete).then_some(known),state})
 }
 
 /// Compare cached parents, then enumerate only changed direct child lists.
@@ -386,13 +398,35 @@ pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut S
     reconcile_with_progress(tree,partial,state,root,options,cancel,&mut |_|{},None)
 }
 
+fn read_current_stamps<'a>(paths:&[&'a Path],cancel:&AtomicBool,width:usize)->Option<CurrentStamps<'a>>{
+    let collect=|chunk:&[&'a Path]|->Option<Vec<(&'a Path,Option<MetadataStamp>)>>{
+        let mut result=Vec::with_capacity(chunk.len());
+        for &path in chunk{if cancel.load(Ordering::Relaxed){return None;}result.push((path,MetadataStamp::read(path)));}
+        Some(result)
+    };
+    if width<=1||paths.len()<2{return Some(collect(paths)?.into_iter().collect());}
+    std::thread::scope(|scope|{
+        let mut chunks=paths.chunks(paths.len().div_ceil(width));
+        let first=chunks.next()?;
+        let mut helpers=Vec::new();let mut current=CurrentStamps::with_capacity(paths.len());
+        for chunk in chunks{
+            match std::thread::Builder::new().name("ndr-folder-proof".into()).spawn_scoped(scope,move||collect(chunk)){
+                Ok(handle)=>helpers.push(handle),
+                Err(_)=>current.extend(collect(chunk)?),
+            }
+        }
+        current.extend(collect(first)?);
+        for handle in helpers{current.extend(handle.join().ok()??);}
+        (!cancel.load(Ordering::Relaxed)).then_some(current)
+    })
+}
 fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),scope:Option<usize>)->Option<Revalidation>{
     let scope_path=scope.map(|i|PathBuf::from(tree.full_path(i)));
     let scope_level=scope.map(|i|tree.items[i].level);
-    let mut paths=Vec::new();let mut at=scope.or(tree.root);
+    let mut paths=Vec::new();let mut at=scope.or(tree.root);let mut scratch=PathBuf::new();let mut ancestors=Vec::new();
     while let Some(i)=at{
         if cancel.load(Ordering::Relaxed){return None;}
-        if tree.items[i].level<99&&partial.as_ref().map_or_else(||options.max_level.is_none_or(|d|d==0||tree.items[i].level<d),|known|known.contains(&i)){paths.push((i,PathBuf::from(tree.full_path(i))));}
+        if tree.items[i].level<99&&partial.as_ref().map_or_else(||options.max_level.is_none_or(|d|d==0||tree.items[i].level<d),|known|known.contains(&i)){tree.write_full_path(i,&mut scratch,&mut ancestors);paths.push((i,scratch.clone()));}
         at=tree.next_any(i);
         if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
     }
@@ -413,15 +447,10 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     // No proof survives this operation; UNC and missing/failed observations
     // keep their existing fresh checks and never receive a cached shortcut.
     let observed=if !journal&&crate::listing_cache::supported_local_path(root){
-        let mut current=CurrentStamps::with_capacity(paths.len());
-        for (_,path) in &paths{
-            if cancel.load(Ordering::Relaxed){return None;}
-            if state.stamps.contains_key(path){
-                stats.metadata_checks+=1;
-                current.insert(path.as_path(),MetadataStamp::read(path));
-            }
-        }
-        Some(current)
+        let selected:Vec<&Path>=paths.iter().filter_map(|(_,path)|state.stamps.contains_key(path).then_some(path.as_path())).collect();
+        stats.metadata_checks+=selected.len();
+        let width=if selected.len()>=512&&crate::native::folder_size_media(root)==crate::native::FolderSizeMedia::Fast{3}else{1};
+        Some(read_current_stamps(&selected,cancel,width)?)
     }else{None};
     for (i,old_path) in &paths{
         if cancel.load(Ordering::Relaxed){return None;}
@@ -429,18 +458,19 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
         // IDs survive reconciliation. Repeated find_path calls would scan
         // a wide sibling list once for every parent, producing O(N^2) work.
         if !tree.is_live(i){state.forget(old_path);continue;}
-        let path=PathBuf::from(tree.full_path(i));
-        let renamed=path!=*old_path;
+        tree.write_full_path(i,&mut scratch,&mut ancestors);
+        let path=scratch.as_path();
+        let renamed=path!=old_path;
         if renamed{state.forget(old_path);}
         stats.checked+=1;
-        if !renamed&&!dirty.contains(old_path)&&state.stamps.get(&path).is_some_and(|s|s.unchanged(&path,cancel,journal,&mut stats.metadata_checks,observed.as_ref())){continue;}
+        if !renamed&&!dirty.contains(old_path)&&state.stamps.get(path).is_some_and(|s|s.unchanged(path,cancel,journal,&mut stats.metadata_checks,observed.as_ref())){continue;}
         stats.enumerated+=1;
         progress(&path);
-        if let Some((names,stamp))=read_branch(&path,options,cancel,true){
+        if let Some((names,stamp))=read_branch(path,options,cancel,true){
             let before=tree.items.len();
             let changed=tree.reconcile_children(i,names)?;
             if changed{stats.changed+=1;}
-            state.record(path,stamp);
+            state.record(path.to_owned(),stamp);
             if let Some(known)=partial.as_mut(){for n in before..tree.items.len(){tree.items[n].expanded=false;}known.insert(i);}
             else if tree.items.len()>before{
                 // New descendants have not been visited; retain exact
@@ -564,7 +594,11 @@ pub fn extend(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&P
 /// fresh build this does not re-read already verified parents. The cursor
 /// predates those observations, and the root guard still applies.
 pub fn complete_coverage(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<()>{
-    extend(tree,known,state,root,options,cancel,progress)?;
+    complete_coverage_with_checkpoint(tree,known,state,root,options,cancel,progress,&mut |_,_,_|{})
+}
+pub fn complete_coverage_with_checkpoint(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),checkpoint:&mut dyn FnMut(&Tree,&HashSet<usize>,&State))->Option<()>{
+    let width=scan_width(root,true);
+    with_branch_workers(options,cancel,true,width,|workers|extend_frontier_inner(tree,known,state,root,options,cancel,progress,true,width,None,workers,checkpoint))?;
     if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
         ||state.root_identity.is_some()&&root_identity(root)!=state.root_identity{return None;}
     if (0..tree.items.len()).any(|i|tree.is_live(i)&&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d)&&!known.contains(&i)){return None;}
@@ -605,9 +639,11 @@ fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&
     // Remote metadata round trips dominate small branch reads. Keep every
     // before/after physical-path guard, but overlap independent frontier
     // branches. Local disks retain their single-worker traversal.
-    let width=if !fresh{1}else if !crate::listing_cache::supported_local_path(scope){4}
-        else if crate::native::folder_size_media(scope)==crate::native::FolderSizeMedia::Fast{3}else{1};
-    extend_frontier(tree,known,state,scope,options,cancel,progress,fresh,width)
+    extend_frontier(tree,known,state,scope,options,cancel,progress,fresh,scan_width(scope,fresh))
+}
+fn scan_width(scope:&Path,fresh:bool)->usize{
+    if !fresh{1}else if !crate::listing_cache::supported_local_path(scope){4}
+        else if crate::native::folder_size_media(scope)==crate::native::FolderSizeMedia::Fast{3}else{1}
 }
 
 fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize)->Option<()>{
@@ -616,11 +652,11 @@ fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,sco
 
 fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,refresh_stats:Option<&mut Revalidation>)->Option<()>{
     with_branch_workers(options,cancel,fresh,width,|workers|{
-        extend_frontier_inner(tree,known,state,scope,options,cancel,progress,fresh,width,refresh_stats,workers)
+        extend_frontier_inner(tree,known,state,scope,options,cancel,progress,fresh,width,refresh_stats,workers,&mut |_,_,_|{})
     })
 }
 
-fn extend_frontier_inner(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,mut refresh_stats:Option<&mut Revalidation>,workers:&[BranchWorker])->Option<()>{
+fn extend_frontier_inner(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,mut refresh_stats:Option<&mut Revalidation>,workers:&[BranchWorker],checkpoint:&mut dyn FnMut(&Tree,&HashSet<usize>,&State))->Option<()>{
     let start=tree.find_path(&scope.to_string_lossy())?;
     let mut stack=vec![start];
     let mut batch=Vec::with_capacity(width.clamp(1,4));
@@ -661,6 +697,7 @@ fn extend_frontier_inner(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut Sta
             }
             stack.extend(tree.children(i));
         }
+        if !cancel.load(Ordering::Relaxed){checkpoint(tree,known,state);}
     }
     tree.assign_rows();Some(())
 }
@@ -718,7 +755,7 @@ pub fn prune(folder:&Path,keep:&Path){
     }
     files.sort_by_key(|f|f.0);let mut total=files.iter().map(|f|f.1).sum::<u64>();let mut count=files.len();
     for (_,bytes,path) in files{
-        if total<=128*1024*1024&&count<=8{break;}
+        if total<=256*1024*1024&&count<=8{break;}
         if path==keep||crate::fsops::ensure_plain_path(&path).is_err(){continue;}
         if fs::remove_file(path).is_ok(){total=total.saturating_sub(bytes);count-=1;}
     }
@@ -1066,21 +1103,36 @@ mod tests{
             Stamp{parent:MetadataStamp{identity:(1,2,3),modified:4,attributes:0x10},children:vec![(name,0x10)]}
         };
         let mut state=State::default();
-        let paths:Vec<_>=(0..5).map(|i|PathBuf::from(format!(r"C:\owned-proof-{i}"))).collect();
+        let max=MAX_PROOF_BYTES/(7*1024*1024);
+        let paths:Vec<_>=(0..=max).map(|i|PathBuf::from(format!(r"C:\owned-proof-{i}"))).collect();
         for path in &paths{state.record(path.clone(),Some(proof(7*1024*1024)));}
-        assert_eq!(state.stamps.len(),4);
+        assert_eq!(state.stamps.len(),max);
         assert!(state.estimated_bytes()<=MAX_PROOF_BYTES);
-        assert!(!state.stamps.contains_key(&paths[4]));
+        assert!(!state.stamps.contains_key(&paths[max]));
         state.record(paths[0].clone(),None);
-        state.record(paths[4].clone(),Some(proof(7*1024*1024)));
-        assert!(state.stamps.contains_key(&paths[4]));
-        state.record(paths[4].clone(),Some(proof(MAX_STAMP_BYTES+1)));
-        assert!(!state.stamps.contains_key(&paths[4]),"oversize replacement retained an obsolete proof");
+        state.record(paths[max].clone(),Some(proof(7*1024*1024)));
+        assert!(state.stamps.contains_key(&paths[max]));
+        state.record(paths[max].clone(),Some(proof(MAX_STAMP_BYTES+1)));
+        assert!(!state.stamps.contains_key(&paths[max]),"oversize replacement retained an obsolete proof");
         let clone=state.clone();
         assert_eq!(clone.estimated_bytes(),clone.stamps.iter().map(|(p,s)|stamp_bytes(p,s)).sum::<usize>());
         assert!(clone.estimated_bytes()<state.estimated_bytes());
         for path in &paths{state.record(path.clone(),None);}
         assert_eq!(state.estimated_bytes(),0);
+    }
+
+    #[test]
+    #[ignore="read-only user-authorized existing cache benchmark; NDR_F10_QA_COVERAGE points to a copy"]
+    fn actual_large_cache_hint_and_validation_benchmark(){
+        let file=PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));
+        let data:Disk=serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let root=data.root.clone();let options=ScanOptions{show_hidden:data.show_hidden,excluded:data.excluded.clone(),max_level:data.max_level,..Default::default()};
+        let total=data.lines.len();let proofs=data.stamps.len();drop(data);
+        let legacy=file.with_extension("xcd");let cancel=AtomicBool::new(false);
+        let start=Instant::now();let mut hint_ms=0.;let mut hint_nodes=0;
+        let restored=load_with_hint(&legacy,&root,&options,&cancel,&mut |tree|{hint_ms=start.elapsed().as_secs_f64()*1000.;hint_nodes=tree.count();eprintln!("F10_ACTUAL_HINT nodes={hint_nodes} elapsed_ms={hint_ms:.3}");}).expect("valid cache");
+        assert_eq!(hint_nodes,total);
+        eprintln!("F10_ACTUAL_CACHE nodes={total} proofs={proofs} hint_ms={hint_ms:.3} validate_total_ms={:.3} checked={} enumerated={} metadata={} complete={}",start.elapsed().as_secs_f64()*1000.,restored.state.stats.checked,restored.state.stats.enumerated,restored.state.stats.metadata_checks,restored.partial.is_none());
     }
 
     #[test]
@@ -1092,6 +1144,20 @@ mod tests{
         save(&tree,None,&State::default(),&options,&fixture.legacy).unwrap();
         let parsed:Disk=serde_json::from_slice(&fs::read(file(&fixture.legacy)).unwrap()).unwrap();
         assert!(parsed.complete);assert_eq!(parsed.lines.len(),70_001);assert_eq!(parsed.known.len(),70_001);assert!(parsed.stamps.is_empty());
+    }
+
+    #[test]
+    fn cached_search_hint_precedes_reconciliation_and_never_authorizes_stale_membership(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        let old=root.join("old-needle");fs::create_dir(&old).unwrap();
+        let (tree,state)=build_fresh(root,&options,&cancel,&mut |_|{}).unwrap();
+        save(&tree,None,&state,&options,&fixture.legacy).unwrap();
+        fs::remove_dir(&old).unwrap();fs::create_dir(root.join("new-needle")).unwrap();
+        let mut hinted=false;
+        let restored=load_with_hint(&fixture.legacy,root,&options,&cancel,&mut |cached|{
+            hinted=true;assert!(cached.find_path(&old.to_string_lossy()).is_some());
+        }).unwrap();
+        assert!(hinted);assert!(restored.tree.find_path(&old.to_string_lossy()).is_none());assert!(restored.tree.find_path(&root.join("new-needle").to_string_lossy()).is_some());
     }
 
     #[test]

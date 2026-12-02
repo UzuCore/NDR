@@ -614,6 +614,28 @@ fn streamed_name_order(list: &[Entry], descending: bool, logical: bool, priority
     true
 }
 
+// A strictly ordered primary metadata key needs no secondary name keys.
+// Equal metadata falls back to the full stable native comparator.
+fn strictly_ordered_metadata(list:&[Entry],mode:&str,descending:bool,priority:bool)->bool{
+    if !matches!(mode,"Size"|"Modified"|"Attributes"){return false;}
+    list.windows(2).all(|pair|{
+        let (a,b)=(&pair[0],&pair[1]);
+        if priority{
+            match priority_rank(a).cmp(&priority_rank(b)){
+                Ordering::Less=>return true,
+                Ordering::Greater=>return false,
+                Ordering::Equal=>{}
+            }
+        }
+        let order=match mode{
+            "Size"=>a.size.cmp(&b.size),
+            "Modified"=>a.modified.cmp(&b.modified),
+            _=>a.attributes.cmp(&b.attributes),
+        };
+        if descending{order==Ordering::Greater}else{order==Ordering::Less}
+    })
+}
+
 fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, color: &dyn Fn(&Entry) -> u32, priority: bool) {
     if list.len() < 2 {
         return;
@@ -627,7 +649,8 @@ fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, c
         }
         return;
     }
-    if mode == "Name" && list.len() >= 65_536 && streamed_name_order(list,descending,logical,priority) { return; }
+    if list.len()>=4096&&(strictly_ordered_metadata(list,mode,descending,priority)
+        ||mode=="Name"&&streamed_name_order(list,descending,logical,priority)){return;}
     // UTF-8 byte length bounds the UTF-16 pool, including both
     // terminators. Most directories fit 32-bit word offsets even when
     // they contain millions of rows. Keep a full-width fallback instead
@@ -1420,6 +1443,23 @@ mod tests {
         assert_same_rows(&large,&reference);
     }
 
+    #[test]
+    fn metadata_order_fast_path_rejects_ties_and_inversions(){
+        let mut rows:Vec<_>=(0..8192u64).map(|i|Entry{
+            path:PathBuf::from(format!("file-{i:05}.txt")),name:format!("file-{i:05}.txt"),is_dir:false,
+            size:i,modified:None,hidden:false,attributes:0,drive:false,
+        }).collect();
+        assert!(strictly_ordered_metadata(&rows,"Size",false,true));
+        assert!(!strictly_ordered_metadata(&rows,"Modified",false,true));
+        assert!(!strictly_ordered_metadata(&rows,"Attributes",false,true));
+        assert!(!strictly_ordered_metadata(&rows,"Size",true,true));
+        rows.reverse();assert!(strictly_ordered_metadata(&rows,"Size",true,true));
+        let cap=rows.iter().map(|e|e.name.len()+2).sum();let mut reference=rows.clone();
+        sort_group_words::<u32>(&mut reference,"Size",true,true,&|_|0,true,cap);
+        sort_group(&mut rows,"Size",true,true,&|_|0,true);assert_same_rows(&rows,&reference);
+        rows[1].size=rows[0].size;assert!(!strictly_ordered_metadata(&rows,"Size",true,true));
+        rows[1].size=rows[0].size+1;assert!(!strictly_ordered_metadata(&rows,"Size",true,true));
+    }
     #[test]
     fn pooled_sort_preserves_stable_ties_and_windows_order() {
         let mut original: Vec<_> = (0..137).map(|i| {

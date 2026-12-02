@@ -1714,8 +1714,9 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         if !self.folder_browse_cache.is_empty(){
-            self.folder_browse_cache.prune();
-            ctx.request_repaint_after(Duration::from_secs(30));
+            // Access/insert already prune synchronously; closed warm trees
+            // need only the same 30-second idle maintenance as other caches.
+            ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
         }
         // Observe a newly-started foreground job before consuming its
         // completion event, even for very short copy/move operations.
@@ -1723,6 +1724,7 @@ impl App {
         if self.folder_size_prune_at.elapsed() >= Duration::from_secs(30) {
             self.prune_folder_observations();
             self.prune_closed_tree_cache();
+            self.folder_browse_cache.prune();
             // Drop expired browse snapshots during idle maintenance without
             // waiting on a connection performing network I/O.
             let now=Instant::now();
