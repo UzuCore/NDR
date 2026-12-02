@@ -361,10 +361,13 @@ pub fn load_with_hint(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&Atomi
     load_with_hint_mode(legacy,root,options,cancel,true,hint)
 }
 pub fn load_with_hint_mode(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,allow_mft:bool,hint:&mut dyn FnMut(&Tree))->Option<Restored>{
+    load_with_hint_progress(legacy,root,options,cancel,allow_mft,hint,&mut |_|{})
+}
+pub fn load_with_hint_progress(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,allow_mft:bool,hint:&mut dyn FnMut(&Tree),progress:&mut dyn FnMut(&Path))->Option<Restored>{
     let mut restored=decode_snapshot(legacy,root,options,cancel,allow_mft)?;
     // Privileged MFT snapshots cannot be used as unverified search hints.
     if !restored.state.mft{hint(&restored.tree);}
-    reconcile(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel)?;
+    reconcile_with_progress(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel,progress,None)?;
     if restored.state.mft&&restored.partial.is_some(){return None;}
     Some(restored)
 }
