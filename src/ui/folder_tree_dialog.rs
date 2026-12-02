@@ -2517,11 +2517,19 @@ impl FolderTreeForm {
         }
         let mut scan = self.scan.take().expect("scan");
         let preserving_disk_view = scan.initial_load && self.main_window && self.restoring_disk;
-        if scan.incremental_refresh && refresh_unchanged && !scan.cancel.load(Ordering::Relaxed) {
+        let same_disk_model = preserving_disk_view
+            && scan.part.is_none()
+            && scan.preview_ready
+            && self.tree.same_membership(&result);
+        if (scan.incremental_refresh && refresh_unchanged || same_disk_model)
+            && !scan.cancel.load(Ordering::Relaxed)
+        {
             // No membership changes: keep the live tree allocation, its
             // exact expansion/selection and viewport, including edits made
             // while the worker was validating the snapshot.
             self.cache_file = file;
+            self.disk_hint = false;
+            self.restoring_disk = false;
             self.observed = observed;
             self.partial = partial;
             self.persistent = persistent;
@@ -2534,7 +2542,7 @@ impl FolderTreeForm {
                 {
                     if let Some(i) = self.tree.find_path(&target) {
                         self.focus(Some(i), 1);
-                    } else if !self.find_active() {
+                    } else if !preserving_disk_view && !self.find_active() {
                         self.start_validation(target);
                     }
                 }
@@ -4241,7 +4249,7 @@ impl FolderTreeForm {
             self.request_full(AfterFullScan::Expand(self.tree.full_path(item)));
             return;
         }
-        if expanded {
+        if expanded && !(self.restoring_disk && self.scan.is_some()) {
             self.auto
                 .queue_dirty(PathBuf::from(self.tree.full_path(item)));
         }
@@ -9470,6 +9478,57 @@ mod tests {
         );
         drop(again);
         drop(reopened);
+        drop(form);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_unchanged_disk_audit_keeps_exact_preview_allocation() {
+        let root = owned_root("disk-preview-no-change");
+        let drive = root.join("drive");
+        let profile = root.join("profile");
+        let selected = drive.join("a");
+        fs::create_dir_all(selected.join("child")).unwrap();
+        fs::create_dir_all(drive.join("b/deep")).unwrap();
+        let mut form = new_form(&drive, &profile);
+        form.main_window = true;
+        form.expand_on_open = true;
+        form.save_state = false;
+        let stop = AtomicBool::new(false);
+        let (tree, state) =
+            folder_snapshot::build_fresh(&drive, &form.options, &stop, &mut |_| {}).unwrap();
+        let cache = folder_tree::cache_file(
+            &form.tree_folder,
+            &drive,
+            native::volume_serial(&drive),
+            &form.options,
+        );
+        folder_snapshot::save(&tree, None, &state, &form.options, &cache).unwrap();
+        form.start_scan_cached(None, Some(selected.to_string_lossy().into_owned()), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !form.poll_scan() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(form.disk_hint);
+        let pointer = form.tree.items.as_ptr();
+        let b = form
+            .tree
+            .find_path(&drive.join("b").to_string_lossy())
+            .unwrap();
+        form.expand(b, false, false);
+        form.expand(b, true, false);
+        assert!(
+            form.auto.dirty.is_empty(),
+            "restore already owns the branch audit"
+        );
+        form.expand(b, false, false);
+        wait_scan(&mut form);
+        assert!(!form.disk_hint && !form.restoring_disk && form.partial.is_none());
+        assert_eq!(form.tree.items.as_ptr(), pointer);
+        assert!(!form.tree.items[b].expanded);
+        assert_eq!(Path::new(&form.address), selected);
+        assert!(form.validation.is_none());
         drop(form);
         fs::remove_dir_all(root).unwrap();
     }

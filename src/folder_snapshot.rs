@@ -700,10 +700,7 @@ pub fn save(
     let mut lines = Vec::with_capacity(tree.count());
     let mut known = Vec::new();
     let mut stamps = Vec::new();
-    let mut at = tree.root;
-    let mut path = PathBuf::new();
-    let mut ancestors = Vec::new();
-    while let Some(i) = at {
+    let mut append_line = |i: usize, path: Option<&Path>| {
         let item = &tree.items[i];
         let covered = partial.map_or_else(
             || options.max_level.is_none_or(|d| d == 0 || item.level < d),
@@ -711,15 +708,25 @@ pub fn save(
         );
         if covered {
             known.push(lines.len());
-            if !state.stamps.is_empty() {
-                tree.write_full_path(i, &mut path, &mut ancestors);
-                if let Some((key, stamp)) = state.stamps.get_key_value(&path) {
-                    stamps.push((key.as_path(), stamp));
-                }
+            if let Some((key, stamp)) = path.and_then(|path| state.stamps.get_key_value(path)) {
+                stamps.push((key.as_path(), stamp));
             }
         }
         lines.push((item.expanded, item.level, item.name.as_str()));
-        at = tree.next_any(i);
+    };
+    if state.stamps.is_empty() {
+        // Network snapshots without local proofs do not need full paths
+        // just to serialize names and coverage IDs.
+        let mut at = tree.root;
+        while let Some(i) = at {
+            append_line(i, None);
+            at = tree.next_any(i);
+        }
+    } else {
+        tree.visit_paths(tree.root.ok_or("missing root")?, |i, path| {
+            append_line(i, Some(path));
+            true
+        });
     }
     if known.len() > MAX_COVERED_PARENTS {
         return Err("folder coverage parent limit".into());
@@ -800,9 +807,13 @@ fn decode_snapshot(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut bytes = Vec::new();
-    fs::File::open(&file)
-        .ok()?
+    let input = fs::File::open(&file).ok()?;
+    let length = usize::try_from(input.metadata().ok()?.len()).ok()?;
+    if length > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(length.saturating_add(1));
+    input
         .take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -852,10 +863,7 @@ fn decode_snapshot(
     {
         return None;
     }
-    let tree = Tree::from_owned_lines(data.lines)?;
-    if !tree.unique_sorted_siblings() {
-        return None;
-    }
+    let tree = Tree::from_cache_lines(data.lines)?;
     if data.complete {
         // The coverage IDs were already checked for strict increasing
         // order. Compare the two streams exactly, without allocating a
@@ -888,19 +896,23 @@ fn decode_snapshot(
                 return None;
             }
         }
-        let mut path = PathBuf::new();
-        let mut ancestors = Vec::new();
+        // The disk IDs need not be in sorted sibling order. A compact
+        // membership bitmap preserves the original coverage IDs even if
+        // the legacy input needed sibling sorting.
+        let mut known = vec![false; tree.items.len()];
         for &i in &data.known {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            tree.write_full_path(i, &mut path, &mut ancestors);
-            paths.remove(path.as_path());
-            if paths.is_empty() {
-                break;
-            }
+            known[i] = true;
         }
-        if !paths.is_empty() {
+        tree.visit_paths(tree.root?, |i, path| {
+            if cancel.load(Ordering::Relaxed) || paths.is_empty() {
+                return false;
+            }
+            if known[i] {
+                paths.remove(path);
+            }
+            true
+        });
+        if cancel.load(Ordering::Relaxed) || !paths.is_empty() {
             return None;
         }
     }
@@ -1081,23 +1093,14 @@ fn prune_retired_stamps(
             .filter(|p| scope_path.is_none_or(|scope| p.starts_with(scope)))
             .map(PathBuf::as_path)
             .collect();
-        let mut scratch = PathBuf::new();
-        let mut ancestors = Vec::new();
-        let level = scope.map(|i| tree.items[i].level);
-        let mut at = scope.or(tree.root);
-        while let Some(i) = at {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            if unseen.is_empty() {
-                break;
-            }
-            tree.write_full_path(i, &mut scratch, &mut ancestors);
-            unseen.remove(scratch.as_path());
-            at = tree.next_any(i);
-            if let Some(level) = level {
-                at = at.filter(|&n| tree.items[n].level > level);
-            }
+        if let Some(start) = scope.or(tree.root) {
+            tree.visit_paths(start, |_, path| {
+                if cancel.load(Ordering::Relaxed) || unseen.is_empty() {
+                    return false;
+                }
+                unseen.remove(path);
+                true
+            });
         }
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -1120,32 +1123,29 @@ fn reconcile_with_progress(
     scope: Option<usize>,
 ) -> Option<Revalidation> {
     let scope_path = scope.map(|i| PathBuf::from(tree.full_path(i)));
-    let scope_level = scope.map(|i| tree.items[i].level);
     let mut paths = Vec::new();
-    let mut at = scope.or(tree.root);
-    let mut scratch = PathBuf::new();
-    let mut ancestors = Vec::new();
-    while let Some(i) = at {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        if tree.items[i].level < 99
-            && partial.as_ref().map_or_else(
-                || {
-                    options
-                        .max_level
-                        .is_none_or(|d| d == 0 || tree.items[i].level < d)
-                },
-                |known| known.contains(&i),
-            )
-        {
-            tree.write_full_path(i, &mut scratch, &mut ancestors);
-            paths.push((i, scratch.clone()));
-        }
-        at = tree.next_any(i);
-        if let Some(level) = scope_level {
-            at = at.filter(|&n| tree.items[n].level > level);
-        }
+    if let Some(start) = scope.or(tree.root) {
+        tree.visit_paths(start, |i, path| {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if tree.items[i].level < 99
+                && partial.as_ref().map_or_else(
+                    || {
+                        options
+                            .max_level
+                            .is_none_or(|d| d == 0 || tree.items[i].level < d)
+                    },
+                    |known| known.contains(&i),
+                )
+            {
+                paths.push((i, path.to_owned()));
+            }
+            true
+        });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
     if scope.is_none() && paths.len() > MAX_COVERED_PARENTS {
         return None;

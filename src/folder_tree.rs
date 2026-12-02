@@ -136,6 +136,21 @@ impl Tree {
         self.root.is_none()
     }
 
+    /// IDs and topology must match exactly before attaching coverage from
+    /// a worker to a displayed tree. Expansion/row geometry is UI-owned.
+    pub fn same_membership(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.removed == other.removed
+            && self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| {
+                a.name == b.name
+                    && a.level == b.level
+                    && a.parent == b.parent
+                    && a.child == b.child
+                    && a.next == b.next
+            })
+    }
+
     /// Number of live items (TNXTreeItems +8).
     pub fn count(&self) -> usize {
         self.removed.iter().filter(|r| !**r).count()
@@ -216,12 +231,22 @@ impl Tree {
     }
 
     pub fn from_owned_lines(lines: Vec<Line>) -> Option<Tree> {
+        Self::build_owned_lines(lines, false)
+    }
+
+    /// Reject duplicate cache siblings while linking/sorting, without a
+    /// second comparison pass on the common sorted input.
+    pub(crate) fn from_cache_lines(lines: Vec<Line>) -> Option<Tree> {
+        Self::build_owned_lines(lines, true)
+    }
+
+    fn build_owned_lines(lines: Vec<Line>, reject_duplicates: bool) -> Option<Tree> {
         let mut tree = Tree::default();
         let base = lines.first()?.1;
         // Link siblings in input order, then sort each sibling set once.
         // Sorted cache files no longer incur quadratic insertion costs.
-        let mut parents: Vec<usize> = Vec::new();
-        let mut tails: Vec<Option<usize>> = Vec::with_capacity(lines.len());
+        // Only the current ancestor chain needs last-child cursors.
+        let mut parents: Vec<(usize, Option<usize>)> = Vec::new();
         tree.items.reserve(lines.len());
         tree.removed.reserve(lines.len());
         for (expanded, level, name) in lines {
@@ -240,21 +265,21 @@ impl Tree {
                 row: 0,
             });
             tree.removed.push(false);
-            tails.push(None);
             if relative == 0 {
                 tree.root = Some(item);
             } else {
-                let parent = parents[relative - 1];
+                let (parent, tail) = &mut parents[relative - 1];
+                let parent = *parent;
                 tree.items[item].parent = Some(parent);
-                if let Some(tail) = tails[parent] {
+                if let Some(tail) = *tail {
                     tree.items[tail].next = Some(item);
                 } else {
                     tree.items[parent].child = Some(item);
                 }
-                tails[parent] = Some(item);
+                *tail = Some(item);
             }
             parents.truncate(relative);
-            parents.push(item);
+            parents.push((item, None));
         }
         for parent in 0..tree.items.len() {
             let Some(first) = tree.items[parent].child else {
@@ -273,6 +298,13 @@ impl Tree {
             let mut children: Vec<_> = tree.children(parent).collect();
             children
                 .sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
+            if reject_duplicates
+                && children
+                    .windows(2)
+                    .any(|w| same_name(&tree.items[w[0]].name, &tree.items[w[1]].name))
+            {
+                return None;
+            }
             tree.items[parent].child = children.first().copied();
             for (n, &i) in children.iter().enumerate() {
                 tree.items[i].next = children.get(n + 1).copied();
@@ -281,17 +313,6 @@ impl Tree {
         tree.root?;
         tree.assign_rows();
         Some(tree)
-    }
-
-    /// Cache input must not contain duplicate case-insensitive siblings.
-    /// from_owned_lines has sorted each sibling chain.
-    pub(crate) fn unique_sorted_siblings(&self) -> bool {
-        self.items.iter().enumerate().all(|(i, item)| {
-            !self.is_live(i)
-                || item
-                    .next
-                    .is_none_or(|n| name_order(&item.name, &self.items[n].name).is_lt())
-        })
     }
 
     /// FUN_007e5330 and FUN_007e5230: all items in preorder (regardless of visibility) as lines.
@@ -504,6 +525,38 @@ impl Tree {
         }
     }
 
+    /// Walk valid directory components in subtree preorder, reusing their
+    /// parent prefix instead of rebuilding each full path from the root.
+    pub(crate) fn visit_paths(&self, start: usize, mut visit: impl FnMut(usize, &Path) -> bool) {
+        let mut path = PathBuf::new();
+        let mut ancestors = Vec::new();
+        self.write_full_path(start, &mut path, &mut ancestors);
+        let base = self.items[start].level;
+        let mut i = start;
+        loop {
+            if !visit(i, &path) {
+                return;
+            }
+            let Some(next) = self.next_any(i).filter(|&n| self.items[n].level > base) else {
+                return;
+            };
+            let old_level = self.items[i].level;
+            let new_level = self.items[next].level;
+            let mut reusable = true;
+            if new_level <= old_level {
+                for _ in 0..=old_level - new_level {
+                    reusable &= path.pop();
+                }
+            }
+            if reusable {
+                path.push(&self.items[next].name);
+            } else {
+                self.write_full_path(next, &mut path, &mut ancestors);
+            }
+            i = next;
+        }
+    }
+
     /// FUN_007e5594: the item for a path. The root when the path is not longer than the root. Names are case-insensitive.
     pub fn find_path(&self, path: &str) -> Option<usize> {
         let root = self.root?;
@@ -607,20 +660,27 @@ impl Tree {
         if !same_name(&self.items[root].name, &previous.items[old_root].name) {
             return;
         }
-        let mut stack = vec![(root, old_root)];
-        let mut changed = false;
-        while let Some((i, j)) = stack.pop() {
-            changed |= self.items[i].expanded != previous.items[j].expanded;
-            self.items[i].expanded = previous.items[j].expanded;
-            let (mut child, mut old) = (self.items[i].child, previous.items[j].child);
-            while let (Some(c), Some(o)) = (child, old) {
-                match name_order(&self.items[c].name, &previous.items[o].name) {
-                    std::cmp::Ordering::Less => child = self.items[c].next,
-                    std::cmp::Ordering::Greater => old = previous.items[o].next,
-                    std::cmp::Ordering::Equal => {
-                        stack.push((c, o));
-                        child = self.items[c].next;
-                        old = previous.items[o].next;
+        let mut changed = self.items[root].expanded != previous.items[old_root].expanded;
+        self.items[root].expanded = previous.items[old_root].expanded;
+        // Retain only the two sibling cursors per ancestor. A directory
+        // with 100k children no longer queues 100k matched pairs at once.
+        let mut stack = vec![(self.items[root].child, previous.items[old_root].child)];
+        while let Some((child, old)) = stack.last_mut() {
+            let (Some(c), Some(o)) = (*child, *old) else {
+                stack.pop();
+                continue;
+            };
+            match name_order(&self.items[c].name, &previous.items[o].name) {
+                std::cmp::Ordering::Less => *child = self.items[c].next,
+                std::cmp::Ordering::Greater => *old = previous.items[o].next,
+                std::cmp::Ordering::Equal => {
+                    *child = self.items[c].next;
+                    *old = previous.items[o].next;
+                    changed |= self.items[c].expanded != previous.items[o].expanded;
+                    self.items[c].expanded = previous.items[o].expanded;
+                    let children = (self.items[c].child, previous.items[o].child);
+                    if children.0.is_some() && children.1.is_some() {
+                        stack.push(children);
                     }
                 }
             }
@@ -2268,12 +2328,106 @@ mod tests {
                 assert_eq!(t.full_path(i), expected.to_string_lossy());
                 at = t.next_any(i);
             }
+            let mut visited = Vec::new();
+            t.visit_paths(t.root.unwrap(), |i, path| {
+                assert_eq!(path.as_os_str(), Path::new(&t.full_path(i)).as_os_str());
+                visited.push(i);
+                true
+            });
+            assert_eq!(visited.len(), t.count());
+            assert!(!visited.contains(&dead));
             let a = t.children(t.root.unwrap()).next().unwrap();
             let b = t.items[a].next.unwrap();
+            t.visit_paths(a, |i, path| {
+                assert!(i == a || t.has_as_parent(i, a));
+                assert_eq!(path.as_os_str(), Path::new(&t.full_path(i)).as_os_str());
+                true
+            });
             t.set_expanded(a, false, true);
             assert!(!t.items[a].expanded && t.items[b].expanded);
             assert!(t.expand_all());
         }
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic traversal benchmark"]
+    fn benchmark_reused_preorder_paths_100k() {
+        use std::{hint::black_box, time::Instant};
+        let mut lines = vec![(true, 0, "C:\\".into())];
+        for i in 0..100 {
+            lines.push((true, 1, format!("group-{i:03}")));
+            for j in 0..10 {
+                lines.push((true, 2, format!("branch-{j:02}")));
+                for k in 0..100 {
+                    lines.push((true, 3, format!("folder-{k:03}")));
+                }
+            }
+        }
+        let tree = Tree::from_cache_lines(lines).unwrap();
+        for trial in 0..5 {
+            let reference = || {
+                let mut path = PathBuf::new();
+                let mut ancestors = Vec::new();
+                let mut at = tree.root;
+                let mut total = 0usize;
+                while let Some(i) = at {
+                    tree.write_full_path(i, &mut path, &mut ancestors);
+                    total += black_box(path.as_os_str().len());
+                    at = tree.next_any(i);
+                }
+                total
+            };
+            let candidate = || {
+                let mut total = 0usize;
+                tree.visit_paths(tree.root.unwrap(), |_, path| {
+                    total += black_box(path.as_os_str().len());
+                    true
+                });
+                total
+            };
+            let measure = |f: &dyn Fn() -> usize| {
+                let start = Instant::now();
+                (f(), start.elapsed().as_secs_f64() * 1000.)
+            };
+            let (before, after) = if trial % 2 == 0 {
+                (measure(&reference), measure(&candidate))
+            } else {
+                let after = measure(&candidate);
+                (measure(&reference), after)
+            };
+            assert_eq!(before.0, after.0);
+            println!(
+                "F10_PATH_WALK nodes={} before_ms={:.3} after_ms={:.3}",
+                tree.count(),
+                before.1,
+                after.1
+            );
+        }
+    }
+
+    #[test]
+    fn cache_linking_rejects_duplicates_and_keeps_original_ids() {
+        let lines = vec![
+            (true, 0, "C:\\".into()),
+            (true, 1, "Zulu".into()),
+            (true, 2, "deep".into()),
+            (true, 1, "Alpha".into()),
+        ];
+        let mut tree = Tree::from_cache_lines(lines.clone()).unwrap();
+        assert_eq!(tree.find_path("C:\\Alpha"), Some(3));
+        assert_eq!(tree.find_path("C:\\Zulu\\deep"), Some(2));
+        assert_eq!(
+            tree.to_lines(),
+            Tree::from_owned_lines(lines.clone()).unwrap().to_lines()
+        );
+        let previous = tree.clone();
+        tree.set_expanded(1, false, true);
+        assert!(tree.same_membership(&previous));
+        tree.remove(2);
+        assert!(!tree.same_membership(&previous));
+        let mut duplicate = lines;
+        duplicate.push((false, 1, "ALPHA".into()));
+        assert!(Tree::from_cache_lines(duplicate).is_none());
     }
 
     #[test]

@@ -377,6 +377,24 @@ struct EncodedFtp {
     host: String,
 }
 
+const FTP_REPLY_LIMIT: usize = 1024 * 1024;
+
+// Bound the read itself, not only the post-read length. A peer which
+// omits the newline must not grow the control buffer without limit.
+fn read_reply_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> FtpResult<usize> {
+    let remaining = FTP_REPLY_LIMIT
+        .checked_sub(bytes.len())
+        .ok_or(FtpError::BadResponse)?;
+    let count = reader
+        .take((remaining + 1) as u64)
+        .read_until(b'\n', bytes)
+        .map_err(FtpError::ConnectionError)?;
+    if bytes.len() > FTP_REPLY_LIMIT {
+        return Err(FtpError::BadResponse);
+    }
+    Ok(count)
+}
+
 // Append multiline reply rows directly to the response buffer. Retain
 // exact byte decoding, line boundaries, reply termination and size limit.
 fn read_reply_tail(
@@ -387,19 +405,12 @@ fn read_reply_tail(
 ) -> FtpResult<()> {
     loop {
         let start = bytes.len();
-        if reader
-            .read_until(b'\n', bytes)
-            .map_err(FtpError::ConnectionError)?
-            == 0
-        {
+        if read_reply_line(reader, bytes)? == 0 {
             return Err(FtpError::BadResponse);
         }
         let line = &bytes[start..];
         let finished = line.starts_with(terminator);
         log(line);
-        if bytes.len() > 1024 * 1024 {
-            return Err(FtpError::BadResponse);
-        }
         if finished {
             return Ok(());
         }
@@ -428,7 +439,7 @@ fn batch671_reply_tail_preserves_raw_bytes_boundaries_and_limits() {
     assert_eq!(next, "200 next\r\n");
     let mut truncated = std::io::Cursor::new(b"missing\n");
     assert!(read_reply_tail(&mut truncated, &mut Vec::new(), b"220 ", |_| {}).is_err());
-    let mut oversized = vec![b'x'; 1024 * 1024];
+    let mut oversized = vec![b'x'; FTP_REPLY_LIMIT];
     oversized.extend_from_slice(b"\n220 done\n");
     assert!(
         read_reply_tail(
@@ -439,6 +450,14 @@ fn batch671_reply_tail_preserves_raw_bytes_boundaries_and_limits() {
         )
         .is_err()
     );
+    let mut reader = BufReader::new(std::io::repeat(b'x'));
+    let mut bounded = Vec::new();
+    assert!(read_reply_line(&mut reader, &mut bounded).is_err());
+    assert_eq!(bounded.len(), FTP_REPLY_LIMIT + 1);
+    let mut bytes = b"220-start\r\n".to_vec();
+    let mut reader = BufReader::new(std::io::repeat(b'x'));
+    assert!(read_reply_tail(&mut reader, &mut bytes, b"220 ", |_| {}).is_err());
+    assert_eq!(bytes.len(), FTP_REPLY_LIMIT + 1);
 }
 
 #[cfg(test)]
@@ -536,9 +555,7 @@ impl EncodedFtp {
 
     fn response(&mut self, expected: &[Status]) -> FtpResult<Response> {
         let mut bytes = Vec::new();
-        self.control
-            .read_until(b'\n', &mut bytes)
-            .map_err(FtpError::ConnectionError)?;
+        read_reply_line(&mut self.control, &mut bytes)?;
         if bytes.len() < 4 || !bytes[..3].iter().all(u8::is_ascii_digit) {
             return Err(FtpError::BadResponse);
         }
