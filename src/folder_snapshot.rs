@@ -167,24 +167,31 @@ pub struct Stamp {
 type CurrentStamps<'a>=HashMap<&'a Path,Option<MetadataStamp>>;
 impl Stamp {
     fn unchanged(&self,path:&Path,cancel:&AtomicBool,journal_proven:bool,metadata_checks:&mut usize,observed:Option<&CurrentStamps<'_>>)->bool{
-        if !crate::listing_cache::supported_local_path(path)||cancel.load(Ordering::Relaxed){return false;}
-        let current=if let Some(stamp)=observed.and_then(|all|all.get(path)){stamp.clone()}
-        else{*metadata_checks=metadata_checks.saturating_add(1);MetadataStamp::read(path)};
-        if current.as_ref()!=Some(&self.parent){return false;}
+        if !crate::listing_cache::supported_local_path(path){return false;}
+        self.unchanged_local(path,cancel,journal_proven,metadata_checks,observed)
+    }
+    fn unchanged_local(&self,path:&Path,cancel:&AtomicBool,journal_proven:bool,metadata_checks:&mut usize,observed:Option<&CurrentStamps<'_>>)->bool{
+        if cancel.load(Ordering::Relaxed){return false;}
+        let parent_matches=if let Some(stamp)=observed.and_then(|all|all.get(path)){stamp.as_ref()==Some(&self.parent)}
+        else{*metadata_checks=metadata_checks.saturating_add(1);MetadataStamp::read(path).as_ref()==Some(&self.parent)};
+        if !parent_matches{return false;}
         if journal_proven{return true;}
+        let mut child=path.to_path_buf();
         for (name,attributes) in &self.children{
             if cancel.load(Ordering::Relaxed){return false;}
-            let child=path.join(name);
+            child.push(name);
             if let Some(Some(stamp))=observed.and_then(|all|all.get(child.as_path())){
                 // This child is itself a covered parent and was freshly
                 // checked for list access, identity and every path component
                 // in this reconciliation. Reuse that same attribute result.
                 if stamp.attributes!=*attributes{return false;}
+                child.pop();
                 continue;
             }
             *metadata_checks=metadata_checks.saturating_add(1);
-            let Ok(meta)=fs::symlink_metadata(child)else{return false;};
+            let Ok(meta)=fs::symlink_metadata(&child)else{return false;};
             if !meta.is_dir()||meta.file_attributes()!=*attributes{return false;}
+            child.pop();
         }
         true
     }
@@ -447,6 +454,36 @@ fn read_current_stamps<'a>(paths:&[&'a Path],cancel:&AtomicBool,width:usize)->Op
         (!cancel.load(Ordering::Relaxed)).then_some(current)
     })
 }
+fn audit_cached_stamps(paths:&[(usize,PathBuf)],state:&State,dirty:&HashSet<PathBuf>,cancel:&AtomicBool,journal:bool,observed:&CurrentStamps<'_>,width:usize)->Option<Vec<(bool,usize)>>{
+    let collect=|chunk:&[(usize,PathBuf)]|->Option<Vec<(bool,usize)>>{
+        let mut result=Vec::with_capacity(chunk.len());
+        for (_,path) in chunk{
+            if cancel.load(Ordering::Relaxed){return None;}
+            let mut checks=0;
+            let unchanged=!dirty.contains(path)&&state.stamps.get(path).is_some_and(|stamp|stamp.unchanged_local(path,cancel,journal,&mut checks,Some(observed)));
+            result.push((unchanged,checks));
+        }
+        Some(result)
+    };
+    if width<=1||paths.len()<2{return collect(paths);}
+    std::thread::scope(|scope|{
+        let mut chunks=paths.chunks(paths.len().div_ceil(width));
+        let first=chunks.next()?;
+        let mut helpers=Vec::new();
+        for chunk in chunks{
+            match std::thread::Builder::new().name("ndr-folder-audit".into()).spawn_scoped(scope,move||collect(chunk)){
+                Ok(handle)=>helpers.push((Some(handle),None)),
+                Err(_)=>helpers.push((None,Some(collect(chunk)?))),
+            }
+        }
+        let mut result=collect(first)?;
+        for (handle,inline) in helpers{
+            if let Some(handle)=handle{result.extend(handle.join().ok()??);}
+            else{result.extend(inline?);}
+        }
+        (!cancel.load(Ordering::Relaxed)).then_some(result)
+    })
+}
 fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),scope:Option<usize>)->Option<Revalidation>{
     let scope_path=scope.map(|i|PathBuf::from(tree.full_path(i)));
     let scope_level=scope.map(|i|tree.items[i].level);
@@ -461,7 +498,7 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     // A branch-only refresh cannot consume the drive-wide journal cursor:
     // an unrelated dirty parent may still need that history on the next F5.
     // Fresh metadata proofs keep F6 local, including repeated small edits.
-    let known:Vec<_>=if scope.is_none(){paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.clone(),s.parent.identity))).collect()}else{Vec::new()};
+    let known:Vec<_>=if scope.is_none()&&state.cursor.is_some(){paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.clone(),s.parent.identity))).collect()}else{Vec::new()};
     let replay=if scope.is_none()&&known.len()<=MAX_PARENTS&&!known.is_empty(){state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok())}else{None};
     let journal=replay.is_some()&&known.len()==paths.len();
     let dirty:HashSet<_>=replay.as_ref().map(|r|r.dirty_paths.iter().cloned().collect()).unwrap_or_default();
@@ -473,24 +510,38 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     // list, so no extra copies of potentially long paths are retained.
     // No proof survives this operation; UNC and missing/failed observations
     // keep their existing fresh checks and never receive a cached shortcut.
-    let observed=if !journal&&crate::listing_cache::supported_local_path(root){
-        let selected:Vec<&Path>=paths.iter().filter_map(|(_,path)|state.stamps.contains_key(path).then_some(path.as_path())).collect();
+    let local=crate::listing_cache::supported_local_path(root);
+    let width=if local&&paths.len()>=512&&crate::native::folder_size_media(root)==crate::native::FolderSizeMedia::Fast{3}else{1};
+    let observed=if local{
+        let selected:Vec<&Path>=paths.iter().filter_map(|(_,path)|(state.stamps.contains_key(path)&&!dirty.contains(path)).then_some(path.as_path())).collect();
         stats.metadata_checks+=selected.len();
-        let width=if selected.len()>=512&&crate::native::folder_size_media(root)==crate::native::FolderSizeMedia::Fast{3}else{1};
         Some(read_current_stamps(&selected,cancel,width)?)
     }else{None};
-    for (i,old_path) in &paths{
+    // Reuse the same read-only parent observations for the child-attribute
+    // audit. Bound parallel readers to confirmed non-seeking local media.
+    let audited=if width>1{Some(audit_cached_stamps(&paths,state,&dirty,cancel,journal,observed.as_ref()?,width)?)}else{None};
+    for (index,(i,old_path)) in paths.iter().enumerate(){
         if cancel.load(Ordering::Relaxed){return None;}
         let i=*i;
         // IDs survive reconciliation. Repeated find_path calls would scan
         // a wide sibling list once for every parent, producing O(N^2) work.
         if !tree.is_live(i){state.forget(old_path);continue;}
-        tree.write_full_path(i,&mut scratch,&mut ancestors);
-        let path=scratch.as_path();
+        // Before the first membership change, the collected preorder
+        // path is still exact. After a change, case-only renames can retain
+        // IDs, so reconstruct paths and invalidate observations for renamed
+        // descendants rather than applying a proof to the old spelling.
+        let path=if stats.changed==0{old_path.as_path()}else{
+            tree.write_full_path(i,&mut scratch,&mut ancestors);scratch.as_path()
+        };
         let renamed=path!=old_path;
         if renamed{state.forget(old_path);}
         stats.checked+=1;
-        if !renamed&&!dirty.contains(old_path)&&state.stamps.get(path).is_some_and(|s|s.unchanged(path,cancel,journal,&mut stats.metadata_checks,observed.as_ref())){continue;}
+        let unchanged=if renamed{false}else if let Some(audited)=audited.as_ref(){
+            let (same,checks)=audited[index];stats.metadata_checks+=checks;same
+        }else{
+            !dirty.contains(old_path)&&state.stamps.get(path).is_some_and(|s|s.unchanged(path,cancel,journal,&mut stats.metadata_checks,observed.as_ref()))
+        };
+        if unchanged{continue;}
         stats.enumerated+=1;
         progress(&path);
         if let Some((names,stamp))=read_branch(path,options,cancel,true){
@@ -938,6 +989,29 @@ mod tests{
             Err(error)=>panic!("owned symlink fixture failed: {error}"),
         }
         assert_eq!(fs::read(relocated.join("untouched.txt")).unwrap(),b"owned target stays intact");
+    }
+
+    #[test]
+    fn parallel_cached_audit_matches_serial_with_dirty_missing_and_cancelled_proofs(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let stop=AtomicBool::new(false);
+        for n in 0..12{fs::create_dir_all(root.join(format!("p{n:02}/child"))).unwrap();}
+        let (tree,mut state)=build_fresh(root,&options,&stop,&mut |_|{}).unwrap();
+        let mut paths=Vec::new();let mut at=tree.root;
+        while let Some(i)=at{paths.push((i,PathBuf::from(tree.full_path(i))));at=tree.next_any(i);}
+        let dirty=HashSet::from([root.join("p03")]);
+        state.forget(&root.join("p04"));
+        fs::remove_dir(root.join("p05/child")).unwrap();
+        let selected:Vec<&Path>=paths.iter().filter_map(|(_,p)|state.stamps.contains_key(p).then_some(p.as_path())).collect();
+        let observed=read_current_stamps(&selected,&stop,3).unwrap();
+        let sequential=audit_cached_stamps(&paths,&state,&dirty,&stop,false,&observed,1).unwrap();
+        let parallel=audit_cached_stamps(&paths,&state,&dirty,&stop,false,&observed,3).unwrap();
+        assert_eq!(sequential,parallel);
+        for name in ["p03","p04","p05"]{
+            let index=paths.iter().position(|(_,p)|*p==root.join(name)).unwrap();
+            assert!(!parallel[index].0);
+        }
+        stop.store(true,Ordering::Relaxed);
+        assert!(audit_cached_stamps(&paths,&state,&dirty,&stop,false,&observed,3).is_none());
     }
 
     #[test]

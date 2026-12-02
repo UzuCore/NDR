@@ -636,6 +636,35 @@ fn strictly_ordered_metadata(list:&[Entry],mode:&str,descending:bool,priority:bo
     })
 }
 
+// A metadata-sorted view commonly contains long equal-size, equal-time,
+ // or equal-attribute runs. Verify the exact native name tie-breaker with
+ // two reusable UTF-16 buffers instead of building an entire key pool and
+ // sorting indices again. Fall back at the first inversion.
+fn ordered_metadata_with_ties(list:&[Entry],mode:&str,descending:bool,logical:bool,priority:bool)->bool{
+    if !matches!(mode,"Size"|"Modified"|"Attributes"){return false;}
+    let mut left=Vec::new();let mut right=Vec::new();
+    for pair in list.windows(2){
+        let (a,b)=(&pair[0],&pair[1]);
+        if priority{
+            match priority_rank(a).cmp(&priority_rank(b)){
+                Ordering::Less=>continue,Ordering::Greater=>return false,Ordering::Equal=>{}
+            }
+        }
+        let primary=match mode{"Size"=>a.size.cmp(&b.size),"Modified"=>a.modified.cmp(&b.modified),_=>a.attributes.cmp(&b.attributes)};
+        let order=primary.then_with(||{
+            let mut cmp=|a:&str,b:&str,natural:bool|{
+                if a==b{return Ordering::Equal;}
+                left.clear();right.clear();
+                left.extend(a.encode_utf16().chain(Some(0)));right.extend(b.encode_utf16().chain(Some(0)));
+                compare_wide(&left,&right,natural)
+            };
+            cmp(sort_base(a),sort_base(b),logical).then_with(||cmp(sort_extension(a),sort_extension(b),false))
+        });
+        if (if descending{order.reverse()}else{order})==Ordering::Greater{return false;}
+    }
+    true
+}
+
 fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, color: &dyn Fn(&Entry) -> u32, priority: bool) {
     if list.len() < 2 {
         return;
@@ -650,6 +679,7 @@ fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, c
         return;
     }
     if list.len()>=4096&&(strictly_ordered_metadata(list,mode,descending,priority)
+        ||ordered_metadata_with_ties(list,mode,descending,logical,priority)
         ||mode=="Name"&&streamed_name_order(list,descending,logical,priority)){return;}
     // UTF-8 byte length bounds the UTF-16 pool, including both
     // terminators. Most directories fit 32-bit word offsets even when
@@ -1441,6 +1471,28 @@ mod tests {
         sort_group_words::<u32>(&mut reference,"Name",false,true,&|_|0,true,cap);
         sort_group(&mut large,"Name",false,true,&|_|0,true);
         assert_same_rows(&large,&reference);
+    }
+
+    #[test]
+    fn metadata_tie_fast_path_matches_pooled_native_sort(){
+        let names=["a1.txt","a01.TXT","a10.txt","A2.zip","noext","folder","a1.txt"];
+        let fixture:Vec<_>=(0..4200).map(|i|{
+            let mut e=entry(names[(i*13)%names.len()],false,(i%3)as u64,[0,FILE_ATTRIBUTE_PINNED,FILE_ATTRIBUTE_RECALL_ON_OPEN][i%3]);
+            e.path=PathBuf::from(format!("tie-{i}"));e
+        }).collect();
+        for mode in ["Size","Modified","Attributes"]{
+            for descending in [false,true]{for logical in [false,true]{for priority in [false,true]{
+                let mut expected=fixture.clone();
+                let capacity=expected.iter().map(|e|e.name.len()+2).sum();
+                sort_group_words::<u32>(&mut expected,mode,descending,logical,&|_|0,priority,capacity);
+                assert!(ordered_metadata_with_ties(&expected,mode,descending,logical,priority));
+                let mut actual=expected.clone();
+                sort_group(&mut actual,mode,descending,logical,&|_|0,priority);
+                assert_same_rows(&actual,&expected);
+                actual.reverse();
+                assert!(!ordered_metadata_with_ties(&actual,mode,descending,logical,priority));
+            }}}
+        }
     }
 
     #[test]

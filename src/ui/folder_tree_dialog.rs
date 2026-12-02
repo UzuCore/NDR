@@ -562,6 +562,8 @@ pub(super) struct FolderTreeForm {
     /// The opened folder per drive (+0x348, red text).
     pub opened: Vec<String>,
     pub scan: Option<TreeScan>,
+    // At most one deferred refresh; a whole-tree refresh subsumes a scope.
+    queued_refresh:Option<Option<String>>,
     pub options: ScanOptions,
     use_ntfs_mft:bool,
     pub column: f32,
@@ -835,6 +837,7 @@ impl FolderTreeForm {
             find_attempted:false,find_ime_base:None,find_work:None,
             opened,
             scan: None,
+            queued_refresh:None,
             options: ScanOptions { show_hidden: settings.flag("ShowHiddenFoldersInTree", false), excluded, max_level: Some(depth) },
             use_ntfs_mft:settings.flag("UseNtfsMftFolderIndex",false),
             column: settings.values.get("FolderTreeItemWidth").and_then(|v| v.as_f64()).unwrap_or(130.0) as f32,
@@ -906,7 +909,7 @@ impl FolderTreeForm {
     pub(super) fn finish_tree(&mut self)->Option<WarmTree>{
         self.clear_quick_find();
         self.cancel_validation();
-        self.scan=None;self.after_full=None;self.search_hint=None;
+        self.scan=None;self.queued_refresh=None;self.after_full=None;self.search_hint=None;
         if self.tree.is_empty()||self.cache_file.is_none(){self.auto=AutoRefresh::default();return None;}
         let file=self.cache_file.clone()?;
         let bytes=self.tree.estimated_bytes().saturating_add(self.persistent.estimated_bytes()).saturating_add(self.partial.as_ref().map_or(0,|set|set.capacity().saturating_mul(2*std::mem::size_of::<usize>())));
@@ -986,6 +989,7 @@ impl FolderTreeForm {
         if let Some(search)=self.search.as_mut(){search.invalidate_model();}
         self.auto=AutoRefresh::default();
         self.cancel_validation();
+        self.queued_refresh=None;
         if let Some(old)=self.scan.take(){old.cancel.store(true,Ordering::Relaxed);}
         self.observed.clear();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1197,7 +1201,11 @@ impl FolderTreeForm {
 
     fn refresh_scope(&mut self,scope:Option<String>){
         self.clear_quick_find();
-        if self.scan.is_some(){return;}
+        if self.scan.is_some(){
+            self.queued_refresh=Some(if matches!(self.queued_refresh,Some(None))||scope.is_none(){None}else{scope});
+            return;
+        }
+        self.queued_refresh=None;
         if self.tree.is_empty(){if scope.is_none(){self.start_scan_cached(None,self.opened_path(),true);}return;}
         self.after_full=None;self.cancel_validation();self.auto.cancel_read();
         let root=PathBuf::from(&self.drive);let options=self.options.clone();
@@ -1268,11 +1276,22 @@ impl FolderTreeForm {
 
     /// If the scan finished, insert it into the tree. Returns true when done.
     pub(super) fn poll_scan(&mut self) -> bool {
+        let changed=self.poll_scan_inner();
+        if self.scan.is_none()&&self.search.is_none(){
+            if let Some(scope)=self.queued_refresh.take(){
+                self.refresh_scope(scope);
+                return true;
+            }
+        }
+        changed
+    }
+
+    fn poll_scan_inner(&mut self)->bool{
         if self.scan.as_ref().is_some_and(|s|s.preview_ready&&!s.cancel.load(Ordering::Relaxed))&&self.find_active()&&!self.find_settled(Instant::now()){
             return false;
         }
         if self.scan.as_ref().is_some_and(|s|s.cancel.load(Ordering::Relaxed)){
-            self.scan=None;self.search_hint=None;if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
+            self.scan=None;self.queued_refresh=None;self.search_hint=None;if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
             if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=Some(HashSet::new());self.focus(self.tree.root,0);}
             return true;
         }
@@ -1282,13 +1301,13 @@ impl FolderTreeForm {
             Ok(value)=>value,
             Err(mpsc::TryRecvError::Empty)=>return false,
             Err(mpsc::TryRecvError::Disconnected)=>{
-                self.scan=None;self.search_hint=None;if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
+                self.scan=None;self.queued_refresh=None;self.search_hint=None;if matches!(self.after_full.take(),Some(AfterFullScan::Search)){self.search=None;}
                 if self.tree.is_empty(){self.tree=Tree::with_root(&self.drive);self.tree.assign_rows();self.partial=Some(HashSet::new());self.focus(self.tree.root,0);}
                 return true;
             }
         };
         if preview {
-            if scan.cancel.load(Ordering::Relaxed){self.scan=None;self.search_hint=None;return true;}
+            if scan.cancel.load(Ordering::Relaxed){self.scan=None;self.queued_refresh=None;self.search_hint=None;return true;}
             if let Some(search)=self.search.as_mut(){search.invalidate_model();}
             if cached{
                 self.search_hint=Some(result);
@@ -2715,7 +2734,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     // in this frame is processed. Cold modal scans must still complete.
     if (!quick_input||form.scan.as_ref().is_some_and(|s|!s.preview_ready))&&form.poll_scan(){ui.ctx().request_repaint();}
     if !cfg!(test)&&input&&form.search.is_none()&&!quick_input{form.update_branch(ui.ctx());}
-    if form.scan.is_some()||form.validation.is_some()||form.retry_validation.is_some() {
+    if form.scan.is_some()||form.validation.is_some()||form.retry_validation.is_some()||form.queued_refresh.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     let preparing=form.scan.as_ref().is_some_and(|s|s.preview_ready&&!s.initial_load)&&!form.find_scan()&&form.search.is_none();
@@ -3228,12 +3247,12 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         if form.main_window&&keys.iter().any(|(k,_)|*k==egui::Key::Escape){return Some(FolderTreeAction::Cancel);}
         if open_search||keys.iter().any(|(k,m)|*k==egui::Key::F&&m.ctrl&&!m.alt){form.open_search();return None;}
         if scan_cancel || keys.iter().any(|(k, _)| *k == egui::Key::Escape) {
-            form.scan=None;form.after_full=None;form.search_hint=None;form.cancel_validation();
+            form.scan=None;form.queued_refresh=None;form.after_full=None;form.search_hint=None;form.cancel_validation();
             if form.tree.is_empty(){form.tree=Tree::with_root(&form.drive);form.tree.assign_rows();form.partial=Some(HashSet::new());form.focus(form.tree.root,0);}
         }
         return None;
     }
-    if scan_cancel {form.scan=None;form.after_full=None;form.search_hint=None;form.cancel_validation();}
+    if scan_cancel {form.scan=None;form.queued_refresh=None;form.after_full=None;form.search_hint=None;form.cancel_validation();}
     if let Some(drive) = picked_drive {
         form.set_drive(&drive);
     }
@@ -4501,6 +4520,20 @@ mod tests {
         search.advance(&tree,later,1,Duration::MAX);
         search.query="".into();search.schedule(&tree,later,false);
         assert!(!search.pending()&&search.results.is_empty()&&search.selected.is_none());
+    }
+
+    #[test]
+    fn f10_queued_refresh_coalesces_and_never_crosses_cancelled_drive(){
+        let root=owned_root("queued-refresh");let mut form=new_form(&root,&root.join("profile"));
+        form.tree=Tree::with_root(&form.drive);form.tree.assign_rows();
+        let (_tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
+        form.scan=Some(TreeScan{cancel:flag.clone(),count:Arc::new(AtomicUsize::new(0)),current:Arc::new(Mutex::new(String::new())),receiver:rx,part:None,then_path:None,preview_ready:true,incremental_refresh:true,initial_load:false,work:None});
+        form.refresh_scope(Some(root.join("child").to_string_lossy().into_owned()));
+        assert!(matches!(form.queued_refresh,Some(Some(_))));
+        form.refresh_incremental();assert_eq!(form.queued_refresh,Some(None));
+        form.refresh_scope(Some(root.to_string_lossy().into_owned()));assert_eq!(form.queued_refresh,Some(None));
+        flag.store(true,Ordering::Relaxed);assert!(form.poll_scan());assert!(form.scan.is_none()&&form.queued_refresh.is_none());
+        drop(form);fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
