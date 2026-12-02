@@ -640,8 +640,6 @@ Caption.btnCancel=Odustani
 [formSearchFolder]
 Form.Caption=Pronađi mapu
 Caption.btnSearch=Pretraži
-Status.Partial=Samo učitane mape
-Caption.btnReadMissing=Učitaj preostale
 
 [formFTPQuickConnect]
 Caption.btnOk=U redu(&C)

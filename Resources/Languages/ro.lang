@@ -1691,8 +1691,6 @@ caption.btncancel=Anulează
 [formsearchfolder]
 Form.Caption=Găsește un folder
 caption.btnsearch=Caută
-Status.Partial=Doar folderele încărcate
-Caption.btnReadMissing=Citește restul
 
 [formsavelist]
 Form.Caption=Exportă lista de fișiere

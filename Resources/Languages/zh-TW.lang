@@ -633,8 +633,6 @@ Caption.btnCancel=取消
 [formSearchFolder]
 Form.Caption=尋找資料夾
 Caption.btnSearch=搜尋
-Status.Partial=僅搜尋已載入資料夾
-Caption.btnReadMissing=讀取剩餘資料夾
 
 [formFTPQuickConnect]
 Form.Caption=快速 FTP 連線

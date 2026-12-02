@@ -633,8 +633,6 @@ Caption.btnCancel=取消
 [formSearchFolder]
 Form.Caption=查找文件夹
 Caption.btnSearch=搜索
-Status.Partial=仅搜索已加载文件夹
-Caption.btnReadMissing=读取剩余文件夹
 
 [formFTPQuickConnect]
 Form.Caption=快速 FTP 连接

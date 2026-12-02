@@ -640,8 +640,6 @@ Caption.btnCancel=Ακύρωση
 [formSearchFolder]
 Form.Caption=Εύρεση φακέλου
 Caption.btnSearch=Αναζήτηση
-Status.Partial=Μόνο φορτωμένοι φάκελοι
-Caption.btnReadMissing=Ανάγνωση υπολοίπων
 
 [formFTPQuickConnect]
 Caption.btnOk=Εντάξει(&C)

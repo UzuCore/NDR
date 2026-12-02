@@ -640,8 +640,6 @@ Caption.btnCancel=Atcelt
 [formSearchFolder]
 Form.Caption=Atrast mapi
 Caption.btnSearch=Meklēt
-Status.Partial=Tikai ielādētās mapes
-Caption.btnReadMissing=Ielasīt pārējās
 
 [formFTPQuickConnect]
 Caption.btnOk=Labi(&C)

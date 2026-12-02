@@ -633,8 +633,6 @@ Caption.btnCancel=Anuluj
 [formSearchFolder]
 Form.Caption=Znajdź folder
 Caption.btnSearch=Szukaj
-Status.Partial=Tylko wczytane foldery
-Caption.btnReadMissing=Wczytaj pozostałe
 
 [formFTPQuickConnect]
 Caption.lPassword=&Hasło

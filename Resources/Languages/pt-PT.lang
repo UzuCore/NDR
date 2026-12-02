@@ -1691,8 +1691,6 @@ caption.btncancel=Cancelar
 [formsearchfolder]
 Form.Caption=Localizar uma pasta
 caption.btnsearch=Pesquisar
-Status.Partial=Apenas pastas carregadas
-Caption.btnReadMissing=Ler restantes
 
 [formsavelist]
 Form.Caption=Exportar lista de ficheiros

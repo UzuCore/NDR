@@ -640,8 +640,6 @@ Caption.btnCancel=Hætta við
 [formSearchFolder]
 Form.Caption=Finna möppu
 Caption.btnSearch=Leita
-Status.Partial=Aðeins hlaðnar möppur
-Caption.btnReadMissing=Lesa afgang
 
 [formFTPQuickConnect]
 Caption.btnOk=Í lagi(&C)

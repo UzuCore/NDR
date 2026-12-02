@@ -633,8 +633,6 @@ Caption.btnCancel=Скасувати
 [formSearchFolder]
 Form.Caption=Знайти папку
 Caption.btnSearch=Пошук
-Status.Partial=Лише завантажені папки
-Caption.btnReadMissing=Прочитати решту
 
 [formFTPQuickConnect]
 Caption.chkAddToSites=Зберегти у списку сайтів(&A)

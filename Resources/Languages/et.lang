@@ -640,8 +640,6 @@ Caption.btnCancel=Loobu
 [formSearchFolder]
 Form.Caption=Otsi kausta
 Caption.btnSearch=Otsi
-Status.Partial=Ainult laaditud kaustad
-Caption.btnReadMissing=Loe ülejäänud
 
 [formFTPQuickConnect]
 Caption.btnOk=OK(&C)

@@ -633,8 +633,6 @@ Caption.btnCancel=Peruuta
 [formSearchFolder]
 Form.Caption=Etsi kansio
 Caption.btnSearch=Hae
-Status.Partial=Vain ladatut kansiot
-Caption.btnReadMissing=Lue loput
 
 [formFTPQuickConnect]
 Form.Caption=FTP-pikayhteys

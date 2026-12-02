@@ -633,8 +633,6 @@ Caption.btnCancel=İptal
 [formSearchFolder]
 Form.Caption=Klasör bul
 Caption.btnSearch=Ara
-Status.Partial=Yalnızca yüklenen klasörler
-Caption.btnReadMissing=Kalanları oku
 
 [formFTPQuickConnect]
 Caption.chkPassive=Pa&sif modu kullan

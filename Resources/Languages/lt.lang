@@ -640,8 +640,6 @@ Caption.btnCancel=Atšaukti
 [formSearchFolder]
 Form.Caption=Rasti aplanką
 Caption.btnSearch=Ieškoti
-Status.Partial=Tik įkelti aplankai
-Caption.btnReadMissing=Įkelti likusius
 
 [formFTPQuickConnect]
 Caption.btnOk=Gerai(&C)

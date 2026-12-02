@@ -633,8 +633,6 @@ Caption.btnCancel=Mégse
 [formSearchFolder]
 Form.Caption=Mappa keresése
 Caption.btnSearch=Keresés
-Status.Partial=Csak betöltött mappák
-Caption.btnReadMissing=Többi beolvasása
 
 [formFTPQuickConnect]
 Form.Caption=Gyors FTP-kapcsolat
