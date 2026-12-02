@@ -205,6 +205,15 @@ pub struct State {
     stamp_bytes:usize,
     pub stats:Revalidation,
     mft:bool,
+    // Runtime diagnostic only: persisted provenance is not proof that the
+    // latest operation used MFT. Never serialize a previous failure.
+    mft_failure:Option<folder_journal::Unavailable>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum MftStatus{
+    NotAttempted,
+    Indexed,
+    Fallback(folder_journal::Unavailable),
 }
 #[derive(Clone,Copy,Default,Debug)]
 pub struct Revalidation {
@@ -223,7 +232,7 @@ impl Clone for State{
     fn clone(&self)->Self{
         let stamps=self.stamps.clone();
         let stamp_bytes=stamps.iter().map(|(p,s)|stamp_bytes(p,s)).sum();
-        Self{cursor:self.cursor.clone(),stamps,root_identity:self.root_identity,stamp_bytes,stats:self.stats,mft:self.mft}
+        Self{cursor:self.cursor.clone(),stamps,root_identity:self.root_identity,stamp_bytes,stats:self.stats,mft:self.mft,mft_failure:self.mft_failure}
     }
 }
 // The WSL redirector may synthesize a different creation timestamp for
@@ -240,6 +249,10 @@ fn root_identity(root:&Path)->Option<folder_journal::Identity>{
 
 impl State {
     pub fn is_mft(&self)->bool{self.mft}
+    pub fn mft_status(&self)->MftStatus{
+        self.mft_failure.map_or(if self.mft{MftStatus::Indexed}else{MftStatus::NotAttempted},MftStatus::Fallback)
+    }
+    pub fn set_mft_failure(&mut self,failure:Option<folder_journal::Unavailable>){self.mft_failure=failure;}
     pub fn permits_restore(&self,root:&Path,allow_mft:bool,cancel:&AtomicBool)->bool{
         !cancel.load(Ordering::Relaxed)&&(!self.mft||(allow_mft&&folder_journal::mft_cache_access(root,cancel)))
     }
@@ -425,16 +438,13 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
     if data.known.iter().any(|&i|i>=data.lines.len())||!data.known.windows(2).all(|w|w[0]<w[1]){return None;}
     let tree=Tree::from_owned_lines(data.lines)?;
     if !tree.unique_sorted_siblings(){return None;}
-    let known:HashSet<_>=data.known.iter().copied().collect();
     if data.complete{
-        // The complete marker is meaningful only when every enumerable
-        // parent has recorded coverage. A partial file cannot acquire full
-        // coverage merely because its marker was damaged or edited.
+        // The coverage IDs were already checked for strict increasing
+        // order. Compare the two streams exactly, without allocating a
+        // hash table that a complete model would immediately discard.
         let expected=(0..tree.items.len()).filter(|&i|tree.is_live(i)
             &&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d));
-        let mut count=0;
-        for i in expected{count+=1;if !known.contains(&i){return None;}}
-        if known.len()!=count{return None;}
+        if !expected.eq(data.known.iter().copied()){return None;}
     }
     // Borrow existing disk proof keys. Reconstruct paths in original node
     // order and consume matching keys; no duplicate path strings are needed.
@@ -453,6 +463,7 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
         }
         if !paths.is_empty(){return None;}
     }
+    let partial=if data.complete{None}else{Some(data.known.iter().copied().collect())};
     drop(data.known);
     let mut state=State{root_identity:identity,cursor:data.cursor,mft:data.mft,..Default::default()};
     state.stamps.reserve(data.stamps.len());
@@ -461,7 +472,7 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
         state.record(path,Some(stamp));
     }
     if cancel.load(Ordering::Relaxed){return None;}
-    Some(Restored{tree,partial:(!data.complete).then_some(known),state})
+    Some(Restored{tree,partial,state})
 }
 
 /// Compare cached parents, then enumerate only changed direct child lists.
@@ -736,14 +747,18 @@ pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&
 /// Materialize the raw index only under the current token's ordinary
 /// list-directory and no-reparse checks. MFT cannot grant any access rights.
 /// Journal changes during enumeration/verification reject the entire result.
-pub fn try_mft_expanded(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
-    let index=folder_journal::mft_directories(root,cancel).ok()?;
-    let (tree,mut state,known)=materialize_mft(root,options,&index,cancel,progress)?;
-    let replay=folder_journal::changes(root,&index.cursor,&known,cancel).ok()?;
-    if !replay.dirty_paths.is_empty()||cancel.load(Ordering::Relaxed)||root_identity(root)!=Some(index.cursor.root_identity){return None;}
+pub fn try_mft_expanded(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Result<(Tree,State),folder_journal::Unavailable>{
+    use folder_journal::Unavailable;
+    let index=folder_journal::mft_directories(root,cancel)?;
+    let (tree,mut state,known)=materialize_mft(root,options,&index,cancel,progress)
+        .ok_or_else(||if cancel.load(Ordering::Relaxed){Unavailable::Cancelled}else{Unavailable::InvalidKnownDirectories})?;
+    let replay=folder_journal::changes(root,&index.cursor,&known,cancel)?;
+    if cancel.load(Ordering::Relaxed){return Err(Unavailable::Cancelled);}
+    if root_identity(root)!=Some(index.cursor.root_identity){return Err(Unavailable::RootChanged);}
+    if !replay.dirty_paths.is_empty(){return Err(Unavailable::JournalDiscontinuity);}
     state.cursor=Some(replay.cursor);
     state.mft=true;
-    Some((tree,state))
+    Ok((tree,state))
 }
 
 fn materialize_mft(root:&Path,options:&ScanOptions,index:&folder_journal::MftIndex,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State,Vec<(PathBuf,folder_journal::Identity)>)>{
@@ -780,7 +795,10 @@ fn materialize_mft(root:&Path,options:&ScanOptions,index:&folder_journal::MftInd
             let mut children:Vec<_>=entries.iter().map(|d|(d.name.clone(),d.attributes)).collect();
             // Refuse case-sensitive duplicate names rather than merge them.
             children.sort_by_cached_key(|(name,_)|name.to_lowercase());
-            if children.windows(2).any(|w|w[0].0.to_lowercase()==w[1].0.to_lowercase()){return None;}
+            if children.windows(2).any(|w|{
+                let (a,b)=(&w[0].0,&w[1].0);
+                if a.is_ascii()&&b.is_ascii(){a.eq_ignore_ascii_case(b)}else{a.to_lowercase()==b.to_lowercase()}
+            }){return None;}
             if level==0{
                 let (actual,_)=read_branch(path,self.options,self.cancel,true)?;
                 let mut indexed:Vec<_>=entries.iter().filter(|e|e.attributes&0x400==0&&(self.options.show_hidden||e.attributes&0x2==0))
