@@ -466,6 +466,13 @@ fn root_identity(root: &Path) -> Option<folder_journal::Identity> {
 }
 
 impl State {
+    /// Reject a different (or no longer identifiable) root before reusing
+    /// an older in-process tree. Short-lived provider snapshots without an
+    /// identity still use the existing volume/branch verification path.
+    pub fn matches_root(&self, root: &Path, require_identity: bool) -> bool {
+        self.root_identity
+            .map_or(!require_identity, |id| root_identity(root) == Some(id))
+    }
     pub fn begin(root: &Path, cancel: &AtomicBool) -> Self {
         // Capture BEFORE the first read. Changes during enumeration must
         // remain covered by the saved cursor, even if a save is delayed.

@@ -1350,6 +1350,7 @@ pub struct App {
     tree_cache_revision: u64,
     tree_cache_fetched: HashMap<(PathBuf, bool), Instant>,
     folder_browse_cache: folder_tree_dialog::WarmTrees,
+    parked_f10: Option<Box<folder_tree_dialog::FolderTreeForm>>,
     folder_tree_writer: Option<folder_tree_dialog::TreeWriter>,
     /// Desktop root of the panel folder tree (read on first paint).
     shell_desktop: Option<ndr::shell_tree::ShellNode>,
@@ -1776,6 +1777,7 @@ impl App {
             tree_cache_revision: 0,
             tree_cache_fetched: HashMap::new(),
             folder_browse_cache: Default::default(),
+            parked_f10: None,
             folder_tree_writer: None,
             shell_desktop: None,
             tree_focus: None,
@@ -2100,6 +2102,7 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_parked_f10(ctx);
         if !self.folder_browse_cache.is_empty() {
             // Access/insert already prune synchronously; closed warm trees
             // need only the same 30-second idle maintenance as other caches.

@@ -74,7 +74,7 @@ struct TreeLoad {
     cached: bool,
     preview: bool,
     observed: Observations,
-    view: Option<(String, usize, f32)>,
+    view: Option<(String, usize, f32, bool)>,
     parked: Option<ParkedRefresh>,
     partial: Option<HashSet<usize>>,
     persistent: PersistentState,
@@ -89,6 +89,7 @@ pub(super) struct WarmTree {
     dirty: bool,
     saved: Option<Arc<AtomicBool>>,
     at: Instant,
+    session: bool,
     bytes: usize,
     observed: Observations,
     view: (String, usize, f32),
@@ -99,7 +100,7 @@ pub(super) struct WarmTree {
 }
 impl WarmTree {
     pub(super) fn expired(&self) -> bool {
-        self.at.elapsed() > Duration::from_secs(300)
+        !self.session && self.at.elapsed() > PARKED_WATCH_AGE
     }
 }
 const WARM_TREE_BYTES: usize = 128 * 1024 * 1024;
@@ -114,6 +115,14 @@ pub(super) struct WarmTrees {
     entries: Vec<WarmTree>,
 }
 impl WarmTrees {
+    fn merge(&mut self, other: Self) {
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.extend(other.entries);
+        entries.sort_by_key(|tree| tree.at);
+        for tree in entries {
+            self.insert(tree);
+        }
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -841,6 +850,7 @@ pub(super) struct FolderTreeForm {
     persistent: PersistentState,
     defer_cold_scan: bool,
     expand_on_open: bool,
+    preserve_initial_view: bool,
     pub(super) main_window: bool,
     after_full: Option<AfterFullScan>,
     pub(super) changed_branches: Vec<PathBuf>,
@@ -1260,6 +1270,7 @@ impl FolderTreeForm {
             persistent: PersistentState::default(),
             defer_cold_scan: true,
             expand_on_open: false,
+            preserve_initial_view: false,
             main_window: false,
             after_full: None,
             changed_branches: Vec::new(),
@@ -1325,6 +1336,7 @@ impl FolderTreeForm {
             dirty: self.dirty,
             saved,
             at: Instant::now(),
+            session: self.main_window,
             bytes,
             observed: std::mem::take(&mut self.observed),
             view: (self.address.clone(), self.top_row, self.scroll_x),
@@ -1458,6 +1470,7 @@ impl FolderTreeForm {
         }
         self.stash_tree();
         self.drive = root.clone();
+        self.preserve_initial_view = false;
         // A keyboard/favorite drive change should reveal its drive button
         // on the next frame. The caller clamps this to the viewport.
         if let Some(i) = self
@@ -1551,9 +1564,14 @@ impl FolderTreeForm {
                     let serial = ndr::native::volume_serial(&root);
                     let file = folder_tree::cache_file(&cache_folder, &root, serial, &options);
                     let memory = warm.filter(|m| {
-                        !m.expired() && m.file == file && !flag.load(Ordering::Relaxed)
+                        !m.expired()
+                            && m.file == file
+                            && !flag.load(Ordering::Relaxed)
+                            && m.persistent
+                                .matches_root(&root, m.at.elapsed() > PARKED_WATCH_AGE)
                     });
                     let from_memory = memory.is_some();
+                    let session_view = memory.as_ref().is_some_and(|m| m.session);
                     // Publish the current, access-checked branch BEFORE
                     // decoding or reconciling a potentially huge disk cache.
                     // This temporary preview has no cache file: closing it
@@ -1570,7 +1588,12 @@ impl FolderTreeForm {
                             &mut progress,
                         )
                         .filter(|(_, known)| !known.is_empty())
-                        .map(|(tree, known)| (tree, known, state))
+                        .map(|(mut tree, known)| {
+                            if expand_initial {
+                                tree.expand_all();
+                            }
+                            (tree, known, state)
+                        })
                     } else {
                         None
                     };
@@ -1607,7 +1630,12 @@ impl FolderTreeForm {
                             Arc::try_unwrap(m.tree).unwrap_or_else(|tree| (*tree).clone()),
                             m.dirty && !m.saved.as_ref().is_some_and(|s| s.load(Ordering::Acquire)),
                             m.observed,
-                            Some(m.view),
+                            Some((
+                                m.view.0,
+                                m.view.1,
+                                m.view.2,
+                                m.at.elapsed() > PARKED_WATCH_AGE,
+                            )),
                             m.parked,
                             m.partial,
                             m.persistent,
@@ -1749,45 +1777,13 @@ impl FolderTreeForm {
                         // rows are expanded or a folder-search popup exists.
                         // SaveFolderTreeState must not keep a restored index
                         // permanently partial.
-                        if (early_main || expand_initial) && partial.is_some() {
-                            // The disk loader already reconciled coverage.
-                            // A warm partial snapshot still requires that
-                            // proof, but perform it once on this worker.
-                            if from_memory
-                                && folder_snapshot::reconcile(
-                                    &mut tree,
-                                    &mut partial,
-                                    &mut persistent,
-                                    &root,
-                                    &options,
-                                    &flag,
-                                )
-                                .is_none()
-                            {
-                                let rebuilt = if expand_initial {
-                                    folder_snapshot::build_fresh_expanded(
-                                        &root,
-                                        &options,
-                                        &flag,
-                                        &mut progress,
-                                    )
-                                } else {
-                                    folder_snapshot::build_fresh(
-                                        &root,
-                                        &options,
-                                        &flag,
-                                        &mut progress,
-                                    )
-                                };
-                                let Some((fresh, state)) = rebuilt else {
-                                    return;
-                                };
-                                tree = fresh;
-                                persistent = state;
-                                partial = None;
-                                dirty = true;
-                            }
+                        if (early_main || expand_initial) && partial.is_some() && !from_memory {
+                            // Disk coverage is already reconciled. Warm partial
+                            // coverage is resumed after publishing the model.
                             if let Some(mut known) = partial.take() {
+                                if expand_initial {
+                                    tree.expand_all();
+                                }
                                 // Preserve a verified preview if the user
                                 // cancels while the remainder is discovered.
                                 if tx
@@ -1828,7 +1824,11 @@ impl FolderTreeForm {
                                 dirty = true;
                             }
                         }
-                        if expand_initial && partial.is_none() {
+                        if from_memory && early_main && session_view {
+                            // Session reopen is not an Expand All command.
+                            // The UI resumes a partial index after publishing
+                            // this model and preserves its existing viewport.
+                        } else if expand_initial && partial.is_none() {
                             dirty |= tree.expand_all();
                         } else if !save_state {
                             let mut changed = false;
@@ -1855,7 +1855,11 @@ impl FolderTreeForm {
                             cached: true,
                             preview: false,
                             observed,
-                            view: if save_state { view } else { None },
+                            view: if save_state || (early_main && session_view) {
+                                view
+                            } else {
+                                None
+                            },
                             parked,
                             partial,
                             persistent,
@@ -2395,6 +2399,17 @@ impl FolderTreeForm {
             if let Some(search) = self.search.as_mut() {
                 search.invalidate_model();
             }
+            let previous_view = scan.preview_ready.then(|| {
+                let anchor = self
+                    .tree
+                    .row_starts
+                    .get(self.top_row)
+                    .map(|&i| self.tree.full_path(i));
+                (anchor, self.scroll_x, self.reveal_focus)
+            });
+            if previous_view.is_some() {
+                result.inherit_expansion(&self.tree);
+            }
             self.tree = result;
             // Only previews with explicit verified coverage can be saved.
             // Old path-only previews have no file or proof and stay unknown.
@@ -2410,6 +2425,22 @@ impl FolderTreeForm {
                     .or(self.tree.root),
                 1,
             );
+            if let Some((anchor, x, reveal)) = previous_view {
+                if let Some(i) = anchor
+                    .as_deref()
+                    .and_then(|path| self.tree.find_path(path))
+                    .filter(|&i| self.tree.is_visible(i))
+                {
+                    self.top_row = self.tree.items[i].row.min(
+                        self.tree
+                            .row_starts
+                            .len()
+                            .saturating_sub(self.rows_visible.max(1)),
+                    );
+                }
+                self.scroll_x = x;
+                self.reveal_focus = reveal;
+            }
             let scan = self.scan.as_mut().unwrap();
             scan.preview_ready = true;
             // Do not replace the user's pending target with the root if
@@ -2467,10 +2498,17 @@ impl FolderTreeForm {
             // An explicit full search/expand overrides preview expansion.
             // Do not collapse worker-prepared rows and rebuild them again.
             let expand = partial.is_none()
-                && ((scan.initial_load && self.expand_on_open && !self.save_state)
+                && ((scan.initial_load
+                    && self.expand_on_open
+                    && !self.save_state
+                    && !self.preserve_initial_view)
                     || matches!(self.after_full, Some(AfterFullScan::ExpandAll)));
             if !(expand
-                || scan.initial_load && self.save_state && cached && self.cache_file.is_none())
+                || scan.initial_load
+                    && self.save_state
+                    && cached
+                    && self.cache_file.is_none()
+                    && !self.preserve_initial_view)
             {
                 result.inherit_expansion(&self.tree);
             }
@@ -2601,7 +2639,12 @@ impl FolderTreeForm {
         } else {
             self.focus(self.tree.root, 0);
         }
-        if let Some((address, top, x)) = view {
+        let resume_warm = self.main_window && view.is_some();
+        let resume_audit = view.as_ref().is_some_and(|(_, _, _, audit)| *audit);
+        if resume_warm {
+            self.preserve_initial_view = true;
+        }
+        if let Some((address, top, x, _)) = view {
             if self.address.eq_ignore_ascii_case(&address) {
                 self.top_row = top.min(
                     self.tree
@@ -2645,7 +2688,16 @@ impl FolderTreeForm {
         }
         if let Some(action) = self.after_full.take() {
             self.continue_full_action(action);
-        } else if scan.initial_load && self.expand_on_open && !self.save_state {
+        } else if resume_warm && (self.partial.is_some() || resume_audit) {
+            self.refresh_incremental();
+            if let Some(next) = self.scan.as_mut() {
+                next.initial_load = true;
+            }
+        } else if scan.initial_load
+            && self.expand_on_open
+            && !self.save_state
+            && !self.preserve_initial_view
+        {
             if self.partial.is_some() {
                 self.request_full(AfterFullScan::ExpandAll);
                 if let Some(next) = self.scan.as_mut() {
@@ -4102,6 +4154,9 @@ impl FolderTreeForm {
     /// select that item (MouseDown's HasAsParent).
     pub(super) fn expand(&mut self, item: usize, expanded: bool, recurse: bool) {
         self.clear_quick_find();
+        if self.main_window && self.scan.as_ref().is_some_and(|scan| scan.initial_load) {
+            self.preserve_initial_view = true;
+        }
         if !self.tree.is_live(item) {
             return;
         }
@@ -4129,6 +4184,9 @@ impl FolderTreeForm {
     /// TreeExpandClick 0x4254f0: if there are three or more items, recursively expand or collapse each child of the root. When collapsing, select the root; when expanding, center it.
     pub(super) fn expand_all(&mut self, expanded: bool) {
         self.clear_quick_find();
+        if self.main_window && self.scan.as_ref().is_some_and(|scan| scan.initial_load) {
+            self.preserve_initial_view = true;
+        }
         if expanded && self.partial.is_some() {
             self.request_full(AfterFullScan::ExpandAll);
             return;
@@ -6415,11 +6473,50 @@ pub(super) fn folder_tree_ui(
 }
 
 impl App {
+    /// Closing the main tree hides its indexing work, rather than throwing
+    /// away a live verified preview and starting the same scan next time.
+    /// Small destination pickers keep their existing bounded-cache behavior.
+    pub(super) fn close_folder_tree(&mut self, mut form: Box<FolderTreeForm>) {
+        form.clear_quick_find();
+        form.cancel_validation();
+        form.close_search();
+        form.favorites_open = false;
+        if form.main_window
+            && form
+                .scan
+                .as_ref()
+                .is_some_and(|s| !s.cancel.load(Ordering::Relaxed))
+        {
+            if let Some(mut previous) = self.parked_f10.take() {
+                self.folder_browse_cache.merge(previous.finish_cache());
+            }
+            self.parked_f10 = Some(form);
+        } else {
+            self.folder_browse_cache.merge(form.finish_cache());
+        }
+    }
+
+    pub(super) fn poll_parked_f10(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.parked_f10.as_mut() else {
+            return;
+        };
+        form.poll_validation();
+        form.poll_scan();
+        if form.scan.is_some() || form.validation.is_some() || form.retry_validation.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if let Some(mut form) = self.parked_f10.take() {
+            self.folder_browse_cache.merge(form.finish_cache());
+        }
+    }
+
     /// Original FUN_0040ca90(result, initial path, title): create TfFolderTree, call SetPath(initial path), then ShowModal. The selected path (None if canceled).
     /// Normal process exit also persists a still-open F10 dialog. Bound
     /// the drain; a slow cache device must not prevent application exit.
     pub(super) fn flush_folder_tree_cache(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(3);
+        if let Some(mut form) = self.parked_f10.take() {
+            self.folder_browse_cache.merge(form.finish_cache());
+        }
         for dialog in &mut self.original_dialogs {
             if let DialogKind::FolderTree(form) = &mut dialog.kind {
                 self.folder_browse_cache
@@ -6489,13 +6586,43 @@ impl App {
             }
         }
         let mut form = FolderTreeForm::new(&self.settings, &self.profile, drives, opened);
+        let mut resumed = false;
+        if main_window {
+            if let Some(mut parked) = self.parked_f10.take() {
+                let root = (self.system.tree_root)(&initial.to_string_lossy());
+                if parked.drive.eq_ignore_ascii_case(&root)
+                    && parked.tree_folder == form.tree_folder
+                    && parked.options.show_hidden == form.options.show_hidden
+                    && parked.options.max_level == form.options.max_level
+                    && parked.options.excluded == form.options.excluded
+                {
+                    if parked.drives != form.drives {
+                        parked.drive_icons.clear();
+                    }
+                    parked.drives = std::mem::take(&mut form.drives);
+                    parked.opened = std::mem::take(&mut form.opened);
+                    parked.column = form.column;
+                    parked.font_size = form.font_size;
+                    parked.font_style = form.font_style;
+                    parked.show_icon = form.show_icon;
+                    parked.save_state = form.save_state;
+                    parked.first_frame = true;
+                    parked.tree_focus = true;
+                    form = *parked;
+                    resumed = true;
+                } else {
+                    self.folder_browse_cache.merge(parked.finish_cache());
+                }
+            }
+        }
         form.root_of = self.system.tree_root;
-        // Real F10 opens a complete, expanded browse tree. Cold starts
-        // retain the existing asynchronous path preview and disk cache.
+        // First visit builds the browse index; subsequent visits preserve
+        // its expansion and reuse the in-flight or completed model.
         form.main_window = main_window;
         form.expand_on_open = main_window;
         form.defer_cold_scan = !main_window;
-        form.warm = std::mem::take(&mut self.folder_browse_cache);
+        form.warm
+            .merge(std::mem::take(&mut self.folder_browse_cache));
         if !cfg!(test) {
             if self.folder_tree_writer.is_none() {
                 self.folder_tree_writer = TreeWriter::start();
@@ -6519,7 +6646,23 @@ impl App {
                     .map(|n| (i, n.clone(), path))
             })
             .collect();
-        form.set_path(&initial.to_string_lossy());
+        let initial = initial.to_string_lossy();
+        let same_path = |p: &str| {
+            p.trim_end_matches('\\')
+                .eq_ignore_ascii_case(initial.trim_end_matches('\\'))
+        };
+        if !resumed
+            || !(form
+                .scan
+                .as_ref()
+                .and_then(|scan| scan.then_path.as_deref())
+                .is_some_and(same_path)
+                || form
+                    .focused
+                    .is_some_and(|i| same_path(&form.tree.full_path(i))))
+        {
+            form.set_path(&initial);
+        }
         let title = caption.unwrap_or_else(|| {
             super::favorites_dialog::access_key(
                 &self
@@ -9147,6 +9290,94 @@ mod tests {
         assert!(form.poll_scan());
         assert!(form.scan.is_none() && form.after_full.is_none());
         assert!(tree_command_enabled(&form, "rename"));
+        drop(form);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_session_warm_reopen_preserves_view_and_audits_only_after_gap() {
+        let root = owned_root("f10-session-view");
+        let drive = root.join("drive");
+        let profile = root.join("profile");
+        let selected = drive.join("a/selected");
+        let other = drive.join("z");
+        fs::create_dir_all(&selected).unwrap();
+        fs::create_dir_all(other.join("child/leaf")).unwrap();
+        for name in ["zz0", "zz1", "zz2"] {
+            fs::create_dir_all(drive.join(name)).unwrap();
+        }
+        let mut form = new_form(&drive, &profile);
+        form.main_window = true;
+        form.expand_on_open = true;
+        form.save_state = false;
+        form.rows_visible = 2;
+        form.start_scan_cached(None, Some(selected.to_string_lossy().into_owned()), true);
+        wait_scan(&mut form);
+        wait_validation(&mut form);
+        assert!(form.partial.is_none());
+        let item = form.tree.find_path(&other.to_string_lossy()).unwrap();
+        assert!(form.tree.items[item].expanded);
+        form.expand(item, false, false);
+        assert!(form.tree.row_starts.len() >= 3);
+        form.top_row = 1;
+        form.scroll_x = 25.0;
+        let key = form.warm_key();
+        let mut reopened = new_form(&drive, &profile);
+        reopened.main_window = true;
+        reopened.expand_on_open = true;
+        reopened.save_state = false;
+        reopened.rows_visible = 2;
+        reopened.warm = form.finish_cache();
+        reopened.start_scan_cached(None, Some(selected.to_string_lossy().into_owned()), true);
+        wait_scan(&mut reopened);
+        assert!(reopened.scan.is_none() && reopened.partial.is_none());
+        assert_eq!((reopened.top_row, reopened.scroll_x), (1, 25.0));
+        assert_eq!(Path::new(&reopened.address), selected);
+        assert!(
+            !reopened.tree.items[reopened.tree.find_path(&other.to_string_lossy()).unwrap()]
+                .expanded
+        );
+        let mut pool = reopened.finish_cache();
+        let mut snapshot = pool.take(&key).unwrap();
+        snapshot.at = Instant::now() - PARKED_WATCH_AGE - Duration::from_secs(1);
+        pool.insert(snapshot);
+        assert!(
+            !pool.is_empty(),
+            "main F10 cache survives the old five-minute expiry"
+        );
+        fs::create_dir(other.join("added")).unwrap();
+        let mut again = new_form(&drive, &profile);
+        again.main_window = true;
+        again.expand_on_open = true;
+        again.save_state = false;
+        again.rows_visible = 2;
+        again.warm = pool;
+        again.start_scan_cached(None, Some(selected.to_string_lossy().into_owned()), true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !again.poll_scan() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((again.top_row, again.scroll_x), (1, 25.0));
+        assert!(
+            again
+                .scan
+                .as_ref()
+                .is_some_and(|s| s.incremental_refresh && s.preview_ready)
+        );
+        wait_scan(&mut again);
+        wait_validation(&mut again);
+        assert!(
+            again
+                .tree
+                .find_path(&other.join("added").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            !again.tree.items[again.tree.find_path(&other.to_string_lossy()).unwrap()].expanded
+        );
+        drop(again);
+        drop(reopened);
         drop(form);
         fs::remove_dir_all(root).unwrap();
     }

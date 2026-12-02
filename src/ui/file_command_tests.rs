@@ -4638,6 +4638,94 @@ fn compact_caption(app: &App, key: &str) -> String {
 }
 
 #[test]
+fn f10_close_and_reopen_keeps_running_index_and_user_expansion() {
+    let (root, ctx, mut app) = fixture("f10-session-reopen", "ko");
+    let drive = root.join("drive");
+    let selected = drive.join("active");
+    let other = drive.join("other");
+    let needle = other.join("child/needle");
+    fs::create_dir_all(&selected).unwrap();
+    fs::create_dir_all(&needle).unwrap();
+    TREE_ROOT.with(|r| *r.borrow_mut() = drive.clone());
+    app.system.tree_root = fake_tree_root;
+    app.settings.set_flag("SaveFolderTreeState", false);
+    app.navigate(0, selected.clone(), false);
+    wait_listing(&mut app, &ctx);
+    app.active = 0;
+    app.dispatch("folderTree", &ctx);
+    let (flag, ptr) = {
+        let DialogKind::FolderTree(form) = &mut app.original_dialogs.last_mut().unwrap().kind
+        else {
+            panic!("F10")
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !form.poll_scan() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(Path::new(&form.address), selected);
+        let item = form.tree.find_path(&other.to_string_lossy()).unwrap();
+        assert!(
+            form.tree.items[item].expanded,
+            "verified first preview is already expanded"
+        );
+        form.expand(item, false, false);
+        (
+            Arc::clone(&form.scan.as_ref().unwrap().cancel),
+            form.tree.items.as_ptr(),
+        )
+    };
+    app.answer_dialog(DialogResult::FolderTree(None), &ctx);
+    assert!(app.parked_f10.is_some() && !flag.load(Ordering::Relaxed));
+    app.dispatch("folderTree", &ctx);
+    {
+        let DialogKind::FolderTree(form) = &app.original_dialogs.last().unwrap().kind else {
+            panic!("F10")
+        };
+        assert!(Arc::ptr_eq(&flag, &form.scan.as_ref().unwrap().cancel));
+        assert_eq!(form.tree.items.as_ptr(), ptr);
+        assert_eq!(Path::new(&form.address), selected);
+        let item = form.tree.find_path(&other.to_string_lossy()).unwrap();
+        assert!(!form.tree.items[item].expanded);
+    }
+    app.answer_dialog(DialogResult::FolderTree(None), &ctx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.parked_f10.is_some() {
+        assert!(Instant::now() < deadline);
+        app.poll(&ctx);
+        thread::sleep(Duration::from_millis(2));
+    }
+    // TreeScan's Drop sets the cancel flag even on successful completion.
+    // The full, searchable result below proves the parked scan completed.
+    app.dispatch("folderTree", &ctx);
+    {
+        let DialogKind::FolderTree(form) = &mut app.original_dialogs.last_mut().unwrap().kind
+        else {
+            panic!("F10")
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !form.poll_scan() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            form.scan.is_none(),
+            "completed parked index must reopen without a new scan"
+        );
+        assert_eq!(Path::new(&form.address), selected);
+        let item = form.tree.find_path(&other.to_string_lossy()).unwrap();
+        assert!(!form.tree.items[item].expanded);
+        assert!(
+            form.tree.find_path(&needle.to_string_lossy()).is_some(),
+            "index completed while closed"
+        );
+    }
+    app.answer_dialog(DialogResult::FolderTree(None), &ctx);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn f10_main_dialog_fills_client_even_with_legacy_fixed_size_setting() {
     let (root, ctx, mut app) = fixture("f10-main-client", "ko");
     let drive = root.join("drive");

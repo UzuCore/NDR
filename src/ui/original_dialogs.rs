@@ -688,8 +688,15 @@ impl App {
                 }
             });
         }
-        if let DialogKind::FolderTree(form) = &mut current.kind {
-            self.folder_browse_cache = form.finish_cache();
+        if matches!(&current.kind, DialogKind::FolderTree(_)) {
+            let DialogKind::FolderTree(form) = current.kind else {
+                unreachable!()
+            };
+            self.close_folder_tree(form);
+            if let Some(callback) = current.on_result.take() {
+                callback(self, result, ctx);
+            }
+            return;
         }
         if let Some(callback) = current.on_result.take() {
             callback(self, result, ctx);
