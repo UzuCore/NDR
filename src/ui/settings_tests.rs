@@ -112,6 +112,21 @@ fn draw_settings(app: &mut App, ctx: &egui::Context) {
 }
 
 #[test]
+fn ntfs_mft_option_is_off_by_default_and_persists(){
+    let (root,ctx,mut app)=fixture("ntfs-mft-option","ko");
+    assert!(!app.settings.flag("UseNtfsMftFolderIndex",false));
+    app.dispatch("options",&ctx);
+    match app.settings_form().unwrap().row_mut("UseNtfsMftFolderIndex"){
+        Some(Row::Check{value,..})=>{assert!(!*value);*value=true;}
+        other=>panic!("missing NTFS option: {other:?}"),
+    }
+    app.settings_action(SettingsAction::Ok,&ctx);
+    assert!(app.settings.flag("UseNtfsMftFolderIndex",false));
+    app.dispatch("options",&ctx);
+    assert!(matches!(app.settings_form().unwrap().row_mut("UseNtfsMftFolderIndex"),Some(Row::Check{value:true,..})));
+    drop(app);let _=fs::remove_dir_all(root);
+}
+#[test]
 fn encrypted_folder_options_persist_with_required_password_reauthentication() {
     let (root, ctx, mut app) = fixture("vault-options", "ko");
     assert_eq!(ndr::vault::SessionPolicy::from_settings(&app.settings),
@@ -883,7 +898,7 @@ fn ndr_page_does_not_expose_internal_update_feed_or_last_pane_paths() {
         "ShowFileInfoBar","ShowExtensionInfoBar","ShowLeftFolderTree","ShowRightFolderTree",
         "Theme","Language","ShowFavoritesBar"] { assert!(form.row_mut(key).is_none(),"{key}"); }
     for key in ["LeftStartPathEnabled","LeftStartPath","RightStartPathEnabled","RightStartPath","LeftAutoFolderSize","RightAutoFolderSize","CheckForUpdatesOnStartup","ShowCompletionToast","FolderTreeDepth","VaultSessionPolicy","VaultSessionMinutes",
-        "VaultLockOnMinimize","ShowDeleteToolbarButton","UseOverlayIcons","UseContentComparison",
+        "VaultLockOnMinimize","UseNtfsMftFolderIndex","ShowDeleteToolbarButton","UseOverlayIcons","UseContentComparison",
         "LeftGroupMode","RightGroupMode","LeftFolderSortMode","RightFolderSortMode",
         "CopyHandlerPath","TreeExcludedPaths"] {
         assert!(form.row_mut(key).is_some(),"{key}");

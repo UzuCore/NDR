@@ -197,6 +197,7 @@ pub struct State {
     root_identity:Option<folder_journal::Identity>,
     stamp_bytes:usize,
     pub stats:Revalidation,
+    mft:bool,
 }
 #[derive(Clone,Copy,Default,Debug)]
 pub struct Revalidation {
@@ -213,7 +214,7 @@ impl Clone for State{
     fn clone(&self)->Self{
         let stamps=self.stamps.clone();
         let stamp_bytes=stamps.iter().map(|(p,s)|stamp_bytes(p,s)).sum();
-        Self{cursor:self.cursor.clone(),stamps,root_identity:self.root_identity,stamp_bytes,stats:self.stats}
+        Self{cursor:self.cursor.clone(),stamps,root_identity:self.root_identity,stamp_bytes,stats:self.stats,mft:self.mft}
     }
 }
 // The WSL redirector may synthesize a different creation timestamp for
@@ -300,6 +301,7 @@ struct Disk {
     version:u32,root:PathBuf,serial:Option<u32>,show_hidden:bool,excluded:Vec<String>,max_level:Option<usize>,
     root_identity:Option<folder_journal::Identity>,cursor:Option<folder_journal::Cursor>,
     lines:Vec<folder_tree::Line>,known:Vec<usize>,complete:bool,stamps:Vec<(PathBuf,Stamp)>,
+    #[serde(default)] mft:bool,
 }
 fn rules(options:&ScanOptions)->Vec<String>{
     let mut result:Vec<_>=options.excluded.iter().map(|s|s.trim_end_matches('\\').to_lowercase()).collect();
@@ -327,7 +329,7 @@ pub fn save(tree:&Tree,partial:Option<&HashSet<usize>>,state:&State,options:&Sca
     }
     if known.len()>MAX_COVERED_PARENTS{return Err("folder coverage parent limit".into());}
     let data=Disk{version:VERSION,serial:crate::native::volume_serial(&root),root,show_hidden:options.show_hidden,excluded:rules(options),max_level:options.max_level,
-        root_identity:state.root_identity,cursor:state.cursor.clone(),lines,known,complete:partial.is_none(),stamps};
+        root_identity:state.root_identity,cursor:state.cursor.clone(),lines,known,complete:partial.is_none(),stamps,mft:state.mft};
     let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
     if bytes.len()>MAX_BYTES{return Err("folder coverage byte limit".into());}
     let file=file(legacy);crate::cache::prepare(file.parent().ok_or("invalid cache path")?)?;
@@ -341,8 +343,10 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
 }
 pub fn load_with_hint(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,hint:&mut dyn FnMut(&Tree))->Option<Restored>{
     let mut restored=decode_snapshot(legacy,root,options,cancel)?;
-    hint(&restored.tree);
+    // Privileged MFT snapshots cannot be used as unverified search hints.
+    if !restored.state.mft{hint(&restored.tree);}
     reconcile(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel)?;
+    if restored.state.mft&&restored.partial.is_some(){return None;}
     Some(restored)
 }
 fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Option<Restored>{
@@ -351,6 +355,7 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
     let mut bytes=Vec::new();fs::File::open(&file).ok()?.take((MAX_BYTES+1)as u64).read_to_end(&mut bytes).ok()?;
     if bytes.len()>MAX_BYTES{return None;}
     let data:Disk=serde_json::from_slice(&bytes).ok()?;
+    if data.mft&&!folder_journal::mft_cache_access(root,cancel){return None;}
     if data.version!=VERSION||data.root!=root||data.serial!=crate::native::volume_serial(root)
         ||data.show_hidden!=options.show_hidden||data.excluded!=rules(options)||data.max_level!=options.max_level
         ||data.lines.is_empty()||data.lines.len()>MAX_NODES||data.known.len()>MAX_COVERED_PARENTS||data.stamps.len()>MAX_PARENTS{return None;}
@@ -381,7 +386,7 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
         paths.reserve(known.len());
         for &i in &known{if cancel.load(Ordering::Relaxed){return None;}tree.write_full_path(i,&mut path,&mut ancestors);paths.insert(path.clone());}
     }
-    let mut state=State{root_identity:identity,cursor:data.cursor,..Default::default()};
+    let mut state=State{root_identity:identity,cursor:data.cursor,mft:data.mft,..Default::default()};
     let mut seen_stamps=HashSet::new();
     for (path,stamp) in data.stamps{
         if !paths.contains(&path)||!path.starts_with(root)||stamp.children.iter().any(|(name,_)|name.is_empty()||name=="."||name==".."||name.contains(['\\','/',':','\0'])){return None;}
@@ -609,6 +614,82 @@ pub fn complete_coverage_with_checkpoint(tree:&mut Tree,known:&mut HashSet<usize
 /// Its cursor predates every directory read; no second enumeration is needed.
 pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
     build_fresh_mode(root,options,cancel,progress,false)
+}
+
+/// Materialize the raw index only under the current token's ordinary
+/// list-directory and no-reparse checks. MFT cannot grant any access rights.
+/// Journal changes during enumeration/verification reject the entire result.
+pub fn try_mft_expanded(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
+    let index=folder_journal::mft_directories(root,cancel).ok()?;
+    let (tree,mut state,known)=materialize_mft(root,options,&index,cancel,progress)?;
+    let replay=folder_journal::changes(root,&index.cursor,&known,cancel).ok()?;
+    if !replay.dirty_paths.is_empty()||cancel.load(Ordering::Relaxed)||root_identity(root)!=Some(index.cursor.root_identity){return None;}
+    state.cursor=Some(replay.cursor);
+    state.mft=true;
+    Some((tree,state))
+}
+
+fn materialize_mft(root:&Path,options:&ScanOptions,index:&folder_journal::MftIndex,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State,Vec<(PathBuf,folder_journal::Identity)>)>{
+    struct Build<'a>{
+        options:&'a ScanOptions,index:&'a folder_journal::MftIndex,cancel:&'a AtomicBool,
+        excluded:HashSet<String>,lines:Vec<folder_tree::Line>,state:State,known:Vec<(PathBuf,folder_journal::Identity)>,
+        seen:HashSet<u64>,path_bytes:usize,started:std::time::Instant,
+    }
+    impl Build<'_>{
+        fn visit(&mut self,path:&mut PathBuf,id:u64,attrs:Option<u32>,name:String,level:usize,progress:&mut dyn FnMut(&Path))->Option<()>{
+            if self.cancel.load(Ordering::Relaxed)||self.started.elapsed()>=std::time::Duration::from_secs(30)
+                ||self.lines.len()>=MAX_NODES||!self.seen.insert(id){return None;}
+            // The ordinary engine lists names at its configured depth
+            // boundary without enumerating those leaf directories.
+            let terminal=level>=99||self.options.max_level.is_some_and(|d|d!=0&&level>=d);
+            if terminal{
+                self.lines.push((true,level,name));return Some(());
+            }
+            progress(path);
+            let parent=match MetadataStamp::read(path){
+                Some(stamp)=>stamp,
+                None=>{
+                    if level>0&&fs::read_dir(&*path).err().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied){return Some(());}
+                    return None;
+                }
+            };
+            if parent.identity.0!=self.index.cursor.volume_serial||parent.identity.1!=id
+                ||attrs.is_some_and(|a|(a^parent.attributes)&(0x2|0x10|0x400)!=0){return None;}
+            self.path_bytes=self.path_bytes.saturating_add(path.as_os_str().len());
+            if self.known.len()>=MAX_PARENTS||self.path_bytes>64*1024*1024{return None;}
+            self.known.push((path.clone(),parent.identity));
+            self.lines.push((true,level,name));
+            let entries=self.index.children.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+            let mut children:Vec<_>=entries.iter().map(|d|(d.name.clone(),d.attributes)).collect();
+            // Refuse case-sensitive duplicate names rather than merge them.
+            children.sort_by_cached_key(|(name,_)|name.to_lowercase());
+            if children.windows(2).any(|w|w[0].0.to_lowercase()==w[1].0.to_lowercase()){return None;}
+            if level==0{
+                let (actual,_)=read_branch(path,self.options,self.cancel,true)?;
+                let mut indexed:Vec<_>=entries.iter().filter(|e|e.attributes&0x400==0&&(self.options.show_hidden||e.attributes&0x2==0))
+                    .filter(|e|self.excluded.is_empty()||!self.excluded.contains(&path.join(&e.name).to_string_lossy().to_lowercase()))
+                    .map(|e|e.name.clone()).collect();
+                indexed.sort_by_cached_key(|s|s.to_lowercase());
+                if indexed!=actual{return None;}
+            }
+            self.state.record(path.clone(),Some(Stamp{parent,children}));
+            for entry in entries{
+                if entry.attributes&0x400!=0||(!self.options.show_hidden&&entry.attributes&0x2!=0){continue;}
+                path.push(&entry.name);
+                let allowed=self.excluded.is_empty()||!self.excluded.contains(&path.to_string_lossy().to_lowercase());
+                let result=if allowed{self.visit(path,entry.id,Some(entry.attributes),entry.name.clone(),level+1,progress)}else{Some(())};
+                path.pop();result?;
+            }
+            Some(())
+        }
+    }
+    let mut build=Build{options,index,cancel,excluded:options.excluded.iter().map(|s|s.trim_end_matches('\\').to_lowercase()).collect(),
+        lines:Vec::new(),state:State{root_identity:Some(index.cursor.root_identity),cursor:Some(index.cursor.clone()),..State::default()},
+        known:Vec::new(),seen:HashSet::new(),path_bytes:0,started:std::time::Instant::now()};
+    build.visit(&mut root.to_owned(),index.root,None,root.to_string_lossy().into_owned(),0,progress)?;
+    let tree=Tree::from_owned_lines(build.lines)?;
+    if !tree.unique_sorted_siblings(){return None;}
+    Some((tree,build.state,build.known))
 }
 
 /// Full-window F10 needs all rows. Do not collapse a newly built tree only
@@ -1133,6 +1214,34 @@ mod tests{
         let restored=load_with_hint(&legacy,&root,&options,&cancel,&mut |tree|{hint_ms=start.elapsed().as_secs_f64()*1000.;hint_nodes=tree.count();eprintln!("F10_ACTUAL_HINT nodes={hint_nodes} elapsed_ms={hint_ms:.3}");}).expect("valid cache");
         assert_eq!(hint_nodes,total);
         eprintln!("F10_ACTUAL_CACHE nodes={total} proofs={proofs} hint_ms={hint_ms:.3} validate_total_ms={:.3} checked={} enumerated={} metadata={} complete={}",start.elapsed().as_secs_f64()*1000.,restored.state.stats.checked,restored.state.stats.enumerated,restored.state.stats.metadata_checks,restored.partial.is_none());
+    }
+
+    #[test]
+    fn mft_materializer_checks_identity_and_preserves_normal_tree_filtering(){
+        let fixture=Fixture::new();let root=&fixture.root;
+        fs::create_dir_all(root.join("allowed").join("child")).unwrap();
+        fs::create_dir_all(root.join("excluded").join("secret")).unwrap();
+        let root_stamp=MetadataStamp::read(root).unwrap();
+        let row=|parent:&Path,name:&str|{
+            let p=MetadataStamp::read(parent).unwrap();let c=MetadataStamp::read(&parent.join(name)).unwrap();
+            folder_journal::MftDirectory{id:c.identity.1,parent:p.identity.1,attributes:c.attributes,name:name.into()}
+        };
+        let mut children=HashMap::new();
+        let allowed=row(root,"allowed");let excluded=row(root,"excluded");
+        children.insert(allowed.id,vec![row(&root.join("allowed"),"child")]);
+        children.insert(excluded.id,vec![row(&root.join("excluded"),"secret")]);
+        children.insert(root_stamp.identity.1,vec![allowed,excluded]);
+        let mut index=folder_journal::MftIndex{root:root_stamp.identity.1,children,cursor:folder_journal::Cursor{
+            volume:"test".into(),volume_serial:root_stamp.identity.0,journal_id:1,next_usn:0,root_identity:root_stamp.identity}};
+        let options=ScanOptions{show_hidden:true,excluded:vec![root.join("excluded").to_string_lossy().into_owned()],max_level:None};
+        let cancel=AtomicBool::new(false);
+        let (tree,_,known)=materialize_mft(root,&options,&index,&cancel,&mut |_|{}).unwrap();
+        let (reference,_)=build_fresh_expanded(root,&options,&cancel,&mut |_|{}).unwrap();
+        assert_eq!(tree.to_lines(),reference.to_lines());assert_eq!(known.len(),3);
+        index.children.get_mut(&index.root).unwrap()[0].id^=0x10000;
+        assert!(materialize_mft(root,&options,&index,&cancel,&mut |_|{}).is_none());
+        cancel.store(true,Ordering::Relaxed);
+        assert!(materialize_mft(root,&options,&index,&cancel,&mut |_|{}).is_none());
     }
 
     #[test]

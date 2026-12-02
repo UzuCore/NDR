@@ -562,6 +562,7 @@ pub(super) struct FolderTreeForm {
     pub opened: Vec<String>,
     pub scan: Option<TreeScan>,
     pub options: ScanOptions,
+    use_ntfs_mft:bool,
     pub column: f32,
     pub(super) font_size: f32,
     pub(super) font_style: u8,
@@ -833,6 +834,7 @@ impl FolderTreeForm {
             opened,
             scan: None,
             options: ScanOptions { show_hidden: settings.flag("ShowHiddenFoldersInTree", false), excluded, max_level: Some(depth) },
+            use_ntfs_mft:settings.flag("UseNtfsMftFolderIndex",false),
             column: settings.values.get("FolderTreeItemWidth").and_then(|v| v.as_f64()).unwrap_or(130.0) as f32,
             font_size: ndr::settings::font_layout_pixels(ndr::settings::tree_font_points(settings)) as f32,
             font_style: (settings.values.get("FolderTreeFontStyle").and_then(|v|v.as_i64()).unwrap_or(0)&0x0F) as u8,
@@ -993,6 +995,7 @@ impl FolderTreeForm {
         let cache_folder=self.tree_folder.clone();
         let refresh_path=then_path.clone();
         let save_state=self.save_state;
+        let use_mft=self.main_window&&self.use_ntfs_mft&&part.is_none();
         let expand_initial=load_cached&&part.is_none()&&self.expand_on_open&&!save_state;
         let defer_cold=self.defer_cold_scan;
         let warm=if load_cached&&part.is_none(){let key=self.warm_key();self.warm.take(&key)}else{None};
@@ -1050,6 +1053,13 @@ impl FolderTreeForm {
                         }else{None}
                     };
                     let loaded=loaded.filter(|(t,..)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
+                    let loaded=loaded.or_else(||{
+                        if !use_mft||flag.load(Ordering::Relaxed){return None;}
+                        let (tree,state)=folder_snapshot::try_mft_expanded(&root,&options,&flag,&mut progress)?;
+                        let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
+                        let observed=restored_observations(&state,target,Instant::now());
+                        Some((tree,true,observed,None,None,None,state))
+                    });
                     let mut last_checkpoint=Instant::now();
                     let mut checkpoint_count=0usize;
                     let mut checkpoint=|tree:&Tree,known:&HashSet<usize>,state:&PersistentState|{
@@ -1161,6 +1171,7 @@ impl FolderTreeForm {
         if self.tree.is_empty(){if scope.is_none(){self.start_scan_cached(None,self.opened_path(),true);}return;}
         self.after_full=None;self.cancel_validation();self.auto.cancel_read();
         let root=PathBuf::from(&self.drive);let options=self.options.clone();
+        let use_mft=self.main_window&&self.use_ntfs_mft&&scope.is_none();
         let mut tree=self.tree.clone();let mut partial=self.partial.clone();let mut persistent=self.persistent.clone();
         let mut previous_observed=if scope.is_some(){self.observed.clone()}else{Observations::new()};
         let then_path=self.focused.map(|i|self.tree.full_path(i));let target=then_path.clone();
@@ -1176,7 +1187,11 @@ impl FolderTreeForm {
                 if last.elapsed()>=Duration::from_millis(50){if let Ok(mut text)=shown.try_lock(){*text=path.to_string_lossy().into_owned();last=Instant::now();}}
             };
             let was_partial=partial.is_some();
-            let stats=if let Some(scope)=scope.as_deref(){
+            let accelerated=if use_mft{folder_snapshot::try_mft_expanded(&root,&options,&flag,&mut progress)}else{None};
+            let stats=if let Some((fresh,state))=accelerated{
+                tree=fresh;partial=None;persistent=state;
+                Some(folder_snapshot::Revalidation{changed:1,..Default::default()})
+            }else if let Some(scope)=scope.as_deref(){
                 folder_snapshot::refresh_subtree(&mut tree,&mut partial,&mut persistent,&root,Path::new(scope),&options,&flag,&mut progress)
             }else{folder_snapshot::refresh(&mut tree,&mut partial,&mut persistent,&root,&options,&flag,&mut progress)};
             let refresh_unchanged=stats.is_some_and(|s|s.changed==0);
