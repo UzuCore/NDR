@@ -112,18 +112,22 @@ fn draw_settings(app: &mut App, ctx: &egui::Context) {
 }
 
 #[test]
-fn ntfs_mft_option_is_off_by_default_and_persists(){
-    let (root,ctx,mut app)=fixture("ntfs-mft-option","ko");
-    assert!(!app.settings.flag("UseNtfsMftFolderIndex",false));
-    app.dispatch("options",&ctx);
-    match app.settings_form().unwrap().row_mut("UseNtfsMftFolderIndex"){
-        Some(Row::Check{value,..})=>{assert!(!*value);*value=true;}
-        other=>panic!("missing NTFS option: {other:?}"),
-    }
-    app.settings_action(SettingsAction::Ok,&ctx);
-    assert!(app.settings.flag("UseNtfsMftFolderIndex",false));
-    app.dispatch("options",&ctx);
-    assert!(matches!(app.settings_form().unwrap().row_mut("UseNtfsMftFolderIndex"),Some(Row::Check{value:true,..})));
+fn retired_privileged_index_setting_migrates_without_touching_other_values(){
+    let (root,ctx,mut app)=fixture("retired-ntfs-option","ko");
+    let key="UseNtfsMftFolderIndex";
+    assert!(!app.settings.values.contains_key(key));
+    let mut old=app.settings.clone();old.values.insert(key.into(),serde_json::json!(true));
+    old.values.insert("FutureSetting".into(),serde_json::json!({"keep":true}));
+    let saved=root.join("old-profile.json");
+    fs::write(&saved,serde_json::to_vec(&old.values).unwrap()).unwrap();
+    let loaded=ndr::settings::Settings::load(&saved).unwrap();
+    assert!(!loaded.values.contains_key(key));
+    assert_eq!(loaded.values.get("FutureSetting"),old.values.get("FutureSetting"));
+    loaded.save(&saved).unwrap();
+    let json:serde_json::Value=serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    assert!(json.get(key).is_none());assert_eq!(json["FutureSetting"],old.values["FutureSetting"]);
+    app.settings=loaded;app.dispatch("options",&ctx);
+    assert!(app.settings_form().unwrap().row_mut(key).is_none());
     drop(app);let _=fs::remove_dir_all(root);
 }
 #[test]
@@ -898,7 +902,7 @@ fn ndr_page_does_not_expose_internal_update_feed_or_last_pane_paths() {
         "ShowFileInfoBar","ShowExtensionInfoBar","ShowLeftFolderTree","ShowRightFolderTree",
         "Theme","Language","ShowFavoritesBar"] { assert!(form.row_mut(key).is_none(),"{key}"); }
     for key in ["LeftStartPathEnabled","LeftStartPath","RightStartPathEnabled","RightStartPath","LeftAutoFolderSize","RightAutoFolderSize","CheckForUpdatesOnStartup","ShowCompletionToast","FolderTreeDepth","VaultSessionPolicy","VaultSessionMinutes",
-        "VaultLockOnMinimize","UseNtfsMftFolderIndex","ShowDeleteToolbarButton","UseOverlayIcons","UseContentComparison",
+        "VaultLockOnMinimize","ShowDeleteToolbarButton","UseOverlayIcons","UseContentComparison",
         "LeftGroupMode","RightGroupMode","LeftFolderSortMode","RightFolderSortMode",
         "CopyHandlerPath","TreeExcludedPaths"] {
         assert!(form.row_mut(key).is_some(),"{key}");

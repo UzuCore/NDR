@@ -264,7 +264,7 @@ struct TreeWrite{
     partial:Option<HashSet<usize>>,options:ScanOptions,persistent:PersistentState,
 }
 fn write_tree_cache(tree:&Tree,partial:Option<&HashSet<usize>>,persistent:&PersistentState,options:&ScanOptions,folder:&Path,file:&Path)->bool{
-    let complete=partial.is_some()||persistent.is_mft()||folder_tree::save_file(tree,file).is_ok();
+    let complete=partial.is_some()||folder_tree::save_file(tree,file).is_ok();
     let coverage=folder_snapshot::save(tree,partial,persistent,options,file).is_ok();
     if complete&&coverage{
         folder_tree::prune_cache(folder,file);
@@ -566,7 +566,6 @@ pub(super) struct FolderTreeForm {
     // At most one deferred refresh; a whole-tree refresh subsumes a scope.
     queued_refresh:Option<Option<String>>,
     pub options: ScanOptions,
-    use_ntfs_mft:bool,
     pub column: f32,
     pub(super) font_size: f32,
     pub(super) font_style: u8,
@@ -842,7 +841,6 @@ impl FolderTreeForm {
             scan: None,
             queued_refresh:None,
             options: ScanOptions { show_hidden: settings.flag("ShowHiddenFoldersInTree", false), excluded, max_level: Some(depth) },
-            use_ntfs_mft:settings.flag("UseNtfsMftFolderIndex",false),
             column: settings.values.get("FolderTreeItemWidth").and_then(|v| v.as_f64()).unwrap_or(130.0) as f32,
             font_size: ndr::settings::font_layout_pixels(ndr::settings::tree_font_points(settings)) as f32,
             font_style: (settings.values.get("FolderTreeFontStyle").and_then(|v|v.as_i64()).unwrap_or(0)&0x0F) as u8,
@@ -886,29 +884,6 @@ impl FolderTreeForm {
         if self.tree.is_empty() || !self.dirty || self.scan.is_some() { return; }
         let Some(file)=self.cache_file.as_ref() else { return; };
         if write_tree_cache(&self.tree,self.partial.as_ref(),&self.persistent,&self.options,&self.tree_folder,file){self.dirty=false;}
-    }
-
-    /// Keep the index backend diagnostic in the parent tree only. It
-    /// describes the committed model, not merely the checkbox state.
-    fn mft_status_text(&self,language:&compat::Language)->Option<(String,String)>{
-        if !self.main_window||!self.use_ntfs_mft{return None;}
-        use ndr::folder_journal::Unavailable;
-        use folder_snapshot::MftStatus;
-        let status=self.persistent.mft_status();
-        let (key,fallback)=match status{
-            MftStatus::Indexed=>("NDR.UI_MFT_INDEXED","MFT: index in use"),
-            MftStatus::NotAttempted=>("NDR.UI_MFT_WAITING","MFT: not yet used"),
-            MftStatus::Fallback(Unavailable::Io(5|1314))=>("NDR.UI_MFT_DENIED","MFT: normal method (access denied)"),
-            MftStatus::Fallback(Unavailable::UnsupportedPath|Unavailable::UnsupportedVolume)=>("NDR.UI_MFT_UNSUPPORTED","MFT: normal method (unsupported volume)"),
-            MftStatus::Fallback(_)=>("NDR.UI_MFT_FALLBACK","MFT: normal method (MFT unavailable)"),
-        };
-        let label=format!("{}  |  {}",self.drive,language.text(key,fallback));
-        let detail=match status{
-            MftStatus::Fallback(Unavailable::Io(code))=>format!("{label} (Win32 {code})"),
-            MftStatus::Fallback(reason)=>format!("{label} ({reason:?})"),
-            _=>label.clone(),
-        };
-        Some((label,detail))
     }
 
     fn warm_key(&self)->PathBuf{
@@ -1028,7 +1003,6 @@ impl FolderTreeForm {
         let cache_folder=self.tree_folder.clone();
         let refresh_path=then_path.clone();
         let save_state=self.save_state;
-        let use_mft=self.main_window&&self.use_ntfs_mft&&part.is_none();
         let early_main=self.main_window&&load_cached&&part.is_none();
         let expand_initial=load_cached&&part.is_none()&&self.expand_on_open&&!save_state;
         let defer_cold=self.defer_cold_scan;
@@ -1051,12 +1025,11 @@ impl FolderTreeForm {
                 }
             };
             if flag.load(Ordering::Relaxed){return;}
-            let mut mft_failure=None;
-            let mut result=match target{
+            let result=match target{
                 None=>{
                     let serial=ndr::native::volume_serial(&root);
                     let file=folder_tree::cache_file(&cache_folder,&root,serial,&options);
-                    let memory=warm.filter(|m|!m.expired()&&m.file==file&&m.persistent.permits_restore(&root,use_mft,&flag));
+                    let memory=warm.filter(|m|!m.expired()&&m.file==file&&!flag.load(Ordering::Relaxed));
                     let from_memory=memory.is_some();
                     // Publish the current, access-checked branch BEFORE
                     // decoding or reconciling a potentially huge disk cache.
@@ -1082,7 +1055,7 @@ impl FolderTreeForm {
                             // The popup searches the same committed tree as the
                             // tree control. Do not clone an unverified disk model
                             // merely for searching during cache reconciliation.
-                            if let Some(restored)=folder_snapshot::load_with_hint_progress(&file,&root,&options,&flag,use_mft,&mut |_|{},&mut progress){
+                            if let Some(restored)=folder_snapshot::load_with_hint_progress(&file,&root,&options,&flag,&mut |_|{},&mut progress){
                                 let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
                                 let observed=restored_observations(&restored.state,target,Instant::now());
                                 Some((restored.tree,true,observed,None,None,restored.partial,restored.state))
@@ -1105,24 +1078,6 @@ impl FolderTreeForm {
                         }else{None}
                     };
                     let loaded=loaded.filter(|(t,..)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
-                    // An ordinary cached index must not silently defeat an
-                    // explicit MFT opt-in. Reuse a verified MFT-derived cache
-                    // instead of enumerating the entire volume again.
-                    let loaded=if use_mft&&!flag.load(Ordering::Relaxed)
-                        &&loaded.as_ref().is_none_or(|(_,_,_,_,_,_,state)|!state.is_mft()){
-                        match folder_snapshot::try_mft_expanded(&root,&options,&flag,&mut progress){
-                            Ok((mut tree,state))=>{
-                                let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
-                                let observed=restored_observations(&state,target,Instant::now());
-                                let (view,parked)=if let Some((previous,_,_,view,parked,_,_))=loaded{
-                                    if save_state{tree.inherit_expansion(&previous);}
-                                    (view,parked)
-                                }else{(None,None)};
-                                Some((tree,true,observed,view,parked,None,state))
-                            }
-                            Err(error)=>{mft_failure=Some(error);loaded}
-                        }
-                    }else{loaded};
                     let mut last_checkpoint=Instant::now();
                     let mut checkpoint_count=0usize;
                     let mut checkpoint=|tree:&Tree,known:&HashSet<usize>,state:&PersistentState|{
@@ -1224,7 +1179,6 @@ impl FolderTreeForm {
                     TreeLoad{tree,refresh_unchanged:false,file:None,dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None,persistent}
                 },
             };
-            if use_mft{result.persistent.set_mft_failure(mft_failure);}
             if !flag.load(Ordering::Relaxed){let _=tx.send(result);}
             if let Some(ctx)=wake{ctx.request_repaint();}
         });
@@ -1254,7 +1208,6 @@ impl FolderTreeForm {
         self.after_full=(self.main_window&&scope.is_none()&&self.partial.is_some()).then_some(AfterFullScan::CompleteCoverage);
         self.cancel_validation();self.auto.cancel_read();
         let root=PathBuf::from(&self.drive);let options=self.options.clone();
-        let use_mft=self.main_window&&self.use_ntfs_mft&&scope.is_none();
         let mut tree=self.tree.clone();let mut partial=self.partial.clone();let mut persistent=self.persistent.clone();
         let mut previous_observed=if scope.is_some(){self.observed.clone()}else{Observations::new()};
         let then_path=self.focused.map(|i|self.tree.full_path(i));let target=then_path.clone();
@@ -1270,17 +1223,7 @@ impl FolderTreeForm {
                 if last.elapsed()>=Duration::from_millis(50){if let Ok(mut text)=shown.try_lock(){*text=path.to_string_lossy().into_owned();last=Instant::now();}}
             };
             let was_partial=partial.is_some();
-            let mut mft_failure=None;
-            let accelerated=if use_mft&&(!persistent.is_mft()||!persistent.has_complete_journal_proof(&tree,partial.as_ref(),&options)){
-                match folder_snapshot::try_mft_expanded(&root,&options,&flag,&mut progress){
-                    Ok(result)=>Some(result),
-                    Err(error)=>{mft_failure=Some(error);None}
-                }
-            }else{None};
-            let stats=if let Some((fresh,state))=accelerated{
-                tree=fresh;partial=None;persistent=state;
-                Some(folder_snapshot::Revalidation{changed:1,..Default::default()})
-            }else if let Some(scope)=scope.as_deref(){
+            let stats=if let Some(scope)=scope.as_deref(){
                 folder_snapshot::refresh_subtree(&mut tree,&mut partial,&mut persistent,&root,Path::new(scope),&options,&flag,&mut progress)
             }else{folder_snapshot::refresh(&mut tree,&mut partial,&mut persistent,&root,&options,&flag,&mut progress)};
             let refresh_unchanged=stats.is_some_and(|s|s.changed==0);
@@ -1301,7 +1244,6 @@ impl FolderTreeForm {
                     tree=fresh;partial=None;persistent=state;
                 }
             }
-            if use_mft{persistent.set_mft_failure(mft_failure);}
             if !flag.load(Ordering::Relaxed){
                 let file=folder_tree::cache_file(&cache_folder,&root,native::volume_serial(&root),&options);
                 // Only bounded recent observations are retained. The watcher
@@ -2961,8 +2903,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
     let cancel = ui.add_enabled_ui(tree_input||initial_progress&&input, |ui| ui.put(if compact { at(w - bw - 4.0, h - bh - 3.0, bw, bh) } else { at(w - 70.0, 26.0, 70.0, 22.0) }, egui::Button::new(&actions[1]).wrap())).inner.clicked();
     // pMain.
     let top = if compact { body_top + 15.0 } else { body_top };
-    let mft_status=if form.scan.is_none(){form.mft_status_text(language)}else{None};
-    let progress_height=if show_progress||mft_status.is_some(){24.0}else{0.0};
+    let progress_height=if show_progress{24.0}else{0.0};
     let main = at(0.0, top, w, (h - top - if compact { bh + 7.0 } else { 19.0 }-progress_height).max(22.0));
     ui.painter().rect_stroke(main, 0.0, visuals.widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
     let drives_rect = egui::Rect::from_min_size(main.min + egui::vec2(1.0, 1.0), egui::vec2(43.0, main.height() - 2.0));
@@ -3087,11 +3028,6 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let search_covers_button=form.search.is_some()&&egui::Rect::from_center_size(
             if compact{area.center()}else{tree_rect.center()},egui::vec2(545.0_f32.min(w-8.0),250.0_f32.min(h-8.0))).intersects(button);
         if ui.add_enabled_ui(input&&!search_covers_button,|ui|ui.put(button,egui::Button::new(caption))).inner.clicked(){scan_cancel=true;}
-    }
-    if let Some((label,detail))=mft_status{
-        let rect=egui::Rect::from_min_size(main.left_bottom(),egui::vec2(w,progress_height));
-        super::original_dialogs::put_left(ui,rect.shrink2(egui::vec2(6.0,2.0)),
-            egui::Label::new(egui::RichText::new(&label).font(menu_font.clone())).truncate()).on_hover_text(detail);
     }
     if let Some(scan) = form.scan.as_ref().filter(|s|!show_progress&&!s.preview_ready&&form.search.is_none()&&(!s.initial_load||s.count.load(Ordering::Relaxed)>0)) {
         let sw = 547.0_f32.min(w - 8.0);
@@ -4802,39 +4738,26 @@ mod tests {
     }
 
     #[test]
-    fn f10_mft_opt_in_reports_actual_fallback_even_with_ordinary_cache(){
-        use folder_snapshot::MftStatus;
-        use ndr::folder_journal::Unavailable;
-        let owned=owned_root("mft-ordinary-cache");let drive=owned.join("drive");let profile=owned.join("profile");
-        fs::create_dir_all(drive.join("folder/child")).unwrap();
-        let mut seed=new_form(&drive,&profile);
-        seed.start_scan(None,None);wait_scan(&mut seed);seed.dirty=true;seed.save();
-        assert_eq!(seed.persistent.mft_status(),MftStatus::NotAttempted);
-        let mut pool=seed.finish_cache();drop(seed);
-        for warm in [true,false]{
-            let mut form=new_form(&drive,&profile);form.main_window=true;form.use_ntfs_mft=true;
-            if warm{form.warm=std::mem::take(&mut pool);}
-            form.start_scan_cached(None,None,true);wait_scan(&mut form);wait_validation(&mut form);
-            let status=MftStatus::Fallback(Unavailable::UnsupportedPath);
-            assert_eq!(form.persistent.mft_status(),status);
-            assert!(form.tree.find_path(&drive.join("folder/child").to_string_lossy()).is_some());
-            let ptr=form.tree.items.as_ptr();form.refresh_incremental();wait_scan(&mut form);
-            assert_eq!(form.persistent.mft_status(),status);assert_eq!(form.tree.items.as_ptr(),ptr);
-            let languages=Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages");
-            for &(code,_) in compat::BUILTIN_LANGUAGES{
-                let lang=compat::Language::load(&languages,code);
-                let (label,detail)=form.mft_status_text(&lang).unwrap();
-                assert!(label.contains("MFT")&&detail.contains("UnsupportedPath"));
-                for key in ["UI_MFT_INDEXED","UI_MFT_WAITING","UI_MFT_DENIED","UI_MFT_UNSUPPORTED","UI_MFT_FALLBACK"]{
-                    assert!(lang.raw(&format!("NDR.{key}")).is_some(),"{code} {key}");
-                }
-            }
-            form.use_ntfs_mft=false;
-            let lang=compat::Language::load(&languages,"ko");
-            assert!(form.mft_status_text(&lang).is_none());
-            drop(form);
-        }
-        drop(pool);fs::remove_dir_all(owned).unwrap();
+    fn f10_rebuilds_retired_privileged_cache_using_normal_tree(){
+        let owned=owned_root("retired-index");let drive=owned.join("drive");let profile=owned.join("profile");
+        let old=drive.join("old");let new=drive.join("new");
+        fs::create_dir_all(&old).unwrap();
+        let mut seed=new_form(&drive,&profile);seed.start_scan(None,None);wait_scan(&mut seed);
+        seed.dirty=true;seed.save();let legacy=seed.cache_file.clone().unwrap();
+        let cache=folder_snapshot::file(&legacy);
+        let mut disk:serde_json::Value=serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        disk["mft"]=serde_json::json!(true);
+        fs::write(&cache,serde_json::to_vec(&disk).unwrap()).unwrap();
+        drop(seed);fs::rename(&old,&new).unwrap();
+        let mut form=new_form(&drive,&profile);form.main_window=true;
+        form.start_scan_cached(None,None,true);wait_scan(&mut form);wait_validation(&mut form);
+        assert!(form.tree.find_path(&old.to_string_lossy()).is_none());
+        assert!(form.tree.find_path(&new.to_string_lossy()).is_some());
+        assert!(form.partial.is_none());form.open_search();assert!(form.scan.is_none());
+        form.close_search();form.dirty=true;form.save();
+        let saved:serde_json::Value=serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(saved["mft"],serde_json::json!(false));
+        drop(form);fs::remove_dir_all(owned).unwrap();
     }
 
     #[test]

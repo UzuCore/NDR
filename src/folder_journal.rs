@@ -22,14 +22,14 @@ use std::{
 };
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_PRIVILEGE_NOT_HELD, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE, GetDriveTypeW, GetVolumeInformationW,
         GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, OPEN_EXISTING,
     },
     System::{IO::DeviceIoControl, Ioctl::{
-        FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V1,
+        FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, READ_USN_JOURNAL_DATA_V1,
         USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE,
         USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME,
         USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE,
@@ -259,108 +259,6 @@ fn parse_records(bytes: &[u8], start: i64) -> Result<(i64, Vec<Record>), Unavail
     Ok((next, records))
 }
 
-/// Experimental raw-volume reader. This index is private worker data,
-/// never a public search hint or a substitute for normal directory access.
-#[derive(Debug,Clone)]
-pub(crate) struct MftDirectory{
-    pub id:u64,pub parent:u64,pub attributes:u32,pub name:String,
-}
-#[derive(Debug)]
-pub(crate) struct MftIndex{
-    pub root:u64,pub children:HashMap<u64,Vec<MftDirectory>>,pub cursor:Cursor,
-}
-const MFT_BUFFER:usize=1024*1024;
-const MFT_MAX_BYTES:usize=768*1024*1024;
-const MFT_MAX_DIRS:usize=500_000;
-const MFT_MAX_NAME_BYTES:usize=96*1024*1024;
-const MFT_BUDGET:Duration=Duration::from_secs(15);
-
-/// ENUM pages are ordered by file-reference cursor, not by the record's
-/// last USN. In particular, do not use the journal replay's USN ordering.
-fn parse_mft_page(bytes:&[u8],start:u64,mut directory:impl FnMut(MftDirectory)->Result<(),Unavailable>)->Result<u64,Unavailable>{
-    let bad=Unavailable::MalformedRecords;
-    let next=u64_at(bytes,0).ok_or(bad)?;
-    if next<=start||bytes.len()<=8{return Err(bad);}
-    let mut offset=8usize;
-    while offset<bytes.len(){
-        let rest=&bytes[offset..];
-        let length=u32_at(rest,0).ok_or(bad)? as usize;
-        if length<60||length%8!=0{return Err(bad);}
-        let row=rest.get(..length).ok_or(bad)?;
-        if u16_at(row,4)!=Some(2){return Err(bad);}
-        let name_bytes=u16_at(row,56).ok_or(bad)? as usize;
-        let name_at=u16_at(row,58).ok_or(bad)? as usize;
-        if name_at<60||name_at%2!=0||name_bytes%2!=0
-            ||name_at.checked_add(name_bytes).is_none_or(|end|end>length){return Err(bad);}
-        let attributes=u32_at(row,52).ok_or(bad)?;
-        if attributes&FILE_ATTRIBUTE_DIRECTORY!=0{
-            let id=u64_at(row,8).ok_or(bad)?;let parent=u64_at(row,16).ok_or(bad)?;
-            if id==0||parent==0||name_bytes==0||name_bytes>510{return Err(bad);}
-            let wide:Vec<_>=row[name_at..name_at+name_bytes].chunks_exact(2).map(|pair|u16::from_le_bytes([pair[0],pair[1]])).collect();
-            let name=String::from_utf16(&wide).map_err(|_|bad)?;
-            // Raw NTFS names must not be reinterpreted as DOS paths,
-            // streams, aliases or parent traversal by the normal UI.
-            if name!="."&&(name==".."||name.ends_with(['.',' '])||name.chars().any(|c|c<' '||matches!(c,'\\'|'/'|':'|'*'|'?'|'"'|'<'|'>'|'|'))){return Err(bad);}
-            directory(MftDirectory{id,parent,attributes,name})?;
-        }
-        offset=offset.checked_add(length).ok_or(bad)?;
-    }
-    Ok(next)
-}
-
-/// Read-only documented FSCTL; no raw volume writes, no privilege enable,
-/// no UAC, no service install, no journal creation. Unsupported, inaccessible
-/// or unstable volumes return an error and use the existing F10 engine.
-pub(crate) fn mft_cache_access(root:&Path,cancel:&AtomicBool)->bool{
-    root.components().count()==2&&Volume::open(root,cancel).is_ok_and(|v|!v.unprivileged&&v.query().is_ok())
-}
-pub(crate) fn mft_directories(root:&Path,cancel:&AtomicBool)->Result<MftIndex,Unavailable>{
-    if root.components().count()!=2{return Err(Unavailable::UnsupportedPath);}
-    let volume=Volume::open(root,cancel)?;
-    if volume.unprivileged{return Err(Unavailable::Io(ERROR_ACCESS_DENIED));}
-    let initial=volume.query()?;
-    let cursor=volume.cursor(&initial,initial.NextUsn);
-    let root_id=volume.root_identity.1;
-    let mut buffer=vec![0u8;MFT_BUFFER];let mut start=0u64;
-    let mut seen=HashSet::new();let mut children:HashMap<u64,Vec<MftDirectory>>=HashMap::new();
-    let mut total=0usize;let mut names=0usize;let mut root_seen=false;
-    let began=Instant::now();
-    loop{
-        cancelled(cancel)?;
-        if began.elapsed()>=MFT_BUDGET||total>=MFT_MAX_BYTES{return Err(Unavailable::BudgetExceeded);}
-        let request=MFT_ENUM_DATA_V0{StartFileReferenceNumber:start,LowUsn:0,HighUsn:i64::MAX};
-        let mut returned=0u32;
-        let ok=unsafe{DeviceIoControl(volume.handle,FSCTL_ENUM_USN_DATA,
-            (&request as *const MFT_ENUM_DATA_V0).cast(),size_of::<MFT_ENUM_DATA_V0>() as u32,
-            buffer.as_mut_ptr().cast(),buffer.len() as u32,&mut returned,ptr::null_mut())};
-        if ok==0{
-            let error=unsafe{GetLastError()};
-            if error==ERROR_HANDLE_EOF&&returned==0{break;}
-            return Err(Unavailable::Io(error));
-        }
-        total=total.saturating_add(returned as usize);
-        if total>MFT_MAX_BYTES{return Err(Unavailable::BudgetExceeded);}
-        let bytes=buffer.get(..returned as usize).ok_or(Unavailable::MalformedRecords)?;
-        start=parse_mft_page(bytes,start,|entry|{
-            cancelled(cancel)?;
-            if entry.id==root_id{
-                if root_seen{return Err(Unavailable::MalformedRecords);}
-                root_seen=true;return Ok(());
-            }
-            // Reserved NTFS metadata records (including $Extend) are not
-            // entries returned by ordinary directory enumeration.
-            if entry.id&0x0000_ffff_ffff_ffff<16{return Ok(());}
-            if entry.name=="."||entry.id==entry.parent||!seen.insert(entry.id){return Err(Unavailable::MalformedRecords);}
-            names=names.saturating_add(entry.name.capacity());
-            if seen.len()>MFT_MAX_DIRS||names>MFT_MAX_NAME_BYTES{return Err(Unavailable::BudgetExceeded);}
-            children.entry(entry.parent).or_default().push(entry);Ok(())
-        })?;
-    }
-    if !root_seen||!continuous(&cursor,&volume.query()?){return Err(Unavailable::JournalDiscontinuity);}
-    volume.verify_root(root,cancel)?;
-    Ok(MftIndex{root:root_id,children,cursor})
-}
-
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
@@ -492,35 +390,6 @@ pub fn changes<P:AsRef<Path>>(root: &Path, previous: &Cursor, known: &[(P, Ident
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mft_pages_use_reference_cursor_and_validate_record_boundaries(){
-        let rows=[Record{file:30,parent:5,usn:200,reason:0,attributes:FILE_ATTRIBUTE_DIRECTORY},
-                  Record{file:31,parent:5,usn:100,reason:0,attributes:FILE_ATTRIBUTE_DIRECTORY},
-                  Record{file:32,parent:5,usn:0,reason:0,attributes:0}];
-        let bytes=packet(100,&rows);let mut dirs=Vec::new();
-        assert_eq!(parse_mft_page(&bytes,0,|r|{dirs.push(r);Ok(())}).unwrap(),100);
-        assert_eq!(dirs.iter().map(|r|r.id).collect::<Vec<_>>(),[30,31]);
-        assert_eq!(dirs[0].name,"x");
-        assert!(parse_mft_page(&bytes,100,|_|Ok(())).is_err());
-        assert!(parse_mft_page(&bytes[..bytes.len()-1],0,|_|Ok(())).is_err());
-        let mut malformed=bytes.clone();malformed[12..14].copy_from_slice(&3u16.to_le_bytes());
-        assert!(parse_mft_page(&malformed,0,|_|Ok(())).is_err());
-        let mut malformed=bytes.clone();malformed[66..68].copy_from_slice(&58u16.to_le_bytes());
-        assert!(parse_mft_page(&malformed,0,|_|Ok(())).is_err());
-        let mut unsafe_name=bytes.clone();unsafe_name[68..70].copy_from_slice(&(b'/' as u16).to_le_bytes());
-        assert!(parse_mft_page(&unsafe_name,0,|_|Ok(())).is_err());
-    }
-
-    #[test]
-    #[ignore="explicit read-only NTFS probe, no elevation or journal changes"]
-    fn mft_live_volume_capability_probe(){
-        let root=PathBuf::from(std::env::var_os("NDR_MFT_QA_ROOT").expect("explicit drive"));
-        match mft_directories(&root,&AtomicBool::new(false)){
-            Ok(index)=>println!("MFT_READ_AVAILABLE directories={}",index.children.values().map(Vec::len).sum::<usize>()),
-            Err(e)=>println!("MFT_FALLBACK {:?}",e),
-        }
-    }
 
     fn cursor() -> Cursor {
         Cursor { volume: "volume".into(), volume_serial: 1, journal_id: 42, next_usn: 100, root_identity: (1, 10, 30) }

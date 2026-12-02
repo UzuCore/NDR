@@ -171,6 +171,9 @@ impl Settings {
     /// Original schema migrations and essential bounds, retaining unknown keys and dictionary contents.
     pub fn normalize(&mut self) {
         use serde_json::json;
+        // Retire the experimental privileged indexing option without
+        // altering unrelated settings or requiring a schema reset.
+        self.values.remove("UseNtfsMftFolderIndex");
         let original_schema = self.integer("SchemaVersion", 0);
         self.values.insert("ToolbarIconSize".into(), json!(self.toolbar_icon_size()));
         // Migrate display IDs only once. Retain the selected artwork, not

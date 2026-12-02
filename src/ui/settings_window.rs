@@ -681,8 +681,6 @@ impl SettingsForm {
             .collect();
         let (tab_titles, mut tabs) = original_pages(vec![general, display, paths, programs], language, ko);
         if let Some(rows) = tabs.get_mut(8) {
-            rows.push(check("UseNtfsMftFolderIndex", language.text("NDR.UI_SETTINGS_NTFS_MFT_INDEX", "Fast NTFS folder indexing (experimental)"), false));
-            rows.push(Row::Note(language.text("NDR.UI_SETTINGS_NTFS_MFT_NOTE", "Requires administrator access to NTFS; otherwise uses the normal method.")));
             rows.push(Row::Section(language.text("NDRVault.SettingsSection", "Encrypted Folder (.ndr)")));
             rows.push(choice_row("VaultSessionPolicy", language.text("NDRVault.SessionPolicy", "Session retention"), vec![
                 ("exit".into(), language.text("NDRVault.UntilExit", "Keep session until NDR exits")),
