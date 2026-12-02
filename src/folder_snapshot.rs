@@ -230,6 +230,22 @@ fn root_identity(root:&Path)->Option<folder_journal::Identity>{
 }
 
 impl State {
+    pub fn is_mft(&self)->bool{self.mft}
+    pub fn has_complete_journal_proof(&self,tree:&Tree,partial:Option<&HashSet<usize>>,options:&ScanOptions)->bool{
+        // If every covered parent has a proof, ordinary F5 can replay USN
+        // and check only changes. Discontinuity still falls back to reads.
+        if partial.is_some()||self.cursor.is_none()||self.stamps.is_empty(){return false;}
+        let mut at=tree.root;let mut path=PathBuf::new();let mut ancestors=Vec::new();
+        while let Some(i)=at{
+            let item=&tree.items[i];
+            if item.level<99&&options.max_level.is_none_or(|d|d==0||item.level<d){
+                tree.write_full_path(i,&mut path,&mut ancestors);
+                if !self.stamps.contains_key(&path){return false;}
+            }
+            at=tree.next_any(i);
+        }
+        true
+    }
     pub fn begin(root:&Path,cancel:&AtomicBool)->Self{
         // Capture BEFORE the first read. Changes during enumeration must
         // remain covered by the saved cursor, even if a save is delayed.
@@ -342,20 +358,23 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
     load_with_hint(legacy,root,options,cancel,&mut |_|{})
 }
 pub fn load_with_hint(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,hint:&mut dyn FnMut(&Tree))->Option<Restored>{
-    let mut restored=decode_snapshot(legacy,root,options,cancel)?;
+    load_with_hint_mode(legacy,root,options,cancel,true,hint)
+}
+pub fn load_with_hint_mode(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,allow_mft:bool,hint:&mut dyn FnMut(&Tree))->Option<Restored>{
+    let mut restored=decode_snapshot(legacy,root,options,cancel,allow_mft)?;
     // Privileged MFT snapshots cannot be used as unverified search hints.
     if !restored.state.mft{hint(&restored.tree);}
     reconcile(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel)?;
     if restored.state.mft&&restored.partial.is_some(){return None;}
     Some(restored)
 }
-fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Option<Restored>{
+fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,allow_mft:bool)->Option<Restored>{
     let file=file(legacy);crate::fsops::ensure_plain_path(&file).ok()?;
     if cancel.load(Ordering::Relaxed){return None;}
     let mut bytes=Vec::new();fs::File::open(&file).ok()?.take((MAX_BYTES+1)as u64).read_to_end(&mut bytes).ok()?;
     if bytes.len()>MAX_BYTES{return None;}
     let data:Disk=serde_json::from_slice(&bytes).ok()?;
-    if data.mft&&!folder_journal::mft_cache_access(root,cancel){return None;}
+    if data.mft&&(!allow_mft||!folder_journal::mft_cache_access(root,cancel)){return None;}
     if data.version!=VERSION||data.root!=root||data.serial!=crate::native::volume_serial(root)
         ||data.show_hidden!=options.show_hidden||data.excluded!=rules(options)||data.max_level!=options.max_level
         ||data.lines.is_empty()||data.lines.len()>MAX_NODES||data.known.len()>MAX_COVERED_PARENTS||data.stamps.len()>MAX_PARENTS{return None;}
@@ -495,7 +514,7 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     let mut live=HashSet::with_capacity(if scope.is_none(){tree.count()}else{paths.len()});let mut at=scope.or(tree.root);
     while let Some(i)=at{
         if cancel.load(Ordering::Relaxed){return None;}
-        live.insert(PathBuf::from(tree.full_path(i)));at=tree.next_any(i);
+        tree.write_full_path(i,&mut scratch,&mut ancestors);live.insert(scratch.clone());at=tree.next_any(i);
         if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
     }
     if cancel.load(Ordering::Relaxed){return None;}
@@ -1216,6 +1235,15 @@ mod tests{
         eprintln!("F10_ACTUAL_CACHE nodes={total} proofs={proofs} hint_ms={hint_ms:.3} validate_total_ms={:.3} checked={} enumerated={} metadata={} complete={}",start.elapsed().as_secs_f64()*1000.,restored.state.stats.checked,restored.state.stats.enumerated,restored.state.stats.metadata_checks,restored.partial.is_none());
     }
 
+    #[test]
+    fn mft_cache_opt_out_rejects_snapshot_before_exposing_hint(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        fs::create_dir(root.join("folder")).unwrap();
+        let (tree,mut state)=build_fresh(root,&options,&cancel,&mut |_|{}).unwrap();
+        state.mft=true;save(&tree,None,&state,&options,&fixture.legacy).unwrap();
+        assert!(load_with_hint_mode(&fixture.legacy,root,&options,&cancel,false,&mut |_|panic!("privileged hint leaked")).is_none());
+        assert!(state.is_mft());assert!(state.clone().is_mft());
+    }
     #[test]
     fn mft_materializer_checks_identity_and_preserves_normal_tree_filtering(){
         let fixture=Fixture::new();let root=&fixture.root;
