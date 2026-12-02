@@ -42,13 +42,21 @@ impl ProtocolLog {
         let command = command.trim_end_matches(['\r', '\n']);
         // Mask credential verbs, case-insensitively, without mistaking a
         // literal PASS substring in an ordinary path for authentication.
-        let masked=if let Some(at)=command.find(char::is_whitespace){
-            let (verb,args)=command.split_at(at);
-            if verb.eq_ignore_ascii_case("PASS")||verb.eq_ignore_ascii_case("ACCT"){
-                let prefix=args.chars().next().map_or(0,char::len_utf8);
-                format!("{verb}{}{}", &args[..prefix], "*".repeat(args[prefix..].chars().count()))
-            }else{command.to_owned()}
-        }else{command.to_owned()};
+        let masked = if let Some(at) = command.find(char::is_whitespace) {
+            let (verb, args) = command.split_at(at);
+            if verb.eq_ignore_ascii_case("PASS") || verb.eq_ignore_ascii_case("ACCT") {
+                let prefix = args.chars().next().map_or(0, char::len_utf8);
+                format!(
+                    "{verb}{}{}",
+                    &args[..prefix],
+                    "*".repeat(args[prefix..].chars().count())
+                )
+            } else {
+                command.to_owned()
+            }
+        } else {
+            command.to_owned()
+        };
         let line = format!("{} > {masked}", self.prefix);
         self.push(line);
     }
@@ -63,12 +71,16 @@ impl ProtocolLog {
         const MAX_LINE: usize = 4096;
         if line.len() > MAX_LINE {
             let mut end = MAX_LINE;
-            while !line.is_char_boundary(end) { end -= 1; }
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
             line.truncate(end);
             line.push_str("...");
             line.shrink_to_fit();
         }
-        if self.lines.len() >= LIMIT { self.lines.drain(..TRIM); }
+        if self.lines.len() >= LIMIT {
+            self.lines.drain(..TRIM);
+        }
         self.lines.push(line);
         self.selected = Some(self.lines.len() - 1);
         self.revision = self.revision.wrapping_add(1);
@@ -104,7 +116,10 @@ thread_local! {
 }
 
 /// Records the FTP control lines `f` sends and receives on this thread into `log` (nothing with None).
-pub fn with_protocol_log<R>(log: Option<&std::sync::Arc<std::sync::Mutex<ProtocolLog>>>, f: impl FnOnce() -> R) -> R {
+pub fn with_protocol_log<R>(
+    log: Option<&std::sync::Arc<std::sync::Mutex<ProtocolLog>>>,
+    f: impl FnOnce() -> R,
+) -> R {
     install_protocol_logger();
     let previous = PROTOCOL_LOG.with(|slot| slot.replace(log.cloned()));
     let result = f();
@@ -114,10 +129,10 @@ pub fn with_protocol_log<R>(log: Option<&std::sync::Arc<std::sync::Mutex<Protoco
 
 fn protocol_log(f: impl FnOnce(&mut ProtocolLog)) {
     PROTOCOL_LOG.with(|slot| {
-        if let Some(log) = slot.borrow().as_ref() {
-            if let Ok(mut log) = log.lock() {
-                f(&mut log);
-            }
+        if let Some(log) = slot.borrow().as_ref()
+            && let Ok(mut log) = log.lock()
+        {
+            f(&mut log);
         }
     });
 }
@@ -129,14 +144,20 @@ impl log::Log for SuppaftpLog {
         metadata.target().starts_with("suppaftp")
     }
     fn log(&self, record: &log::Record) {
-        if !record.target().starts_with("suppaftp") || PROTOCOL_LOG.with(|slot| slot.borrow().is_none()) {
+        if !record.target().starts_with("suppaftp")
+            || PROTOCOL_LOG.with(|slot| slot.borrow().is_none())
+        {
             return;
         }
         let message = record.args().to_string();
         if let Some(command) = message.strip_prefix("CC OUT: ") {
             protocol_log(|log| log.sent(command));
         } else if let Some(bytes) = message.strip_prefix("CC IN: ") {
-            let bytes: Vec<u8> = bytes.trim_matches(['[', ']']).split(',').filter_map(|b| b.trim().parse().ok()).collect();
+            let bytes: Vec<u8> = bytes
+                .trim_matches(['[', ']'])
+                .split(',')
+                .filter_map(|b| b.trim().parse().ok())
+                .collect();
             let text = String::from_utf8_lossy(&bytes);
             protocol_log(|log| {
                 if !std::mem::take(&mut log.skip_received) {
@@ -221,7 +242,9 @@ fn newer_wins(new: Option<i64>, existing: Option<i64>) -> crate::fsops::Conflict
 }
 
 fn local_seconds(meta: &fs::Metadata) -> Option<i64> {
-    meta.modified().ok().map(|time| filetime::FileTime::from_system_time(time).unix_seconds())
+    meta.modified()
+        .ok()
+        .map(|time| filetime::FileTime::from_system_time(time).unix_seconds())
 }
 
 trait TransferStream: Read + Write {
@@ -231,7 +254,7 @@ trait TransferStream: Read + Write {
 }
 struct SdkData<T> {
     stream: Option<T>,
-    finish: fn(T)->std::io::Result<()>,
+    finish: fn(T) -> std::io::Result<()>,
 }
 impl<T: Read> Read for SdkData<T> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -247,7 +270,7 @@ impl<T: Write> Write for SdkData<T> {
     }
 }
 impl<T: Read + Write> TransferStream for SdkData<T> {
-    fn finish_write(&mut self)->std::io::Result<()>{
+    fn finish_write(&mut self) -> std::io::Result<()> {
         self.flush()?;
         (self.finish)(self.stream.take().expect("live FTP data stream"))
     }
@@ -259,24 +282,34 @@ impl<T: Read + Write> TransferStream for SdkData<T> {
 // shutdown bytes under a fixed deadline/size cap. No received bytes are
 // accepted as file data; the authenticated FTP control reply and SIZE
 // check are still required before publication.
-fn finish_tls_transport(socket:&TcpStream)->std::io::Result<()>{
+fn finish_tls_transport(socket: &TcpStream) -> std::io::Result<()> {
     socket.shutdown(Shutdown::Write)?;
-    let deadline=Instant::now()+TIMEOUT;
-    let mut buf=[0u8;4096];
-    let mut total=0usize;
-    let mut reader=socket;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    let mut reader = socket;
     loop {
-        let remaining=deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"FTP TLS data close timed out"))}
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "FTP TLS data close timed out",
+            ));
+        }
         socket.set_read_timeout(Some(remaining))?;
-        match reader.read(&mut buf){
-            Ok(0)=>return Ok(()),
-            Ok(n)=>{
-                total+=n;
-                if total>64*1024{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"FTP TLS shutdown exceeded limit"))}
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                total += n;
+                if total > 64 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "FTP TLS shutdown exceeded limit",
+                    ));
+                }
             }
-            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
-            Err(e)=>return Err(e),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
 }
@@ -346,72 +379,115 @@ struct EncodedFtp {
 
 // Append multiline reply rows directly to the response buffer. Retain
 // exact byte decoding, line boundaries, reply termination and size limit.
-fn read_reply_tail(reader: &mut impl BufRead, bytes: &mut Vec<u8>, terminator: &[u8],
-    mut log: impl FnMut(&[u8])) -> FtpResult<()> {
+fn read_reply_tail(
+    reader: &mut impl BufRead,
+    bytes: &mut Vec<u8>,
+    terminator: &[u8],
+    mut log: impl FnMut(&[u8]),
+) -> FtpResult<()> {
     loop {
-        let start=bytes.len();
-        if reader.read_until(b'\n',bytes).map_err(FtpError::ConnectionError)?==0 {
+        let start = bytes.len();
+        if reader
+            .read_until(b'\n', bytes)
+            .map_err(FtpError::ConnectionError)?
+            == 0
+        {
             return Err(FtpError::BadResponse);
         }
-        let line=&bytes[start..];
-        let finished=line.starts_with(terminator);
+        let line = &bytes[start..];
+        let finished = line.starts_with(terminator);
         log(line);
-        if bytes.len()>1024*1024{return Err(FtpError::BadResponse)}
-        if finished{return Ok(())}
+        if bytes.len() > 1024 * 1024 {
+            return Err(FtpError::BadResponse);
+        }
+        if finished {
+            return Ok(());
+        }
     }
 }
 
 #[cfg(test)]
 #[test]
-fn batch671_reply_tail_preserves_raw_bytes_boundaries_and_limits(){
-    let mut reader=std::io::Cursor::new(b"first\r\n220-other\r\n\xc7\xd1\xb1\xdb\r\n220 done\r\n200 next\r\n");
-    let mut bytes=b"220-start\r\n".to_vec();
-    let mut logged=Vec::new();
-    read_reply_tail(&mut reader,&mut bytes,b"220 ",|line|logged.push(line.to_vec())).unwrap();
-    assert_eq!(bytes,b"220-start\r\nfirst\r\n220-other\r\n\xc7\xd1\xb1\xdb\r\n220 done\r\n");
-    assert_eq!(logged.len(),4);
-    assert_eq!(logged[2],b"\xc7\xd1\xb1\xdb\r\n");
-    let mut next=String::new();reader.read_line(&mut next).unwrap();
-    assert_eq!(next,"200 next\r\n");
-    let mut truncated=std::io::Cursor::new(b"missing\n");
-    assert!(read_reply_tail(&mut truncated,&mut Vec::new(),b"220 ",|_|{}).is_err());
-    let mut oversized=vec![b'x';1024*1024];oversized.extend_from_slice(b"\n220 done\n");
-    assert!(read_reply_tail(&mut std::io::Cursor::new(oversized),&mut Vec::new(),b"220 ",|_|{}).is_err());
+fn batch671_reply_tail_preserves_raw_bytes_boundaries_and_limits() {
+    let mut reader =
+        std::io::Cursor::new(b"first\r\n220-other\r\n\xc7\xd1\xb1\xdb\r\n220 done\r\n200 next\r\n");
+    let mut bytes = b"220-start\r\n".to_vec();
+    let mut logged = Vec::new();
+    read_reply_tail(&mut reader, &mut bytes, b"220 ", |line| {
+        logged.push(line.to_vec())
+    })
+    .unwrap();
+    assert_eq!(
+        bytes,
+        b"220-start\r\nfirst\r\n220-other\r\n\xc7\xd1\xb1\xdb\r\n220 done\r\n"
+    );
+    assert_eq!(logged.len(), 4);
+    assert_eq!(logged[2], b"\xc7\xd1\xb1\xdb\r\n");
+    let mut next = String::new();
+    reader.read_line(&mut next).unwrap();
+    assert_eq!(next, "200 next\r\n");
+    let mut truncated = std::io::Cursor::new(b"missing\n");
+    assert!(read_reply_tail(&mut truncated, &mut Vec::new(), b"220 ", |_| {}).is_err());
+    let mut oversized = vec![b'x'; 1024 * 1024];
+    oversized.extend_from_slice(b"\n220 done\n");
+    assert!(
+        read_reply_tail(
+            &mut std::io::Cursor::new(oversized),
+            &mut Vec::new(),
+            b"220 ",
+            |_| {}
+        )
+        .is_err()
+    );
 }
 
 #[cfg(test)]
 #[test]
 #[ignore = "explicit multiline reply allocation measurement"]
-fn batch671_reply_tail_benchmark(){
-    use std::{hint::black_box,time::Instant};
-    let mut payload=b"directory feature entry\r\n".repeat(4096);
+fn batch671_reply_tail_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    let mut payload = b"directory feature entry\r\n".repeat(4096);
     payload.extend_from_slice(b"220 done\r\n");
-    for _ in 0..3{
-        let t=Instant::now();
-        let mut old_len=0;
-        for _ in 0..50{
-            let mut reader=std::io::Cursor::new(&payload);
-            let mut bytes=Vec::new();
+    for _ in 0..3 {
+        let t = Instant::now();
+        let mut old_len = 0;
+        for _ in 0..50 {
+            let mut reader = std::io::Cursor::new(&payload);
+            let mut bytes = Vec::new();
             loop {
-                let mut line=Vec::new();
-                assert_ne!(reader.read_until(b'\n',&mut line).unwrap(),0);
-                let done=line.starts_with(b"220 ");
+                let mut line = Vec::new();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                let done = line.starts_with(b"220 ");
                 bytes.extend_from_slice(&line);
-                if done{break}
+                if done {
+                    break;
+                }
             }
-            assert_eq!(bytes,payload);old_len+=black_box(bytes.len());
+            assert_eq!(bytes, payload);
+            old_len += black_box(bytes.len());
         }
-        let before=t.elapsed();
-        let t=Instant::now();
-        let mut new_len=0;
-        for _ in 0..50{
-            let mut bytes=Vec::new();
-            read_reply_tail(&mut std::io::Cursor::new(&payload),&mut bytes,b"220 ",|_|{}).unwrap();
-            assert_eq!(bytes,payload);new_len+=black_box(bytes.len());
+        let before = t.elapsed();
+        let t = Instant::now();
+        let mut new_len = 0;
+        for _ in 0..50 {
+            let mut bytes = Vec::new();
+            read_reply_tail(
+                &mut std::io::Cursor::new(&payload),
+                &mut bytes,
+                b"220 ",
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(bytes, payload);
+            new_len += black_box(bytes.len());
         }
-        let after=t.elapsed();
-        assert_eq!(new_len,old_len);
-        println!("B671 lines=4097 iterations=50 old_us={} new_us={} bytes={new_len}",before.as_micros(),after.as_micros());
+        let after = t.elapsed();
+        assert_eq!(new_len, old_len);
+        println!(
+            "B671 lines=4097 iterations=50 old_us={} new_us={} bytes={new_len}",
+            before.as_micros(),
+            after.as_micros()
+        );
     }
 }
 
@@ -473,9 +549,15 @@ impl EncodedFtp {
             .map_err(|_| FtpError::BadResponse)?;
         if bytes[3] == b'-' {
             let terminator = format!("{code:03} ");
-            let encoding=self.encoding;
-            read_reply_tail(&mut self.control,&mut bytes,terminator.as_bytes(),
-                |line|protocol_log(|log|log.received(&encoding.decode_without_bom_handling(line).0)))?;
+            let encoding = self.encoding;
+            read_reply_tail(
+                &mut self.control,
+                &mut bytes,
+                terminator.as_bytes(),
+                |line| {
+                    protocol_log(|log| log.received(&encoding.decode_without_bom_handling(line).0))
+                },
+            )?;
         } else if bytes[3] != b' ' {
             return Err(FtpError::BadResponse);
         }
@@ -735,7 +817,8 @@ impl FtpControl {
     }
     /// REST n (350): the next RETR/STOR starts at byte n. Same as Synapse TFTPSend.InternalRetr/InternalStor (RestoreAt > 0).
     fn rest(&mut self, offset: u64) -> FtpResult<()> {
-        self.custom_command(&format!("REST {offset}"), &[Status::RequestFilePending]).map(|_| ())
+        self.custom_command(&format!("REST {offset}"), &[Status::RequestFilePending])
+            .map(|_| ())
     }
     fn mtime(&mut self, path: &str) -> FtpResult<i64> {
         let response = self
@@ -769,16 +852,22 @@ impl FtpControl {
                 }
                 .map_err(err)?;
                 set_timeout(data.get_ref())?;
-                Ok(Box::new(SdkData{stream:Some(data),finish:|data: suppaftp::DataStream<_>|{
-                    if matches!(&data,suppaftp::DataStream::Ssl(_)){
-                        // The SDK's TLS wrapper sends close_notify in Drop.
-                        // Retain a transport reference so dropping the wrapper
-                        // cannot abort the socket before the peer closes.
-                        let socket=data.get_ref().try_clone()?;
-                        drop(data);
-                        finish_tls_transport(&socket)
-                    }else{drop(data);Ok(())}
-                }}))
+                Ok(Box::new(SdkData {
+                    stream: Some(data),
+                    finish: |data: suppaftp::DataStream<_>| {
+                        if matches!(&data, suppaftp::DataStream::Ssl(_)) {
+                            // The SDK's TLS wrapper sends close_notify in Drop.
+                            // Retain a transport reference so dropping the wrapper
+                            // cannot abort the socket before the peer closes.
+                            let socket = data.get_ref().try_clone()?;
+                            drop(data);
+                            finish_tls_transport(&socket)
+                        } else {
+                            drop(data);
+                            Ok(())
+                        }
+                    },
+                }))
             }
             Self::Encoded(ftp) => Ok(Box::new(
                 ftp.passive_data(&format!("{verb} {path}")).map_err(err)?,
@@ -838,24 +927,54 @@ struct BrowseFailure {
     ftp_status: Option<u32>,
 }
 impl From<String> for BrowseFailure {
-    fn from(message: String) -> Self { Self { message, retry: false, ftp_status: None } }
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry: false,
+            ftp_status: None,
+        }
+    }
 }
 impl From<&str> for BrowseFailure {
-    fn from(message: &str) -> Self { message.to_owned().into() }
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
 }
 impl BrowseFailure {
     fn io(e: std::io::Error) -> Self {
         use std::io::ErrorKind::*;
-        let retry = matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected | TimedOut | WouldBlock | UnexpectedEof | NetworkUnreachable | HostUnreachable);
-        Self { message: e.to_string(), retry, ftp_status: None }
+        let retry = matches!(
+            e.kind(),
+            ConnectionReset
+                | ConnectionAborted
+                | BrokenPipe
+                | NotConnected
+                | TimedOut
+                | WouldBlock
+                | UnexpectedEof
+                | NetworkUnreachable
+                | HostUnreachable
+        );
+        Self {
+            message: e.to_string(),
+            retry,
+            ftp_status: None,
+        }
     }
     fn ftp(e: FtpError) -> Self {
         let message = e.to_string();
         match e {
-            FtpError::ConnectionError(io) => Self { message, ..Self::io(io) },
+            FtpError::ConnectionError(io) => Self {
+                message,
+                ..Self::io(io)
+            },
             FtpError::UnexpectedResponse(response) => {
                 let status = response.status as u32;
-                Self { message, retry: status == 421, ftp_status: Some(status) }
+                Self {
+                    message,
+                    retry: status == 421,
+                    ftp_status: Some(status),
+                }
             }
             _ => message.into(),
         }
@@ -863,10 +982,24 @@ impl BrowseFailure {
     fn ssh(e: ssh2::Error) -> Self {
         // libssh2 transport/timeout errors; exclude authentication, host
         // verification, permission, missing path and malformed listing.
-        let retry = matches!(e.code(), ssh2::ErrorCode::Session(-7 | -9 | -13 | -26 | -30 | -43) | ssh2::ErrorCode::SFTP(6 | 7));
-        Self { message: e.to_string(), retry, ftp_status: None }
+        let retry = matches!(
+            e.code(),
+            ssh2::ErrorCode::Session(-7 | -9 | -13 | -26 | -30 | -43)
+                | ssh2::ErrorCode::SFTP(6 | 7)
+        );
+        Self {
+            message: e.to_string(),
+            retry,
+            ftp_status: None,
+        }
     }
-    fn disconnected(message: &str) -> Self { Self { message: message.into(), retry: true, ftp_status: None } }
+    fn disconnected(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            retry: true,
+            ftp_status: None,
+        }
+    }
 }
 
 fn err(error: impl std::fmt::Display) -> String {
@@ -897,17 +1030,10 @@ fn validate_name(name: &str) -> Result<(), String> {
 
 fn validate_local_name(name: &str) -> Result<(), String> {
     validate_name(name)?;
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
-    if reserved || name.ends_with([' ', '.']) || name.chars().any(|c| "\\:<>\"|?*".contains(c)) {
+    if crate::names::is_reserved_device_name(name)
+        || name.ends_with([' ', '.'])
+        || name.chars().any(|c| "\\:<>\"|?*".contains(c))
+    {
         return Err(format!(
             "Remote name cannot be represented exactly as a Windows filename: {name:?}"
         ));
@@ -946,7 +1072,9 @@ impl Drop for LocalTree {
 fn remote_child(parent: &str, name: &str) -> String {
     let mut path = String::with_capacity(parent.len() + name.len() + 1);
     path.push_str(parent);
-    if !parent.ends_with('/') { path.push('/'); }
+    if !parent.ends_with('/') {
+        path.push('/');
+    }
     path.push_str(name);
     path
 }
@@ -1063,10 +1191,14 @@ fn copy_cancel_reporting(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             other => other.map_err(err)?,
         };
-        if count == 0 { break; }
+        if count == 0 {
+            break;
+        }
         check_cancel(cancel)?;
         writer.write_all(&buffer[..count]).map_err(err)?;
-        total = total.checked_add(count as u64).ok_or("Transfer size overflow")?;
+        total = total
+            .checked_add(count as u64)
+            .ok_or("Transfer size overflow")?;
         let now = Instant::now();
         if last_report.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100)) {
             report(offset.checked_add(total).ok_or("Transfer size overflow")?);
@@ -1088,18 +1220,38 @@ fn batch418_transfer_reports_before_commit_and_honors_cancel() {
     let cancel = AtomicBool::new(false);
     let mut output = Vec::new();
     let mut seen = Vec::new();
-    let n = copy_cancel_reporting(&mut &source[..], &mut output, &cancel, 40, Some(source.len() as u64), &mut |bytes| seen.push(bytes)).unwrap();
+    let n = copy_cancel_reporting(
+        &mut &source[..],
+        &mut output,
+        &cancel,
+        40,
+        Some(source.len() as u64),
+        &mut |bytes| seen.push(bytes),
+    )
+    .unwrap();
     assert_eq!(n, source.len() as u64);
     assert_eq!(output, source);
     assert!(!seen.is_empty() && seen[0] > 40 && seen[0] < 40 + n);
     let mut partial = Vec::new();
-    let error = copy_cancel_reporting(&mut &source[..], &mut partial, &cancel, 0, None, &mut |_| cancel.store(true, Ordering::Relaxed)).unwrap_err();
+    let error = copy_cancel_reporting(
+        &mut &source[..],
+        &mut partial,
+        &cancel,
+        0,
+        None,
+        &mut |_| cancel.store(true, Ordering::Relaxed),
+    )
+    .unwrap_err();
     assert!(error.contains("cancelled"));
-    assert!(partial.len() > 0 && partial.len() < source.len());
+    assert!(!partial.is_empty() && partial.len() < source.len());
 }
 
 #[cfg(test)]
-fn copy_cancel(reader: &mut impl Read, writer: &mut impl Write, cancel: &AtomicBool) -> Result<u64, String> {
+fn copy_cancel(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
     copy_cancel_reporting(reader, writer, cancel, 0, None, &mut |_| {})
 }
 
@@ -1276,9 +1428,17 @@ impl Client {
             if fs::symlink_metadata(&destination).is_ok() {
                 let meta = local_regular_metadata(&destination)?;
                 let can_resume = !entry.is_dir && meta.is_file() && self.can_resume();
-                let info = ConflictInfo { remote: &entry, local_dir: meta.is_dir(), remote_is_source: true, can_resume, new_name: Default::default() };
+                let info = ConflictInfo {
+                    remote: &entry,
+                    local_dir: meta.is_dir(),
+                    remote_is_source: true,
+                    can_resume,
+                    new_name: Default::default(),
+                };
                 let mut choice = resolve(&source, &destination.to_string_lossy(), &info);
-                if choice == ConflictChoice::Rename && let Some(name) = info.new_name.take() {
+                if choice == ConflictChoice::Rename
+                    && let Some(name) = info.new_name.take()
+                {
                     // Original FUN_00469210 (0x10): after renaming to the typed name, the same item runs again (asking again when that name exists too).
                     validate_local_name(&name)?;
                     pending.push((source, destination.with_file_name(name)));
@@ -1290,12 +1450,25 @@ impl Client {
                 if choice == ConflictChoice::Resume {
                     // Original FUN_00467f0c (+0x40): receives from the size of the local partial file and appends. Overwrites when resuming is impossible.
                     if can_resume && meta.len() < entry.size {
-                        let count = self.download_resume_reporting(&source, &destination, cancel, &mut |count| {
-                            progress(TransferProgress { path: source.clone(), bytes: bytes.saturating_add(count), files });
-                        })?;
+                        let count = self.download_resume_reporting(
+                            &source,
+                            &destination,
+                            cancel,
+                            &mut |count| {
+                                progress(TransferProgress {
+                                    path: source.clone(),
+                                    bytes: bytes.saturating_add(count),
+                                    files,
+                                });
+                            },
+                        )?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
-                        progress(TransferProgress { path: source, bytes, files });
+                        progress(TransferProgress {
+                            path: source,
+                            bytes,
+                            files,
+                        });
                         continue;
                     }
                     choice = ConflictChoice::Overwrite;
@@ -1303,7 +1476,9 @@ impl Client {
                 match choice {
                     ConflictChoice::Cancel => return Err("Transfer cancelled".into()),
                     ConflictChoice::Skip => continue,
-                    ConflictChoice::OverwriteNewer | ConflictChoice::Resume => unreachable!("handled above"),
+                    ConflictChoice::OverwriteNewer | ConflictChoice::Resume => {
+                        unreachable!("handled above")
+                    }
                     ConflictChoice::Rename => destination = unique_local_path(&destination)?,
                     ConflictChoice::Overwrite if entry.is_dir && meta.is_dir() => {
                         if let Some(times) = self.directory_times(&source)? {
@@ -1325,9 +1500,14 @@ impl Client {
                         continue;
                     }
                     ConflictChoice::Overwrite if !entry.is_dir && meta.is_file() => {
-                        let count = self.download_reporting(&source, &destination, cancel, &mut |count| {
-                            progress(TransferProgress { path: source.clone(), bytes: bytes.saturating_add(count), files });
-                        })?;
+                        let count =
+                            self.download_reporting(&source, &destination, cancel, &mut |count| {
+                                progress(TransferProgress {
+                                    path: source.clone(),
+                                    bytes: bytes.saturating_add(count),
+                                    files,
+                                });
+                            })?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
                         progress(TransferProgress {
@@ -1417,13 +1597,28 @@ impl Client {
             check_cancel(cancel)?;
             let meta = local_regular_metadata(&source)?;
             if let Some(entry) = self.remote_entry(&destination)? {
-                let can_resume = meta.is_file() && !entry.is_dir && !entry.is_symlink && self.can_resume();
-                let info = ConflictInfo { remote: &entry, local_dir: meta.is_dir(), remote_is_source: false, can_resume, new_name: Default::default() };
+                let can_resume =
+                    meta.is_file() && !entry.is_dir && !entry.is_symlink && self.can_resume();
+                let info = ConflictInfo {
+                    remote: &entry,
+                    local_dir: meta.is_dir(),
+                    remote_is_source: false,
+                    can_resume,
+                    new_name: Default::default(),
+                };
                 let mut choice = resolve(&source.to_string_lossy(), &destination, &info);
-                if choice == ConflictChoice::Rename && let Some(name) = info.new_name.take() {
+                if choice == ConflictChoice::Rename
+                    && let Some(name) = info.new_name.take()
+                {
                     validate_name(&name)?;
-                    let parent = destination.rsplit_once('/').map_or("", |(parent, _)| parent).to_owned();
-                    pending.push((source, remote_child(if parent.is_empty() { "/" } else { &parent }, &name)));
+                    let parent = destination
+                        .rsplit_once('/')
+                        .map_or("", |(parent, _)| parent)
+                        .to_owned();
+                    pending.push((
+                        source,
+                        remote_child(if parent.is_empty() { "/" } else { &parent }, &name),
+                    ));
                     continue;
                 }
                 if choice == ConflictChoice::OverwriteNewer {
@@ -1432,12 +1627,25 @@ impl Client {
                 if choice == ConflictChoice::Resume {
                     // Original FUN_0087c2f0 (Synapse StoreFile Restore) and SFTP PutFile (resume): appends the rest after the remote partial file.
                     if can_resume && entry.size < meta.len() {
-                        let count = self.upload_resume_reporting(&source, &destination, cancel, &mut |count| {
-                            progress(TransferProgress { path: destination.clone(), bytes: bytes.saturating_add(count), files });
-                        })?;
+                        let count = self.upload_resume_reporting(
+                            &source,
+                            &destination,
+                            cancel,
+                            &mut |count| {
+                                progress(TransferProgress {
+                                    path: destination.clone(),
+                                    bytes: bytes.saturating_add(count),
+                                    files,
+                                });
+                            },
+                        )?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
-                        progress(TransferProgress { path: destination, bytes, files });
+                        progress(TransferProgress {
+                            path: destination,
+                            bytes,
+                            files,
+                        });
                         continue;
                     }
                     choice = ConflictChoice::Overwrite;
@@ -1445,7 +1653,9 @@ impl Client {
                 match choice {
                     ConflictChoice::Cancel => return Err("Transfer cancelled".into()),
                     ConflictChoice::Skip => continue,
-                    ConflictChoice::OverwriteNewer | ConflictChoice::Resume => unreachable!("handled above"),
+                    ConflictChoice::OverwriteNewer | ConflictChoice::Resume => {
+                        unreachable!("handled above")
+                    }
                     ConflictChoice::Rename => {
                         destination = self.unique_remote_path(&destination)?
                     }
@@ -1466,9 +1676,14 @@ impl Client {
                         continue;
                     }
                     ConflictChoice::Overwrite if meta.is_file() && !entry.is_dir => {
-                        let count = self.upload_reporting(&source, &destination, cancel, &mut |count| {
-                            progress(TransferProgress { path: destination.clone(), bytes: bytes.saturating_add(count), files });
-                        })?;
+                        let count =
+                            self.upload_reporting(&source, &destination, cancel, &mut |count| {
+                                progress(TransferProgress {
+                                    path: destination.clone(),
+                                    bytes: bytes.saturating_add(count),
+                                    files,
+                                });
+                            })?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
                         progress(TransferProgress {
@@ -1637,7 +1852,11 @@ impl Client {
         }
         if !entry.is_dir {
             let count = self.download_reporting(remote, local, cancel, &mut |count| {
-                progress(TransferProgress { path: remote.into(), bytes: count, files: 0 });
+                progress(TransferProgress {
+                    path: remote.into(),
+                    bytes: count,
+                    files: 0,
+                });
             })?;
             progress(TransferProgress {
                 path: remote.into(),
@@ -1685,7 +1904,11 @@ impl Client {
                     stack.push((child, target));
                 } else {
                     let count = self.download_reporting(&child, &target, cancel, &mut |count| {
-                        progress(TransferProgress { path: child.clone(), bytes: bytes.saturating_add(count), files });
+                        progress(TransferProgress {
+                            path: child.clone(),
+                            bytes: bytes.saturating_add(count),
+                            files,
+                        });
                     })?;
                     bytes = bytes.saturating_add(count);
                     files += 1;
@@ -1729,7 +1952,11 @@ impl Client {
         }
         if meta.is_file() {
             let count = self.upload_reporting(local, remote, cancel, &mut |count| {
-                progress(TransferProgress { path: remote.into(), bytes: count, files: 0 });
+                progress(TransferProgress {
+                    path: remote.into(),
+                    bytes: count,
+                    files: 0,
+                });
             })?;
             progress(TransferProgress {
                 path: remote.into(),
@@ -1768,9 +1995,14 @@ impl Client {
                         self.mkdir(&target)?;
                         stack.push((entry.path(), target));
                     } else if meta.is_file() {
-                        let count = self.upload_reporting(&entry.path(), &target, cancel, &mut |count| {
-                            progress(TransferProgress { path: target.clone(), bytes: bytes.saturating_add(count), files });
-                        })?;
+                        let count =
+                            self.upload_reporting(&entry.path(), &target, cancel, &mut |count| {
+                                progress(TransferProgress {
+                                    path: target.clone(),
+                                    bytes: bytes.saturating_add(count),
+                                    files,
+                                });
+                            })?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
                         progress(TransferProgress {
@@ -2012,9 +2244,13 @@ impl Client {
         Ok(client)
     }
 
-    pub fn browse_epoch(&self) -> u64 { self.browse_epoch }
+    pub fn browse_epoch(&self) -> u64 {
+        self.browse_epoch
+    }
 
-    pub fn disable_browse_reconnect(&mut self) { self.browse_config = None; }
+    pub fn disable_browse_reconnect(&mut self) {
+        self.browse_config = None;
+    }
 
     fn backend(&mut self) -> Result<&mut Backend, String> {
         self.backend
@@ -2032,17 +2268,27 @@ impl Client {
                 .into_string()
                 .map_err(|_| "SFTP returned a non-Unicode path".into()),
         };
-        if let Ok(path) = &result { self.browse_cwd = Some(path.clone()); }
+        if let Ok(path) = &result {
+            self.browse_cwd = Some(path.clone());
+        }
         result
     }
 
     /// C# RemoteWindow.NavigateAsync. FTP sends the path as is as "CWD path" (CDUP for ".."), and even when refused reads the server-chosen path with PWD
     /// (second value = the refusal reply text). SFTP resolves it relative to the current path like SSH.NET ChangeDirectory (realpath)
     /// and checks that it opens as a folder.
-    pub fn change_directory(&mut self, current: &str, path: &str) -> Result<(String, Option<String>), String> {
+    pub fn change_directory(
+        &mut self,
+        current: &str,
+        path: &str,
+    ) -> Result<(String, Option<String>), String> {
         validate_text(path)?;
         if matches!(self.backend()?, Backend::Ftp(_)) {
-            let command = if path == ".." { "CDUP".to_owned() } else { format!("CWD {path}") };
+            let command = if path == ".." {
+                "CDUP".to_owned()
+            } else {
+                format!("CWD {path}")
+            };
             let rejected = self.command(&command).err();
             return Ok((self.pwd()?, rejected));
         }
@@ -2050,11 +2296,18 @@ impl Client {
             return Err("Connection is closed; reconnect before continuing".into());
         };
         let target = if path.is_empty() { "." } else { path };
-        let joined = if target.starts_with('/') { target.to_owned() } else { format!("{}/{}", current.trim_end_matches('/'), target) };
+        let joined = if target.starts_with('/') {
+            target.to_owned()
+        } else {
+            format!("{}/{}", current.trim_end_matches('/'), target)
+        };
         let real = sftp.realpath(sftp_path(&joined)?).map_err(err)?;
         let mut directory = sftp.opendir(&real).map_err(err)?;
         let _ = directory.close();
-        let real = real.into_os_string().into_string().map_err(|_| "SFTP returned a non-Unicode path")?;
+        let real = real
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "SFTP returned a non-Unicode path")?;
         Ok((real, None))
     }
 
@@ -2075,7 +2328,7 @@ impl Client {
     }
 
     pub fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, String> {
-        let result = self.list_checked(path,None);
+        let result = self.list_checked(path, None);
         if result.as_ref().is_err_and(|e| e.retry) {
             self.invalidate();
             self.browse_epoch = self.browse_epoch.wrapping_add(1);
@@ -2083,54 +2336,91 @@ impl Client {
         result.map_err(|e| e.message)
     }
 
-    pub fn list_for_browse(&mut self, path: &str, cancel: &AtomicBool) -> Result<Vec<RemoteEntry>, String> {
-        self.list_for_browse_with_connect(path,cancel,Self::connect)
+    pub fn list_for_browse(
+        &mut self,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<RemoteEntry>, String> {
+        self.list_for_browse_with_connect(path, cancel, Self::connect)
     }
 
     // Private connection seam permits owned test fixtures to trust a local
     // CA without changing the system trust store or production TLS policy.
-    fn list_for_browse_with_connect(&mut self,path:&str,cancel:&AtomicBool,connect:impl FnOnce(&Config)->Result<Self,String>)->Result<Vec<RemoteEntry>,String>{
+    fn list_for_browse_with_connect(
+        &mut self,
+        path: &str,
+        cancel: &AtomicBool,
+        connect: impl FnOnce(&Config) -> Result<Self, String>,
+    ) -> Result<Vec<RemoteEntry>, String> {
         check_cancel(cancel)?;
-        let first = match self.list_checked(path,Some(cancel)) {
-            Ok(rows) => {check_cancel(cancel)?;return Ok(rows);},
+        let first = match self.list_checked(path, Some(cancel)) {
+            Ok(rows) => {
+                check_cancel(cancel)?;
+                return Ok(rows);
+            }
             Err(e) => e,
         };
         // Do not replay a relative path or a failed server-side operation.
         // One fresh authenticated connection, at most one listing retry.
-        if !first.retry { return Err(first.message); }
+        if !first.retry {
+            return Err(first.message);
+        }
         self.invalidate();
         self.browse_epoch = self.browse_epoch.wrapping_add(1);
-        if !path.starts_with('/') || self.browse_config.is_none() { return Err(first.message); }
+        if !path.starts_with('/') || self.browse_config.is_none() {
+            return Err(first.message);
+        }
         check_cancel(cancel)?;
         let config = &self.browse_config.as_ref().unwrap().0;
-        let mut fresh = connect(config).map_err(|e| format!("{}; reconnect failed: {e}", first.message))?;
+        let mut fresh =
+            connect(config).map_err(|e| format!("{}; reconnect failed: {e}", first.message))?;
         check_cancel(cancel)?;
         // Restore the confirmed control CWD before exposing the new session
         // to later explicit operations. SFTP pane paths are absolute.
-        if config.protocol.eq_ignore_ascii_case("ftp") || config.protocol.eq_ignore_ascii_case("ftps") {
-            let cwd = self.browse_cwd.as_deref().ok_or("Cannot safely restore FTP working directory")?;
+        if config.protocol.eq_ignore_ascii_case("ftp")
+            || config.protocol.eq_ignore_ascii_case("ftps")
+        {
+            let cwd = self
+                .browse_cwd
+                .as_deref()
+                .ok_or("Cannot safely restore FTP working directory")?;
             let home = fresh.pwd()?;
             if home != cwd {
                 let (restored, rejected) = fresh.change_directory(&home, cwd)?;
-                if rejected.is_some() || restored != cwd { return Err("Could not restore FTP working directory after reconnect".into()); }
+                if rejected.is_some() || restored != cwd {
+                    return Err("Could not restore FTP working directory after reconnect".into());
+                }
             }
         }
         check_cancel(cancel)?;
-        let rows = fresh.list_checked(path,Some(cancel)).map_err(|e| e.message)?;
+        let rows = fresh
+            .list_checked(path, Some(cancel))
+            .map_err(|e| e.message)?;
         check_cancel(cancel)?;
         self.backend = fresh.backend.take();
         Ok(rows)
     }
 
-    fn list_checked(&mut self,path:&str,cancel:Option<&AtomicBool>)->Result<Vec<RemoteEntry>,BrowseFailure>{
-        let check=||{if let Some(cancel)=cancel{check_cancel(cancel)?;}Ok::<(),String>(())};
+    fn list_checked(
+        &mut self,
+        path: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<RemoteEntry>, BrowseFailure> {
+        let check = || {
+            if let Some(cancel) = cancel {
+                check_cancel(cancel)?;
+            }
+            Ok::<(), String>(())
+        };
         check()?;
         validate_text(path)?;
-        match self.backend.as_mut().ok_or_else(|| BrowseFailure::disconnected("Connection is closed; reconnect before continuing"))? {
+        match self.backend.as_mut().ok_or_else(|| {
+            BrowseFailure::disconnected("Connection is closed; reconnect before continuing")
+        })? {
             Backend::Ftp(ftp) => {
                 // Drain the existing LIST/MLSD exchange rather than leave
                 // an unread final control reply on a healthy connection.
-                let rows=ftp.list(path)?;
+                let rows = ftp.list(path)?;
                 check()?;
                 Ok(rows)
             }
@@ -2138,7 +2428,7 @@ impl Client {
                 let mut directory = sftp.opendir(sftp_path(path)?).map_err(BrowseFailure::ssh)?;
                 let mut entries = Vec::new();
                 loop {
-                    if let Err(message)=check(){
+                    if let Err(message) = check() {
                         directory.close().map_err(BrowseFailure::ssh)?;
                         return Err(message.into());
                     }
@@ -2184,11 +2474,23 @@ impl Client {
     }
 
     /// Original FUN_00467f0c (+0x40 resume download, start = local size): appends the rest of the remote file after the local partial file (FTP REST, SFTP seek).
-    pub fn download_resume(&mut self, remote: &str, local: &Path, cancel: &AtomicBool) -> Result<(), String> {
-        self.download_resume_reporting(remote, local, cancel, &mut |_| {}).map(|_| ())
+    pub fn download_resume(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.download_resume_reporting(remote, local, cancel, &mut |_| {})
+            .map(|_| ())
     }
 
-    fn download_resume_reporting(&mut self, remote: &str, local: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(u64)) -> Result<u64, String> {
+    fn download_resume_reporting(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
+        report: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
         let meta = local_regular_metadata(local)?;
@@ -2209,7 +2511,14 @@ impl Client {
                 }
                 ftp.stream.rest(offset).map_err(err)?;
                 let mut data = ftp.data("RETR", remote)?;
-                let copied = copy_cancel_reporting(&mut data, &mut output, cancel, offset, size.map(|n| n.saturating_sub(offset)), report)?;
+                let copied = copy_cancel_reporting(
+                    &mut data,
+                    &mut output,
+                    cancel,
+                    offset,
+                    size.map(|n| n.saturating_sub(offset)),
+                    report,
+                )?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream.finalize_retr_stream(data).map_err(err)?;
                 if size.is_some_and(|size| size != offset + copied) {
@@ -2217,25 +2526,39 @@ impl Client {
                 }
                 Ok(())
             })(),
-            Backend::Sftp { sftp, .. } => (|| {
-                let path = sftp_path(remote)?;
-                let stat = sftp.lstat(path).map_err(err)?;
-                if !stat.is_file() {
-                    return Err("Download source must be a regular file; symbolic links are not followed".into());
-                }
-                if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
-                    remote_times = Some((stat.atime.and_then(|time| i64::try_from(time).ok()).unwrap_or(mtime), mtime));
-                }
-                let mut input = sftp.open(path).map_err(err)?;
-                input.seek(SeekFrom::Start(offset)).map_err(err)?;
-                let copied = copy_cancel_reporting(&mut input, &mut output, cancel, offset, stat.size.map(|n| n.saturating_sub(offset)), report)?;
-                transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                input.close().map_err(err)?;
-                if stat.size.is_some_and(|size| size != offset + copied) {
-                    return Err("Resumed download size did not match remote file".into());
-                }
-                Ok(())
-            })(),
+            Backend::Sftp { sftp, .. } => {
+                (|| {
+                    let path = sftp_path(remote)?;
+                    let stat = sftp.lstat(path).map_err(err)?;
+                    if !stat.is_file() {
+                        return Err("Download source must be a regular file; symbolic links are not followed".into());
+                    }
+                    if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
+                        remote_times = Some((
+                            stat.atime
+                                .and_then(|time| i64::try_from(time).ok())
+                                .unwrap_or(mtime),
+                            mtime,
+                        ));
+                    }
+                    let mut input = sftp.open(path).map_err(err)?;
+                    input.seek(SeekFrom::Start(offset)).map_err(err)?;
+                    let copied = copy_cancel_reporting(
+                        &mut input,
+                        &mut output,
+                        cancel,
+                        offset,
+                        stat.size.map(|n| n.saturating_sub(offset)),
+                        report,
+                    )?;
+                    transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
+                    input.close().map_err(err)?;
+                    if stat.size.is_some_and(|size| size != offset + copied) {
+                        return Err("Resumed download size did not match remote file".into());
+                    }
+                    Ok(())
+                })()
+            }
         };
         if result.is_err() && matches!(self.backend, Some(Backend::Ftp(_))) {
             self.invalidate();
@@ -2244,27 +2567,48 @@ impl Client {
         output.sync_all().map_err(err)?;
         drop(output);
         if let Some((atime, mtime)) = remote_times
-            && let Err(error) = filetime::set_file_times(local, filetime::FileTime::from_unix_time(atime, 0), filetime::FileTime::from_unix_time(mtime, 0))
+            && let Err(error) = filetime::set_file_times(
+                local,
+                filetime::FileTime::from_unix_time(atime, 0),
+                filetime::FileTime::from_unix_time(mtime, 0),
+            )
         {
-            self.warnings.push(format!("Resumed bytes received; timestamps could not be preserved for {}: {error}", local.display()));
+            self.warnings.push(format!(
+                "Resumed bytes received; timestamps could not be preserved for {}: {error}",
+                local.display()
+            ));
         }
         Ok(transferred)
     }
 
     /// Original FUN_0087c2f0 (FTP resume upload = Synapse StoreFile Restore: REST remote size + STOR) and SFTP PutFile (resume):
     /// appends the rest of the local file after the remote partial file. It writes in place, so no temporary name is used.
-    pub fn upload_resume(&mut self, local: &Path, remote: &str, cancel: &AtomicBool) -> Result<(), String> {
-        self.upload_resume_reporting(local, remote, cancel, &mut |_| {}).map(|_| ())
+    pub fn upload_resume(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.upload_resume_reporting(local, remote, cancel, &mut |_| {})
+            .map(|_| ())
     }
 
-    fn upload_resume_reporting(&mut self, local: &Path, remote: &str, cancel: &AtomicBool, report: &mut dyn FnMut(u64)) -> Result<u64, String> {
+    fn upload_resume_reporting(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        report: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
         let meta = local_regular_metadata(local)?;
         if !meta.is_file() {
             return Err("Upload source must be a regular file".into());
         }
-        let existing = self.remote_entry(remote)?.ok_or("Remote resume target does not exist")?;
+        let existing = self
+            .remote_entry(remote)?
+            .ok_or("Remote resume target does not exist")?;
         if existing.is_dir || existing.is_symlink {
             return Err("Remote resume target must be a regular file".into());
         }
@@ -2282,37 +2626,72 @@ impl Client {
             Backend::Ftp(ftp) => (|| {
                 ftp.stream.rest(offset).map_err(err)?;
                 let mut data = ftp.data("STOR", remote)?;
-                let copied = copy_cancel_reporting(&mut input, &mut data, cancel, offset, Some(meta.len().saturating_sub(offset)), report)?;
+                let copied = copy_cancel_reporting(
+                    &mut input,
+                    &mut data,
+                    cancel,
+                    offset,
+                    Some(meta.len().saturating_sub(offset)),
+                    report,
+                )?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                ftp.stream.finalize_put_stream(data).map_err(|e|format!("FTP data completion: {e}"))?;
+                ftp.stream
+                    .finalize_put_stream(data)
+                    .map_err(|e| format!("FTP data completion: {e}"))?;
                 if offset + copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
                 }
-                if ftp.stream.size(remote).map_err(err)? as u64!=meta.len(){
+                if ftp.stream.size(remote).map_err(err)? as u64 != meta.len() {
                     return Err("Resumed upload size verification failed".into());
                 }
                 if let Err(error) = ftp.stream.set_mtime(remote, source_mtime) {
                     if !matches!(error, FtpError::UnexpectedResponse(_)) {
                         return Err(err(error));
                     }
-                    metadata_warning = Some(format!("Resumed bytes sent; modification time could not be preserved for {remote}: {error}"));
+                    metadata_warning = Some(format!(
+                        "Resumed bytes sent; modification time could not be preserved for {remote}: {error}"
+                    ));
                 }
                 Ok(())
             })(),
             Backend::Sftp { sftp, .. } => (|| {
                 let path = sftp_path(remote)?;
-                let mut output = sftp.open_mode(path, OpenFlags::WRITE, 0o600, OpenType::File).map_err(err)?;
+                let mut output = sftp
+                    .open_mode(path, OpenFlags::WRITE, 0o600, OpenType::File)
+                    .map_err(err)?;
                 output.seek(SeekFrom::Start(offset)).map_err(err)?;
-                let copied = copy_cancel_reporting(&mut input, &mut output, cancel, offset, Some(meta.len().saturating_sub(offset)), report)?;
+                let copied = copy_cancel_reporting(
+                    &mut input,
+                    &mut output,
+                    cancel,
+                    offset,
+                    Some(meta.len().saturating_sub(offset)),
+                    report,
+                )?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 output.close().map_err(err)?;
-                if offset + copied != meta.len() || sftp.stat(path).map_err(err)?.size != Some(meta.len()) {
+                if offset + copied != meta.len()
+                    || sftp.stat(path).map_err(err)?.size != Some(meta.len())
+                {
                     return Err("Resumed upload size verification failed".into());
                 }
-                if let (Ok(atime), Ok(mtime)) = (u64::try_from(source_atime), u64::try_from(source_mtime))
-                    && let Err(error) = sftp.setstat(path, ssh2::FileStat { size: None, uid: None, gid: None, perm: None, atime: Some(atime), mtime: Some(mtime) })
+                if let (Ok(atime), Ok(mtime)) =
+                    (u64::try_from(source_atime), u64::try_from(source_mtime))
+                    && let Err(error) = sftp.setstat(
+                        path,
+                        ssh2::FileStat {
+                            size: None,
+                            uid: None,
+                            gid: None,
+                            perm: None,
+                            atime: Some(atime),
+                            mtime: Some(mtime),
+                        },
+                    )
                 {
-                    metadata_warning = Some(format!("Resumed bytes sent; timestamps could not be preserved for {remote}: {error}"));
+                    metadata_warning = Some(format!(
+                        "Resumed bytes sent; timestamps could not be preserved for {remote}: {error}"
+                    ));
                 }
                 Ok(())
             })(),
@@ -2326,11 +2705,23 @@ impl Client {
         result.map(|_| transferred)
     }
 
-    pub fn download(&mut self, remote: &str, local: &Path, cancel: &AtomicBool) -> Result<(), String> {
-        self.download_reporting(remote, local, cancel, &mut |_| {}).map(|_| ())
+    pub fn download(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.download_reporting(remote, local, cancel, &mut |_| {})
+            .map(|_| ())
     }
 
-    fn download_reporting(&mut self, remote: &str, local: &Path, cancel: &AtomicBool, report: &mut dyn FnMut(u64)) -> Result<u64, String> {
+    fn download_reporting(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
+        report: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
         validate_local_name(remote.rsplit('/').next().unwrap_or(""))?;
@@ -2362,7 +2753,8 @@ impl Client {
                     Err(error) => return Err(err(error)),
                 }
                 let mut data = ftp.data("RETR", remote)?;
-                let copied = copy_cancel_reporting(&mut data, &mut output, cancel, 0, size, report)?;
+                let copied =
+                    copy_cancel_reporting(&mut data, &mut output, cancel, 0, size, report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream.finalize_retr_stream(data).map_err(err)?;
                 if size.is_some_and(|size| size != copied) {
@@ -2370,35 +2762,37 @@ impl Client {
                 }
                 Ok(())
             })(),
-            Backend::Sftp { sftp, .. } => {
-                (|| {
-                    let path = sftp_path(remote)?;
-                    let stat = sftp.lstat(path).map_err(err)?;
-                    if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
-                        remote_times = Some((
-                            stat.atime
-                                .and_then(|time| i64::try_from(time).ok())
-                                .unwrap_or(mtime),
-                            mtime,
-                        ));
-                    } else {
-                        metadata_warning = Some(format!(
-                            "Remote modification time was unavailable for {remote}"
-                        ));
-                    }
-                    if !stat.is_file() {
-                        return Err("Download source must be a regular file; symbolic links are not followed".into());
-                    }
-                    let mut input = sftp.open(path).map_err(err)?;
-                    let copied = copy_cancel_reporting(&mut input, &mut output, cancel, 0, stat.size, report)?;
+            Backend::Sftp { sftp, .. } => (|| {
+                let path = sftp_path(remote)?;
+                let stat = sftp.lstat(path).map_err(err)?;
+                if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
+                    remote_times = Some((
+                        stat.atime
+                            .and_then(|time| i64::try_from(time).ok())
+                            .unwrap_or(mtime),
+                        mtime,
+                    ));
+                } else {
+                    metadata_warning = Some(format!(
+                        "Remote modification time was unavailable for {remote}"
+                    ));
+                }
+                if !stat.is_file() {
+                    return Err(
+                        "Download source must be a regular file; symbolic links are not followed"
+                            .into(),
+                    );
+                }
+                let mut input = sftp.open(path).map_err(err)?;
+                let copied =
+                    copy_cancel_reporting(&mut input, &mut output, cancel, 0, stat.size, report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
-                    input.close().map_err(err)?;
-                    if stat.size.is_some_and(|size| size != copied) {
-                        return Err("Download size did not match remote file".into());
-                    }
-                    Ok(())
-                })()
-            }
+                input.close().map_err(err)?;
+                if stat.size.is_some_and(|size| size != copied) {
+                    return Err("Download size did not match remote file".into());
+                }
+                Ok(())
+            })(),
         };
         if result.is_err() && matches!(self.backend, Some(Backend::Ftp(_))) {
             self.invalidate();
@@ -2426,11 +2820,23 @@ impl Client {
         Ok(transferred)
     }
 
-    pub fn upload(&mut self, local: &Path, remote: &str, cancel: &AtomicBool) -> Result<(), String> {
-        self.upload_reporting(local, remote, cancel, &mut |_| {}).map(|_| ())
+    pub fn upload(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.upload_reporting(local, remote, cancel, &mut |_| {})
+            .map(|_| ())
     }
 
-    fn upload_reporting(&mut self, local: &Path, remote: &str, cancel: &AtomicBool, report: &mut dyn FnMut(u64)) -> Result<u64, String> {
+    fn upload_reporting(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        report: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
         let meta = fs::symlink_metadata(local).map_err(err)?;
@@ -2453,13 +2859,22 @@ impl Client {
         let result = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 let mut data = ftp.data("STOR", &temporary)?;
-                let copied = copy_cancel_reporting(&mut input, &mut data, cancel, 0, Some(meta.len()), report)?;
+                let copied = copy_cancel_reporting(
+                    &mut input,
+                    &mut data,
+                    cancel,
+                    0,
+                    Some(meta.len()),
+                    report,
+                )?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
-                ftp.stream.finalize_put_stream(data).map_err(|e|format!("FTP data completion: {e}"))?;
+                ftp.stream
+                    .finalize_put_stream(data)
+                    .map_err(|e| format!("FTP data completion: {e}"))?;
                 if copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
                 }
-                if ftp.stream.size(&temporary).map_err(err)? as u64!=copied{
+                if ftp.stream.size(&temporary).map_err(err)? as u64 != copied {
                     return Err("Upload size verification failed".into());
                 }
                 if let Err(error) = ftp.stream.set_mtime(&temporary, source_mtime) {
@@ -2482,7 +2897,14 @@ impl Client {
                         OpenType::File,
                     )
                     .map_err(err)?;
-                let copied = copy_cancel_reporting(&mut input, &mut output, cancel, 0, Some(meta.len()), report)?;
+                let copied = copy_cancel_reporting(
+                    &mut input,
+                    &mut output,
+                    cancel,
+                    0,
+                    Some(meta.len()),
+                    report,
+                )?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 output.close().map_err(err)?;
                 if copied != meta.len()
@@ -2764,7 +3186,9 @@ impl Ftp {
         validate_text(&previous)?;
         validate_text(path)?;
         let changed = path != previous && path != ".";
-        if changed { self.stream.cwd(path).map_err(err)?; }
+        if changed {
+            self.stream.cwd(path).map_err(err)?;
+        }
         let result = (|| {
             let lines = if self.passive {
                 self.stream.list(None).map_err(err)?
@@ -2783,7 +3207,11 @@ impl Ftp {
                 })
                 .collect()
         })();
-        let restore = if changed { self.stream.cwd(&previous).map_err(err) } else { Ok(()) };
+        let restore = if changed {
+            self.stream.cwd(&previous).map_err(err)
+        } else {
+            Ok(())
+        };
         match (result, restore) {
             (Ok(entries), Ok(())) => Ok(entries),
             (Err(e), _) => Err(e),
@@ -2796,16 +3224,24 @@ impl Ftp {
         validate_text(&previous)?;
         validate_text(path)?;
         let changed = path != previous && path != ".";
-        if changed { self.stream.cwd(path).map_err(BrowseFailure::ftp)?; }
+        if changed {
+            self.stream.cwd(path).map_err(BrowseFailure::ftp)?;
+        }
         let result: Result<Vec<RemoteEntry>, BrowseFailure> = (|| {
             // Unsupported commands are session capabilities, not per-folder
             // failures. Avoid retrying a rejected MLSD on every refresh.
-            let machine = if !self.mlsd_supported { None } else if self.passive {
+            let machine = if !self.mlsd_supported {
+                None
+            } else if self.passive {
                 Some(self.stream.mlsd(None).map_err(BrowseFailure::ftp))
             } else {
                 Some(self.active_listing_checked("MLSD"))
             };
-            if machine.as_ref().is_some_and(|r| r.as_ref().err().is_some_and(|e| matches!(e.ftp_status, Some(500 | 502 | 504)))) {
+            if machine.as_ref().is_some_and(|r| {
+                r.as_ref()
+                    .err()
+                    .is_some_and(|e| matches!(e.ftp_status, Some(500 | 502 | 504)))
+            }) {
                 self.mlsd_supported = false;
             }
             match machine {
@@ -2853,12 +3289,21 @@ impl Ftp {
             }
         })();
         // Do not issue a second control command on a known failed transport.
-        if result.as_ref().is_err_and(|e| e.retry) { return result; }
-        let restore = if changed { self.stream.cwd(&previous).map_err(BrowseFailure::ftp) } else { Ok(()) };
+        if result.as_ref().is_err_and(|e| e.retry) {
+            return result;
+        }
+        let restore = if changed {
+            self.stream.cwd(&previous).map_err(BrowseFailure::ftp)
+        } else {
+            Ok(())
+        };
         match (result, restore) {
             (Ok(entries), Ok(())) => Ok(entries),
             (Err(e), _) => Err(e),
-            (_, Err(mut e)) => { e.message = format!("Could not restore FTP working directory: {}", e.message); Err(e) },
+            (_, Err(mut e)) => {
+                e.message = format!("Could not restore FTP working directory: {}", e.message);
+                Err(e)
+            }
         }
     }
 
@@ -2876,10 +3321,14 @@ impl Ftp {
         self.active_data_checked(command).map_err(|e| e.message)
     }
 
-    fn active_data_checked(&mut self, command: &str) -> Result<Box<dyn TransferStream>, BrowseFailure> {
+    fn active_data_checked(
+        &mut self,
+        command: &str,
+    ) -> Result<Box<dyn TransferStream>, BrowseFailure> {
         let control = self.stream.get_ref();
         let listener =
-            TcpListener::bind((control.local_addr().map_err(BrowseFailure::io)?.ip(), 0)).map_err(BrowseFailure::io)?;
+            TcpListener::bind((control.local_addr().map_err(BrowseFailure::io)?.ip(), 0))
+                .map_err(BrowseFailure::io)?;
         listener.set_nonblocking(true).map_err(BrowseFailure::io)?;
         let peer = control.peer_addr().map_err(BrowseFailure::io)?.ip();
         let address = listener.local_addr().map_err(BrowseFailure::io)?;
@@ -2915,7 +3364,9 @@ impl Ftp {
                 Err(e) => return Err(BrowseFailure::io(e)),
             }
             if Instant::now() >= deadline {
-                return Err(BrowseFailure::disconnected("Active FTP data accept timed out"));
+                return Err(BrowseFailure::disconnected(
+                    "Active FTP data accept timed out",
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -2997,7 +3448,10 @@ fn parse_mlsd(line: &str) -> Result<Option<RemoteEntry>, String> {
 }
 
 fn parse_posix(line: &str) -> Result<RemoteEntry, String> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     parse_posix_at(line, now)
 }
 
@@ -3052,8 +3506,20 @@ fn posix_mode(text: &str) -> u32 {
 }
 
 /// Date (Gregorian, UTC) -> Unix seconds.
-fn unix_seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+fn unix_seconds(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
     let y = if month <= 2 { year - 1 } else { year };
@@ -3084,18 +3550,31 @@ fn parse_mlsd_time(value: &str) -> Option<i64> {
         return None;
     }
     let n = |range: std::ops::Range<usize>| digits[range].parse::<i64>().ok();
-    unix_seconds(n(0..4)?, n(4..6)?, n(6..8)?, n(8..10)?, n(10..12)?, n(12..14)?)
+    unix_seconds(
+        n(0..4)?,
+        n(4..6)?,
+        n(6..8)?,
+        n(8..10)?,
+        n(10..12)?,
+        n(12..14)?,
+    )
 }
 
 fn posix_listing_time(month: &str, day: &str, clock_or_year: &str, now: i64) -> Option<i64> {
-    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
     let month = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(month))? as i64 + 1;
     let day = day.parse::<i64>().ok()?;
     if let Some((hour, minute)) = clock_or_year.split_once(':') {
         let (hour, minute) = (hour.parse().ok()?, minute.parse().ok()?);
         let year = year_of(now);
         let this_year = unix_seconds(year, month, day, hour, minute, 0)?;
-        return if this_year > now + 86_400 { unix_seconds(year - 1, month, day, hour, minute, 0) } else { Some(this_year) };
+        return if this_year > now + 86_400 {
+            unix_seconds(year - 1, month, day, hour, minute, 0)
+        } else {
+            Some(this_year)
+        };
     }
     unix_seconds(clock_or_year.parse().ok()?, month, day, 0, 0, 0)
 }
@@ -3106,24 +3585,58 @@ mod listing_tests {
 
     #[test]
     fn listings_carry_times_and_permission_modes() {
-        let entry = parse_mlsd("type=file;size=12;modify=20240229123456.789;UNIX.mode=0754; data.bin").unwrap().unwrap();
-        assert_eq!((entry.name.as_str(), entry.size, entry.modified, entry.mode), ("data.bin", 12, Some(1_709_210_096), Some(0o754)));
-        assert_eq!(parse_mlsd("type=dir; folder").unwrap().unwrap().modified, None);
+        let entry =
+            parse_mlsd("type=file;size=12;modify=20240229123456.789;UNIX.mode=0754; data.bin")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            (entry.name.as_str(), entry.size, entry.modified, entry.mode),
+            ("data.bin", 12, Some(1_709_210_096), Some(0o754))
+        );
+        assert_eq!(
+            parse_mlsd("type=dir; folder").unwrap().unwrap().modified,
+            None
+        );
         // The listing's own permission text (original attribute cell on FTP panes): MLSD "perm" fact, LIST mode column.
-        assert_eq!(parse_mlsd("type=dir;perm=eldfmcp; pub").unwrap().unwrap().permission.as_deref(), Some("eldfmcp"));
-        assert_eq!(parse_mlsd("type=file;size=1; plain").unwrap().unwrap().permission, None);
+        assert_eq!(
+            parse_mlsd("type=dir;perm=eldfmcp; pub")
+                .unwrap()
+                .unwrap()
+                .permission
+                .as_deref(),
+            Some("eldfmcp")
+        );
+        assert_eq!(
+            parse_mlsd("type=file;size=1; plain")
+                .unwrap()
+                .unwrap()
+                .permission,
+            None
+        );
         // 2024-06-01 00:00:00 UTC
         let now = unix_seconds(2024, 6, 1, 0, 0, 0).unwrap();
-        let file = parse_posix_at("-rwsr-xr-T 1 user group 42 Mar 05 13:07 report.txt", now).unwrap();
-        assert_eq!((file.mode, file.modified), (Some(0o5754), unix_seconds(2024, 3, 5, 13, 7, 0)));
+        let file =
+            parse_posix_at("-rwsr-xr-T 1 user group 42 Mar 05 13:07 report.txt", now).unwrap();
+        assert_eq!(
+            (file.mode, file.modified),
+            (Some(0o5754), unix_seconds(2024, 3, 5, 13, 7, 0))
+        );
         assert_eq!(file.permission.as_deref(), Some("-rwsr-xr-T"));
-        let older = parse_posix_at("drwxr-x--- 2 user group 4096 Dec 24 08:00 archive", now).unwrap();
-        assert_eq!((older.is_dir, older.mode, older.modified), (true, Some(0o750), unix_seconds(2023, 12, 24, 8, 0, 0)), "a future clock date is last year");
+        let older =
+            parse_posix_at("drwxr-x--- 2 user group 4096 Dec 24 08:00 archive", now).unwrap();
+        assert_eq!(
+            (older.is_dir, older.mode, older.modified),
+            (true, Some(0o750), unix_seconds(2023, 12, 24, 8, 0, 0)),
+            "a future clock date is last year"
+        );
         let dated = parse_posix_at("-rw-r--r-- 1 u g 0 Jan 02 2001 old.txt", now).unwrap();
         assert_eq!(dated.modified, unix_seconds(2001, 1, 2, 0, 0, 0));
         assert_eq!(posix_mode("rwxrwsrwt"), 0o3777);
         assert_eq!(year_of(now), 2024);
-        assert_eq!(year_of(unix_seconds(2023, 12, 31, 23, 59, 59).unwrap()), 2023);
+        assert_eq!(
+            year_of(unix_seconds(2023, 12, 31, 23, 59, 59).unwrap()),
+            2023
+        );
         assert_eq!(parse_mlsd_time("2024022912345"), None);
     }
 }
@@ -3149,7 +3662,10 @@ mod tests {
         });
         log::trace!(target: "suppaftp::sync_ftp", "CC OUT: OUTSIDE");
         let log = log.lock().unwrap();
-        assert_eq!(log.lines, ["220 Ready", " > USER bob", "/pub > PASS ******"]);
+        assert_eq!(
+            log.lines,
+            ["220 Ready", " > USER bob", "/pub > PASS ******"]
+        );
         assert_eq!(log.selected, Some(2));
     }
 
@@ -3490,6 +4006,10 @@ else:
             "CON",
             "nul.txt",
             "LPT1.foo",
+            "COM¹.txt",
+            "LPT².tar.gz",
+            "com³",
+            "NUL .txt",
             "tail ",
             "tail.",
             "x?y",
@@ -3497,6 +4017,15 @@ else:
             assert!(validate_local_name(name).is_err(), "accepted {name:?}");
         }
         assert!(validate_local_name(" 한글 이름.txt").is_ok());
+        for name in ["CON", "COM¹.txt", "LPT².tar.gz"] {
+            assert!(
+                validate_name(name).is_ok(),
+                "remote names remain valid away from local download boundaries"
+            );
+        }
+        for name in ["COM0.txt", "COM10.txt", "LPT⁴.txt"] {
+            assert!(validate_local_name(name).is_ok());
+        }
     }
 
     #[test]
@@ -3625,7 +4154,7 @@ else:
                     )
                     .unwrap();
                     filetime::set_file_mtime(
-                        &tree.join("하위 폴더"),
+                        tree.join("하위 폴더"),
                         filetime::FileTime::from_unix_time(1_600_000_400, 0),
                     )
                     .unwrap();
@@ -4015,16 +4544,21 @@ else:
     #[test]
     #[ignore = "owned localhost integration; requires Python, pyftpdlib, paramiko, cryptography and pyOpenSSL"]
     fn batch731_ftp_upload_rejects_truncated_acknowledged_data() {
-        let fixture=Fixture::start("ftp");
-        let mut client=Client::connect(&fixture.config("ftp")).unwrap();
-        let source=fixture.root.join("source");
-        fs::write(&source,b"new verified bytes").unwrap();
-        fs::write(fixture.root.join("destination"),b"original").unwrap();
-        fs::write(fixture.root.join("truncate-next-upload"),b"").unwrap();
-        let error=client.upload(&source,"/destination",&AtomicBool::new(false)).unwrap_err();
-        assert!(error.contains("size verification failed"),"{error}");
-        assert_eq!(fs::read(fixture.root.join("destination")).unwrap(),b"original");
-        assert_eq!(fs::read(source).unwrap(),b"new verified bytes");
+        let fixture = Fixture::start("ftp");
+        let mut client = Client::connect(&fixture.config("ftp")).unwrap();
+        let source = fixture.root.join("source");
+        fs::write(&source, b"new verified bytes").unwrap();
+        fs::write(fixture.root.join("destination"), b"original").unwrap();
+        fs::write(fixture.root.join("truncate-next-upload"), b"").unwrap();
+        let error = client
+            .upload(&source, "/destination", &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(error.contains("size verification failed"), "{error}");
+        assert_eq!(
+            fs::read(fixture.root.join("destination")).unwrap(),
+            b"original"
+        );
+        assert_eq!(fs::read(source).unwrap(), b"new verified bytes");
     }
 
     #[test]
@@ -4034,19 +4568,33 @@ else:
             let fixture = Fixture::start(protocol);
             let mut config = fixture.config(protocol);
             if protocol == "sftp" {
-                let error: serde_json::Value = serde_json::from_str(&Client::connect(&config).err().unwrap()).unwrap();
+                let error: serde_json::Value =
+                    serde_json::from_str(&Client::connect(&config).err().unwrap()).unwrap();
                 config.fingerprint = error["candidate"].as_str().unwrap().into();
             }
             let mut client = Client::connect(&config).unwrap();
             let home = client.pwd().unwrap();
-            client.mkdir(&format!("{}/sub", home.trim_end_matches('/'))).unwrap();
+            client
+                .mkdir(&format!("{}/sub", home.trim_end_matches('/')))
+                .unwrap();
             fs::write(fixture.root.join("note.txt"), b"x").unwrap();
             let entries = client.list(&home).unwrap();
-            let note = entries.iter().find(|e| e.name == "note.txt").expect("listed");
-            assert!(note.modified.is_some_and(|t| t > 1_600_000_000), "{protocol}: listing carries the modification time");
+            let note = entries
+                .iter()
+                .find(|e| e.name == "note.txt")
+                .expect("listed");
+            assert!(
+                note.modified.is_some_and(|t| t > 1_600_000_000),
+                "{protocol}: listing carries the modification time"
+            );
             let (inside, rejected) = client.change_directory(&home, "sub").unwrap();
-            assert!(inside.ends_with("/sub") && rejected.is_none(), "{protocol}: {inside}");
-            let (back, _) = client.change_directory(&inside, if protocol == "ftp" { ".." } else { &home }).unwrap();
+            assert!(
+                inside.ends_with("/sub") && rejected.is_none(),
+                "{protocol}: {inside}"
+            );
+            let (back, _) = client
+                .change_directory(&inside, if protocol == "ftp" { ".." } else { &home })
+                .unwrap();
             assert_eq!(back.trim_end_matches('/'), home.trim_end_matches('/'));
             if protocol == "ftp" {
                 // C# NavigateAsync: even after a refused CWD, reads PWD and shows the reply text in the status line.
@@ -4062,35 +4610,35 @@ else:
 
     #[test]
     #[ignore = "requires an owned localhost FTP server"]
-    fn batch6301_cancelled_ftp_listing_is_drained_but_not_published(){
-        let fixture=Fixture::start("ftp");
-        let mut client=Client::connect_for_browse(&fixture.config("ftp")).unwrap();
-        let home=client.pwd().unwrap();
-        fs::write(fixture.root.join("note.txt"),b"owned").unwrap();
-        let gate=fixture.root.join("pause-next-list");
-        let entered=fixture.root.join("list-entered");
-        fs::write(&gate,b"owned pause").unwrap();
-        let cancel=std::sync::Arc::new(AtomicBool::new(false));
-        let signal=cancel.clone();
-        let worker=std::thread::spawn(move||{
-            let until=std::time::Instant::now()+std::time::Duration::from_secs(8);
-            while !entered.exists()&&std::time::Instant::now()<until{
+    fn batch6301_cancelled_ftp_listing_is_drained_but_not_published() {
+        let fixture = Fixture::start("ftp");
+        let mut client = Client::connect_for_browse(&fixture.config("ftp")).unwrap();
+        let home = client.pwd().unwrap();
+        fs::write(fixture.root.join("note.txt"), b"owned").unwrap();
+        let gate = fixture.root.join("pause-next-list");
+        let entered = fixture.root.join("list-entered");
+        fs::write(&gate, b"owned pause").unwrap();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !entered.exists() && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let saw=entered.exists();
-            signal.store(true,Ordering::Relaxed);
+            let saw = entered.exists();
+            signal.store(true, Ordering::Relaxed);
             fs::remove_file(gate).unwrap();
             saw
         });
-        let epoch=client.browse_epoch();
-        let result=client.list_for_browse(&home,&cancel);
-        assert!(worker.join().unwrap(),"fixture did not enter MLSD");
+        let epoch = client.browse_epoch();
+        let result = client.list_for_browse(&home, &cancel);
+        assert!(worker.join().unwrap(), "fixture did not enter MLSD");
         assert!(result.unwrap_err().contains("cancelled"));
-        assert_eq!(client.browse_epoch(),epoch);
+        assert_eq!(client.browse_epoch(), epoch);
         assert!(client.backend.is_some());
-        cancel.store(false,Ordering::Relaxed);
-        let rows=client.list_for_browse(&home,&cancel).unwrap();
-        assert!(rows.iter().any(|r|r.name=="note.txt"));
+        cancel.store(false, Ordering::Relaxed);
+        let rows = client.list_for_browse(&home, &cancel).unwrap();
+        assert!(rows.iter().any(|r| r.name == "note.txt"));
         println!("FTP_LIST_CANCEL_PASS same connection, next listing valid");
     }
 
@@ -4102,7 +4650,8 @@ else:
             let fixture = Fixture::start(protocol);
             let mut config = fixture.config(protocol);
             if protocol == "sftp" {
-                config.fingerprint = fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+                config.fingerprint =
+                    fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
             }
             let mut client = Client::connect_for_browse(&config).unwrap();
             let home = client.pwd().unwrap();
@@ -4119,25 +4668,41 @@ else:
             let rows = client.list_for_browse(&home, &cancel).unwrap();
             assert!(rows.iter().any(|r| r.name == "note.txt"), "{protocol}");
             assert_eq!(client.browse_epoch(), epoch + 1);
-            if protocol == "ftp" { assert_eq!(client.pwd().unwrap(), inside); }
+            if protocol == "ftp" {
+                assert_eq!(client.pwd().unwrap(), inside);
+            }
             let epoch = client.browse_epoch();
-            assert!(client.list_for_browse(&format!("{}/missing", home.trim_end_matches('/')), &cancel).is_err());
+            assert!(
+                client
+                    .list_for_browse(&format!("{}/missing", home.trim_end_matches('/')), &cancel)
+                    .is_err()
+            );
             assert_eq!(client.browse_epoch(), epoch);
             client.invalidate();
-            assert!(client.mkdir(&format!("{}/never-replay", home.trim_end_matches('/'))).is_err());
+            assert!(
+                client
+                    .mkdir(&format!("{}/never-replay", home.trim_end_matches('/')))
+                    .is_err()
+            );
             assert!(!fixture.root.join("never-replay").exists());
             if protocol == "sftp" {
-                client.browse_config.as_mut().unwrap().0.fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode([0u8;32]));
-                assert!(client.list_for_browse(&home,&cancel).unwrap_err().contains("host_key_mismatch"));
+                client.browse_config.as_mut().unwrap().0.fingerprint =
+                    format!("SHA256:{}", STANDARD_NO_PAD.encode([0u8; 32]));
+                assert!(
+                    client
+                        .list_for_browse(&home, &cancel)
+                        .unwrap_err()
+                        .contains("host_key_mismatch")
+                );
                 assert!(client.backend.is_none());
             } else {
                 cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 let epoch = client.browse_epoch();
-                assert!(client.list_for_browse(&home,&cancel).is_err());
-                assert_eq!(client.browse_epoch(),epoch);
-                cancel.store(false,std::sync::atomic::Ordering::SeqCst);
+                assert!(client.list_for_browse(&home, &cancel).is_err());
+                assert_eq!(client.browse_epoch(), epoch);
+                cancel.store(false, std::sync::atomic::Ordering::SeqCst);
                 client.disable_browse_reconnect();
-                assert!(client.list_for_browse(&home,&cancel).is_err());
+                assert!(client.list_for_browse(&home, &cancel).is_err());
             }
         }
     }
@@ -4145,36 +4710,53 @@ else:
     #[test]
     #[ignore = "owned localhost FTPS integration; requires Python pyftpdlib and pyOpenSSL"]
     fn owned_ftps_browse_reconnect_fixture() {
-        let fixture=Fixture::start("ftps");
-        let mut config=fixture.config("ftps");
-        config.host="localhost".into();
-        let cert=native_tls::Certificate::from_pem(&fs::read(fixture.root.join("fixture-cert.pem")).unwrap()).unwrap();
-        let mut builder=native_tls::TlsConnector::builder();builder.add_root_certificate(cert);
-        let tls=builder.build().unwrap();
-        let connect=|config:&Config|->Result<Client,String>{
-            let ftp=Ftp::connect(config,socket(&config.host,config.port)?,encoding_rs::UTF_8,Some(tls.clone()))?;
-            Ok(Client{backend:Some(Backend::Ftp(Box::new(ftp))),warnings:Vec::new(),browse_config:None,browse_epoch:0,browse_cwd:None})
+        let fixture = Fixture::start("ftps");
+        let mut config = fixture.config("ftps");
+        config.host = "localhost".into();
+        let cert = native_tls::Certificate::from_pem(
+            &fs::read(fixture.root.join("fixture-cert.pem")).unwrap(),
+        )
+        .unwrap();
+        let mut builder = native_tls::TlsConnector::builder();
+        builder.add_root_certificate(cert);
+        let tls = builder.build().unwrap();
+        let connect = |config: &Config| -> Result<Client, String> {
+            let ftp = Ftp::connect(
+                config,
+                socket(&config.host, config.port)?,
+                encoding_rs::UTF_8,
+                Some(tls.clone()),
+            )?;
+            Ok(Client {
+                backend: Some(Backend::Ftp(Box::new(ftp))),
+                warnings: Vec::new(),
+                browse_config: None,
+                browse_epoch: 0,
+                browse_cwd: None,
+            })
         };
-        let cancel=AtomicBool::new(false);
-        fs::write(fixture.root.join("note.txt"),b"TLS reconnect").unwrap();
-        for passive in [true,false] {
-            config.passive=passive;
-            let mut client=connect(&config).unwrap();
-            client.browse_config=Some(BrowseConfig(config.clone()));
-            let home=client.pwd().unwrap();
-            let sub=format!("{}/tls-{}",home.trim_end_matches('/'),passive);
+        let cancel = AtomicBool::new(false);
+        fs::write(fixture.root.join("note.txt"), b"TLS reconnect").unwrap();
+        for passive in [true, false] {
+            config.passive = passive;
+            let mut client = connect(&config).unwrap();
+            client.browse_config = Some(BrowseConfig(config.clone()));
+            let home = client.pwd().unwrap();
+            let sub = format!("{}/tls-{}", home.trim_end_matches('/'), passive);
             client.mkdir(&sub).unwrap();
-            let (inside,rejected)=client.change_directory(&home,&sub).unwrap();
+            let (inside, rejected) = client.change_directory(&home, &sub).unwrap();
             assert!(rejected.is_none());
-            let epoch=client.browse_epoch();
-            fs::write(fixture.root.join("drop-next-pwd"),b"x").unwrap();
-            let rows=client.list_for_browse_with_connect(&home,&cancel,&connect).unwrap();
-            assert!(rows.iter().any(|r|r.name=="note.txt"));
-            assert_eq!(client.browse_epoch(),epoch+1);
-            assert_eq!(client.pwd().unwrap(),inside);
+            let epoch = client.browse_epoch();
+            fs::write(fixture.root.join("drop-next-pwd"), b"x").unwrap();
+            let rows = client
+                .list_for_browse_with_connect(&home, &cancel, connect)
+                .unwrap();
+            assert!(rows.iter().any(|r| r.name == "note.txt"));
+            assert_eq!(client.browse_epoch(), epoch + 1);
+            assert_eq!(client.pwd().unwrap(), inside);
             // The production connector cannot trust the test-only root.
             client.invalidate();
-            assert!(client.list_for_browse(&home,&cancel).is_err());
+            assert!(client.list_for_browse(&home, &cancel).is_err());
             assert!(client.backend.is_none());
         }
     }
@@ -4251,55 +4833,86 @@ else:
     #[test]
     #[ignore = "owned localhost FTP/FTPS/SFTP two-session large transfer soak"]
     fn owned_two_session_large_transfer_soak() {
-        let cancel=AtomicBool::new(false);
-        let payload:Vec<u8>=(0..8*1024*1024u32).map(|i|((i.wrapping_mul(31) ^ (i>>12))%251) as u8).collect();
-        for protocol in ["ftp","ftps","sftp"] {
-            let fixture=Fixture::start(protocol);
-            let mut config=fixture.config(protocol);
-            let tls=if protocol=="ftps" {
-                config.host="localhost".into();
-                let cert=native_tls::Certificate::from_pem(&fs::read(fixture.root.join("fixture-cert.pem")).unwrap()).unwrap();
-                let mut builder=native_tls::TlsConnector::builder();
+        let cancel = AtomicBool::new(false);
+        let payload: Vec<u8> = (0..8 * 1024 * 1024u32)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 12)) % 251) as u8)
+            .collect();
+        for protocol in ["ftp", "ftps", "sftp"] {
+            let fixture = Fixture::start(protocol);
+            let mut config = fixture.config(protocol);
+            let tls = if protocol == "ftps" {
+                config.host = "localhost".into();
+                let cert = native_tls::Certificate::from_pem(
+                    &fs::read(fixture.root.join("fixture-cert.pem")).unwrap(),
+                )
+                .unwrap();
+                let mut builder = native_tls::TlsConnector::builder();
                 builder.add_root_certificate(cert);
                 Some(builder.build().unwrap())
-            } else { None };
-            if protocol=="sftp" {
-                config.fingerprint=fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
-            }
-            let connect=|| {
-                if let Some(tls)=&tls {
-                    let ftp=Ftp::connect(&config,socket(&config.host,config.port).unwrap(),encoding_rs::UTF_8,Some(tls.clone())).unwrap();
-                    Client{backend:Some(Backend::Ftp(Box::new(ftp))),warnings:Vec::new(),browse_config:None,browse_epoch:0,browse_cwd:None}
-                } else { Client::connect(&config).unwrap() }
+            } else {
+                None
             };
-            let mut first=connect();
-            let mut second=connect();
-            let home=first.pwd().unwrap();
-            assert_eq!(home,second.pwd().unwrap());
-            let source=fixture.root.join("soak-source");
-            let output=fixture.root.join("soak-output");
-            fs::write(&source,&payload).unwrap();
-            let start=Instant::now();
+            if protocol == "sftp" {
+                config.fingerprint =
+                    fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+            }
+            let connect = || {
+                if let Some(tls) = &tls {
+                    let ftp = Ftp::connect(
+                        &config,
+                        socket(&config.host, config.port).unwrap(),
+                        encoding_rs::UTF_8,
+                        Some(tls.clone()),
+                    )
+                    .unwrap();
+                    Client {
+                        backend: Some(Backend::Ftp(Box::new(ftp))),
+                        warnings: Vec::new(),
+                        browse_config: None,
+                        browse_epoch: 0,
+                        browse_cwd: None,
+                    }
+                } else {
+                    Client::connect(&config).unwrap()
+                }
+            };
+            let mut first = connect();
+            let mut second = connect();
+            let home = first.pwd().unwrap();
+            assert_eq!(home, second.pwd().unwrap());
+            let source = fixture.root.join("soak-source");
+            let output = fixture.root.join("soak-output");
+            fs::write(&source, &payload).unwrap();
+            let start = Instant::now();
             for round in 0..3 {
-                let a=format!("/session-a-{round}");
-                let b=format!("/session-b-{round}");
-                first.upload(&source,&a,&cancel).unwrap();
-                second.upload(&source,&b,&cancel).unwrap();
-                assert!(first.list(&home).unwrap().iter().any(|r|r.name==b.trim_start_matches('/')));
-                second.download(&a,&output,&cancel).unwrap();
-                assert_eq!(fs::read(&output).unwrap(),payload);
+                let a = format!("/session-a-{round}");
+                let b = format!("/session-b-{round}");
+                first.upload(&source, &a, &cancel).unwrap();
+                second.upload(&source, &b, &cancel).unwrap();
+                assert!(
+                    first
+                        .list(&home)
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.name == b.trim_start_matches('/'))
+                );
+                second.download(&a, &output, &cancel).unwrap();
+                assert_eq!(fs::read(&output).unwrap(), payload);
                 fs::remove_file(&output).unwrap();
-                first.download(&b,&output,&cancel).unwrap();
-                assert_eq!(fs::read(&output).unwrap(),payload);
+                first.download(&b, &output, &cancel).unwrap();
+                assert_eq!(fs::read(&output).unwrap(), payload);
                 fs::remove_file(&output).unwrap();
-                first.delete(&a,false).unwrap();
-                second.delete(&b,false).unwrap();
+                first.delete(&a, false).unwrap();
+                second.delete(&b, false).unwrap();
             }
             first.close().unwrap();
-            assert_eq!(second.pwd().unwrap(),home);
+            assert_eq!(second.pwd().unwrap(), home);
             second.close().unwrap();
-            assert_eq!(fs::read(&source).unwrap(),payload);
-            println!("TWO_SESSION_SOAK {protocol}: 96 MiB total uploaded/downloaded, elapsed_ms={:.3}",start.elapsed().as_secs_f64()*1000.0);
+            assert_eq!(fs::read(&source).unwrap(), payload);
+            println!(
+                "TWO_SESSION_SOAK {protocol}: 96 MiB total uploaded/downloaded, elapsed_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
     }
 
@@ -4312,7 +4925,8 @@ else:
             let fixture = Fixture::start(protocol);
             let mut config = fixture.config(protocol);
             if protocol == "sftp" {
-                let error: serde_json::Value = serde_json::from_str(&Client::connect(&config).err().unwrap()).unwrap();
+                let error: serde_json::Value =
+                    serde_json::from_str(&Client::connect(&config).err().unwrap()).unwrap();
                 config.fingerprint = error["candidate"].as_str().unwrap().into();
             }
             let mut client = Client::connect(&config).unwrap();
@@ -4321,58 +4935,127 @@ else:
             let cancel = AtomicBool::new(false);
             let local = fixture.root.join("local");
             fs::create_dir_all(&local).unwrap();
-            assert!(client.can_resume(), "{protocol}: REST/seek must be available");
+            assert!(
+                client.can_resume(),
+                "{protocol}: REST/seek must be available"
+            );
             // Resume download: only the first 30000 bytes exist locally.
             fs::write(fixture.root.join("big.bin"), &content).unwrap();
             fs::write(local.join("big.bin"), &content[..30_000]).unwrap();
             let mut asked = None;
             client
-                .download_tree_with_conflicts(&remote("big.bin"), &local.join("big.bin"), &cancel, &mut |_, _, info| {
-                    asked = Some((info.remote.size, info.can_resume, info.remote_is_source));
-                    ConflictChoice::Resume
-                }, &mut |_| {})
+                .download_tree_with_conflicts(
+                    &remote("big.bin"),
+                    &local.join("big.bin"),
+                    &cancel,
+                    &mut |_, _, info| {
+                        asked = Some((info.remote.size, info.can_resume, info.remote_is_source));
+                        ConflictChoice::Resume
+                    },
+                    &mut |_| {},
+                )
                 .unwrap();
             assert_eq!(asked, Some((100_000, true, true)), "{protocol}");
-            assert_eq!(fs::read(local.join("big.bin")).unwrap(), content, "{protocol}: resumed download");
+            assert_eq!(
+                fs::read(local.join("big.bin")).unwrap(),
+                content,
+                "{protocol}: resumed download"
+            );
             // Resume upload: only the first 40000 bytes exist remotely.
             fs::write(fixture.root.join("up.bin"), &content[..40_000]).unwrap();
             fs::write(local.join("up.bin"), &content).unwrap();
             client
-                .upload_tree_with_conflicts(&local.join("up.bin"), &remote("up.bin"), &cancel, &mut |_, _, info| {
-                    assert!(info.can_resume && !info.remote_is_source && info.remote.size == 40_000, "{protocol}");
-                    ConflictChoice::Resume
-                }, &mut |_| {})
+                .upload_tree_with_conflicts(
+                    &local.join("up.bin"),
+                    &remote("up.bin"),
+                    &cancel,
+                    &mut |_, _, info| {
+                        assert!(
+                            info.can_resume && !info.remote_is_source && info.remote.size == 40_000,
+                            "{protocol}"
+                        );
+                        ConflictChoice::Resume
+                    },
+                    &mut |_| {},
+                )
                 .unwrap();
-            assert_eq!(fs::read(fixture.root.join("up.bin")).unwrap(), content, "{protocol}: resumed upload");
+            assert_eq!(
+                fs::read(fixture.root.join("up.bin")).unwrap(),
+                content,
+                "{protocol}: resumed upload"
+            );
             // Overwrite if newer: with an older remote file, the download skips and the upload overwrites.
             fs::write(fixture.root.join("old.txt"), b"remote").unwrap();
-            filetime::set_file_mtime(fixture.root.join("old.txt"), filetime::FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+            filetime::set_file_mtime(
+                fixture.root.join("old.txt"),
+                filetime::FileTime::from_unix_time(1_600_000_000, 0),
+            )
+            .unwrap();
             fs::write(local.join("old.txt"), b"local").unwrap();
             client
-                .download_tree_with_conflicts(&remote("old.txt"), &local.join("old.txt"), &cancel, &mut |_, _, _| ConflictChoice::OverwriteNewer, &mut |_| {})
+                .download_tree_with_conflicts(
+                    &remote("old.txt"),
+                    &local.join("old.txt"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::OverwriteNewer,
+                    &mut |_| {},
+                )
                 .unwrap();
-            assert_eq!(fs::read(local.join("old.txt")).unwrap(), b"local", "{protocol}: an older remote file is skipped");
+            assert_eq!(
+                fs::read(local.join("old.txt")).unwrap(),
+                b"local",
+                "{protocol}: an older remote file is skipped"
+            );
             client
-                .upload_tree_with_conflicts(&local.join("old.txt"), &remote("old.txt"), &cancel, &mut |_, _, _| ConflictChoice::OverwriteNewer, &mut |_| {})
+                .upload_tree_with_conflicts(
+                    &local.join("old.txt"),
+                    &remote("old.txt"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::OverwriteNewer,
+                    &mut |_| {},
+                )
                 .unwrap();
-            assert_eq!(fs::read(fixture.root.join("old.txt")).unwrap(), b"local", "{protocol}: a newer local file overwrites");
+            assert_eq!(
+                fs::read(fixture.root.join("old.txt")).unwrap(),
+                b"local",
+                "{protocol}: a newer local file overwrites"
+            );
             // Rename: download and upload under the name the asking side gave.
             client
-                .download_tree_with_conflicts(&remote("old.txt"), &local.join("old.txt"), &cancel, &mut |_, _, info| {
-                    *info.new_name.borrow_mut() = Some("renamed.txt".into());
-                    ConflictChoice::Rename
-                }, &mut |_| {})
+                .download_tree_with_conflicts(
+                    &remote("old.txt"),
+                    &local.join("old.txt"),
+                    &cancel,
+                    &mut |_, _, info| {
+                        *info.new_name.borrow_mut() = Some("renamed.txt".into());
+                        ConflictChoice::Rename
+                    },
+                    &mut |_| {},
+                )
                 .unwrap();
-            assert_eq!(fs::read(local.join("renamed.txt")).unwrap(), b"local", "{protocol}: download to the typed name");
+            assert_eq!(
+                fs::read(local.join("renamed.txt")).unwrap(),
+                b"local",
+                "{protocol}: download to the typed name"
+            );
             client
-                .upload_tree_with_conflicts(&local.join("big.bin"), &remote("big.bin"), &cancel, &mut |_, _, info| {
-                    *info.new_name.borrow_mut() = Some("copy.bin".into());
-                    ConflictChoice::Rename
-                }, &mut |_| {})
+                .upload_tree_with_conflicts(
+                    &local.join("big.bin"),
+                    &remote("big.bin"),
+                    &cancel,
+                    &mut |_, _, info| {
+                        *info.new_name.borrow_mut() = Some("copy.bin".into());
+                        ConflictChoice::Rename
+                    },
+                    &mut |_| {},
+                )
                 .unwrap();
-            assert_eq!(fs::read(fixture.root.join("copy.bin")).unwrap(), content, "{protocol}: upload to the typed name");
+            assert_eq!(
+                fs::read(fixture.root.join("copy.bin")).unwrap(),
+                content,
+                "{protocol}: upload to the typed name"
+            );
             let _ = client.close();
         }
     }
 }
-

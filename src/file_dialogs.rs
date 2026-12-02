@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 pub type SaveFileFn = fn(&str, Option<&Path>, &str, &[(&str, &str)], &str, bool) -> Option<PathBuf>;
 use windows::{
     Win32::{
-        System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        },
         UI::Shell::{
-            Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem,
-            SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+            Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
+            FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileOpenDialog, FileSaveDialog, IFileDialog,
+            IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+            SIGDN_FILESYSPATH,
         },
     },
     core::{HSTRING, Interface, PCWSTR},
@@ -20,7 +25,10 @@ struct Com(bool);
 impl Com {
     fn new() -> Self {
         // SAFETY: plain COM apartment initialisation for this thread.
-        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok())
+        Com(
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+                .is_ok(),
+        )
     }
 }
 impl Drop for Com {
@@ -49,10 +57,13 @@ fn prepare(dialog: &IFileDialog, title: &str, folder: Option<&Path>) {
         if !title.is_empty() {
             let _ = dialog.SetTitle(&HSTRING::from(title));
         }
-        if let Some(folder) = folder.filter(|f| f.is_dir()) {
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_os_str()), None) {
-                let _ = dialog.SetFolder(&item);
-            }
+        if let Some(folder) = folder.filter(|f| f.is_dir())
+            && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                &HSTRING::from(folder.as_os_str()),
+                None,
+            )
+        {
+            let _ = dialog.SetFolder(&item);
         }
     }
 }
@@ -66,16 +77,29 @@ pub fn browse_folder(title: &str, initial: Option<&Path>) -> Option<PathBuf> {
 
 /// SHBrowseForFolderW under `root` (a CSIDL, or the desktop) with `flags`; `initial` is selected when it is an existing folder.
 /// The chosen file system path; None on cancel or when the choice has no path.
-fn shell_browse(title: &str, initial: Option<&Path>, root: Option<i32>, flags: u32) -> Option<PathBuf> {
+fn shell_browse(
+    title: &str,
+    initial: Option<&Path>,
+    root: Option<i32>,
+    flags: u32,
+) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM},
         UI::{
-            Shell::{BFFM_INITIALIZED, BFFM_SETSELECTIONW, BROWSEINFOW, Common::ITEMIDLIST, SHBrowseForFolderW, SHGetFolderLocation, SHGetPathFromIDListW},
+            Shell::{
+                BFFM_INITIALIZED, BFFM_SETSELECTIONW, BROWSEINFOW, Common::ITEMIDLIST,
+                SHBrowseForFolderW, SHGetFolderLocation, SHGetPathFromIDListW,
+            },
             WindowsAndMessaging::SendMessageW,
         },
     };
-    unsafe extern "system" fn select_initial(hwnd: HWND, message: u32, _lparam: LPARAM, data: LPARAM) -> i32 {
+    unsafe extern "system" fn select_initial(
+        hwnd: HWND,
+        message: u32,
+        _lparam: LPARAM,
+        data: LPARAM,
+    ) -> i32 {
         if message == BFFM_INITIALIZED && data != 0 {
             // SAFETY: data points to the NUL-terminated wide path that shell_browse keeps alive while the dialog runs.
             unsafe { SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, data) };
@@ -92,7 +116,13 @@ fn shell_browse(title: &str, initial: Option<&Path>, root: Option<i32>, flags: u
     unsafe {
         let mut root_list: *mut ITEMIDLIST = std::ptr::null_mut();
         if let Some(csidl) = root
-            && SHGetFolderLocation(std::ptr::null_mut(), csidl, std::ptr::null_mut(), 0, &mut root_list) != 0
+            && SHGetFolderLocation(
+                std::ptr::null_mut(),
+                csidl,
+                std::ptr::null_mut(),
+                0,
+                &mut root_list,
+            ) != 0
         {
             return None;
         }
@@ -102,7 +132,9 @@ fn shell_browse(title: &str, initial: Option<&Path>, root: Option<i32>, flags: u
             pszDisplayName: display.as_mut_ptr(),
             lpszTitle: title.as_ptr(),
             ulFlags: flags,
-            lpfn: initial.is_some().then_some(select_initial as unsafe extern "system" fn(HWND, u32, LPARAM, LPARAM) -> i32),
+            lpfn: initial.is_some().then_some(
+                select_initial as unsafe extern "system" fn(HWND, u32, LPARAM, LPARAM) -> i32,
+            ),
             lParam: initial.as_ref().map_or(0, |w| w.as_ptr() as LPARAM),
             iImage: 0,
         };
@@ -115,8 +147,12 @@ fn shell_browse(title: &str, initial: Option<&Path>, root: Option<i32>, flags: u
         }
         let found = SHGetPathFromIDListW(chosen, chosen_path.as_mut_ptr()) != 0;
         CoTaskMemFree(Some(chosen as *const _));
-        let length = chosen_path.iter().position(|&c| c == 0).unwrap_or(chosen_path.len());
-        (found && length > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&chosen_path[..length])))
+        let length = chosen_path
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(chosen_path.len());
+        (found && length > 0)
+            .then(|| PathBuf::from(std::ffi::OsString::from_wide(&chosen_path[..length])))
     }
 }
 
@@ -126,38 +162,77 @@ pub fn open_files(title: &str, initial: Option<&Path>) -> Vec<PathBuf> {
     // SAFETY: as above.
     let result = unsafe {
         (|| {
-            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            dialog.SetOptions(dialog.GetOptions().ok()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM).ok()?;
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            dialog
+                .SetOptions(dialog.GetOptions().ok()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM)
+                .ok()?;
             prepare(&dialog.cast().ok()?, title, initial);
             dialog.Show(None).ok()?;
             let items = dialog.GetResults().ok()?;
             let count = items.GetCount().ok()?;
-            Some((0..count).filter_map(|i| items.GetItemAt(i).ok().and_then(|item| item_path(&item))).collect::<Vec<_>>())
+            Some(
+                (0..count)
+                    .filter_map(|i| items.GetItemAt(i).ok().and_then(|item| item_path(&item)))
+                    .collect::<Vec<_>>(),
+            )
         })()
     };
     result.unwrap_or_default()
 }
 
 /// C# OpenFileDialog (one file, type list, initial name).
-pub fn open_file(title: &str, initial: Option<&Path>, file_name: &str, filters: &[(&str, &str)]) -> Option<PathBuf> {
+pub fn open_file(
+    title: &str,
+    initial: Option<&Path>,
+    file_name: &str,
+    filters: &[(&str, &str)],
+) -> Option<PathBuf> {
     open_one(title, initial, file_name, filters, true)
 }
 
 /// VCL TOpenDialog with ofFileMustExist off (original TfFileJoin btnBrowseClick 0x423444): an open box that also accepts names that do not exist.
-pub fn open_any_file(title: &str, initial: Option<&Path>, file_name: &str, filters: &[(&str, &str)]) -> Option<PathBuf> {
+pub fn open_any_file(
+    title: &str,
+    initial: Option<&Path>,
+    file_name: &str,
+    filters: &[(&str, &str)],
+) -> Option<PathBuf> {
     open_one(title, initial, file_name, filters, false)
 }
 
-fn open_one(title: &str, initial: Option<&Path>, file_name: &str, filters: &[(&str, &str)], must_exist: bool) -> Option<PathBuf> {
+fn open_one(
+    title: &str,
+    initial: Option<&Path>,
+    file_name: &str,
+    filters: &[(&str, &str)],
+    must_exist: bool,
+) -> Option<PathBuf> {
     let _com = Com::new();
     // SAFETY: as above; the filter strings outlive SetFileTypes.
     unsafe {
-        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
-        dialog.SetOptions(if must_exist { options } else { options & !FOS_FILEMUSTEXIST }).ok()?;
+        dialog
+            .SetOptions(if must_exist {
+                options
+            } else {
+                options & !FOS_FILEMUSTEXIST
+            })
+            .ok()?;
         prepare(&dialog.cast().ok()?, title, initial);
-        let names: Vec<(HSTRING, HSTRING)> = filters.iter().map(|(name, spec)| (HSTRING::from(*name), HSTRING::from(*spec))).collect();
-        let specs: Vec<COMDLG_FILTERSPEC> = names.iter().map(|(name, spec)| COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }).collect();
+        let names: Vec<(HSTRING, HSTRING)> = filters
+            .iter()
+            .map(|(name, spec)| (HSTRING::from(*name), HSTRING::from(*spec)))
+            .collect();
+        let specs: Vec<COMDLG_FILTERSPEC> = names
+            .iter()
+            .map(|(name, spec)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect();
         if !specs.is_empty() {
             let _ = dialog.SetFileTypes(&specs);
             let _ = dialog.SetFileTypeIndex(1);
@@ -172,23 +247,47 @@ fn open_one(title: &str, initial: Option<&Path>, file_name: &str, filters: &[(&s
 pub type OpenFileFn = fn(&str, Option<&Path>, &str, &[(&str, &str)]) -> Option<PathBuf>;
 /// C# SaveFileDialog: the chosen full path. overwrite_prompt = OverwritePrompt. filters are a list of (name, pattern) with the first item initially chosen;
 /// with default_extension, a name typed without an extension gets the chosen type's extension (AddExtension, DefaultExt).
-pub fn save_file(title: &str, initial: Option<&Path>, file_name: &str, filters: &[(&str, &str)], default_extension: &str, overwrite_prompt: bool) -> Option<PathBuf> {
+pub fn save_file(
+    title: &str,
+    initial: Option<&Path>,
+    file_name: &str,
+    filters: &[(&str, &str)],
+    default_extension: &str,
+    overwrite_prompt: bool,
+) -> Option<PathBuf> {
     let _com = Com::new();
     // SAFETY: as above. The filter strings outlive the SetFileTypes call.
     unsafe {
-        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let options = dialog.GetOptions().ok()? | FOS_FORCEFILESYSTEM;
         // C# OverwritePrompt (false when adding to an archive: choosing an existing file does not ask).
-        dialog.SetOptions(if overwrite_prompt { options | FOS_OVERWRITEPROMPT } else { options & !FOS_OVERWRITEPROMPT }).ok()?;
+        dialog
+            .SetOptions(if overwrite_prompt {
+                options | FOS_OVERWRITEPROMPT
+            } else {
+                options & !FOS_OVERWRITEPROMPT
+            })
+            .ok()?;
         prepare(&dialog.cast().ok()?, title, initial);
-        let names: Vec<(HSTRING, HSTRING)> = filters.iter().map(|(name, spec)| (HSTRING::from(*name), HSTRING::from(*spec))).collect();
-        let specs: Vec<COMDLG_FILTERSPEC> = names.iter().map(|(name, spec)| COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }).collect();
+        let names: Vec<(HSTRING, HSTRING)> = filters
+            .iter()
+            .map(|(name, spec)| (HSTRING::from(*name), HSTRING::from(*spec)))
+            .collect();
+        let specs: Vec<COMDLG_FILTERSPEC> = names
+            .iter()
+            .map(|(name, spec)| COMDLG_FILTERSPEC {
+                pszName: PCWSTR(name.as_ptr()),
+                pszSpec: PCWSTR(spec.as_ptr()),
+            })
+            .collect();
         if !specs.is_empty() {
             let _ = dialog.SetFileTypes(&specs);
             let _ = dialog.SetFileTypeIndex(1);
         }
         if !default_extension.is_empty() {
-            let _ = dialog.SetDefaultExtension(&HSTRING::from(default_extension.trim_start_matches('.')));
+            let _ = dialog
+                .SetDefaultExtension(&HSTRING::from(default_extension.trim_start_matches('.')));
         }
         let _ = dialog.SetFileName(&HSTRING::from(file_name));
         dialog.Show(None).ok()?;
@@ -196,9 +295,13 @@ pub fn save_file(title: &str, initial: Option<&Path>, file_name: &str, filters: 
     }
 }
 
-
 /// Original miNetwork (0x4416ec -> FUN_0040d040): SHBrowseForFolderW (root SHGetFolderLocation(CSIDL_NETWORK 0x12), title, 0x249,
 /// callback FUN_0040cf90 selects the initial folder on BFFM_INITIALIZED). The chosen file system path; None on cancel or when there is no path.
 pub fn browse_network(title: &str, initial: Option<&Path>) -> Option<PathBuf> {
-    shell_browse(title, initial, Some(windows_sys::Win32::UI::Shell::CSIDL_NETWORK as i32), 0x249)
+    shell_browse(
+        title,
+        initial,
+        Some(windows_sys::Win32::UI::Shell::CSIDL_NETWORK as i32),
+        0x249,
+    )
 }

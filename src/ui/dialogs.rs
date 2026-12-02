@@ -4,7 +4,9 @@ impl App {
     /// Password box answering a waiting job. OK = typed value, Cancel = None. If the window vanishes without an answer the sender is dropped and the job counts as cancelled.
     pub(super) fn open_password_prompt(&mut self, request: PasswordRequest) {
         let title = self.language_pack.text("RES.TITLE_PASSWORD", "Password");
-        let message = self.language_pack.text("RES.MSG_PASSWORD", "Enter a password.");
+        let message = self
+            .language_pack
+            .text("RES.MSG_PASSWORD", "Enter a password.");
         let reply = request.reply;
         self.prompt(&title, &message, "", None, true, move |_, value, _| {
             let _ = reply.send(value);
@@ -22,7 +24,9 @@ impl App {
         // Result text window (error lists, comparison results, archive properties). Read-only.
         if let Some(document) = &mut self.text {
             let mut close = false;
-            let close_label = self.language_pack.text("formCleanup.Caption.btnClose", "Close");
+            let close_label = self
+                .language_pack
+                .text("formCleanup.Caption.btnClose", "Close");
             let window_id = egui::Id::new("ndr-result-document");
             super::keep_opaque(ctx, window_id);
             let title = document.title.clone();

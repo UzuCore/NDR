@@ -15,7 +15,11 @@ pub(super) struct AttributeRun {
 
 impl App {
     fn side_name(&self, pane: usize) -> String {
-        if pane == 0 { self.catalog("NDR.UI_COMPARE_LEFT", "왼쪽", "Left") } else { self.catalog("NDR.UI_COMPARE_RIGHT", "오른쪽", "Right") }
+        if pane == 0 {
+            self.catalog("NDR.UI_COMPARE_LEFT", "왼쪽", "Left")
+        } else {
+            self.catalog("NDR.UI_COMPARE_RIGHT", "오른쪽", "Right")
+        }
     }
 
     /// Original bSelectAllClick (0x431450, vertical bar "select all" button, skin theme). Whether folders are included = setting (selectfolder) XOR Shift.
@@ -23,8 +27,14 @@ impl App {
     pub(super) fn original_button_select_all(&mut self, shift: bool) {
         let folders_too = self.settings.flag("SelectFolders", false) != shift;
         let pane = &mut self.panes[self.active];
-        let files: Vec<usize> = (0..pane.entries.len()).filter(|&i| !pane.entries[i].is_dir && !pane.entries[i].drive).collect();
-        let folders: Vec<usize> = (0..pane.entries.len()).filter(|&i| pane.entries[i].is_dir && !pane.entries[i].drive && !pane.entries[i].is_parent()).collect();
+        let files: Vec<usize> = (0..pane.entries.len())
+            .filter(|&i| !pane.entries[i].is_dir && !pane.entries[i].drive)
+            .collect();
+        let folders: Vec<usize> = (0..pane.entries.len())
+            .filter(|&i| {
+                pane.entries[i].is_dir && !pane.entries[i].drive && !pane.entries[i].is_parent()
+            })
+            .collect();
         let add = |pane: &mut Pane, folders_too: bool| {
             pane.selected.extend(files.iter().copied());
             if folders_too {
@@ -68,13 +78,35 @@ impl App {
         if pane.loading {
             return;
         }
-        let Some(focused) = pane.entries.get(pane.cursor).filter(|e| !e.drive && !e.is_parent()) else { return };
+        let Some(focused) = pane
+            .entries
+            .get(pane.cursor)
+            .filter(|e| !e.drive && !e.is_parent())
+        else {
+            return;
+        };
         let rows: Vec<usize> = if !focused.is_dir {
-            let key = |name: &str| if same_extension { ndr::parity::list_extension(name).to_owned() } else { ndr::parity::list_stem(name).to_owned() };
+            let key = |name: &str| {
+                if same_extension {
+                    ndr::parity::list_extension(name).to_owned()
+                } else {
+                    ndr::parity::list_stem(name).to_owned()
+                }
+            };
             let wanted = key(&focused.name);
-            (0..pane.entries.len()).filter(|&i| !pane.entries[i].is_dir && !pane.entries[i].drive && ndr::names::equals_ignore_case(&key(&pane.entries[i].name), &wanted)).collect()
+            (0..pane.entries.len())
+                .filter(|&i| {
+                    !pane.entries[i].is_dir
+                        && !pane.entries[i].drive
+                        && ndr::names::equals_ignore_case(&key(&pane.entries[i].name), &wanted)
+                })
+                .collect()
         } else if same_extension {
-            (0..pane.entries.len()).filter(|&i| pane.entries[i].is_dir && !pane.entries[i].drive && !pane.entries[i].is_parent()).collect()
+            (0..pane.entries.len())
+                .filter(|&i| {
+                    pane.entries[i].is_dir && !pane.entries[i].drive && !pane.entries[i].is_parent()
+                })
+                .collect()
         } else {
             return;
         };
@@ -93,7 +125,10 @@ impl App {
         let pane = &self.panes[self.active];
         let mut rows: Vec<usize> = pane.selected.iter().copied().collect();
         rows.sort_unstable();
-        self.last_selection[self.active] = rows.into_iter().filter_map(|i| pane.entries.get(i).map(|e| e.path.clone())).collect();
+        self.last_selection[self.active] = rows
+            .into_iter()
+            .filter_map(|i| pane.entries.get(i).map(|e| e.path.clone()))
+            .collect();
     }
 
     /// C# GoToRootAsync: the archive top inside an archive, otherwise the drive root (unchanged when already at the root). Remote goes to "/".
@@ -109,9 +144,15 @@ impl App {
             }
             return;
         }
-        let path = std::path::absolute(&self.panes[i].path).unwrap_or_else(|_| self.panes[i].path.clone());
-        let Some(root) = path.ancestors().last().map(Path::to_path_buf) else { return };
-        if !ndr::names::equals_ignore_case(&root.to_string_lossy(), &self.panes[i].path.to_string_lossy()) {
+        let path =
+            std::path::absolute(&self.panes[i].path).unwrap_or_else(|_| self.panes[i].path.clone());
+        let Some(root) = path.ancestors().last().map(Path::to_path_buf) else {
+            return;
+        };
+        if !ndr::names::equals_ignore_case(
+            &root.to_string_lossy(),
+            &self.panes[i].path.to_string_lossy(),
+        ) {
             self.navigate(i, root, true);
         }
     }
@@ -131,7 +172,14 @@ impl App {
         let i = self.active;
         let visible = !self.panes[i].show_hidden;
         self.panes[i].show_hidden = visible;
-        self.settings.set_flag(if i == 0 { "LeftShowHiddenFiles" } else { "RightShowHiddenFiles" }, visible);
+        self.settings.set_flag(
+            if i == 0 {
+                "LeftShowHiddenFiles"
+            } else {
+                "RightShowHiddenFiles"
+            },
+            visible,
+        );
         let any = self.panes[0].show_hidden || self.panes[1].show_hidden;
         self.settings.set_flag("ShowHiddenFiles", any);
         // Original miShowHiddenClick (0x4348e0): calls refresh (FUN_00487ce8) with (keep cursor 1, keep marks 0).
@@ -139,16 +187,33 @@ impl App {
         self.refresh(i);
         let side = self.side_name(i);
         self.status = if visible {
-            super::file_commands::operation_format(&self.language_pack, "NDR.OP_PANE_HIDDEN_SHOWN", "{0} pane hidden items shown", &[&side])
+            super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_PANE_HIDDEN_SHOWN",
+                "{0} pane hidden items shown",
+                &[&side],
+            )
         } else {
-            super::file_commands::operation_format(&self.language_pack, "NDR.OP_PANE_HIDDEN_HIDDEN", "{0} pane hidden items hidden", &[&side])
+            super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_PANE_HIDDEN_HIDDEN",
+                "{0} pane hidden items hidden",
+                &[&side],
+            )
         };
     }
 
     /// C# SetViewStyle: stores "Auto"/"Details"/"Names"/"Thumbnails" in Left/RightViewStyle and reports it in the status line.
     pub(super) fn set_view_style(&mut self, style: &str) {
         let i = self.active;
-        self.settings.set_text(if i == 0 { "LeftViewStyle" } else { "RightViewStyle" }, style);
+        self.settings.set_text(
+            if i == 0 {
+                "LeftViewStyle"
+            } else {
+                "RightViewStyle"
+            },
+            style,
+        );
         let side = self.side_name(i);
         let shown = match style {
             "Auto" => self.catalog("NDR.OP_PANE_VIEW_AUTO", "자동", "Auto"),
@@ -157,7 +222,12 @@ impl App {
             "Thumbnails" => self.catalog("NDR.OP_PANE_VIEW_THUMBNAILS", "미리 보기", "Thumbnails"),
             _ => style.to_owned(),
         };
-        self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_PANE_STYLE_STATUS", "{0} pane view: {1}", &[&side, &shown]);
+        self.status = super::file_commands::operation_format(
+            &self.language_pack,
+            "NDR.OP_PANE_STYLE_STATUS",
+            "{0} pane view: {1}",
+            &[&side, &shown],
+        );
     }
 
     /// C# CalculateSelectedFolderSizeAsync: each path once, items inside chosen folders left out, counted in a progress window, then a summary box.
@@ -169,9 +239,17 @@ impl App {
         if pane.archive.is_some() || pane.remote.is_some() {
             return;
         }
-        let mut rows: Vec<usize> = if pane.selected.is_empty() { vec![pane.cursor] } else { pane.selected.iter().copied().collect() };
+        let mut rows: Vec<usize> = if pane.selected.is_empty() {
+            vec![pane.cursor]
+        } else {
+            pane.selected.iter().copied().collect()
+        };
         rows.sort_unstable();
-        rows.retain(|&r| pane.entries.get(r).is_some_and(|e| e.is_dir && !e.drive && !e.is_parent()));
+        rows.retain(|&r| {
+            pane.entries
+                .get(r)
+                .is_some_and(|e| e.is_dir && !e.drive && !e.is_parent())
+        });
         if rows.is_empty() {
             return;
         }
@@ -187,7 +265,11 @@ impl App {
             self.folder_size_cache.remove(&path);
             // Preserve a completed value until the explicit calculation
             // finishes; only a never-measured row uses the progress marker.
-            if !self.panes[i].folder_sizes.get(&path).is_some_and(Option::is_some) {
+            if !self.panes[i]
+                .folder_sizes
+                .get(&path)
+                .is_some_and(Option::is_some)
+            {
                 self.panes[i].folder_sizes.remove(&path);
                 self.panes[i].folder_bytes.remove(&path);
             }
@@ -203,66 +285,131 @@ impl App {
             return self.ftp_change_attributes(i);
         }
         if self.panes[i].archive.is_some() {
-            return self.warn_operation(&self.catalog("NDR.UI_PAIR_366CCD9D479C3750", "압축 파일 안에서는 속성을 바꿀 수 없습니다.", "Attributes cannot be changed inside an archive."));
+            return self.warn_operation(&self.catalog(
+                "NDR.UI_PAIR_366CCD9D479C3750",
+                "압축 파일 안에서는 속성을 바꿀 수 없습니다.",
+                "Attributes cannot be changed inside an archive.",
+            ));
         }
         let paths = self.command_targets(i);
         if paths.is_empty() {
-            return self.warn_operation(&self.catalog("NDR.OP_ATTRIBUTES_SELECT", "속성을 바꿀 파일이나 폴더를 선택하세요.", "Select the files or folders to change."));
+            return self.warn_operation(&self.catalog(
+                "NDR.OP_ATTRIBUTES_SELECT",
+                "속성을 바꿀 파일이나 폴더를 선택하세요.",
+                "Select the files or folders to change.",
+            ));
         }
-        self.attribute_step(AttributeRun { pane: i, paths, index: 0, completed: 0, skipped: 0, errors: vec![], processed: vec![] });
+        self.attribute_step(AttributeRun {
+            pane: i,
+            paths,
+            index: 0,
+            completed: 0,
+            skipped: 0,
+            errors: vec![],
+            processed: vec![],
+        });
     }
 
     pub(super) fn attribute_step(&mut self, mut run: AttributeRun) {
-        let Some(path) = run.paths.get(run.index).cloned() else { return self.finish_attributes(run) };
-        self.attribute_dialog(&path.to_string_lossy(), move |app, action, changes, _| match (action, changes) {
-            (super::original_dialogs::AttributeAction::Cancel, _) => app.finish_attributes(run),
-            (super::original_dialogs::AttributeAction::Skip, _) | (_, None) => {
-                if action == super::original_dialogs::AttributeAction::Skip {
-                    run.skipped += 1;
+        let Some(path) = run.paths.get(run.index).cloned() else {
+            return self.finish_attributes(run);
+        };
+        self.attribute_dialog(
+            &path.to_string_lossy(),
+            move |app, action, changes, _| match (action, changes) {
+                (super::original_dialogs::AttributeAction::Cancel, _) => app.finish_attributes(run),
+                (super::original_dialogs::AttributeAction::Skip, _) | (_, None) => {
+                    if action == super::original_dialogs::AttributeAction::Skip {
+                        run.skipped += 1;
+                    }
+                    run.processed.push(run.paths[run.index].clone());
+                    run.index += 1;
+                    app.attribute_step(run);
                 }
-                run.processed.push(run.paths[run.index].clone());
-                run.index += 1;
-                app.attribute_step(run);
-            }
-            (action, Some(changes)) => {
-                let all = action == super::original_dialogs::AttributeAction::ApplyToAll;
-                let targets: Vec<PathBuf> = if all { run.paths[run.index..].to_vec() } else { vec![run.paths[run.index].clone()] };
-                let tx = app.async_tx.clone();
-                thread::spawn(move || {
-                    let errors = ndr::tools::change_attributes_and_time(&targets, &changes);
-                    let failed = |path: &PathBuf| errors.iter().any(|e| e.starts_with(&format!("{}: ", path.display())));
-                    run.processed.extend(targets.iter().filter(|p| !failed(p)).cloned());
-                    run.errors.extend(errors);
-                    run.completed += targets.len();
-                    run.index = if all { run.paths.len() } else { run.index + 1 };
-                    let _ = tx.send(AsyncResult::AttributesApplied(run));
-                });
-            }
-        });
+                (action, Some(changes)) => {
+                    let all = action == super::original_dialogs::AttributeAction::ApplyToAll;
+                    let targets: Vec<PathBuf> = if all {
+                        run.paths[run.index..].to_vec()
+                    } else {
+                        vec![run.paths[run.index].clone()]
+                    };
+                    let tx = app.async_tx.clone();
+                    thread::spawn(move || {
+                        let errors = ndr::tools::change_attributes_and_time(&targets, &changes);
+                        let failed = |path: &PathBuf| {
+                            errors
+                                .iter()
+                                .any(|e| e.starts_with(&format!("{}: ", path.display())))
+                        };
+                        run.processed
+                            .extend(targets.iter().filter(|p| !failed(p)).cloned());
+                        run.errors.extend(errors);
+                        run.completed += targets.len();
+                        run.index = if all { run.paths.len() } else { run.index + 1 };
+                        let _ = tx.send(AsyncResult::AttributesApplied(run));
+                    });
+                }
+            },
+        );
     }
 
     pub(super) fn finish_attributes(&mut self, run: AttributeRun) {
         let pane = &mut self.panes[run.pane];
-        let rows: Vec<usize> = pane.entries.iter().enumerate()
-            .filter(|(_, e)| run.processed.iter().any(|path|
-                path.file_name().is_some_and(|name| name == e.name.as_str())))
-            .map(|(row, _)| row).collect();
+        let rows: Vec<usize> = pane
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                run.processed
+                    .iter()
+                    .any(|path| path.file_name().is_some_and(|name| name == e.name.as_str()))
+            })
+            .map(|(row, _)| row)
+            .collect();
         for row in rows {
             pane.selected.remove(&row);
         }
         self.refresh(run.pane);
-        let n = |value: usize| ndr::parity::format_size(value as u64, "B", true).trim_end_matches(" B").to_owned();
+        let n = |value: usize| {
+            ndr::parity::format_size(value as u64, "B", true)
+                .trim_end_matches(" B")
+                .to_owned()
+        };
         if !run.errors.is_empty() {
-            let title = self.catalog("NDR.UI_PAIR_1628D71196EA0682", "일부 항목의 속성을 변경하지 못했습니다.", "Some attributes could not be changed.");
-            let text = run.errors.iter().take(80).cloned().collect::<Vec<_>>().join("\r\n");
+            let title = self.catalog(
+                "NDR.UI_PAIR_1628D71196EA0682",
+                "일부 항목의 속성을 변경하지 못했습니다.",
+                "Some attributes could not be changed.",
+            );
+            let text = run
+                .errors
+                .iter()
+                .take(80)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\r\n");
             self.text = Some(TextDocument { title, text });
         } else if run.completed > 0 && run.skipped > 0 {
-            self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_ATTRIBUTES_CHANGED_SKIPPED", "Changed {0} items and skipped {1}.", &[&n(run.completed), &n(run.skipped)]);
+            self.status = super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_ATTRIBUTES_CHANGED_SKIPPED",
+                "Changed {0} items and skipped {1}.",
+                &[&n(run.completed), &n(run.skipped)],
+            );
         } else if run.completed > 0 {
-            self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_ATTRIBUTES_CHANGED", "Changed the attributes of {0} items.", &[&n(run.completed)]);
+            self.status = super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_ATTRIBUTES_CHANGED",
+                "Changed the attributes of {0} items.",
+                &[&n(run.completed)],
+            );
         } else if run.skipped > 0 {
-            self.status = super::file_commands::operation_format(&self.language_pack, "NDR.OP_ATTRIBUTES_SKIPPED", "Skipped {0} items.", &[&n(run.skipped)]);
+            self.status = super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_ATTRIBUTES_SKIPPED",
+                "Skipped {0} items.",
+                &[&n(run.skipped)],
+            );
         }
     }
-
 }

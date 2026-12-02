@@ -5,45 +5,81 @@ use super::*;
 /// Keep at most one look-ahead control event. Coalesce consecutive
 /// progress messages without allocating a per-frame event Vec, while
 /// charging the budget for every message removed from the receiver.
-fn next_job_event(receiver:&mpsc::Receiver<Event>,remaining:&mut usize,deferred:&mut Option<Event>)->Option<Event>{
-    let mut take=||{
-        if *remaining==0{return None;}
-        let event=receiver.try_recv().ok()?;
-        *remaining-=1;
+fn next_job_event(
+    receiver: &mpsc::Receiver<Event>,
+    remaining: &mut usize,
+    deferred: &mut Option<Event>,
+) -> Option<Event> {
+    let mut take = || {
+        if *remaining == 0 {
+            return None;
+        }
+        let event = receiver.try_recv().ok()?;
+        *remaining -= 1;
         Some(event)
     };
-    let mut event=deferred.take().or_else(&mut take)?;
-    if matches!(event,Event::Progress{..}){
-        while let Some(next)=take(){
-            if matches!(next,Event::Progress{..}){event=next;}
-            else{*deferred=Some(next);break;}
+    let mut event = deferred.take().or_else(&mut take)?;
+    if matches!(event, Event::Progress { .. }) {
+        while let Some(next) = take() {
+            if matches!(next, Event::Progress { .. }) {
+                event = next;
+            } else {
+                *deferred = Some(next);
+                break;
+            }
         }
     }
     Some(event)
 }
 
 #[cfg(test)]
-mod bounded_events_tests{
+mod bounded_events_tests {
     use super::*;
     #[test]
-    fn batch4981_progress_coalescing_preserves_control_order_and_raw_budget(){
-        let (tx,rx)=mpsc::channel();
-        for i in 0..3{
-            tx.send(Event::Progress{path:PathBuf::from("owned"),bytes:i,files:i}).unwrap();
+    fn batch4981_progress_coalescing_preserves_control_order_and_raw_budget() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..3 {
+            tx.send(Event::Progress {
+                path: PathBuf::from("owned"),
+                bytes: i,
+                files: i,
+            })
+            .unwrap();
         }
         tx.send(Event::Fatal("marker".into())).unwrap();
-        tx.send(Event::Progress{path:PathBuf::from("owned"),bytes:4,files:4}).unwrap();
-        tx.send(Event::Finished{cancelled:false,files:5,bytes:5}).unwrap();
-        let mut budget=4;
-        let mut deferred=None;
-        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Progress{bytes:2,..})));
-        assert_eq!(budget,0);
-        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Fatal(s)) if s=="marker"));
-        assert!(next_job_event(&rx,&mut budget,&mut deferred).is_none());
-        budget=2;
-        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Progress{bytes:4,..})));
-        assert!(matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Finished{bytes:5,..})));
-        assert!(next_job_event(&rx,&mut budget,&mut deferred).is_none());
+        tx.send(Event::Progress {
+            path: PathBuf::from("owned"),
+            bytes: 4,
+            files: 4,
+        })
+        .unwrap();
+        tx.send(Event::Finished {
+            cancelled: false,
+            files: 5,
+            bytes: 5,
+        })
+        .unwrap();
+        let mut budget = 4;
+        let mut deferred = None;
+        assert!(matches!(
+            next_job_event(&rx, &mut budget, &mut deferred),
+            Some(Event::Progress { bytes: 2, .. })
+        ));
+        assert_eq!(budget, 0);
+        assert!(
+            matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Fatal(s)) if s=="marker")
+        );
+        assert!(next_job_event(&rx, &mut budget, &mut deferred).is_none());
+        budget = 2;
+        assert!(matches!(
+            next_job_event(&rx, &mut budget, &mut deferred),
+            Some(Event::Progress { bytes: 4, .. })
+        ));
+        assert!(matches!(
+            next_job_event(&rx, &mut budget, &mut deferred),
+            Some(Event::Finished { bytes: 5, .. })
+        ));
+        assert!(next_job_event(&rx, &mut budget, &mut deferred).is_none());
     }
 }
 
@@ -56,7 +92,10 @@ impl App {
         progress: Option<file_operation::ProgressInfo>,
     ) {
         if self.exclusive_io_busy() {
-            self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+            self.status = self.language_pack.text(
+                "NDR.OP_JOB_FINISH_FIRST",
+                "Finish the current operation first.",
+            );
             return;
         }
         let reservation = file_operation::TransferReservation::from_operation(&operation);
@@ -65,7 +104,11 @@ impl App {
             || (reservation.is_none() && !self.background_jobs.is_empty())
             || (active && self.job.as_ref().is_some_and(|j| j.reservation.is_none()))
         {
-            self.status = self.catalog("NDR.OP_JOB_FINISH_FIRST", "진행 중인 작업을 먼저 마치세요.", "Finish the current operation first.");
+            self.status = self.catalog(
+                "NDR.OP_JOB_FINISH_FIRST",
+                "진행 중인 작업을 먼저 마치세요.",
+                "Finish the current operation first.",
+            );
             return;
         }
         if let Some(request) = &reservation {
@@ -77,11 +120,19 @@ impl App {
                 .filter_map(|job| job.reservation.as_ref())
                 .any(|running| request.overlaps(running));
             if conflicts {
-                self.status = self.catalog("NDR.OP_JOB_PATH_BUSY", "같은 파일 경로를 사용하는 다른 작업이 진행 중입니다.", "Another operation is using the same file paths.");
+                self.status = self.catalog(
+                    "NDR.OP_JOB_PATH_BUSY",
+                    "같은 파일 경로를 사용하는 다른 작업이 진행 중입니다.",
+                    "Another operation is using the same file paths.",
+                );
                 return;
             }
             if self.background_jobs.len() + usize::from(active) >= 16 {
-                self.status = self.catalog("NDR.OP_JOB_LIMIT", "파일 작업은 최대 16개까지 동시에 실행할 수 있습니다.", "At most 16 concurrent file operations are allowed.");
+                self.status = self.catalog(
+                    "NDR.OP_JOB_LIMIT",
+                    "파일 작업은 최대 16개까지 동시에 실행할 수 있습니다.",
+                    "At most 16 concurrent file operations are allowed.",
+                );
                 return;
             }
         }
@@ -105,7 +156,10 @@ impl App {
                     | Operation::DeleteSkipping { .. }
             ),
             prompt_rename: matches!(operation, Operation::Copy { .. }),
-            copy_conflict_policy: job.reservation.as_ref().map(|r| Arc::clone(&r.conflict_policy)),
+            copy_conflict_policy: job
+                .reservation
+                .as_ref()
+                .map(|r| Arc::clone(&r.conflict_policy)),
         };
         let language = self.language_pack.clone();
         if !active {
@@ -129,9 +183,13 @@ impl App {
         // one UI frame. Retain the last progress snapshot between important
         // events, but preserve the ordering of conflicts, errors and finish.
         const MAX_EVENTS_PER_JOB_PER_FRAME: usize = 96;
-        let mut remaining=MAX_EVENTS_PER_JOB_PER_FRAME;
-        let mut deferred=None;
-        while let Some(event)=self.job.as_ref().and_then(|job|next_job_event(&job.receiver,&mut remaining,&mut deferred)){
+        let mut remaining = MAX_EVENTS_PER_JOB_PER_FRAME;
+        let mut deferred = None;
+        while let Some(event) = self
+            .job
+            .as_ref()
+            .and_then(|job| next_job_event(&job.receiver, &mut remaining, &mut deferred))
+        {
             let Some(job) = self.job.as_mut() else { break };
             match event {
                 Event::Progress { path, bytes, files } => {
@@ -145,7 +203,13 @@ impl App {
                     allow_resume,
                     snapshot,
                     reply,
-                } => self.ask_file_conflict_snapshot(source,destination,allow_resume,snapshot,reply),
+                } => self.ask_file_conflict_snapshot(
+                    source,
+                    destination,
+                    allow_resume,
+                    snapshot,
+                    reply,
+                ),
                 Event::Target {
                     source,
                     destination,
@@ -155,11 +219,12 @@ impl App {
                 } else {
                     format!("{}: {message}", path.display())
                 }),
-                Event::DeleteCommentWarning{path,message}=>{
-                    if let Some((count,_))=job.delete_comment_warning.as_mut(){
-                        *count=count.saturating_add(1);
-                    }else{
-                        job.delete_comment_warning=Some((1,format!("{}: {message}",path.display())));
+                Event::DeleteCommentWarning { path, message } => {
+                    if let Some((count, _)) = job.delete_comment_warning.as_mut() {
+                        *count = count.saturating_add(1);
+                    } else {
+                        job.delete_comment_warning =
+                            Some((1, format!("{}: {message}", path.display())));
                     }
                 }
                 Event::Failure {
@@ -222,11 +287,17 @@ impl App {
                     // File operations report committed terminal counts, even
                     // zero after cancellation/rollback. Legacy generic jobs
                     // may send zero as a sentinel and retain their own status.
-                    let authoritative=job.reservation.is_some()||matches!(&job.report,file_operation::JobReport::Delete{..}|file_operation::JobReport::Shred|file_operation::JobReport::Transfer{..});
-                    if files>0||authoritative{
-                        job.files=files;
+                    let authoritative = job.reservation.is_some()
+                        || matches!(
+                            &job.report,
+                            file_operation::JobReport::Delete { .. }
+                                | file_operation::JobReport::Shred
+                                | file_operation::JobReport::Transfer { .. }
+                        );
+                    if files > 0 || authoritative {
+                        job.files = files;
                     }
-                    if bytes>0||authoritative{
+                    if bytes > 0 || authoritative {
                         job.bytes = bytes;
                     }
                     finished = Some(cancelled);
@@ -234,14 +305,19 @@ impl App {
             }
         }
         if close_modal || finished.is_some() {
-            if let Some(path)=self.job.as_mut().and_then(|job|job.tree_delete.take()){
-                let tx=self.async_tx.clone();
-                thread::spawn(move||{
-                    let gone=std::fs::symlink_metadata(&path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
-                    let _=tx.send(AsyncResult::TreeDeleteChecked{path,gone});
+            if let Some(path) = self.job.as_mut().and_then(|job| job.tree_delete.take()) {
+                let tx = self.async_tx.clone();
+                thread::spawn(move || {
+                    let gone = std::fs::symlink_metadata(&path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    let _ = tx.send(AsyncResult::TreeDeleteChecked { path, gone });
                 });
             }
-            if let Some(scope) = self.job.as_mut().and_then(|job| job.folder_mutations.take()) {
+            if let Some(scope) = self
+                .job
+                .as_mut()
+                .and_then(|job| job.folder_mutations.take())
+            {
                 self.invalidate_folder_mutations(&scope);
             }
         }
@@ -253,7 +329,9 @@ impl App {
         }
     }
     pub(super) fn poll_background_jobs(&mut self) {
-        if self.background_jobs.is_empty(){return;}
+        if self.background_jobs.is_empty() {
+            return;
+        }
         let primary = self.job.take();
         // Keep the existing allocation across frames. Taking the whole Vec
         // discarded its capacity and allocated a new Vec on every repaint

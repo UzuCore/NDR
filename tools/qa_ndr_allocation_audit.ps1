@@ -1,7 +1,7 @@
 # Run an allocation-audit feature build in an isolated profile. No UIA or global keyboard/mouse input.
-param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish,[switch]$MinimalRenderer,[switch]$LegacyChild,[switch]$KeyboardCancel,[switch]$InjectedEscape)
+param([Parameter(Mandatory=$true)][string]$Exe,[ValidateRange(1,1000)][int]$Cycles=100,[switch]$RedrawOnly,[ValidateRange(250,10000)][int]$PeriodMs=750,[switch]$CaptureRegions,[switch]$IdleOnly,[switch]$RendererProbe,[switch]$GlFinish,[switch]$MinimalRenderer,[switch]$KeyboardCancel,[switch]$InjectedEscape)
 $ErrorActionPreference='Stop'
-if($InjectedEscape -and ($KeyboardCancel -or $LegacyChild -or $IdleOnly -or $RedrawOnly)){throw "InjectedEscape is only for in-process settings cycles"}
+if($InjectedEscape -and ($KeyboardCancel -or $IdleOnly -or $RedrawOnly)){throw "InjectedEscape is only for in-process settings cycles"}
 $root=Split-Path -Parent $PSScriptRoot
 $Exe=(Resolve-Path -LiteralPath $Exe).Path
 if(-not $Exe.StartsWith((Join-Path $root 'target')+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Use a feature build in the source target directory'}
@@ -71,12 +71,12 @@ public static class NdrAllocationQa {
  }
  public delegate bool EnumProc(IntPtr h, IntPtr p);
  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc proc,IntPtr p);
- [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
- [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h,uint command);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
+ // Retained for shutdown of unexpected children from the isolated QA copy.
  public static IntPtr VisibleWindow(uint pid) {
     IntPtr result=IntPtr.Zero;
     EnumWindows(delegate(IntPtr h,IntPtr p){
@@ -86,6 +86,7 @@ public static class NdrAllocationQa {
     },IntPtr.Zero);
     return result;
  }
+
 }
 '@
 function Wait-For($check,[string]$message,[int]$seconds=20) {
@@ -98,7 +99,7 @@ function Wait-For($check,[string]$message,[int]$seconds=20) {
     throw $message
 }
 function Owned-Children {
-    @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)"|Where-Object {$_.ExecutablePath -ieq $Exe -and (-not $LegacyChild -or $_.CommandLine -match '--ndr-fluent-settings-child')})
+    @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)"|Where-Object {$_.ExecutablePath -ieq $Exe})
 }
 function Compare-Regions($before,$after){
     $old=@{};$new=@{}
@@ -141,26 +142,7 @@ try{
             if($round -lt $Cycles){Start-Sleep -Milliseconds $PeriodMs}
             continue
         }
-        if(-not $RedrawOnly -and $LegacyChild){
-        $window=Wait-For {
-            foreach($child in (Owned-Children)){
-                $h=[NdrAllocationQa]::VisibleWindow([uint32]$child.ProcessId)
-                if($h -eq [IntPtr]::Zero){continue}
-                $realOwner=[NdrAllocationQa]::GetWindow($h,4)
-                [uint32]$parentPid=0
-                $null=[NdrAllocationQa]::GetWindowThreadProcessId($realOwner,[ref]$parentPid)
-                if($parentPid -eq $app.Id -and -not [NdrAllocationQa]::IsWindowEnabled($realOwner)){
-                    return [pscustomobject]@{Id=[int]$child.ProcessId;Handle=$h;Owner=$realOwner}
-                }
-            }
-        } "No owned native renderer at round $round"
-        $owner=$window.Owner
-        [uint32]$found=0
-        $null=[NdrAllocationQa]::GetWindowThreadProcessId($window.Handle,[ref]$found)
-        if($found -ne $window.Id){throw 'Window ownership changed'}
-        if(-not [NdrAllocationQa]::PostMessage($window.Handle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)){throw "Cannot close owned renderer at round $round"}
-        $null=Wait-For {[NdrAllocationQa]::IsWindowEnabled($owner) -and @(Owned-Children).Count -eq 0} "Renderer not retired at round $round" 10
-        }elseif(-not $RedrawOnly){
+        if(-not $RedrawOnly){
             $paint=Join-Path $profile 'allocation-settings-paint.jsonl'
             $null=Wait-For { if(Test-Path -LiteralPath $paint){ @(Get-Content -LiteralPath $paint).Count -ge $round } } "No visible settings paint $round"
             $app.Refresh()
@@ -195,7 +177,7 @@ try{
         if($app.HasExited -or [NdrAllocationQa]::IsIconic($owner)){throw "Owner closed/minimized at round $round"}
         # Allow the next cycle only after observing the preceding result.
         [IO.File]::WriteAllText((Join-Path $profile 'allocation-audit-ack'),[string]$round)
-        if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}elseif($LegacyChild){'Direct native open/close'}else{'In-process paint/cancel'};Write-Host "$mode PASS: $round/$Cycles"}
+        if($round%10 -eq 0 -or $round -eq $Cycles){$mode=if($RedrawOnly){'Redraw control'}else{'In-process paint/cancel'};Write-Host "$mode PASS: $round/$Cycles"}
     }
     $rows=if($IdleOnly){@($idleRows)}else{@(Get-Content -LiteralPath $audit|ForEach-Object {$_|ConvertFrom-Json}|Where-Object {$_.phase -eq 'after-close'})}
     if(-not $IdleOnly -and (Get-Content -LiteralPath (Join-Path $profile 'allocation-audit-ack') -Raw) -ne [string]$Cycles){throw 'Missing cycle acknowledgment'}
@@ -206,8 +188,7 @@ try{
     if($remaining -ne 0){throw 'Owned renderer remained after final sample'}
     $retirementAvailable=$null -ne $b.PSObject.Properties['graceful']
     if($retirementAvailable){
-        $expectedRetirements=if($LegacyChild -and -not $RedrawOnly -and -not $IdleOnly){$Cycles}else{0}
-        if($b.retireFailed -ne 0 -or ($b.graceful+$b.forced) -ne $expectedRetirements){throw 'Unexpected renderer retirement counts'}
+        if($b.retireFailed -ne 0 -or ($b.graceful+$b.forced) -ne 0){throw 'Unexpected renderer retirement counts'}
     }
     $measured=$Cycles -gt $warmup
     $delta=if($measured){($b.private-$a.private)/1MB}else{$null}
@@ -240,14 +221,14 @@ try{
         }
     }
     $paintSummary=$null
-    if(-not $LegacyChild -and -not $IdleOnly -and -not $RedrawOnly){
+    if(-not $IdleOnly -and -not $RedrawOnly){
         $paintRows=@(Get-Content -LiteralPath (Join-Path $profile 'allocation-settings-paint.jsonl')|ForEach-Object {$_|ConvertFrom-Json})
         if($paintRows.Count -ne $Cycles){throw 'Wrong paint count'}
         for($i=0;$i -lt $Cycles;$i++){if($paintRows[$i].cycle -ne ($i+1) -or $paintRows[$i].paintMs -lt 0){throw 'Invalid paint row'}}
         $sorted=@($paintRows|Select-Object -ExpandProperty paintMs|Sort-Object)
         $paintSummary=[ordered]@{firstMs=$paintRows[0].paintMs;medianMs=$sorted[[int][Math]::Floor(($Cycles-1)*0.5)];p95Ms=$sorted[[int][Math]::Max(0,[Math]::Ceiling($Cycles*0.95)-1)];maxMs=$sorted[-1];method='first visible Glow callback, not DWM present';closeMethod=if($KeyboardCancel){'targeted WM_KEYDOWN/WM_KEYUP Escape'}elseif($InjectedEscape){'isolated RawInput Escape injection, not physical keyboard'}else{'isolated Cancel control, not keyboard'}}
     }
-    $report=[ordered]@{legacyChild=$LegacyChild.IsPresent;settingsPaint=$paintSummary;minimalRenderer=$MinimalRenderer.IsPresent;renderer=$renderer;paintedFramesDelta=$paintedDelta;glFinishedDelta=$finishDelta;status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
+    $report=[ordered]@{settingsPaint=$paintSummary;minimalRenderer=$MinimalRenderer.IsPresent;renderer=$renderer;paintedFramesDelta=$paintedDelta;glFinishedDelta=$finishDelta;status='PASS';periodMs=$PeriodMs;cycles=$Cycles;noUia=$true;redrawOnly=$RedrawOnly.IsPresent;idleOnly=$IdleOnly.IsPresent;regionDelta=$regionDelta;warmup=$warmup;measuredCycles=$Cycles-$warmup;liveBytesDelta=if($measured -and -not $IdleOnly){$b.live-$a.live}else{$null};blocksDelta=if($measured -and -not $IdleOnly){$b.blocks-$a.blocks}else{$null};privateMiBDelta=$delta;memoryTargetMiB=3;memoryTargetMet=$targetMet;nativeDelta=$nativeDelta;graceful=$b.graceful;forced=$b.forced;retireFailed=$b.retireFailed;remainingRenderers=$remaining;candidateSha256=(Get-FileHash $Exe).Hash;profile=$profile}
     $report|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $qa 'report.json') -Encoding UTF8
     $report|ConvertTo-Json -Depth 8
 } finally{

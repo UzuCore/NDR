@@ -62,7 +62,8 @@ fn prepare_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             let mut parts = path.components();
             let drive_root = matches!(parts.next(), Some(Component::Prefix(p)) if
                 matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
-                && matches!(parts.next(), Some(Component::RootDir)) && parts.next().is_none();
+                && matches!(parts.next(), Some(Component::RootDir))
+                && parts.next().is_none();
             if paths.len() == 1 && drive_root {
                 return Ok(vec![path]);
             }
@@ -438,89 +439,147 @@ pub fn properties(paths: &[PathBuf]) -> Result<(), String> {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    unsafe { selection.menu.InvokeCommand((&invoke as *const CMINVOKECOMMANDINFOEX).cast()) }.map_err(|e| e.to_string())
+    unsafe {
+        selection
+            .menu
+            .InvokeCommand((&invoke as *const CMINVOKECOMMANDINFOEX).cast())
+    }
+    .map_err(|e| e.to_string())
 }
 
 /// egui-winit replaces clipboard chords with unmodified Copy/Cut/Paste
 /// events and drops paste when clipboard text is empty. Keep the modifier
 /// state at WM_KEYDOWN, not the state when the next egui frame is drawn.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ClipboardKeyKind {Copy,Cut,Paste}
-#[derive(Clone,Copy,Debug)]
-pub struct ClipboardKeyPress {
-    pub kind:ClipboardKeyKind,
-    pub vk:u16,
-    pub ctrl:bool,
-    pub shift:bool,
-    pub alt:bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardKeyKind {
+    Copy,
+    Cut,
+    Paste,
 }
-static CLIPBOARD_KEYS:std::sync::Mutex<Vec<ClipboardKeyPress>>=std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug)]
+pub struct ClipboardKeyPress {
+    pub kind: ClipboardKeyKind,
+    pub vk: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+static CLIPBOARD_KEYS: std::sync::Mutex<Vec<ClipboardKeyPress>> = std::sync::Mutex::new(Vec::new());
 
 /// Only explicit Alt chords on NDR's own window, not a global keyboard
 /// hook. Capture the Win32 event before the framework translates it.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct NativeAltKey { pub vk:u16, pub shift:bool }
-static ALT_KEYS:std::sync::Mutex<Vec<NativeAltKey>>=std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeAltKey {
+    pub vk: u16,
+    pub shift: bool,
+}
+static ALT_KEYS: std::sync::Mutex<Vec<NativeAltKey>> = std::sync::Mutex::new(Vec::new());
 
-fn capture_alt_key(message:u32,vk:usize,lparam:isize,ctrl:bool,shift:bool,alt:bool)->Option<NativeAltKey>{
+fn capture_alt_key(
+    message: u32,
+    vk: usize,
+    lparam: isize,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<NativeAltKey> {
     // Bit 29 is the documented WM_SYSKEYDOWN Alt-context flag. The
     // framework can report Alt released or an IME Process key later.
-    if ctrl || !(alt || (message==WM_SYSKEYDOWN && (lparam as usize)&(1<<29)!=0)) {return None;}
-    let vk=if vk==0xe5 {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW,MAPVK_VSC_TO_VK_EX};
-        let scan=((lparam as usize>>16)&0xff) as u32;
-        if scan==0{return None;}
-        (unsafe{MapVirtualKeyW(scan,MAPVK_VSC_TO_VK_EX)}) as usize
-    }else{vk};
+    if ctrl || !(alt || (message == WM_SYSKEYDOWN && (lparam as usize) & (1 << 29) != 0)) {
+        return None;
+    }
+    let vk = if vk == 0xe5 {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+        let scan = ((lparam as usize >> 16) & 0xff) as u32;
+        if scan == 0 {
+            return None;
+        }
+        (unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) }) as usize
+    } else {
+        vk
+    };
     // Leave OS Alt+Tab/F4/Esc, system menu and keypad handling alone.
-    if !matches!(vk,0x30..=0x39|0x41..=0x5a|0x70..=0x72|0x74..=0x7b|0x0d|0x21..=0x28|0xba..=0xc0|0xdb..=0xde){return None;}
-    Some(NativeAltKey{vk:vk as u16,shift})
+    if !matches!(vk,0x30..=0x39|0x41..=0x5a|0x70..=0x72|0x74..=0x7b|0x0d|0x21..=0x28|0xba..=0xc0|0xdb..=0xde)
+    {
+        return None;
+    }
+    Some(NativeAltKey {
+        vk: vk as u16,
+        shift,
+    })
 }
 
-pub fn take_native_alt_keys()->Vec<NativeAltKey>{
-    std::mem::take(&mut *ALT_KEYS.lock().unwrap_or_else(|e|e.into_inner()))
+pub fn take_native_alt_keys() -> Vec<NativeAltKey> {
+    std::mem::take(&mut *ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 static PASTE_DEFAULT: std::sync::OnceLock<DefaultSubclass> = std::sync::OnceLock::new();
 /// The "Num *", "Num +", "Num -", "Num /", "Num 0-9" and "Num ." keys of the original shortcut table. egui has no numpad keys (Num * has no event at all,
 /// the rest share names with ordinary keys), so the subclass records (virtual key, Ctrl, Shift, Alt) (take_numpad_keys).
-static NUMPAD_KEYS: std::sync::Mutex<Vec<(u16, bool, bool, bool)>> = std::sync::Mutex::new(Vec::new());
-unsafe extern "system" fn paste_key_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+static NUMPAD_KEYS: std::sync::Mutex<Vec<(u16, bool, bool, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+unsafe extern "system" fn paste_key_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
     if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_INSERT, VK_DELETE, VK_MENU, VK_SHIFT};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_DELETE, VK_INSERT, VK_MENU, VK_SHIFT,
+        };
         let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
         let key = wparam.0;
-        if let Some(chord)=capture_alt_key(message,key,lparam.0,ctrl,shift,alt){
-            let mut keys=ALT_KEYS.lock().unwrap_or_else(|e|e.into_inner());
-            if keys.len()<64 {keys.push(chord);}
+        if let Some(chord) = capture_alt_key(message, key, lparam.0, ctrl, shift, alt) {
+            let mut keys = ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            if keys.len() < 64 {
+                keys.push(chord);
+            }
             drop(keys);
             // An IME-consumed key may never wake the egui event loop.
             // Invalidation schedules a regular WM_PAINT/redraw without
             // activating a window or injecting another key.
-            unsafe{windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd.0,std::ptr::null(),0);}
+            unsafe {
+                windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd.0, std::ptr::null(), 0);
+            }
         }
         // Mirror egui-winit's cut -> copy -> paste classification.
-        let kind=if ctrl&&key==b'X' as usize || shift&&key==VK_DELETE as usize {
+        let kind = if ctrl && key == b'X' as usize || shift && key == VK_DELETE as usize {
             Some(ClipboardKeyKind::Cut)
-        }else if ctrl&&(key==b'C' as usize||key==VK_INSERT as usize){
+        } else if ctrl && (key == b'C' as usize || key == VK_INSERT as usize) {
             Some(ClipboardKeyKind::Copy)
-        }else if ctrl&&key==b'V' as usize||shift&&key==VK_INSERT as usize {
+        } else if ctrl && key == b'V' as usize || shift && key == VK_INSERT as usize {
             Some(ClipboardKeyKind::Paste)
-        }else{None};
-        if let Some(kind)=kind {
-            let mut keys=CLIPBOARD_KEYS.lock().unwrap_or_else(|e|e.into_inner());
-            if keys.len()<128 {keys.push(ClipboardKeyPress{kind,vk:key as u16,ctrl,shift,alt});}
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            let mut keys = CLIPBOARD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+            if keys.len() < 128 {
+                keys.push(ClipboardKeyPress {
+                    kind,
+                    vk: key as u16,
+                    ctrl,
+                    shift,
+                    alt,
+                });
+            }
         }
         // The original list also opens the right-click menu with the Apps key (VK_APPS, WM_CONTEXTMENU at -1, -1) (FUN_00484e8c). egui has no such key.
         if message == WM_KEYDOWN && key == 0x5d {
             CONTEXT_KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if (0x60..=0x6f).contains(&key) && key != 0x6c {
-            NUMPAD_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push((key as u16, ctrl, shift, alt));
+            NUMPAD_KEYS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((key as u16, ctrl, shift, alt));
         }
     }
-    if message==WM_KILLFOCUS || message==WM_NCDESTROY {
-        ALT_KEYS.lock().unwrap_or_else(|e|e.into_inner()).clear();
+    if message == WM_KILLFOCUS || message == WM_NCDESTROY {
+        ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     match PASTE_DEFAULT.get() {
         Some(default) => unsafe { default(hwnd, message, wparam, lparam) },
@@ -531,11 +590,22 @@ unsafe extern "system" fn paste_key_proc(hwnd: HWND, message: u32, wparam: WPARA
 pub fn install_paste_key_hook(hwnd: isize) -> Result<(), String> {
     let api = SubclassApi::load()?;
     let _ = PASTE_DEFAULT.set(api.default);
-    let installed = unsafe { (api.set)(HWND(hwnd as *mut core::ffi::c_void), Some(paste_key_proc), 0x4E44_4950, 0) };
+    let installed = unsafe {
+        (api.set)(
+            HWND(hwnd as *mut core::ffi::c_void),
+            Some(paste_key_proc),
+            0x4E44_4950,
+            0,
+        )
+    };
     // Keep the DLL loaded once the default proc has been stored, even
     // if this HWND failed. Subsequent windows can retry installation.
     std::mem::forget(api);
-    if installed.as_bool() { Ok(()) } else { Err("SetWindowSubclass failed".into()) }
+    if installed.as_bool() {
+        Ok(())
+    } else {
+        Err("SetWindowSubclass failed".into())
+    }
 }
 /// Apps key (VK_APPS) press count (take_context_keys).
 static CONTEXT_KEYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -545,8 +615,8 @@ pub fn take_context_keys() -> u32 {
 }
 
 /// Clipboard chords captured for the current frame.
-pub fn take_clipboard_keys()->Vec<ClipboardKeyPress>{
-    std::mem::take(&mut *CLIPBOARD_KEYS.lock().unwrap_or_else(|e|e.into_inner()))
+pub fn take_clipboard_keys() -> Vec<ClipboardKeyPress> {
+    std::mem::take(&mut *CLIPBOARD_KEYS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Numpad keys pressed since the last call (virtual key, Ctrl, Shift, Alt).
@@ -585,7 +655,10 @@ mod tests {
     #[test]
     fn batch371_single_drive_root_has_a_shell_namespace_parent() {
         let root = PathBuf::from(r"C:\");
-        assert_eq!(prepare_paths(&[root.clone()]).unwrap(), vec![root.clone()]);
+        assert_eq!(
+            prepare_paths(std::slice::from_ref(&root)).unwrap(),
+            vec![root.clone()]
+        );
         assert!(prepare_paths(&[root.clone(), root]).is_err());
         assert!(prepare_paths(&[PathBuf::from(r"\\invalid\share\")]).is_err());
     }
@@ -594,22 +667,37 @@ mod tests {
     fn batch371_real_drive_context_menu_construction() {
         let _apartment = Apartment::enter().unwrap();
         let owner = unsafe {
-            CreateWindowExW(WINDOW_EX_STYLE::default(), windows::core::w!("STATIC"),
-                windows::core::w!("NDR drive shell-menu fixture"), WS_POPUP,
-                0,0,100,100,None,None,None,None).unwrap()
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                windows::core::w!("STATIC"),
+                windows::core::w!("NDR drive shell-menu fixture"),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
         };
         let roots = crate::native::ready_drives();
-        let targets: Vec<_> = roots.into_iter().filter(|p| {
-            let name = p.to_string_lossy().to_ascii_uppercase();
-            name == "C:\\" || name == "F:\\" || name == "N:\\"
-        }).collect();
+        let targets: Vec<_> = roots
+            .into_iter()
+            .filter(|p| {
+                let name = p.to_string_lossy().to_ascii_uppercase();
+                name == "C:\\" || name == "F:\\" || name == "N:\\"
+            })
+            .collect();
         assert!(!targets.is_empty());
         for root in targets {
-            let paths = prepare_paths(&[root.clone()]).unwrap();
-            let selection = ShellSelection::bind(owner,&paths).unwrap();
+            let paths = prepare_paths(std::slice::from_ref(&root)).unwrap();
+            let selection = ShellSelection::bind(owner, &paths).unwrap();
             let popup = selection.popup().unwrap();
             let count = unsafe { GetMenuItemCount(Some(popup.0)) };
-            assert!(count > 0,"No shell commands for {root:?}");
+            assert!(count > 0, "No shell commands for {root:?}");
             println!("DRIVE_MENU {root:?} entries={count}");
         }
         let _ = unsafe { DestroyWindow(owner) };

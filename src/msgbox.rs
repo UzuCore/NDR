@@ -43,24 +43,66 @@ pub struct ButtonSpec {
     pub is_cancel: bool,
 }
 
-const fn spec(key: &'static str, fallback: &'static str, modal_result: i32, is_default: bool, is_cancel: bool) -> Option<ButtonSpec> {
-    Some(ButtonSpec { key, fallback, modal_result, is_default, is_cancel })
+const fn spec(
+    key: &'static str,
+    fallback: &'static str,
+    modal_result: i32,
+    is_default: bool,
+    is_cancel: bool,
+) -> Option<ButtonSpec> {
+    Some(ButtonSpec {
+        key,
+        fallback,
+        modal_result,
+        is_default,
+        is_cancel,
+    })
 }
 
 /// Kinds the original does not handle leave the DFM buttons as is: visible, no caption, ModalResult 0.
-pub const BLANK: ButtonSpec = ButtonSpec { key: "", fallback: "", modal_result: 0, is_default: false, is_cancel: false };
+pub const BLANK: ButtonSpec = ButtonSpec {
+    key: "",
+    fallback: "",
+    modal_result: 0,
+    is_default: false,
+    is_cancel: false,
+};
 
 /// The flags & 0xf table of FUN_0044ae58. Slot order matches the DFM:
 /// [0] btn3 (left, TabOrder 1), [1] btn2, [2] btn1 (right). None = hidden.
 pub fn buttons(flags: u32) -> [Option<ButtonSpec>; 3] {
     match flags & 0xf {
         MB_OK => [None, None, spec("OK", "&Ok", 1, true, true)],
-        MB_OKCANCEL => [None, spec("OK", "&Ok", 1, true, false), spec("CANCEL", "&Cancel", 2, false, true)],
-        MB_ABORTRETRYIGNORE => [spec("ABORT", "&Stop", 3, false, false), spec("RETRY", "&Retry", 4, false, false), spec("IGNORE", "&Ignore", 5, false, false)],
-        MB_YESNOCANCEL => [spec("YES", "&Yes", 6, true, false), spec("NO", "&No", 7, false, false), spec("CANCEL", "&Cancel", 2, false, true)],
-        MB_YESNO => [None, spec("YES", "&Yes", 6, true, false), spec("NO", "&No", 7, false, true)],
-        MB_RETRYCANCEL => [None, spec("RETRY", "&Retry", 4, true, false), spec("CANCEL", "&Cancel", 2, false, true)],
-        MB_CANCELTRYCONTINUE => [spec("CANCEL", "&Cancel", 2, false, true), spec("RETRY", "&Retry", 4, true, false), spec("CONTINUE", "Conti&nue", 14, false, false)],
+        MB_OKCANCEL => [
+            None,
+            spec("OK", "&Ok", 1, true, false),
+            spec("CANCEL", "&Cancel", 2, false, true),
+        ],
+        MB_ABORTRETRYIGNORE => [
+            spec("ABORT", "&Stop", 3, false, false),
+            spec("RETRY", "&Retry", 4, false, false),
+            spec("IGNORE", "&Ignore", 5, false, false),
+        ],
+        MB_YESNOCANCEL => [
+            spec("YES", "&Yes", 6, true, false),
+            spec("NO", "&No", 7, false, false),
+            spec("CANCEL", "&Cancel", 2, false, true),
+        ],
+        MB_YESNO => [
+            None,
+            spec("YES", "&Yes", 6, true, false),
+            spec("NO", "&No", 7, false, true),
+        ],
+        MB_RETRYCANCEL => [
+            None,
+            spec("RETRY", "&Retry", 4, true, false),
+            spec("CANCEL", "&Cancel", 2, false, true),
+        ],
+        MB_CANCELTRYCONTINUE => [
+            spec("CANCEL", "&Cancel", 2, false, true),
+            spec("RETRY", "&Retry", 4, true, false),
+            spec("CONTINUE", "Conti&nue", 14, false, false),
+        ],
         _ => [Some(BLANK), Some(BLANK), Some(BLANK)],
     }
 }
@@ -100,7 +142,14 @@ pub struct Geometry {
     pub outer_width: f32,
 }
 
-pub fn layout(has_title: bool, has_summary: bool, title_width: f32, summary_width: f32, text_width: f32, text_height: f32) -> Geometry {
+pub fn layout(
+    has_title: bool,
+    has_summary: bool,
+    title_width: f32,
+    summary_width: f32,
+    text_width: f32,
+    text_height: f32,
+) -> Geometry {
     // No title: pTitle hidden, Height -= 24, Image1/lSummary/lText move up by 24.
     // No summary: lSummary hidden, lText takes lSummary's Top and Height -= 20.
     let shift = if has_title { 0.0 } else { 24.0 };
@@ -112,14 +161,18 @@ pub fn layout(has_title: bool, has_summary: bool, title_width: f32, summary_widt
         summary_top: 41.0 - shift,
         text_top: (if has_summary { 60.0 } else { 41.0 }) - shift,
         client_height: 119.0 - shift - if has_summary { 0.0 } else { 20.0 } + text_height, // Height += lText.Height
-        outer_width: 64.0 + width + 20.0,                                                   // Width = lText.Left + w + 20
+        outer_width: 64.0 + width + 20.0, // Width = lText.Left + w + 20
     }
 }
 
 /// Approved fix: the original does not widen the form for buttons, so with short text the right-anchored buttons are pushed past the left edge.
 /// NDR keeps the image margin (8) before the leftmost button.
 pub fn minimum_client_width(visible_buttons: usize) -> f32 {
-    if visible_buttons == 0 { 0.0 } else { 8.0 + visible_buttons as f32 * 81.0 - 3.0 + 15.0 }
+    if visible_buttons == 0 {
+        0.0
+    } else {
+        8.0 + visible_buttons as f32 * 81.0 - 3.0 + 15.0
+    }
 }
 
 pub fn client_width(geometry: &Geometry, visible_buttons: usize) -> f32 {
@@ -163,9 +216,21 @@ mod default_button_tests {
     fn message_box_w_default_button_follows_mb_defbutton() {
         let yes_no = buttons(MB_YESNO);
         assert_eq!(system_default_slot(&yes_no, MB_YESNO), Some(1), "Yes");
-        assert_eq!(system_default_slot(&yes_no, MB_YESNO | 0x100), Some(2), "MB_DEFBUTTON2 = No");
-        assert_eq!(system_default_slot(&yes_no, MB_YESNO | 0x200), Some(1), "no third button → first");
-        assert_eq!(system_default_slot(&buttons(MB_YESNOCANCEL), MB_YESNOCANCEL | 0x200), Some(2), "MB_DEFBUTTON3 = Cancel");
+        assert_eq!(
+            system_default_slot(&yes_no, MB_YESNO | 0x100),
+            Some(2),
+            "MB_DEFBUTTON2 = No"
+        );
+        assert_eq!(
+            system_default_slot(&yes_no, MB_YESNO | 0x200),
+            Some(1),
+            "no third button → first"
+        );
+        assert_eq!(
+            system_default_slot(&buttons(MB_YESNOCANCEL), MB_YESNOCANCEL | 0x200),
+            Some(2),
+            "MB_DEFBUTTON3 = Cancel"
+        );
     }
 }
 
@@ -217,7 +282,11 @@ pub fn display_caption(caption: &str) -> (String, Option<usize>) {
 
 /// Lines of lText (CR LF, LF and CR all break lines). Empty text is one empty line.
 pub fn lines(text: &str) -> Vec<String> {
-    text.replace("\r\n", "\n").replace('\r', "\n").split('\n').map(str::to_owned).collect()
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(str::to_owned)
+        .collect()
 }
 
 /// TNXLabel LineSpace 4: n lines of height h are n*h + (n-1)*4 high.
@@ -236,12 +305,54 @@ mod tests {
     // FUN_0044ae58 decompiled table (slot 0 = btn3, 1 = btn2, 2 = btn1) and the 0x8f7f38 literals.
     const TABLE: [(u32, [Expected; 3]); 7] = [
         (0, [None, None, Some(("OK", 1, true, true))]),
-        (1, [None, Some(("OK", 1, true, false)), Some(("CANCEL", 2, false, true))]),
-        (2, [Some(("ABORT", 3, false, false)), Some(("RETRY", 4, false, false)), Some(("IGNORE", 5, false, false))]),
-        (3, [Some(("YES", 6, true, false)), Some(("NO", 7, false, false)), Some(("CANCEL", 2, false, true))]),
-        (4, [None, Some(("YES", 6, true, false)), Some(("NO", 7, false, true))]),
-        (5, [None, Some(("RETRY", 4, true, false)), Some(("CANCEL", 2, false, true))]),
-        (6, [Some(("CANCEL", 2, false, true)), Some(("RETRY", 4, true, false)), Some(("CONTINUE", 14, false, false))]),
+        (
+            1,
+            [
+                None,
+                Some(("OK", 1, true, false)),
+                Some(("CANCEL", 2, false, true)),
+            ],
+        ),
+        (
+            2,
+            [
+                Some(("ABORT", 3, false, false)),
+                Some(("RETRY", 4, false, false)),
+                Some(("IGNORE", 5, false, false)),
+            ],
+        ),
+        (
+            3,
+            [
+                Some(("YES", 6, true, false)),
+                Some(("NO", 7, false, false)),
+                Some(("CANCEL", 2, false, true)),
+            ],
+        ),
+        (
+            4,
+            [
+                None,
+                Some(("YES", 6, true, false)),
+                Some(("NO", 7, false, true)),
+            ],
+        ),
+        (
+            5,
+            [
+                None,
+                Some(("RETRY", 4, true, false)),
+                Some(("CANCEL", 2, false, true)),
+            ],
+        ),
+        (
+            6,
+            [
+                Some(("CANCEL", 2, false, true)),
+                Some(("RETRY", 4, true, false)),
+                Some(("CONTINUE", 14, false, false)),
+            ],
+        ),
     ];
     fn native_default(key: &str) -> &'static str {
         match key {
@@ -265,7 +376,11 @@ mod tests {
                 match (actual[slot], expected[slot]) {
                     (None, None) => {}
                     (Some(a), Some((key, mr, def, can))) => {
-                        assert_eq!((a.key, a.modal_result, a.is_default, a.is_cancel), (key, mr, def, can), "type {flags} slot {slot}");
+                        assert_eq!(
+                            (a.key, a.modal_result, a.is_default, a.is_cancel),
+                            (key, mr, def, can),
+                            "type {flags} slot {slot}"
+                        );
                         assert_eq!(a.fallback, native_default(key));
                     }
                     other => panic!("type {flags} slot {slot}: {other:?}"),
@@ -273,32 +388,115 @@ mod tests {
             }
         }
         for flags in 7..16 {
-            assert!(buttons(flags).iter().all(|b| *b == Some(BLANK)), "unhandled type {flags}");
+            assert!(
+                buttons(flags).iter().all(|b| *b == Some(BLANK)),
+                "unhandled type {flags}"
+            );
         }
         assert_eq!(buttons(MB_YESNO | MB_ICONQUESTION), buttons(MB_YESNO));
     }
 
     #[test]
     fn result_and_icon_mappings() {
-        for (mr, id) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (14, 11), (0, 2), (8, 2), (13, 2)] {
+        for (mr, id) in [
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (5, 5),
+            (6, 6),
+            (7, 7),
+            (14, 11),
+            (0, 2),
+            (8, 2),
+            (13, 2),
+        ] {
             assert_eq!(map_result(mr), id, "mr {mr}");
         }
-        for (flags, id) in [(0x00, 0), (0x10, 0x7f01), (0x20, 0x7f02), (0x30, 0x7f03), (0x40, 0x7f04), (0x50, 0), (0xf0, 0), (0x24, 0x7f02), (0x41, 0x7f04)] {
+        for (flags, id) in [
+            (0x00, 0),
+            (0x10, 0x7f01),
+            (0x20, 0x7f02),
+            (0x30, 0x7f03),
+            (0x40, 0x7f04),
+            (0x50, 0),
+            (0xf0, 0),
+            (0x24, 0x7f02),
+            (0x41, 0x7f04),
+        ] {
             assert_eq!(icon_id(flags), id, "flags {flags:#x}");
         }
     }
 
     #[test]
     fn layout_follows_the_dfm_rules() {
-        assert_eq!(layout(true, false, 30.0, 999.0, 100.0, 13.0), Geometry { image_top: 40.0, summary_top: 41.0, text_top: 41.0, client_height: 112.0, outer_width: 184.0 });
-        assert_eq!(layout(true, true, 200.0, 150.0, 100.0, 30.0), Geometry { image_top: 40.0, summary_top: 41.0, text_top: 60.0, client_height: 149.0, outer_width: 284.0 });
-        assert_eq!(layout(false, false, 500.0, 0.0, 120.0, 13.0), Geometry { image_top: 16.0, summary_top: 17.0, text_top: 17.0, client_height: 88.0, outer_width: 204.0 });
-        assert_eq!(layout(false, true, 0.0, 50.0, 40.0, 13.0), Geometry { image_top: 16.0, summary_top: 17.0, text_top: 36.0, client_height: 108.0, outer_width: 134.0 });
-        assert_eq!((minimum_client_width(1), minimum_client_width(2), minimum_client_width(3)), (101.0, 182.0, 263.0));
+        assert_eq!(
+            layout(true, false, 30.0, 999.0, 100.0, 13.0),
+            Geometry {
+                image_top: 40.0,
+                summary_top: 41.0,
+                text_top: 41.0,
+                client_height: 112.0,
+                outer_width: 184.0
+            }
+        );
+        assert_eq!(
+            layout(true, true, 200.0, 150.0, 100.0, 30.0),
+            Geometry {
+                image_top: 40.0,
+                summary_top: 41.0,
+                text_top: 60.0,
+                client_height: 149.0,
+                outer_width: 284.0
+            }
+        );
+        assert_eq!(
+            layout(false, false, 500.0, 0.0, 120.0, 13.0),
+            Geometry {
+                image_top: 16.0,
+                summary_top: 17.0,
+                text_top: 17.0,
+                client_height: 88.0,
+                outer_width: 204.0
+            }
+        );
+        assert_eq!(
+            layout(false, true, 0.0, 50.0, 40.0, 13.0),
+            Geometry {
+                image_top: 16.0,
+                summary_top: 17.0,
+                text_top: 36.0,
+                client_height: 108.0,
+                outer_width: 134.0
+            }
+        );
+        assert_eq!(
+            (
+                minimum_client_width(1),
+                minimum_client_width(2),
+                minimum_client_width(3)
+            ),
+            (101.0, 182.0, 263.0)
+        );
         let g = layout(true, false, 30.0, 0.0, 10.0, 13.0);
-        assert_eq!(client_width(&g, 3), 263.0, "short text with three buttons is widened");
-        assert_eq!(client_width(&layout(true, false, 30.0, 0.0, 300.0, 13.0), 1), 384.0 - FRAME_WIDTH);
-        assert_eq!([button_left(413.0, 0), button_left(413.0, 1), button_left(413.0, 2)], [158.0, 239.0, 320.0], "DFM positions");
+        assert_eq!(
+            client_width(&g, 3),
+            263.0,
+            "short text with three buttons is widened"
+        );
+        assert_eq!(
+            client_width(&layout(true, false, 30.0, 0.0, 300.0, 13.0), 1),
+            384.0 - FRAME_WIDTH
+        );
+        assert_eq!(
+            [
+                button_left(413.0, 0),
+                button_left(413.0, 1),
+                button_left(413.0, 2)
+            ],
+            [158.0, 239.0, 320.0],
+            "DFM positions"
+        );
         assert_eq!(button_top(119.0), 86.0);
         assert_eq!(text_height(1, 13.0), 13.0);
         assert_eq!(text_height(2, 13.0), 30.0);

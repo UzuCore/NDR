@@ -21,12 +21,23 @@ impl App {
             "" => "*.*".to_owned(),
             filter => filter.to_owned(),
         };
-        self.prompt(&title, &message, &current, None, false, move |app, value, _| {
-            let Some(pattern) = value else { return };
-            let pattern = pattern.trim();
-            app.panes[pane].filter = if pattern == "*.*" { String::new() } else { pattern.to_owned() };
-            app.refresh(pane);
-        });
+        self.prompt(
+            &title,
+            &message,
+            &current,
+            None,
+            false,
+            move |app, value, _| {
+                let Some(pattern) = value else { return };
+                let pattern = pattern.trim();
+                app.panes[pane].filter = if pattern == "*.*" {
+                    String::new()
+                } else {
+                    pattern.to_owned()
+                };
+                app.refresh(pane);
+            },
+        );
     }
 
     /// Quick search of the skin theme (original TNXCustomFileListView). True when handled.
@@ -47,17 +58,48 @@ impl App {
         let has_text = !self.typed_search[pane].query.is_empty();
         // The original list window accepts IME input: the IME stays on while keys go to the list (composition window at the pane top left) and the composition text searches.
         let rect = self.pane_rects[pane];
-        ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect, cursor_rect: egui::Rect::from_min_size(rect.min, egui::vec2(1.0, 16.0)) }));
-        let ime: Vec<egui::ImeEvent> = ctx.input(|input| input.events.iter().filter_map(|e| if let egui::Event::Ime(ev) = e { Some(ev.clone()) } else { None }).collect());
+        ctx.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                rect,
+                cursor_rect: egui::Rect::from_min_size(rect.min, egui::vec2(1.0, 16.0)),
+            })
+        });
+        let ime: Vec<egui::ImeEvent> = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|e| {
+                    if let egui::Event::Ime(ev) = e {
+                        Some(ev.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
         let ime_handled = !self.panes[pane].loading && self.original_ime_search(pane, &ime);
         let (texts, back) = ctx.input(|input| {
             let plain = !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command;
             let texts: Vec<char> = if plain {
-                input.events.iter().filter_map(|event| if let egui::Event::Text(text) = event { Some(text.chars().collect::<Vec<_>>()) } else { None }).flatten().collect()
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| {
+                        if let egui::Event::Text(text) = event {
+                            Some(text.chars().collect::<Vec<_>>())
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
+                    .collect()
             } else {
                 vec![]
             };
-            (texts, plain && has_text && input.key_pressed(egui::Key::Backspace))
+            (
+                texts,
+                plain && has_text && input.key_pressed(egui::Key::Backspace),
+            )
         });
         if self.panes[pane].loading || (texts.is_empty() && !back) {
             return ime_handled;
@@ -67,7 +109,9 @@ impl App {
         let keys = back.then_some('\u{8}').into_iter().chain(texts);
         for c in keys {
             let empty = self.typed_search[pane].query.is_empty();
-            let Some(key) = original_search_key(c, caps, empty) else { continue };
+            let Some(key) = original_search_key(c, caps, empty) else {
+                continue;
+            };
             handled = true;
             self.original_quick_search_step(pane, key);
         }
@@ -127,13 +171,19 @@ impl App {
     /// and an empty composition removes it. The result text (GCS_RESULTSTR) ends the composition. Each message runs QuickSearch(composing character).
     /// egui: Preedit = composing, Commit = result, Disabled (without result) = empty composition.
     pub(super) fn original_ime_search(&mut self, pane: usize, events: &[egui::ImeEvent]) -> bool {
-        let committed = events.iter().any(|e| matches!(e, egui::ImeEvent::Commit(_)));
+        let committed = events
+            .iter()
+            .any(|e| matches!(e, egui::ImeEvent::Commit(_)));
         let mut handled = false;
         for event in events {
             let (composition, result) = match event {
                 egui::ImeEvent::Preedit(text) => (text.clone(), false),
                 egui::ImeEvent::Commit(text) => (text.clone(), true),
-                egui::ImeEvent::Disabled if !committed && self.typed_search[pane].ime_base.is_some() => (String::new(), true),
+                egui::ImeEvent::Disabled
+                    if !committed && self.typed_search[pane].ime_base.is_some() =>
+                {
+                    (String::new(), true)
+                }
                 _ => continue,
             };
             let base = match self.typed_search[pane].ime_base.take() {
@@ -146,12 +196,22 @@ impl App {
                 self.typed_search[pane].ime_base = Some(base.clone());
             }
             handled = true;
-            let typed: String = composition.chars().last().map(String::from).unwrap_or_default();
+            let typed: String = composition
+                .chars()
+                .last()
+                .map(String::from)
+                .unwrap_or_default();
             if !result {
                 // Fixed: the original cleared the search text when an intermediate composition character (for example "바" while typing "방") found nothing, which broke Korean search.
                 // NDR keeps the text and the cursor during composition even without a match, and searches by the original rules when the result arrives.
                 let names = &self.panes[pane].entries;
-                if let Some(row) = original_quick_search_by(names, |e| &e.name, self.panes[pane].cursor, &text, true) {
+                if let Some(row) = original_quick_search_by(
+                    names,
+                    |e| &e.name,
+                    self.panes[pane].cursor,
+                    &text,
+                    true,
+                ) {
                     self.panes[pane].cursor = row;
                     self.panes[pane].reveal = true;
                 }
@@ -168,16 +228,24 @@ impl App {
 
     /// Original tbMainMenuAdvancedCustomDraw (0x430e74): when the current pane has search text, draws it at the right end of the menu bar (right - text width - 10)
     /// in upper case (FUN_00514870, a-z only), vertically centered, in the skin [Menu] mtext color.
-    pub(super) fn paint_original_search_text(&mut self, ui: &egui::Ui,rect:egui::Rect) {
-        let Some(skin) = self.current_skin() else { return };
+    pub(super) fn paint_original_search_text(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let Some(skin) = self.current_skin() else {
+            return;
+        };
         let text = &self.typed_search[self.active].query;
-        if text.is_empty()||rect.width()<8.0 {
+        if text.is_empty() || rect.width() < 8.0 {
             return;
         }
-        let color = skin.color("Menu", "mtext").map(|c| Color32::from_rgb(c[0], c[1], c[2])).unwrap_or(Color32::from_gray(0xB4));
+        let color = skin
+            .color("Menu", "mtext")
+            .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+            .unwrap_or(Color32::from_gray(0xB4));
         let font = egui::FontId::proportional(super::BASE_TEXT_SIZE);
         let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_ascii_uppercase(), font, color));
-        let at = egui::pos2(rect.right() - galley.size().x, rect.center().y - galley.size().y / 2.0);
+        let at = egui::pos2(
+            rect.right() - galley.size().x,
+            rect.center().y - galley.size().y / 2.0,
+        );
         ui.painter().with_clip_rect(rect).galley(at, galley, color);
     }
 }
@@ -193,7 +261,11 @@ pub(super) enum OriginalSearchKey {
 
 /// Original WMChar (0x7d5a18): with Caps Lock off, upper case A-Z is not taken; with empty search text, Backspace and '.' are not taken either.
 /// Accepted characters are '.', Backspace, and 0x21-0x7e except \ / : * ? (FUN_007d59bc). Spaces, Korean and so on are not taken.
-pub(super) fn original_search_key(c: char, caps_lock: bool, text_empty: bool) -> Option<OriginalSearchKey> {
+pub(super) fn original_search_key(
+    c: char,
+    caps_lock: bool,
+    text_empty: bool,
+) -> Option<OriginalSearchKey> {
     let code = c as u32;
     if !caps_lock && c.is_ascii_uppercase() {
         return None;
@@ -208,18 +280,33 @@ pub(super) fn original_search_key(c: char, caps_lock: bool, text_empty: bool) ->
     if code < 0x22 && c != '\u{8}' {
         return Some(OriginalSearchKey::Clear);
     }
-    Some(if c == '\u{8}' { OriginalSearchKey::Back } else { OriginalSearchKey::Char(c) })
+    Some(if c == '\u{8}' {
+        OriginalSearchKey::Back
+    } else {
+        OriginalSearchKey::Char(c)
+    })
 }
 
 /// Original QuickSearch(text, include current item) (0x7d5ca8). 0 for empty text. From the current item (the next one when not included, the first after the last) to the end
 /// names with the same prefix (StrCmpNIW), then from the first item up to the current one when it did not start at the first, then the same order for names containing the text (StrStrIW).
 /// When it starts at the first item, the containment search is skipped (as in the original).
 #[cfg(test)]
-pub(super) fn original_quick_search(names: &[String], cursor: usize, text: &str, inclusive: bool) -> Option<usize> {
+pub(super) fn original_quick_search(
+    names: &[String],
+    cursor: usize,
+    text: &str,
+    inclusive: bool,
+) -> Option<usize> {
     original_quick_search_by(names, String::as_str, cursor, text, inclusive)
 }
 
-pub(super) fn original_quick_search_by<T>(names: &[T], name: impl Fn(&T) -> &str, cursor: usize, text: &str, inclusive: bool) -> Option<usize> {
+pub(super) fn original_quick_search_by<T>(
+    names: &[T],
+    name: impl Fn(&T) -> &str,
+    cursor: usize,
+    text: &str,
+    inclusive: bool,
+) -> Option<usize> {
     if names.is_empty() {
         return None;
     }
@@ -235,10 +322,17 @@ pub(super) fn original_quick_search_by<T>(names: &[T], name: impl Fn(&T) -> &str
         let s = name(&names[i]);
         if let Some(needle) = ascii {
             if let Some(head) = s.as_bytes().get(..needle.len()) {
-                if head.is_ascii() { return head.eq_ignore_ascii_case(needle); }
-            } else if s.is_ascii() { return false; }
+                if head.is_ascii() {
+                    return head.eq_ignore_ascii_case(needle);
+                }
+            } else if s.is_ascii() {
+                return false;
+            }
         }
-        s.chars().flat_map(char::to_lowercase).take(needle.len()).eq(needle.iter().copied())
+        s.chars()
+            .flat_map(char::to_lowercase)
+            .take(needle.len())
+            .eq(needle.iter().copied())
     };
     let mut lower = Vec::new();
     let mut contains = |i: usize| {
@@ -251,7 +345,13 @@ pub(super) fn original_quick_search_by<T>(names: &[T], name: impl Fn(&T) -> &str
         lower.windows(needle.len()).any(|w| w == needle.as_slice())
     };
     let cursor = cursor.min(count - 1);
-    let start = if cursor == count - 1 { 0 } else if inclusive { cursor } else { cursor + 1 };
+    let start = if cursor == count - 1 {
+        0
+    } else if inclusive {
+        cursor
+    } else {
+        cursor + 1
+    };
     let stop = start == 0 || (!inclusive && cursor == count - 1);
     if let Some(i) = (start..count).find(|&i| prefix(i)) {
         return Some(i);
@@ -259,35 +359,102 @@ pub(super) fn original_quick_search_by<T>(names: &[T], name: impl Fn(&T) -> &str
     if stop {
         return None;
     }
-    (0..cursor).find(|&i| prefix(i)).or_else(|| (start..count).find(|&i| contains(i))).or_else(|| (0..cursor).find(|&i| contains(i)))
+    (0..cursor)
+        .find(|&i| prefix(i))
+        .or_else(|| (start..count).find(|&i| contains(i)))
+        .or_else(|| (0..cursor).find(|&i| contains(i)))
 }
 
 #[cfg(test)]
 fn old_quick_search(names: &[String], cursor: usize, text: &str, inclusive: bool) -> Option<usize> {
-    if names.is_empty() { return None; }
-    if text.is_empty() { return Some(0); }
-    let count=names.len();
-    let needle: Vec<char>=text.chars().flat_map(char::to_lowercase).collect();
-    let lower=|name:&str| name.chars().flat_map(char::to_lowercase).collect::<Vec<char>>();
-    let prefix=|i:usize| lower(&names[i]).starts_with(&needle);
-    let contains=|i:usize| lower(&names[i]).windows(needle.len()).any(|w|w==needle.as_slice());
-    let cursor=cursor.min(count-1);
-    let start=if cursor==count-1 {0} else if inclusive {cursor} else {cursor+1};
-    let stop=start==0||(!inclusive&&cursor==count-1);
-    if let Some(i)=(start..count).find(|&i|prefix(i)) {return Some(i);}
-    if stop {return None;}
-    (0..cursor).find(|&i|prefix(i)).or_else(||(start..count).find(|&i|contains(i))).or_else(||(0..cursor).find(|&i|contains(i)))
+    if names.is_empty() {
+        return None;
+    }
+    if text.is_empty() {
+        return Some(0);
+    }
+    let count = names.len();
+    let needle: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let lower = |name: &str| {
+        name.chars()
+            .flat_map(char::to_lowercase)
+            .collect::<Vec<char>>()
+    };
+    let prefix = |i: usize| lower(&names[i]).starts_with(&needle);
+    let contains = |i: usize| {
+        lower(&names[i])
+            .windows(needle.len())
+            .any(|w| w == needle.as_slice())
+    };
+    let cursor = cursor.min(count - 1);
+    let start = if cursor == count - 1 {
+        0
+    } else if inclusive {
+        cursor
+    } else {
+        cursor + 1
+    };
+    let stop = start == 0 || (!inclusive && cursor == count - 1);
+    if let Some(i) = (start..count).find(|&i| prefix(i)) {
+        return Some(i);
+    }
+    if stop {
+        return None;
+    }
+    (0..cursor)
+        .find(|&i| prefix(i))
+        .or_else(|| (start..count).find(|&i| contains(i)))
+        .or_else(|| (0..cursor).find(|&i| contains(i)))
 }
 
 #[test]
 fn borrowed_quick_search_matches_previous_unicode_order() {
-    let names: Vec<String>=["..","alpha","aLPHABET","b","xALPHA","\u{ac00}\u{1f680}","\u{0130}stanbul","i\u{0307}stanbul","\u{03a3}","\u{03c2}","", "\u{212a}ey", "x\u{212a}ey", "alpha\u{ac00}", "a\u{0130}"].iter().map(|s|s.to_string()).collect();
+    let names: Vec<String> = [
+        "..",
+        "alpha",
+        "aLPHABET",
+        "b",
+        "xALPHA",
+        "\u{ac00}\u{1f680}",
+        "\u{0130}stanbul",
+        "i\u{0307}stanbul",
+        "\u{03a3}",
+        "\u{03c2}",
+        "",
+        "\u{212a}ey",
+        "x\u{212a}ey",
+        "alpha\u{ac00}",
+        "a\u{0130}",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     for n in 0..=names.len() {
-        for i in 0..=names.len()+1 {
-            for text in ["","a","ALPHA","bet","\u{ac00}","\u{1f680}","\u{0130}","i\u{0307}","\u{03c3}","\u{03c2}","absent", "key", "K", "ai", "i", "\u{212a}"] {
-                for inclusive in [false,true] {
-                    let slice=&names[..n];
-                    assert_eq!(original_quick_search_by(slice,String::as_str,i,text,inclusive),old_quick_search(slice,i,text,inclusive));
+        for i in 0..=names.len() + 1 {
+            for text in [
+                "",
+                "a",
+                "ALPHA",
+                "bet",
+                "\u{ac00}",
+                "\u{1f680}",
+                "\u{0130}",
+                "i\u{0307}",
+                "\u{03c3}",
+                "\u{03c2}",
+                "absent",
+                "key",
+                "K",
+                "ai",
+                "i",
+                "\u{212a}",
+            ] {
+                for inclusive in [false, true] {
+                    let slice = &names[..n];
+                    assert_eq!(
+                        original_quick_search_by(slice, String::as_str, i, text, inclusive),
+                        old_quick_search(slice, i, text, inclusive)
+                    );
                 }
             }
         }
@@ -297,24 +464,32 @@ fn borrowed_quick_search_matches_previous_unicode_order() {
 #[test]
 #[ignore = "explicit Release benchmark"]
 fn benchmark_borrowed_quick_search_100k() {
-    let names: Vec<_>=(0..100000).map(|i|format!("file-{i:06}.txt")).collect();
-    let (mut old,mut new)=(Vec::new(),Vec::new());
+    let names: Vec<_> = (0..100000).map(|i| format!("file-{i:06}.txt")).collect();
+    let (mut old, mut new) = (Vec::new(), Vec::new());
     for i in 0..13 {
-        let before=|| {
-            let t=std::time::Instant::now();
-            let copy=names.clone();
-            let r=old_quick_search(&copy, 50000, "notfound", true);
+        let before = || {
+            let t = std::time::Instant::now();
+            let copy = names.clone();
+            let r = old_quick_search(&copy, 50000, "notfound", true);
             drop(copy);
-            (t.elapsed().as_secs_f64()*1000.0,r)
+            (t.elapsed().as_secs_f64() * 1000.0, r)
         };
-        let after=|| {
-            let t=std::time::Instant::now();
-            let r=original_quick_search_by(&names,String::as_str,50000,"notfound",true);
-            (t.elapsed().as_secs_f64()*1000.0,r)
+        let after = || {
+            let t = std::time::Instant::now();
+            let r = original_quick_search_by(&names, String::as_str, 50000, "notfound", true);
+            (t.elapsed().as_secs_f64() * 1000.0, r)
         };
-        let (a,b)=if i%2==0 {(before(),after())}else{let b=after();(before(),b)};
-        assert_eq!(a.1,b.1);
-        if i>0 {old.push(a.0);new.push(b.0);}
+        let (a, b) = if i % 2 == 0 {
+            (before(), after())
+        } else {
+            let b = after();
+            (before(), b)
+        };
+        assert_eq!(a.1, b.1);
+        if i > 0 {
+            old.push(a.0);
+            new.push(b.0);
+        }
     }
     eprintln!("BATCH76 quick100k old_ms={old:?} new_ms={new:?}");
 }

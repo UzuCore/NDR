@@ -39,8 +39,7 @@ pub fn is_optional_hotkey_collision(message: &str) -> bool {
     // Native registration errors also append Windows' localized OS error
     // text after ": ". Match the stable NDR prefix without suppressing
     // unrelated lifecycle failures.
-    message == HOTKEY_ALREADY_IN_USE
-        || message.starts_with(&format!("{HOTKEY_ALREADY_IN_USE}: "))
+    message == HOTKEY_ALREADY_IN_USE || message.starts_with(&format!("{HOTKEY_ALREADY_IN_USE}: "))
 }
 fn parse_hotkey(value: &str) -> Result<Option<u32>, String> {
     let value = value.trim().to_ascii_uppercase();
@@ -577,18 +576,24 @@ mod win {
             request: NavigationRequest,
         ) -> Result<InstanceOutcome, String> {
             encode_request(&request)?;
-            Self::open(profile, Some(request)).map(|outcome| outcome.unwrap_or(InstanceOutcome::Forwarded))
+            Self::open(profile, Some(request))
+                .map(|outcome| outcome.unwrap_or(InstanceOutcome::Forwarded))
         }
         /// C# ApplySingleInstanceModeAsync(true): turning it on while running. None when another NDR already uses this user and profile,
         /// and nothing is sent to it.
-        pub fn try_acquire(profile: &Path) -> Result<Option<(Self, Receiver<NavigationRequest>)>, String> {
+        pub fn try_acquire(
+            profile: &Path,
+        ) -> Result<Option<(Self, Receiver<NavigationRequest>)>, String> {
             match Self::open(profile, None)? {
                 Some(InstanceOutcome::Primary { guard, requests }) => Ok(Some((guard, requests))),
                 _ => Ok(None),
             }
         }
         /// Primary when the mutex is taken. When it is already held, Forwarded after sending the request there (only when there is one), otherwise None.
-        fn open(profile: &Path, request: Option<NavigationRequest>) -> Result<Option<InstanceOutcome>, String> {
+        fn open(
+            profile: &Path,
+            request: Option<NavigationRequest>,
+        ) -> Result<Option<InstanceOutcome>, String> {
             let sid = user_sid(unsafe { GetCurrentProcess() })?;
             let profile = profile_identity(profile)?;
             let identity = format!("{:X}", Sha256::digest(format!("{sid}\0{profile}")));
@@ -791,10 +796,10 @@ mod win {
                     match command {
                         UiCommand::Hotkey(key, reply) => {
                             let result = state.hotkey(hwnd, key);
-                            if let Err(e) = &result {
-                                if let Ok(mut current) = state.status.hotkey_error.lock() {
-                                    *current = Some(e.clone())
-                                }
+                            if let Err(e) = &result
+                                && let Ok(mut current) = state.status.hotkey_error.lock()
+                            {
+                                *current = Some(e.clone())
                             }
                             let _ = reply.send(result);
                         }
@@ -898,7 +903,11 @@ mod win {
             }
             WM_DEVICECHANGE => {
                 // lparam = DEV_BROADCAST_HDR(dbch_size, dbch_devicetype, ...). Only volumes (2) are considered.
-                let device_type = if lparam != 0 { unsafe { *((lparam as *const u32).add(1)) } } else { 0 };
+                let device_type = if lparam != 0 {
+                    unsafe { *((lparam as *const u32).add(1)) }
+                } else {
+                    0
+                };
                 if is_volume_change(wparam, device_type) {
                     let _ = state.events.send(LifecycleEvent::DevicesChanged);
                     if let Some(wake) = &state.wake {
@@ -1001,10 +1010,10 @@ mod win {
             state.icon.szTip[i] = c
         }
         let _ = state.tray(tray);
-        if let Err(error) = state.hotkey(hwnd, key) {
-            if let Ok(mut e) = state.status.hotkey_error.lock() {
-                *e = Some(error)
-            }
+        if let Err(error) = state.hotkey(hwnd, key)
+            && let Ok(mut e) = state.status.hotkey_error.lock()
+        {
+            *e = Some(error)
         }
         if ready.send(Ok(hwnd as isize)).is_err() {
             unsafe {
@@ -1123,12 +1132,19 @@ mod win {
         /// returning early could let a device change arrive without a wake (the lifecycle test failed this way under load).
         pub fn set_wake(&self, wake: Box<dyn Fn() + Send>) -> Result<(), String> {
             let (tx, rx) = mpsc::channel();
-            self.commands.send(UiCommand::Wake(wake, tx)).map_err(|_| "Lifecycle worker stopped".to_string())?;
+            self.commands
+                .send(UiCommand::Wake(wake, tx))
+                .map_err(|_| "Lifecycle worker stopped".to_string())?;
             self.wake()?;
-            rx.recv_timeout(Duration::from_secs(2)).map_err(|e| e.to_string())
+            rx.recv_timeout(Duration::from_secs(2))
+                .map_err(|e| e.to_string())
         }
         #[cfg(test)]
-        pub(crate) fn send_device_change(&self, event: usize, header: &[u32]) -> Result<(), String> {
+        pub(crate) fn send_device_change(
+            &self,
+            event: usize,
+            header: &[u32],
+        ) -> Result<(), String> {
             let hwnd = own_window(self.window)?;
             unsafe {
                 SendMessageW(hwnd, WM_DEVICECHANGE, event, header.as_ptr() as isize);
@@ -1221,9 +1237,15 @@ mod tests {
     #[test]
     fn optional_hotkey_collision_does_not_hide_other_startup_errors() {
         assert!(is_optional_hotkey_collision(HOTKEY_ALREADY_IN_USE));
-        assert!(is_optional_hotkey_collision("Activation hotkey is already in use: Hotkey is already registered (os error 1409)"));
-        assert!(!is_optional_hotkey_collision("Cannot create lifecycle message window"));
-        assert!(!is_optional_hotkey_collision("Activation key must be one ASCII letter"));
+        assert!(is_optional_hotkey_collision(
+            "Activation hotkey is already in use: Hotkey is already registered (os error 1409)"
+        ));
+        assert!(!is_optional_hotkey_collision(
+            "Cannot create lifecycle message window"
+        ));
+        assert!(!is_optional_hotkey_collision(
+            "Activation key must be one ASCII letter"
+        ));
     }
 
     #[test]
@@ -1334,22 +1356,41 @@ mod tests {
         // WM_DEVICECHANGE: a volume (DBT_DEVTYP_VOLUME = 2) arriving or leaving sends DevicesChanged and calls the wake function. Other devices are ignored.
         let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = woke.clone();
-        lifecycle.set_wake(Box::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); })).unwrap();
+        lifecycle
+            .set_wake(Box::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+            .unwrap();
         let volume: [u32; 5] = [20, 2, 0, 1 << 3, 0x0001];
         let port: [u32; 5] = [20, 3, 0, 0, 0];
         lifecycle.send_device_change(0x8000, &volume).unwrap();
         lifecycle.send_device_change(0x8000, &port).unwrap();
         lifecycle.send_device_change(0x8004, &volume).unwrap();
         // The window thread can be slow while other tests run in parallel: wait up to 5 s for each expected event, then briefly for an unexpected third.
-        let mut got: Vec<_> = (0..2).filter_map(|_| _events.recv_timeout(Duration::from_secs(5)).ok()).collect();
+        let mut got: Vec<_> = (0..2)
+            .filter_map(|_| _events.recv_timeout(Duration::from_secs(5)).ok())
+            .collect();
         got.extend(_events.recv_timeout(Duration::from_millis(300)).ok());
-        assert_eq!(got, vec![LifecycleEvent::DevicesChanged, LifecycleEvent::DevicesChanged]);
+        assert_eq!(
+            got,
+            vec![
+                LifecycleEvent::DevicesChanged,
+                LifecycleEvent::DevicesChanged
+            ]
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while woke.load(std::sync::atomic::Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+        while woke.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(woke.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(is_volume_change(0x8000, 2) && is_volume_change(0x8004, 2) && !is_volume_change(0x8000, 3) && !is_volume_change(0x0007, 2));
+        assert!(
+            is_volume_change(0x8000, 2)
+                && is_volume_change(0x8004, 2)
+                && !is_volume_change(0x8000, 3)
+                && !is_volume_change(0x0007, 2)
+        );
         drop(lifecycle);
         assert!(NativeLifecycle::attach(0, None, false).is_err());
         assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);

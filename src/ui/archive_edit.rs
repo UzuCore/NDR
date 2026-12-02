@@ -11,7 +11,9 @@ pub(super) type EditableArchive = (PathBuf, String, Option<String>);
 /// A skipped child means the selected parent folder must remain in the source.
 /// Conversely, skipping a destination folder keeps all selected items below it.
 fn skipped_path_intersects(skipped: &[PathBuf], target: &Path) -> bool {
-    skipped.iter().any(|path| ndr::fsops::same_or_inside(path, target) || ndr::fsops::same_or_inside(target, path))
+    skipped.iter().any(|path| {
+        ndr::fsops::same_or_inside(path, target) || ndr::fsops::same_or_inside(target, path)
+    })
 }
 
 /// Only record OverwriteNewer as skipped when the archive extractor actually
@@ -35,7 +37,13 @@ impl App {
     pub(super) fn editable_archive(&self, pane: usize) -> Option<EditableArchive> {
         let location = self.panes[pane].archive.as_ref()?;
         let file = ndr::archive::first_volume_path(&location.file);
-        ndr::archive::can_modify(&file).then(|| (file, location.prefix.clone(), (!location.password.is_empty()).then(|| location.password.clone())))
+        ndr::archive::can_modify(&file).then(|| {
+            (
+                file,
+                location.prefix.clone(),
+                (!location.password.is_empty()).then(|| location.password.clone()),
+            )
+        })
     }
 
     pub(super) fn archive_read_only_notice(&mut self) {
@@ -45,7 +53,17 @@ impl App {
 
     /// Archive keys ("folder/file") of the selected items (or the cursor item when none).
     fn archive_target_keys(&self, pane: usize) -> Vec<String> {
-        self.panes[pane].targets().into_iter().map(|k| k.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned()).filter(|k| !k.is_empty()).collect()
+        self.panes[pane]
+            .targets()
+            .into_iter()
+            .map(|k| {
+                k.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_owned()
+            })
+            .filter(|k| !k.is_empty())
+            .collect()
     }
 
     /// Ctrl+C / Ctrl+X on archive entries: materialize a snapshot for Windows
@@ -53,10 +71,15 @@ impl App {
     /// The work runs off the UI thread, so large archives don't freeze the UI.
     pub(super) fn copy_archive_to_clipboard(&mut self, pane: usize, moving: bool) {
         self.archive_clipboard_notice = None;
-        let Some(location) = self.panes[pane].archive.clone() else { return };
+        let Some(location) = self.panes[pane].archive.clone() else {
+            return;
+        };
         let file = ndr::archive::first_volume_path(&location.file);
         if !ndr::archive::bundled_can_browse(&file) {
-            return self.warn_operation(&self.language_pack.text("NDR.OP_ARCHIVE_THIS_ARCHIVE_FORMAT_IS_UNSUPPORTED_CLIPBOARD_COPY_CANNOT_START", "This archive format is unsupported; clipboard copy cannot start."));
+            return self.warn_operation(&self.language_pack.text(
+                "NDR.OP_ARCHIVE_THIS_ARCHIVE_FORMAT_IS_UNSUPPORTED_CLIPBOARD_COPY_CANNOT_START",
+                "This archive format is unsupported; clipboard copy cannot start.",
+            ));
         }
         if moving && !ndr::archive::can_modify(&file) {
             return self.archive_read_only_notice();
@@ -67,35 +90,72 @@ impl App {
         }
         let sequence_before = native::clipboard_sequence_number();
         let stage = std::env::temp_dir().join(format!(
-            "ndr-clipboard-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()),
+            "ndr-clipboard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
         ));
         let tx = self.async_tx.clone();
         let password = (!location.password.is_empty()).then(|| location.password.clone());
-        let title = if moving { self.language_pack.text("NDR.OP_ARCHIVE_CUT_FROM_ARCHIVE", "Cut from archive") } else { self.language_pack.text("NDR.OP_ARCHIVE_COPY_FROM_ARCHIVE", "Copy from archive") };
+        let title = if moving {
+            self.language_pack
+                .text("NDR.OP_ARCHIVE_CUT_FROM_ARCHIVE", "Cut from archive")
+        } else {
+            self.language_pack
+                .text("NDR.OP_ARCHIVE_COPY_FROM_ARCHIVE", "Copy from archive")
+        };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
             std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
             let prepared = (|| {
                 // An empty staging directory should never ask to overwrite a
                 // file. Treat duplicate archive entries as a failure instead.
                 let mut conflicts = |_: &Path, _: &Path| ConflictChoice::Cancel;
-                let mut passwords = |archive: &Path, _: Option<&str>| super::commands::ask_password(events, cancel, archive);
+                let mut passwords = |archive: &Path, _: Option<&str>| {
+                    super::commands::ask_password(events, cancel, archive)
+                };
                 let mut announced_total = false;
-                ndr::archive::extract_entries(&file, &stage, &keys, password.as_deref(), cancel,
-                    &mut conflicts, &mut passwords, &mut |done, total, name| {
+                ndr::archive::extract_entries(
+                    &file,
+                    &stage,
+                    &keys,
+                    password.as_deref(),
+                    cancel,
+                    &mut conflicts,
+                    &mut passwords,
+                    &mut |done, total, name| {
                         if !announced_total {
                             announced_total = true;
-                            let _ = events.send(Event::Totals { files: Some(total as u64), bytes: None });
+                            let _ = events.send(Event::Totals {
+                                files: Some(total as u64),
+                                bytes: None,
+                            });
                         }
                         if done > 0 {
-                            let _ = events.send(Event::Progress { path: PathBuf::from(name), files: done as u64, bytes: 0 });
+                            let _ = events.send(Event::Progress {
+                                path: PathBuf::from(name),
+                                files: done as u64,
+                                bytes: 0,
+                            });
                         }
-                    })?;
-                if let Some(missing) = keys.iter().find(|key| !stage.join(key.rsplit('/').next().unwrap_or(key)).exists()) {
-                    return Err(format!("Archive clipboard entry was not extracted: {missing}"));
+                    },
+                )?;
+                if let Some(missing) = keys
+                    .iter()
+                    .find(|key| !stage.join(key.rsplit('/').next().unwrap_or(key)).exists())
+                {
+                    return Err(format!(
+                        "Archive clipboard entry was not extracted: {missing}"
+                    ));
                 }
-                tx.send(AsyncResult::ArchiveClipboardReady { location, keys, stage: stage.clone(), sequence_before, moving })
-                    .map_err(|e| e.to_string())
+                tx.send(AsyncResult::ArchiveClipboardReady {
+                    location,
+                    keys,
+                    stage: stage.clone(),
+                    sequence_before,
+                    moving,
+                })
+                .map_err(|e| e.to_string())
             })();
             if prepared.is_err() {
                 let _ = std::fs::remove_dir_all(&stage);
@@ -109,13 +169,26 @@ impl App {
 
     /// Finishing an extraction is not permission to clobber a clipboard that
     /// another application replaced while NDR was preparing virtual files.
-    pub(super) fn archive_clipboard_ready(&mut self, location: ArchiveLocation, keys: Vec<String>, stage: PathBuf, sequence_before: u32, moving: bool) {
+    pub(super) fn archive_clipboard_ready(
+        &mut self,
+        location: ArchiveLocation,
+        keys: Vec<String>,
+        stage: PathBuf,
+        sequence_before: u32,
+        moving: bool,
+    ) {
         if !cfg!(test) && native::clipboard_sequence_number() != sequence_before {
             let _ = std::fs::remove_dir_all(stage);
-            self.status = self.language_pack.text("NDR.OP_ARCHIVE_THE_CLIPBOARD_CHANGED_WHILE_EXTRACTING_ARCHIVE_COPY_WAS_CANCELLED", "The clipboard changed while extracting; archive copy was cancelled.");
+            self.status = self.language_pack.text(
+                "NDR.OP_ARCHIVE_THE_CLIPBOARD_CHANGED_WHILE_EXTRACTING_ARCHIVE_COPY_WAS_CANCELLED",
+                "The clipboard changed while extracting; archive copy was cancelled.",
+            );
             return;
         }
-        let files: Vec<PathBuf> = keys.iter().map(|key| stage.join(key.rsplit('/').next().unwrap_or(key))).collect();
+        let files: Vec<PathBuf> = keys
+            .iter()
+            .map(|key| stage.join(key.rsplit('/').next().unwrap_or(key)))
+            .collect();
         // A cut is advertised as a COPY to other Windows apps: moving temp
         // files cannot safely remove items from the originating archive. NDR
         // itself uses `moving` and removes the archive entries only on success.
@@ -124,32 +197,57 @@ impl App {
             self.status = error;
             return;
         }
-        let latest = ArchiveClipboard { location, keys, stage, sequence: native::clipboard_sequence_number(), moving };
+        let latest = ArchiveClipboard {
+            location,
+            keys,
+            stage,
+            sequence: native::clipboard_sequence_number(),
+            moving,
+        };
         if let Some(previous) = self.archive_clipboard.replace(latest) {
             let _ = std::fs::remove_dir_all(previous.stage);
         }
         self.clipboard = None;
         self.clipboard_sequence = None;
         self.status = if moving {
-            self.language_pack.text("NDR.OP_ARCHIVE_ARCHIVE_ITEMS_CUT_PASTING_IN_NDR_MOVES_THEM_FROM", "Archive items cut. Pasting in NDR moves them from the archive.")
+            self.language_pack.text(
+                "NDR.OP_ARCHIVE_ARCHIVE_ITEMS_CUT_PASTING_IN_NDR_MOVES_THEM_FROM",
+                "Archive items cut. Pasting in NDR moves them from the archive.",
+            )
         } else {
-            self.language_pack.text("NDR.OP_ARCHIVE_ARCHIVE_ITEMS_COPIED_TO_THE_CLIPBOARD", "Archive items copied to the clipboard.")
+            self.language_pack.text(
+                "NDR.OP_ARCHIVE_ARCHIVE_ITEMS_COPIED_TO_THE_CLIPBOARD",
+                "Archive items copied to the clipboard.",
+            )
         };
         self.archive_clipboard_notice = Some((Instant::now(), moving));
         self.egui_ctx.request_repaint();
     }
 
-    pub(super) fn archive_clipboard_move_done(&mut self, archive: &Path, sequence: u32, remaining: Vec<String>) {
-        let Some(clip) = self.archive_clipboard.as_mut().filter(|c| c.sequence == sequence && ndr::names::equals_ignore_case(
-            &ndr::archive::first_volume_path(&c.location.file).to_string_lossy(), &archive.to_string_lossy(),
-        )) else { return };
+    pub(super) fn archive_clipboard_move_done(
+        &mut self,
+        archive: &Path,
+        sequence: u32,
+        remaining: Vec<String>,
+    ) {
+        let Some(clip) = self.archive_clipboard.as_mut().filter(|c| {
+            c.sequence == sequence
+                && ndr::names::equals_ignore_case(
+                    &ndr::archive::first_volume_path(&c.location.file).to_string_lossy(),
+                    &archive.to_string_lossy(),
+                )
+        }) else {
+            return;
+        };
         if !remaining.is_empty() {
             clip.keys = remaining;
             return;
         }
         // Do not clear a newer external clipboard, even if a paste job took a
         // long time. Clearing a completed cut matches normal file cut/paste.
-        let can_remove_stage = cfg!(test) || native::clipboard_sequence_number() != sequence || native::clipboard_text("").is_ok();
+        let can_remove_stage = cfg!(test)
+            || native::clipboard_sequence_number() != sequence
+            || native::clipboard_text("").is_ok();
         if let Some(clip) = self.archive_clipboard.take() {
             // If another program holds the clipboard open, Windows may still
             // advertise these staged file paths. Do not delete the files until
@@ -162,55 +260,125 @@ impl App {
 
     pub(super) fn paste_archive_clipboard(&mut self, pane: usize, clip: ArchiveClipboard) {
         if self.panes[pane].remote.is_some() || super::panes::is_drives(&self.panes[pane].path) {
-            self.notice_operation(&self.language_pack.text("NDR.OP_ARCHIVE_ARCHIVE_CLIPBOARD_ITEMS_CANNOT_BE_PASTED_TO_THIS_LOCATION", "Archive clipboard items cannot be pasted to this location."));
+            self.notice_operation(&self.language_pack.text(
+                "NDR.OP_ARCHIVE_ARCHIVE_CLIPBOARD_ITEMS_CANNOT_BE_PASTED_TO_THIS_LOCATION",
+                "Archive clipboard items cannot be pasted to this location.",
+            ));
             return;
         }
         let into = if self.panes[pane].archive.is_some() {
-            let Some(editable) = self.editable_archive(pane) else { return self.archive_read_only_notice() };
+            let Some(editable) = self.editable_archive(pane) else {
+                return self.archive_read_only_notice();
+            };
             Some(editable)
-        } else { None };
+        } else {
+            None
+        };
         let destination = self.panes[pane].path.clone();
-        let notify = clip.moving.then_some((self.async_tx.clone(), clip.sequence));
-        self.archive_transfer_out_location(clip.location, clip.keys, destination, into, clip.moving, notify);
+        let notify = clip
+            .moving
+            .then_some((self.async_tx.clone(), clip.sequence));
+        self.archive_transfer_out_location(
+            clip.location,
+            clip.keys,
+            destination,
+            into,
+            clip.moving,
+            notify,
+        );
     }
 
     /// Job that modifies the archive (progress window, cancellable). Both panes are reread when done (report_job).
-    fn archive_edit_task(&mut self, title: String, archive: &Path, task: impl FnOnce(&Sender<Event>, &AtomicBool) -> Result<(), String> + Send + 'static) {
-        let progress = super::file_operation::ProgressInfo { from: Some(archive.to_string_lossy().into_owned()), caption: Some(title.clone()), ..Default::default() };
-        self.start_progress_task(title, progress, move |events, cancel| task(&events, &cancel));
+    fn archive_edit_task(
+        &mut self,
+        title: String,
+        archive: &Path,
+        task: impl FnOnce(&Sender<Event>, &AtomicBool) -> Result<(), String> + Send + 'static,
+    ) {
+        let progress = super::file_operation::ProgressInfo {
+            from: Some(archive.to_string_lossy().into_owned()),
+            caption: Some(title.clone()),
+            ..Default::default()
+        };
+        self.start_progress_task(title, progress, move |events, cancel| {
+            task(&events, &cancel)
+        });
     }
 
     /// Virtual members cannot be sent to the Windows Recycle Bin. Reuse
     /// the same three-button permanent-delete fallback as remote files.
     pub(super) fn archive_delete(&mut self, pane: usize) {
-        let Some((file, _, password)) = self.editable_archive(pane) else { return self.archive_read_only_notice() };
+        let Some((file, _, password)) = self.editable_archive(pane) else {
+            return self.archive_read_only_notice();
+        };
         let keys = self.archive_target_keys(pane);
-        let Some(first) = keys.first().map(|k| k.rsplit('/').next().unwrap_or(k).to_owned()) else { return };
-        self.delete_warning(DeleteWarningMode::NetworkDelete, keys.len(), &first, move |app, choice, _| {
-            if choice == DeleteWarningChoice::No {
-                return;
-            }
-            let title = app.language_pack.text("NDR.OP_ARCHIVE_DELETE_FROM_ARCHIVE", "Delete from archive");
-            app.archive_edit_task(title, &file.clone(), move |_, cancel| ndr::archive::delete_entries(&file, &keys, password.as_deref(), cancel));
-        });
+        let Some(first) = keys
+            .first()
+            .map(|k| k.rsplit('/').next().unwrap_or(k).to_owned())
+        else {
+            return;
+        };
+        self.delete_warning(
+            DeleteWarningMode::NetworkDelete,
+            keys.len(),
+            &first,
+            move |app, choice, _| {
+                if choice == DeleteWarningChoice::No {
+                    return;
+                }
+                let title = app
+                    .language_pack
+                    .text("NDR.OP_ARCHIVE_DELETE_FROM_ARCHIVE", "Delete from archive");
+                app.archive_edit_task(title, &file.clone(), move |_, cancel| {
+                    ndr::archive::delete_entries(&file, &keys, password.as_deref(), cancel)
+                });
+            },
+        );
     }
 
     /// Renames archive items (original TfRename, asks per item and renames all at once after every name is decided).
     pub(super) fn archive_rename(&mut self, pane: usize) {
-        let Some(archive) = self.editable_archive(pane) else { return self.archive_read_only_notice() };
-        let items: Vec<(String, bool)> = self.target_entries(pane).into_iter().map(|e| (e.path.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_owned(), e.is_dir)).filter(|(k, _)| !k.is_empty()).collect();
+        let Some(archive) = self.editable_archive(pane) else {
+            return self.archive_read_only_notice();
+        };
+        let items: Vec<(String, bool)> = self
+            .target_entries(pane)
+            .into_iter()
+            .map(|e| {
+                (
+                    e.path
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_end_matches('/')
+                        .to_owned(),
+                    e.is_dir,
+                )
+            })
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
         self.archive_rename_step(pane, archive, items, 0, Vec::new());
     }
 
-    fn archive_rename_step(&mut self, pane: usize, archive: EditableArchive, items: Vec<(String, bool)>, index: usize, mut renames: Vec<(String, String)>) {
+    fn archive_rename_step(
+        &mut self,
+        pane: usize,
+        archive: EditableArchive,
+        items: Vec<(String, bool)>,
+        index: usize,
+        mut renames: Vec<(String, String)>,
+    ) {
         let Some((key, is_dir)) = items.get(index).cloned() else {
             if renames.is_empty() {
                 return;
             }
             let (file, _, password) = archive;
-            let focus = renames.last().map(|(_, to)| to.rsplit('/').next().unwrap_or(to).to_owned());
+            let focus = renames
+                .last()
+                .map(|(_, to)| to.rsplit('/').next().unwrap_or(to).to_owned());
             self.pending_focus[pane] = focus;
-            let title = self.language_pack.text("NDR.OP_ARCHIVE_RENAME_IN_ARCHIVE", "Rename in archive");
+            let title = self
+                .language_pack
+                .text("NDR.OP_ARCHIVE_RENAME_IN_ARCHIVE", "Rename in archive");
             return self.archive_edit_task(title, &file.clone(), move |_, cancel| {
                 // Rename every selected entry in one transaction. Otherwise a
                 // later rename failure leaves earlier items permanently changed.
@@ -221,45 +389,99 @@ impl App {
         let (name, extension) = names::split_for_rename(&file_name, is_dir);
         let count = items.len();
         let shown = file_name.clone();
-        self.rename_dialog(&shown, &name, &extension, index + 1, count, move |app, value, _| {
-            let Some((new_name, new_extension)) = value else {
-                return app.archive_rename_step(pane, archive, items, usize::MAX, renames);
-            };
-            let target = if new_extension.is_empty() { new_name } else { format!("{new_name}.{new_extension}") };
-            if !target.is_empty() && target != file_name {
-                let parent = key.rsplit_once('/').map(|(p, _)| format!("{p}/")).unwrap_or_default();
-                renames.push((key.clone(), format!("{parent}{target}")));
-            }
-            app.archive_rename_step(pane, archive, items, index + 1, renames);
-        });
+        self.rename_dialog(
+            &shown,
+            &name,
+            &extension,
+            index + 1,
+            count,
+            move |app, value, _| {
+                let Some((new_name, new_extension)) = value else {
+                    return app.archive_rename_step(pane, archive, items, usize::MAX, renames);
+                };
+                let target = if new_extension.is_empty() {
+                    new_name
+                } else {
+                    format!("{new_name}.{new_extension}")
+                };
+                if !target.is_empty() && target != file_name {
+                    let parent = key
+                        .rsplit_once('/')
+                        .map(|(p, _)| format!("{p}/"))
+                        .unwrap_or_default();
+                    renames.push((key.clone(), format!("{parent}{target}")));
+                }
+                app.archive_rename_step(pane, archive, items, index + 1, renames);
+            },
+        );
     }
 
     /// New folder in the current archive folder (same text as the original new folder box).
     pub(super) fn archive_new_folder(&mut self, pane: usize) {
-        let Some((file, prefix, password)) = self.editable_archive(pane) else { return self.archive_read_only_notice() };
+        let Some((file, prefix, password)) = self.editable_archive(pane) else {
+            return self.archive_read_only_notice();
+        };
         let title = self.root_text("TITLE_NEWFOLDER", "New Folder");
         let message = self.root_text("MSG_NEWFOLDER", "Type a folder name to be created.");
-        self.prompt_file_name(&title, &message, &names::new_folder_default_name(), move |app, value, _| {
-            let Some(name) = value.filter(|v| !v.trim().is_empty()) else { return };
-            app.pending_focus[pane] = Some(name.clone());
-            let title = app.language_pack.text("NDR.OP_ARCHIVE_NEW_FOLDER_IN_ARCHIVE", "New folder in archive");
-            app.archive_edit_task(title, &file.clone(), move |_, cancel| ndr::archive::add_folder(&file, &prefix, &name, password.as_deref(), cancel));
-        });
+        self.prompt_file_name(
+            &title,
+            &message,
+            &names::new_folder_default_name(),
+            move |app, value, _| {
+                let Some(name) = value.filter(|v| !v.trim().is_empty()) else {
+                    return;
+                };
+                app.pending_focus[pane] = Some(name.clone());
+                let title = app.language_pack.text(
+                    "NDR.OP_ARCHIVE_NEW_FOLDER_IN_ARCHIVE",
+                    "New folder in archive",
+                );
+                app.archive_edit_task(title, &file.clone(), move |_, cancel| {
+                    ndr::archive::add_folder(&file, &prefix, &name, password.as_deref(), cancel)
+                });
+            },
+        );
     }
 
     /// Empty file in the current archive folder.
     pub(super) fn archive_empty_file(&mut self, pane: usize) {
-        let Some((file, prefix, password)) = self.editable_archive(pane) else { return self.archive_read_only_notice() };
+        let Some((file, prefix, password)) = self.editable_archive(pane) else {
+            return self.archive_read_only_notice();
+        };
         let title = self.root_text("TITLE_CREATEEMPTYFILE", "Create an empty file");
-        let message = self.root_text("MSG_CREATEEMPTYFILE", "0 byte file will be created.\nType a new file name to be created.");
+        let message = self.root_text(
+            "MSG_CREATEEMPTYFILE",
+            "0 byte file will be created.\nType a new file name to be created.",
+        );
         self.prompt_file_name(&title, &message, "", move |app, value, _| {
-            let Some(name) = value.filter(|v| !v.trim().is_empty()) else { return };
+            let Some(name) = value.filter(|v| !v.trim().is_empty()) else {
+                return;
+            };
             app.pending_focus[pane] = Some(name.clone());
-            let title = app.language_pack.text("NDR.OP_ARCHIVE_EMPTY_FILE_IN_ARCHIVE", "Empty file in archive");
+            let title = app.language_pack.text(
+                "NDR.OP_ARCHIVE_EMPTY_FILE_IN_ARCHIVE",
+                "Empty file in archive",
+            );
             app.archive_edit_task(title, &file.clone(), move |_, cancel| {
-                let holder = std::env::temp_dir().join(format!("ndr-empty-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+                let holder = std::env::temp_dir().join(format!(
+                    "ndr-empty-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos())
+                ));
                 std::fs::create_dir_all(&holder).map_err(|e| e.to_string())?;
-                let result = std::fs::write(holder.join(&name), b"").map_err(|e| e.to_string()).and_then(|()| ndr::archive::add_entries(&file, &prefix, &[holder.join(&name)], password.as_deref(), cancel));
+                let result = std::fs::write(holder.join(&name), b"")
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        ndr::archive::add_entries(
+                            &file,
+                            &prefix,
+                            &[holder.join(&name)],
+                            password.as_deref(),
+                            cancel,
+                        )
+                    });
                 let _ = std::fs::remove_dir_all(&holder);
                 result
             });
@@ -269,7 +491,10 @@ impl App {
     /// Drop location on an archive pane: an archive folder row (item path = archive key) gives that folder ("folder/"), otherwise None (current folder).
     pub(super) fn archive_drop_prefix(&self, pane: usize, destination: &Path) -> Option<String> {
         self.panes[pane].archive.as_ref()?;
-        let row = self.panes[pane].entries.iter().find(|e| e.is_dir && !e.is_parent() && !e.drive && e.path == destination)?;
+        let row = self.panes[pane]
+            .entries
+            .iter()
+            .find(|e| e.is_dir && !e.is_parent() && !e.drive && e.path == destination)?;
         let key = row.path.to_string_lossy().replace('\\', "/");
         Some(format!("{}/", key.trim_end_matches('/')))
     }
@@ -280,23 +505,56 @@ impl App {
     }
 
     /// Same as archive_add_into, but with `prefix` the items go into that archive folder ("folder/") (a dropped folder row).
-    pub(super) fn archive_add_into_at(&mut self, target: usize, prefix: Option<String>, sources: Vec<PathBuf>, moving: bool) {
-        let Some((file, current, password)) = self.editable_archive(target) else { return self.archive_read_only_notice() };
+    pub(super) fn archive_add_into_at(
+        &mut self,
+        target: usize,
+        prefix: Option<String>,
+        sources: Vec<PathBuf>,
+        moving: bool,
+    ) {
+        let Some((file, current, password)) = self.editable_archive(target) else {
+            return self.archive_read_only_notice();
+        };
         let prefix = prefix.unwrap_or(current);
         if sources.is_empty() {
             return;
         }
         if sources.iter().any(|s| ndr::fsops::same_or_inside(&file, s)) {
-            return self.notice_operation(&self.language_pack.text("NDR.OP_ARCHIVE_AN_ARCHIVE_CANNOT_BE_ADDED_INTO_ITSELF", "An archive cannot be added into itself."));
+            return self.notice_operation(&self.language_pack.text(
+                "NDR.OP_ARCHIVE_AN_ARCHIVE_CANNOT_BE_ADDED_INTO_ITSELF",
+                "An archive cannot be added into itself.",
+            ));
         }
-        let title = if moving { self.language_pack.text("NDR.OP_ARCHIVE_MOVE_INTO_ARCHIVE", "Move into archive") } else { self.language_pack.text("NDR.OP_ARCHIVE_COPY_INTO_ARCHIVE", "Copy into archive") };
+        let title = if moving {
+            self.language_pack
+                .text("NDR.OP_ARCHIVE_MOVE_INTO_ARCHIVE", "Move into archive")
+        } else {
+            self.language_pack
+                .text("NDR.OP_ARCHIVE_COPY_INTO_ARCHIVE", "Copy into archive")
+        };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
-            let mut conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry| ask_add_conflict(events, cancel, &file, source, entry);
-            let skipped = ndr::archive::add_entries_with(&file, &prefix, &sources, password.as_deref(), cancel, &mut conflicts)?;
+            let mut conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry| {
+                ask_add_conflict(events, cancel, &file, source, entry)
+            };
+            let skipped = ndr::archive::add_entries_with(
+                &file,
+                &prefix,
+                &sources,
+                password.as_deref(),
+                cancel,
+                &mut conflicts,
+            )?;
             if moving {
                 // Sources skipped at a name conflict are kept.
-                for source in sources.iter().filter(|s| !skipped_path_intersects(&skipped, s)) {
-                    let removed = if source.is_dir() { std::fs::remove_dir_all(source) } else { std::fs::remove_file(source) };
+                for source in sources
+                    .iter()
+                    .filter(|s| !skipped_path_intersects(&skipped, s))
+                {
+                    let removed = if source.is_dir() {
+                        std::fs::remove_dir_all(source)
+                    } else {
+                        std::fs::remove_file(source)
+                    };
                     removed.map_err(|e| format!("{}: {e}", source.display()))?;
                 }
             }
@@ -306,12 +564,29 @@ impl App {
 
     /// Moves or copies the selected items of archive pane `source` to the other side: if the other side is a modifiable archive, extract to a temp folder and add
     /// them to it; if it is a local folder, extract into that folder. A move then deletes them from the original archive (only when it is modifiable).
-    pub(super) fn archive_transfer_out(&mut self, source: usize, keys: Vec<String>, destination: PathBuf, into: Option<EditableArchive>, moving: bool) {
-        let Some(location) = self.panes[source].archive.clone() else { return };
+    pub(super) fn archive_transfer_out(
+        &mut self,
+        source: usize,
+        keys: Vec<String>,
+        destination: PathBuf,
+        into: Option<EditableArchive>,
+        moving: bool,
+    ) {
+        let Some(location) = self.panes[source].archive.clone() else {
+            return;
+        };
         self.archive_transfer_out_location(location, keys, destination, into, moving, None);
     }
 
-    fn archive_transfer_out_location(&mut self, location: ArchiveLocation, keys: Vec<String>, destination: PathBuf, into: Option<EditableArchive>, moving: bool, notify: Option<(WakeSender<AsyncResult>, u32)>) {
+    fn archive_transfer_out_location(
+        &mut self,
+        location: ArchiveLocation,
+        keys: Vec<String>,
+        destination: PathBuf,
+        into: Option<EditableArchive>,
+        moving: bool,
+        notify: Option<(WakeSender<AsyncResult>, u32)>,
+    ) {
         let file = ndr::archive::first_volume_path(&location.file);
         if moving && !ndr::archive::can_modify(&file) {
             return self.archive_read_only_notice();
@@ -322,7 +597,9 @@ impl App {
         // Both panes may browse different folders of the very same ZIP/7z/TAR.
         // This is a supported operation, provided no selected source could
         // be overwritten by its projected destination (especially on cut).
-        let same_archive = into.as_ref().is_some_and(|(target, _, _)| ndr::names::equals_ignore_case(&file.to_string_lossy(), &target.to_string_lossy()));
+        let same_archive = into.as_ref().is_some_and(|(target, _, _)| {
+            ndr::names::equals_ignore_case(&file.to_string_lossy(), &target.to_string_lossy())
+        });
         if same_archive {
             let prefix = &into.as_ref().expect("same-archive target").1;
             if ndr::archive::validate_same_archive_transfer(&keys, prefix).is_err() {
@@ -330,7 +607,13 @@ impl App {
             }
         }
         let password = (!location.password.is_empty()).then(|| location.password.clone());
-        let title = if moving { self.language_pack.text("NDR.OP_ARCHIVE_MOVE_OUT_OF_ARCHIVE", "Move out of archive") } else { self.language_pack.text("NDR.OP_ARCHIVE_COPY_OUT_OF_ARCHIVE", "Copy out of archive") };
+        let title = if moving {
+            self.language_pack
+                .text("NDR.OP_ARCHIVE_MOVE_OUT_OF_ARCHIVE", "Move out of archive")
+        } else {
+            self.language_pack
+                .text("NDR.OP_ARCHIVE_COPY_OUT_OF_ARCHIVE", "Copy out of archive")
+        };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
             // Destinations that may have been skipped at a conflict (skip, overwrite older). Those items stay in the archive even on a move (a folder keeps the whole folder).
             let mut held: Vec<PathBuf> = Vec::new();
@@ -341,29 +624,80 @@ impl App {
                 }
                 choice
             };
-            let mut passwords = |archive: &Path, _: Option<&str>| super::commands::ask_password(events, cancel, archive);
+            let mut passwords = |archive: &Path, _: Option<&str>| {
+                super::commands::ask_password(events, cancel, archive)
+            };
             let name_of = |k: &String| k.rsplit('/').next().unwrap_or(k).to_owned();
             let kept: Vec<String> = match &into {
                 Some((target_file, target_prefix, target_password)) => {
-                    let stage = std::env::temp_dir().join(format!("ndr-archive-move-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+                    let stage = std::env::temp_dir().join(format!(
+                        "ndr-archive-move-{}-{}",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos())
+                    ));
                     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
                     let result = (|| {
-                        ndr::archive::extract_entries(&file, &stage, &keys, password.as_deref(), cancel, &mut conflicts, &mut passwords, &mut |_, _, _| {})?;
+                        ndr::archive::extract_entries(
+                            &file,
+                            &stage,
+                            &keys,
+                            password.as_deref(),
+                            cancel,
+                            &mut conflicts,
+                            &mut passwords,
+                            &mut |_, _, _| {},
+                        )?;
                         // Chosen items are extracted by name only, without their parent path.
-                        let extracted: Vec<PathBuf> = keys.iter().map(|k| stage.join(name_of(k))).filter(|p| p.exists()).collect();
-                        let mut add_conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry| ask_add_conflict(events, cancel, target_file, source, entry);
+                        let extracted: Vec<PathBuf> = keys
+                            .iter()
+                            .map(|k| stage.join(name_of(k)))
+                            .filter(|p| p.exists())
+                            .collect();
+                        let mut add_conflicts =
+                            |source: &Path, entry: &ndr::archive::ArchiveEntry| {
+                                ask_add_conflict(events, cancel, target_file, source, entry)
+                            };
                         // Same archive, different panes: preserve the source's
                         // cached password if the other pane has not opened it.
-                        let add_password = target_password.as_deref().or_else(|| if same_archive { password.as_deref() } else { None });
-                        let skipped = ndr::archive::add_entries_with(target_file, target_prefix, &extracted, add_password, cancel, &mut add_conflicts)?;
-                        Ok::<_, String>(keys.iter().filter(|k| skipped_path_intersects(&skipped, &stage.join(name_of(k)))).cloned().collect())
+                        let add_password = target_password.as_deref().or(if same_archive {
+                            password.as_deref()
+                        } else {
+                            None
+                        });
+                        let skipped = ndr::archive::add_entries_with(
+                            target_file,
+                            target_prefix,
+                            &extracted,
+                            add_password,
+                            cancel,
+                            &mut add_conflicts,
+                        )?;
+                        Ok::<_, String>(
+                            keys.iter()
+                                .filter(|k| {
+                                    skipped_path_intersects(&skipped, &stage.join(name_of(k)))
+                                })
+                                .cloned()
+                                .collect(),
+                        )
                     })();
                     let _ = std::fs::remove_dir_all(&stage);
                     result?
                 }
                 None => {
                     std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
-                    ndr::archive::extract_entries(&file, &destination, &keys, password.as_deref(), cancel, &mut conflicts, &mut passwords, &mut |_, _, _| {})?;
+                    ndr::archive::extract_entries(
+                        &file,
+                        &destination,
+                        &keys,
+                        password.as_deref(),
+                        cancel,
+                        &mut conflicts,
+                        &mut passwords,
+                        &mut |_, _, _| {},
+                    )?;
                     keys.iter()
                         .filter(|k| {
                             let target = destination.join(name_of(k));
@@ -374,10 +708,15 @@ impl App {
                 }
             };
             if moving {
-                let moved: Vec<String> = keys.iter().filter(|k| !kept.contains(k)).cloned().collect();
+                let moved: Vec<String> =
+                    keys.iter().filter(|k| !kept.contains(k)).cloned().collect();
                 ndr::archive::delete_entries(&file, &moved, password.as_deref(), cancel)?;
                 if let Some((sender, sequence)) = notify {
-                    let _ = sender.send(AsyncResult::ArchiveClipboardMoveDone { archive: file.clone(), sequence, remaining: kept });
+                    let _ = sender.send(AsyncResult::ArchiveClipboardMoveDone {
+                        archive: file.clone(),
+                        sequence,
+                        remaining: kept,
+                    });
                 }
             }
             Ok(())
@@ -387,28 +726,55 @@ impl App {
 
 /// When the archive already has the name (on the job thread): ask with the original TfFileExists. The destination side shows "archive\inner path" with that item's size and time.
 /// Overwrite = replace (folders merge), replace folder = delete then add, newer only = only when the source is newer, rename = ask for a new name.
-fn ask_add_conflict(events: &Sender<Event>, cancel: &AtomicBool, archive: &Path, source: &Path, entry: &ndr::archive::ArchiveEntry) -> ndr::archive::AddConflict {
+fn ask_add_conflict(
+    events: &Sender<Event>,
+    cancel: &AtomicBool,
+    archive: &Path,
+    source: &Path,
+    entry: &ndr::archive::ArchiveEntry,
+) -> ndr::archive::AddConflict {
     use ndr::archive::AddConflict;
     let shown = archive.join(entry.key.replace('/', "\\"));
-    let snapshot=fsops::ConflictSnapshot{source:fsops::ConflictSide::read(source),
-        destination:fsops::ConflictSide::virtual_item(entry.is_dir,entry.size_known.then_some(entry.size),entry.modified),remote:false};
-    let choice=super::commands::ask_conflict_snapshot(events,cancel,source,&shown,false,snapshot);
+    let snapshot = fsops::ConflictSnapshot {
+        source: fsops::ConflictSide::read(source),
+        destination: fsops::ConflictSide::virtual_item(
+            entry.is_dir,
+            entry.size_known.then_some(entry.size),
+            entry.modified,
+        ),
+        remote: false,
+    };
+    let choice =
+        super::commands::ask_conflict_snapshot(events, cancel, source, &shown, false, snapshot);
     match choice {
         ConflictChoice::Overwrite | ConflictChoice::Resume => AddConflict::Merge,
         ConflictChoice::ReplaceFolder => AddConflict::Replace,
         ConflictChoice::OverwriteNewer => {
-            let newer = match (std::fs::metadata(source).and_then(|m| m.modified()).ok(), entry.modified) {
+            let newer = match (
+                std::fs::metadata(source).and_then(|m| m.modified()).ok(),
+                entry.modified,
+            ) {
                 (Some(new), Some(old)) => new > old,
                 _ => true,
             };
-            if newer { AddConflict::Merge } else { AddConflict::Skip }
+            if newer {
+                AddConflict::Merge
+            } else {
+                AddConflict::Skip
+            }
         }
         ConflictChoice::Skip => AddConflict::Skip,
         ConflictChoice::Cancel => AddConflict::Cancel,
         ConflictChoice::Rename => {
-            let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let (tx, rx) = std::sync::mpsc::channel();
-            if events.send(Event::RenameTarget { name, reply: tx }).is_err() {
+            if events
+                .send(Event::RenameTarget { name, reply: tx })
+                .is_err()
+            {
                 return AddConflict::Cancel;
             }
             loop {
@@ -416,7 +782,9 @@ fn ask_add_conflict(events: &Sender<Event>, cancel: &AtomicBool, archive: &Path,
                     return AddConflict::Cancel;
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(Some(new_name)) if !new_name.trim().is_empty() => return AddConflict::Rename(new_name),
+                    Ok(Some(new_name)) if !new_name.trim().is_empty() => {
+                        return AddConflict::Rename(new_name);
+                    }
                     Ok(_) => return AddConflict::Skip,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return AddConflict::Cancel,
@@ -435,13 +803,26 @@ mod archive_move_safety_tests {
         let root = PathBuf::from("C:\\ndr-test\\target");
         let nested = root.join("folder").join("deep").join("unmoved.txt");
         assert!(skipped_path_intersects(&[nested], &root.join("folder")));
-        assert!(!skipped_path_intersects(&[root.join("other.txt")], &root.join("folder")));
-        assert!(skipped_path_intersects(&[root.join("folder")], &root.join("folder").join("deep").join("unmoved.txt")));
+        assert!(!skipped_path_intersects(
+            &[root.join("other.txt")],
+            &root.join("folder")
+        ));
+        assert!(skipped_path_intersects(
+            &[root.join("folder")],
+            &root.join("folder").join("deep").join("unmoved.txt")
+        ));
     }
 
     #[test]
     fn newer_only_keeps_source_only_when_not_actually_transferred() {
-        let root = std::env::temp_dir().join(format!("ndr-move-conflict-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "ndr-move-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let source = root.join("source.txt");
         let target = root.join("target.txt");
@@ -449,10 +830,22 @@ mod archive_move_safety_tests {
         std::fs::write(&target, b"target").unwrap();
         filetime::set_file_mtime(&source, filetime::FileTime::from_unix_time(200, 0)).unwrap();
         filetime::set_file_mtime(&target, filetime::FileTime::from_unix_time(100, 0)).unwrap();
-        assert!(!extraction_choice_skips(ConflictChoice::OverwriteNewer, &source, &target));
-        assert!(extraction_choice_skips(ConflictChoice::Skip, &source, &target));
+        assert!(!extraction_choice_skips(
+            ConflictChoice::OverwriteNewer,
+            &source,
+            &target
+        ));
+        assert!(extraction_choice_skips(
+            ConflictChoice::Skip,
+            &source,
+            &target
+        ));
         filetime::set_file_mtime(&target, filetime::FileTime::from_unix_time(300, 0)).unwrap();
-        assert!(extraction_choice_skips(ConflictChoice::OverwriteNewer, &source, &target));
+        assert!(extraction_choice_skips(
+            ConflictChoice::OverwriteNewer,
+            &source,
+            &target
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

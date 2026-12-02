@@ -1,10 +1,41 @@
 //! The shlwapi name and string functions the original uses (PathFindFileNameW, PathRemoveFileSpecW, StrStrIW, StrCmpNIW).
 //! The same APIs are called directly instead of Rust to_lowercase to get the same case-insensitive rules as the original.
-use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
+use std::{
+    ffi::{OsStr, OsString},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+};
 use windows_sys::Win32::UI::Shell::{PathFindFileNameW, PathRemoveFileSpecW, StrCmpNIW, StrStrIW};
 
 fn wide(value: &str) -> Vec<u16> {
-    OsStr::new(value).encode_wide().chain(Some(0)).collect()
+    wide_native(OsStr::new(value))
+}
+
+fn wide_native(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(Some(0)).collect()
+}
+
+/// Reserved Windows device names in one filename component, including an
+/// optional extension. This is not a general path validator. Callers keep
+/// their own separator, control-character and trailing-dot/space checks.
+/// https://learn.microsoft.com/windows/win32/fileio/naming-a-file
+pub fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let Some(prefix) = stem.get(..3) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("COM") && !prefix.eq_ignore_ascii_case("LPT") {
+        return false;
+    }
+    matches!(
+        &stem[3..],
+        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+    )
 }
 
 fn from_wide_ptr(start: *const u16) -> String {
@@ -55,10 +86,26 @@ pub fn starts_with_ignore_case(value: &str, prefix: &str) -> bool {
 
 /// CompareStringOrdinal(a, b, TRUE) == CSTR_EQUAL: the same ordinal case-insensitive comparison as the file system (in place of C# OrdinalIgnoreCase).
 pub fn equals_ignore_case(a: &str, b: &str) -> bool {
+    equals_ignore_case_native(OsStr::new(a), OsStr::new(b))
+}
+
+/// Compare native filenames without replacing unpaired UTF-16 surrogates.
+pub(crate) fn equals_ignore_case_native(a: &OsStr, b: &OsStr) -> bool {
     use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
-    let (a, b) = (wide(a), wide(b));
-    // SAFETY: explicit lengths without the terminating NUL; both buffers live through the call.
-    unsafe { CompareStringOrdinal(a.as_ptr(), a.len() as i32 - 1, b.as_ptr(), b.len() as i32 - 1, 1) == CSTR_EQUAL }
+    if a == b {
+        return true;
+    }
+    let (a, b) = (wide_native(a), wide_native(b));
+    // SAFETY: both buffers are valid for their explicitly supplied lengths.
+    unsafe {
+        CompareStringOrdinal(
+            a.as_ptr(),
+            a.len() as i32 - 1,
+            b.as_ptr(),
+            b.len() as i32 - 1,
+            1,
+        ) == CSTR_EQUAL
+    }
 }
 
 /// A Windows-ordinal, case-insensitive key for restoring large marked lists.
@@ -80,8 +127,11 @@ impl Ord for OrdinalName {
         // exclude no interior characters (including any embedded NUL).
         match unsafe {
             CompareStringOrdinal(
-                self.0.as_ptr(), self.0.len() as i32,
-                other.0.as_ptr(), other.0.len() as i32, 1,
+                self.0.as_ptr(),
+                self.0.len() as i32,
+                other.0.as_ptr(),
+                other.0.len() as i32,
+                1,
             )
         } {
             1 => Ordering::Less,
@@ -120,7 +170,8 @@ pub fn restore_marked_rows<'a>(
     if names.is_empty() {
         return Vec::new();
     }
-    let mut remaining: BTreeSet<OrdinalName> = names.iter().map(|name| OrdinalName::new(name)).collect();
+    let mut remaining: BTreeSet<OrdinalName> =
+        names.iter().map(|name| OrdinalName::new(name)).collect();
     let mut found = Vec::with_capacity(remaining.len());
     for (index, name) in eligible_rows {
         if remaining.remove(&OrdinalName::new(name)) {
@@ -142,24 +193,49 @@ fn last_error() -> u32 {
 pub fn create_directory(path: &str) -> u32 {
     let path = wide(path);
     // SAFETY: NUL-terminated path, no security attributes.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(path.as_ptr(), std::ptr::null()) } != 0 { 0 } else { last_error() }
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(path.as_ptr(), std::ptr::null())
+    } != 0
+    {
+        0
+    } else {
+        last_error()
+    }
 }
 
 /// MoveFileW: does not replace an existing item, but changing only the letter case is allowed. 0 = success.
 pub fn move_file(source: &str, destination: &str) -> u32 {
     let (source, destination) = (wide(source), wide(destination));
     // SAFETY: both NUL-terminated.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), destination.as_ptr()) } != 0 { 0 } else { last_error() }
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), destination.as_ptr())
+    } != 0
+    {
+        0
+    } else {
+        last_error()
+    }
 }
 
 /// Original FUN_00434630: CreateFileW(GENERIC_READ, FILE_SHARE_READ, CREATE_NEW, FILE_ATTRIBUTE_ARCHIVE) then CloseHandle.
 /// Never empties an existing item. 0 = success.
 pub fn create_empty_file(path: &str) -> u32 {
-    use windows_sys::Win32::{Foundation::{CloseHandle, INVALID_HANDLE_VALUE}, Storage::FileSystem::*};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::*,
+    };
     let path = wide(path);
     // SAFETY: NUL-terminated path; the handle is closed immediately.
     unsafe {
-        let handle = CreateFileW(path.as_ptr(), 0x8000_0000, FILE_SHARE_READ, std::ptr::null(), CREATE_NEW, FILE_ATTRIBUTE_ARCHIVE, std::ptr::null_mut());
+        let handle = CreateFileW(
+            path.as_ptr(),
+            0x8000_0000,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_ARCHIVE,
+            std::ptr::null_mut(),
+        );
         if handle == INVALID_HANDLE_VALUE {
             return last_error();
         }
@@ -174,21 +250,41 @@ pub fn combine_typed_name(directory: &str, name: &str) -> String {
     let (directory_wide, name_wide) = (wide(directory), wide(name));
     let mut buffer = vec![0u16; 260];
     // SAFETY: the destination holds MAX_PATH characters as the API requires.
-    let result = unsafe { windows_sys::Win32::UI::Shell::PathCombineW(buffer.as_mut_ptr(), directory_wide.as_ptr(), name_wide.as_ptr()) };
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::PathCombineW(
+            buffer.as_mut_ptr(),
+            directory_wide.as_ptr(),
+            name_wide.as_ptr(),
+        )
+    };
     if result.is_null() {
-        return std::path::Path::new(directory).join(name).to_string_lossy().into_owned();
+        return std::path::Path::new(directory)
+            .join(name)
+            .to_string_lossy()
+            .into_owned();
     }
     from_wide_ptr(buffer.as_ptr())
 }
 
 /// PathRemoveExtensionW(name): removes only the last extension (an extension containing a space is not an extension).
 pub fn remove_extension(name: &str) -> String {
-    let mut buffer = wide(name);
+    let buffer = extensionless_wide(OsStr::new(name));
+    from_wide_ptr(buffer.as_ptr())
+}
+
+fn extensionless_wide(name: &OsStr) -> Vec<u16> {
+    let mut buffer = wide_native(name);
     // SAFETY: NUL-terminated writable buffer; the API only shortens it.
     unsafe {
         windows_sys::Win32::UI::Shell::PathRemoveExtensionW(buffer.as_mut_ptr());
     }
-    from_wide_ptr(buffer.as_ptr())
+    buffer
+}
+
+pub(crate) fn remove_extension_native(name: &OsStr) -> OsString {
+    let buffer = extensionless_wide(name);
+    let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    OsString::from_wide(&buffer[..length])
 }
 
 /// Field split of original FUN_004351cc. Folders get the whole name and an empty extension. Files get PathRemoveExtensionW(name) and
@@ -202,9 +298,15 @@ pub fn split_for_rename(file_name: &str, is_directory: bool) -> (String, String)
     // SAFETY: both buffers are NUL-terminated; PathRemoveExtensionW only shortens its buffer.
     let extension = unsafe {
         windows_sys::Win32::UI::Shell::PathRemoveExtensionW(stem.as_mut_ptr());
-        from_wide_ptr(windows_sys::Win32::UI::Shell::PathFindExtensionW(original.as_ptr()))
+        from_wide_ptr(windows_sys::Win32::UI::Shell::PathFindExtensionW(
+            original.as_ptr(),
+        ))
     };
-    let extension = if extension.chars().count() > 1 { extension.chars().skip(1).collect() } else { String::new() };
+    let extension = if extension.chars().count() > 1 {
+        extension.chars().skip(1).collect()
+    } else {
+        String::new()
+    };
     (from_wide_ptr(stem.as_ptr()), extension)
 }
 
@@ -215,27 +317,54 @@ pub fn new_folder_default_name() -> String {
     const DATE_SHORTDATE: u32 = 0x1;
     // SAFETY: the first call asks for the length, the second fills a buffer of that length.
     let text = unsafe {
-        let required = GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0);
+        let required = GetDateFormatW(
+            LOCALE_USER_DEFAULT,
+            DATE_SHORTDATE,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        );
         if required <= 0 {
             String::new()
         } else {
             let mut buffer = vec![0u16; required as usize];
-            let written = GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, std::ptr::null(), std::ptr::null(), buffer.as_mut_ptr(), required);
-            if written > 0 { from_wide_ptr(buffer.as_ptr()) } else { String::new() }
+            let written = GetDateFormatW(
+                LOCALE_USER_DEFAULT,
+                DATE_SHORTDATE,
+                std::ptr::null(),
+                std::ptr::null(),
+                buffer.as_mut_ptr(),
+                required,
+            );
+            if written > 0 {
+                from_wide_ptr(buffer.as_ptr())
+            } else {
+                String::new()
+            }
         }
     };
-    let text = if text.is_empty() { chrono::Local::now().format("%Y-%m-%d").to_string() } else { text };
+    let text = if text.is_empty() {
+        chrono::Local::now().format("%Y-%m-%d").to_string()
+    } else {
+        text
+    };
     text.replace(['\\', '/'], "-")
 }
 
 /// Text of FormatMessageW(FROM_SYSTEM | IGNORE_INSERTS, LOCALE_USER_DEFAULT) (including the trailing line break), None when missing.
 pub fn system_message(error: u32) -> Option<String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::{FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+        FormatMessageW,
+    };
     let mut buffer: *mut u16 = std::ptr::null_mut();
     // SAFETY: with ALLOCATE_BUFFER the API stores a LocalAlloc'd pointer in `buffer`, freed below.
     unsafe {
         let length = FormatMessageW(
-            FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            FORMAT_MESSAGE_ALLOCATE_BUFFER
+                | FORMAT_MESSAGE_FROM_SYSTEM
+                | FORMAT_MESSAGE_IGNORE_INSERTS,
             std::ptr::null(),
             error,
             0x400,
@@ -256,10 +385,51 @@ pub fn system_message(error: u32) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn device_names_cover_extensions_superscripts_and_safe_near_matches() {
+        for base in [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "COM¹", "COM²", "COM³",
+            "LPT¹", "LPT²", "LPT³",
+        ] {
+            for name in [
+                base.to_owned(),
+                base.to_ascii_lowercase(),
+                format!("{base}.txt"),
+                format!("{base}.tar.gz"),
+                format!("{base} .txt"),
+            ] {
+                assert!(is_reserved_device_name(&name), "accepted {name:?}");
+            }
+        }
+        for name in [
+            "",
+            ".NUL",
+            "CONSOLE",
+            "NUL-file",
+            "COM0",
+            "COM10",
+            "LPT0",
+            "LPT10",
+            "COM⁴",
+            "LPT¹x",
+            "COM１",
+            "漢字.txt",
+            "🧪.txt",
+            "normal.txt",
+        ] {
+            assert!(!is_reserved_device_name(name), "rejected {name:?}");
+        }
+    }
+
     fn legacy_restore(rows: &[(usize, String)], names: &[String]) -> Vec<usize> {
-        let mut result: Vec<usize> = names.iter().filter_map(|name| {
-            rows.iter().find(|(_, candidate)| equals_ignore_case(candidate, name)).map(|(index, _)| *index)
-        }).collect();
+        let mut result: Vec<usize> = names
+            .iter()
+            .filter_map(|name| {
+                rows.iter()
+                    .find(|(_, candidate)| equals_ignore_case(candidate, name))
+                    .map(|(index, _)| *index)
+            })
+            .collect();
         result.sort_unstable();
         result.dedup();
         result
@@ -268,7 +438,11 @@ mod tests {
     fn fast_restore(rows: &[(usize, String)], names: &[String]) -> Vec<usize> {
         // Pane.selected is a BTreeSet, so output order is index order even
         // when a test supplies the candidate rows in reverse traversal order.
-        let mut result = restore_marked_rows(rows.iter().map(|(index, candidate)| (*index, candidate.as_str())), names);
+        let mut result = restore_marked_rows(
+            rows.iter()
+                .map(|(index, candidate)| (*index, candidate.as_str())),
+            names,
+        );
         result.sort_unstable();
         result
     }
@@ -291,21 +465,40 @@ mod tests {
             (2059, "Alpha.TXT".into()),
             (2060, "alpha.txt".into()),
         ]);
-        let mut marks: Vec<String> = (0..2048).step_by(3).map(|i| format!("파일_{i:05}_test.TXT")).collect();
+        let mut marks: Vec<String> = (0..2048)
+            .step_by(3)
+            .map(|i| format!("파일_{i:05}_test.TXT"))
+            .collect();
         marks.extend([
-            "ISTANBUL.TXT".into(), "istanbul.txt".into(),
-            "İstanbul.txt".into(), "ıSTANBUL.TXT".into(),
-            "KELVIN.TXT".into(), "kelvin.txt".into(),
-            "STRASSE.TXT".into(), "straße.txt".into(),
-            "RÉSUMÉ.TXT".into(), "résumé.txt".into(),
-            "alpha.txt".into(), "ALPHA.TXT".into(),
+            "ISTANBUL.TXT".into(),
+            "istanbul.txt".into(),
+            "İstanbul.txt".into(),
+            "ıSTANBUL.TXT".into(),
+            "KELVIN.TXT".into(),
+            "kelvin.txt".into(),
+            "STRASSE.TXT".into(),
+            "straße.txt".into(),
+            "RÉSUMÉ.TXT".into(),
+            "résumé.txt".into(),
+            "alpha.txt".into(),
+            "ALPHA.TXT".into(),
             "does-not-exist.txt".into(),
         ]);
-        for mut order in [rows.clone(), { rows.reverse(); rows }] {
+        for mut order in [rows.clone(), {
+            rows.reverse();
+            rows
+        }] {
             let expected = legacy_restore(&order, &marks);
             let actual = fast_restore(&order, &marks);
-            assert_eq!(actual, expected, "bulk marking must match original Win32 ordinal comparison");
-            let first = order.iter().find(|(_, name)| equals_ignore_case(name, "alpha.txt")).unwrap().0;
+            assert_eq!(
+                actual, expected,
+                "bulk marking must match original Win32 ordinal comparison"
+            );
+            let first = order
+                .iter()
+                .find(|(_, name)| equals_ignore_case(name, "alpha.txt"))
+                .unwrap()
+                .0;
             assert!(actual.contains(&first));
             order.rotate_left(23);
             assert_eq!(fast_restore(&order, &marks), legacy_restore(&order, &marks));
@@ -321,9 +514,12 @@ mod tests {
     fn benchmark_bulk_selection_against_legacy_lookup() {
         use std::time::Instant;
         let rows: Vec<(usize, String)> = (0..12_000)
-            .map(|i| (i, format!("large-folder_항목_{i:05}_long_name_x8.txt"))).collect();
-        let marks: Vec<String> = (0..12_000).step_by(12)
-            .map(|i| format!("LARGE-FOLDER_항목_{i:05}_LONG_NAME_X8.txt")).collect();
+            .map(|i| (i, format!("large-folder_항목_{i:05}_long_name_x8.txt")))
+            .collect();
+        let marks: Vec<String> = (0..12_000)
+            .step_by(12)
+            .map(|i| format!("LARGE-FOLDER_항목_{i:05}_LONG_NAME_X8.txt"))
+            .collect();
         let before = Instant::now();
         let reference = legacy_restore(&rows, &marks);
         let legacy = before.elapsed();
@@ -331,35 +527,93 @@ mod tests {
         let optimized = fast_restore(&rows, &marks);
         let fast = before.elapsed();
         assert_eq!(reference, optimized);
-        println!("bulk_restore files={} marks={} legacy_ms={:.3} indexed_ms={:.3} speedup={:.2}x",
-            rows.len(), marks.len(), legacy.as_secs_f64() * 1_000.0,
-            fast.as_secs_f64() * 1_000.0, legacy.as_secs_f64() / fast.as_secs_f64());
+        println!(
+            "bulk_restore files={} marks={} legacy_ms={:.3} indexed_ms={:.3} speedup={:.2}x",
+            rows.len(),
+            marks.len(),
+            legacy.as_secs_f64() * 1_000.0,
+            fast.as_secs_f64() * 1_000.0,
+            legacy.as_secs_f64() / fast.as_secs_f64()
+        );
     }
 
     #[test]
     fn native_name_operations_follow_the_original() {
-        let root = std::env::temp_dir().join(format!("ndr-names-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "ndr-names-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         std::fs::create_dir(&root).unwrap();
         let folder = root.join("새 폴더");
         assert_eq!(create_directory(&folder.to_string_lossy()), 0);
-        assert_eq!(create_directory(&folder.to_string_lossy()), 183, "ERROR_ALREADY_EXISTS");
-        assert_ne!(create_directory(&root.join("a\\b").to_string_lossy()), 0, "no intermediate folders");
+        assert_eq!(
+            create_directory(&folder.to_string_lossy()),
+            183,
+            "ERROR_ALREADY_EXISTS"
+        );
+        assert_ne!(
+            create_directory(&root.join("a\\b").to_string_lossy()),
+            0,
+            "no intermediate folders"
+        );
         let file = root.join("empty.txt");
         assert_eq!(create_empty_file(&file.to_string_lossy()), 0);
         std::fs::write(&file, b"keep").unwrap();
-        assert_eq!(create_empty_file(&file.to_string_lossy()), 80, "CREATE_NEW never truncates (ERROR_FILE_EXISTS)");
+        assert_eq!(
+            create_empty_file(&file.to_string_lossy()),
+            80,
+            "CREATE_NEW never truncates (ERROR_FILE_EXISTS)"
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
-        assert_eq!(move_file(&file.to_string_lossy(), &root.join("EMPTY.txt").to_string_lossy()), 0, "case-only rename");
-        assert_ne!(move_file(&root.join("EMPTY.txt").to_string_lossy(), &folder.to_string_lossy()), 0, "never replaces");
+        assert_eq!(
+            move_file(
+                &file.to_string_lossy(),
+                &root.join("EMPTY.txt").to_string_lossy()
+            ),
+            0,
+            "case-only rename"
+        );
+        assert_ne!(
+            move_file(
+                &root.join("EMPTY.txt").to_string_lossy(),
+                &folder.to_string_lossy()
+            ),
+            0,
+            "never replaces"
+        );
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(combine_typed_name(r"C:\work\sub", "x.txt"), r"C:\work\sub\x.txt");
-        assert_eq!(combine_typed_name(r"C:\work\sub", r"\x.txt"), r"C:\x.txt", "leading backslash: root of the drive");
+        assert_eq!(
+            combine_typed_name(r"C:\work\sub", "x.txt"),
+            r"C:\work\sub\x.txt"
+        );
+        assert_eq!(
+            combine_typed_name(r"C:\work\sub", r"\x.txt"),
+            r"C:\x.txt",
+            "leading backslash: root of the drive"
+        );
         assert_eq!(combine_typed_name(r"C:\work\sub", r"..\x"), r"C:\work\x");
         assert_eq!(combine_typed_name(r"C:\work", r"D:\y"), r"D:\y");
-        assert_eq!(split_for_rename("archive.tar.gz", false), ("archive.tar".into(), "gz".into()));
-        assert_eq!(split_for_rename("name.", false), ("name".into(), "".into()), "a one-character extension (just the dot) is not shown");
-        assert_eq!(split_for_rename("folder.v1", true), ("folder.v1".into(), "".into()));
-        assert_eq!(split_for_rename(".gitignore", false), ("".into(), "gitignore".into()));
+        assert_eq!(
+            split_for_rename("archive.tar.gz", false),
+            ("archive.tar".into(), "gz".into())
+        );
+        assert_eq!(
+            split_for_rename("name.", false),
+            ("name".into(), "".into()),
+            "a one-character extension (just the dot) is not shown"
+        );
+        assert_eq!(
+            split_for_rename("folder.v1", true),
+            ("folder.v1".into(), "".into())
+        );
+        assert_eq!(
+            split_for_rename(".gitignore", false),
+            ("".into(), "gitignore".into())
+        );
         let default = new_folder_default_name();
         assert!(!default.is_empty() && !default.contains(['\\', '/']));
         assert!(system_message(2).is_some_and(|m| !m.is_empty()));
@@ -377,7 +631,10 @@ mod tests {
     #[test]
     fn shlwapi_case_insensitive_search() {
         assert!(contains_ignore_case("Alphabet.doc", "PHA"));
-        assert!(!contains_ignore_case("abc", ""), "StrStrIW returns NULL for an empty search text");
+        assert!(
+            !contains_ignore_case("abc", ""),
+            "StrStrIW returns NULL for an empty search text"
+        );
         assert!(contains_ignore_case("한글 문서.txt", "문서"));
         assert!(starts_with_ignore_case("gamma.log", "G"));
         assert!(!starts_with_ignore_case("beta.txt", "eta"));

@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod ui;
 #[cfg(feature = "allocation-audit")]
 mod allocation_audit;
+mod ui;
 
 use std::path::PathBuf;
 
@@ -52,7 +52,11 @@ const PROFILE_ITEMS: [&str; 4] = ["toolbar.xml", "advrename.save", "treedata", S
 /// Whether files can be created in that folder (creates one and deletes it at once).
 fn writable(directory: &std::path::Path) -> bool {
     let probe = directory.join(format!(".ndr-write-probe-{}", std::process::id()));
-    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
     made && std::fs::remove_file(&probe).is_ok()
 }
 
@@ -67,7 +71,10 @@ fn move_item(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
     } else {
         std::fs::copy(from, to)?;
         if std::fs::metadata(to)?.len() != std::fs::metadata(from)?.len() {
-            return Err(std::io::Error::other(format!("copy of {} is incomplete", from.display())));
+            return Err(std::io::Error::other(format!(
+                "copy of {} is incomplete",
+                from.display()
+            )));
         }
         std::fs::remove_file(from)
     }
@@ -81,14 +88,22 @@ fn beside_profile(beside: &std::path::Path, old: &[PathBuf]) -> PathBuf {
     if beside.join(SETTINGS_FILE).is_file() {
         return beside.to_path_buf();
     }
-    let source = old.iter().find(|folder| folder.join(SETTINGS_FILE).is_file());
+    let source = old
+        .iter()
+        .find(|folder| folder.join(SETTINGS_FILE).is_file());
     if !writable(beside) {
-        return source.or(old.first()).cloned().unwrap_or_else(|| beside.to_path_buf());
+        return source
+            .or(old.first())
+            .cloned()
+            .unwrap_or_else(|| beside.to_path_buf());
     }
     if let Some(source) = source {
         for name in PROFILE_ITEMS {
             let from = source.join(name);
-            if from.exists() && move_item(&from, &beside.join(name)).is_err() && name == SETTINGS_FILE {
+            if from.exists()
+                && move_item(&from, &beside.join(name)).is_err()
+                && name == SETTINGS_FILE
+            {
                 // If the settings file could not be moved, use the old folder (so settings are not lost).
                 return source.clone();
             }
@@ -106,7 +121,10 @@ impl Options {
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
         // Before the program was renamed from NDIR to NDR, the settings folder was NDIR-Rust.
         let old = [local.join("NDR"), local.join("NDIR-Rust")];
-        match std::env::current_exe().ok().and_then(|exe| exe.parent().map(std::path::Path::to_path_buf)) {
+        match std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        {
             Some(beside) => beside_profile(&beside, &old),
             None => old[0].clone(),
         }
@@ -146,8 +164,16 @@ impl Options {
                 }
                 "--smoke-size" => {
                     let mut dimension = || -> Result<f32, String> {
-                        let n: f32 = args.next().ok_or("--smoke-size needs width and height")?.parse().map_err(|_| "Invalid smoke size")?;
-                        if !(250.0..=3000.0).contains(&n) { return Err("Smoke size must be between 250 and 3000 logical points".into()); }
+                        let n: f32 = args
+                            .next()
+                            .ok_or("--smoke-size needs width and height")?
+                            .parse()
+                            .map_err(|_| "Invalid smoke size")?;
+                        if !(250.0..=3000.0).contains(&n) {
+                            return Err(
+                                "Smoke size must be between 250 and 3000 logical points".into()
+                            );
+                        }
                         Ok(n)
                     };
                     result.smoke_size = Some([dimension()?, dimension()?]);
@@ -163,7 +189,9 @@ impl Options {
                     // Original FUN_004295b0: the part before each argument's first ':' is the key (case-insensitive). Quotes around values are removed,
                     // /dir: and /dir1: = left pane, /dir2: = right pane (only existing paths), /userdir: = user folder,
                     // /pane:single and dual = one or two panes. Unknown arguments are ignored.
-                    let Some((key, value)) = arg.split_once(':') else { continue };
+                    let Some((key, value)) = arg.split_once(':') else {
+                        continue;
+                    };
                     let value = value.strip_prefix('"').unwrap_or(value);
                     let value = value.strip_suffix('"').unwrap_or(value);
                     let exists = std::path::Path::new(value).exists();
@@ -171,7 +199,9 @@ impl Options {
                         "/dir" | "/dir1" if exists => result.left = Some(value.into()),
                         "/dir2" if exists => result.dir2 = Some(value.into()),
                         "/userdir" => result.profile = Some(user_directory(value)?),
-                        "/pane" if value.eq_ignore_ascii_case("single") => result.dual = Some(false),
+                        "/pane" if value.eq_ignore_ascii_case("single") => {
+                            result.dual = Some(false)
+                        }
                         "/pane" if value.eq_ignore_ascii_case("dual") => result.dual = Some(true),
                         _ => {}
                     }
@@ -196,61 +226,82 @@ impl Options {
 fn user_directory(value: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
     let path = if path.is_relative() {
-        std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(&path))).unwrap_or(path)
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(&path)))
+            .unwrap_or(path)
     } else {
         path
     };
     if path.exists() {
         return Ok(path);
     }
-    let message = format!("\"{}\"\n{}", path.display(), ndr::names::system_message(3).unwrap_or_default().trim_end());
-    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let message = format!(
+        "\"{}\"\n{}",
+        path.display(),
+        ndr::names::system_message(3).unwrap_or_default().trim_end()
+    );
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
     let (text, caption) = (wide(&message), wide("NDR"));
     // SAFETY: both strings are NUL-terminated UTF-16 and outlive the call; no owner window.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONHAND);
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONHAND,
+        );
     }
     Err(message)
 }
 
 /// The persisted size is outer bounds; the native viewport API expects
 /// client dimensions. Count the frame only once at the current scale.
-fn main_window_inner_size(outer:[f32;2],frame:(f32,f32))->[f32;2]{
-    use ndr::settings::{MAIN_WINDOW_MIN_WIDTH,MAIN_WINDOW_MIN_HEIGHT};
-    [(outer[0].max(MAIN_WINDOW_MIN_WIDTH as f32)-frame.0).max(1.0),
-     (outer[1].max(MAIN_WINDOW_MIN_HEIGHT as f32)-frame.1).max(1.0)]
+fn main_window_inner_size(outer: [f32; 2], frame: (f32, f32)) -> [f32; 2] {
+    use ndr::settings::{MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH};
+    [
+        (outer[0].max(MAIN_WINDOW_MIN_WIDTH as f32) - frame.0).max(1.0),
+        (outer[1].max(MAIN_WINDOW_MIN_HEIGHT as f32) - frame.1).max(1.0),
+    ]
 }
 #[test]
-fn main_window_minimum_client_bounds_include_frame_once(){
-    for frame in [(16.0,39.0),(0.0,0.0),(12.8,31.2)]{
-        let minimum=main_window_inner_size([250.0,250.0],frame);
-        assert!((minimum[0]+frame.0-960.0).abs()<0.01);
-        assert!((minimum[1]+frame.1-720.0).abs()<0.01);
-        assert_eq!(main_window_inner_size([960.0,720.0],frame),minimum);
-        let restored=main_window_inner_size([1400.0,850.0],frame);
-        assert!((restored[0]+frame.0-1400.0).abs()<0.01);
-        assert!((restored[1]+frame.1-850.0).abs()<0.01);
+fn main_window_minimum_client_bounds_include_frame_once() {
+    for frame in [(16.0, 39.0), (0.0, 0.0), (12.8, 31.2)] {
+        let minimum = main_window_inner_size([250.0, 250.0], frame);
+        assert!((minimum[0] + frame.0 - 960.0).abs() < 0.01);
+        assert!((minimum[1] + frame.1 - 720.0).abs() < 0.01);
+        assert_eq!(main_window_inner_size([960.0, 720.0], frame), minimum);
+        let restored = main_window_inner_size([1400.0, 850.0], frame);
+        assert!((restored[0] + frame.0 - 1400.0).abs() < 0.01);
+        assert!((restored[1] + frame.1 - 850.0).abs() < 0.01);
     }
 }
 fn main() {
     let result = (|| -> Result<(), String> {
         let mut options = Options::parse()?;
         // Register before eframe or the shell creates any window.
-        if options.smoke_seconds.is_none() || options.smoke_taskbar {
-            if let Ok(executable) = std::env::current_exe() {
-                match ndr::native::register_ndr_taskbar_identity(&executable) {
-                    Ok(id) if options.smoke_taskbar => eprintln!("NDR taskbar identity: {id}"),
-                    Ok(_) => {},
-                    Err(error) => log::warn!("Could not register NDR taskbar identity: {error}"),
-                }
+        if (options.smoke_seconds.is_none() || options.smoke_taskbar)
+            && let Ok(executable) = std::env::current_exe()
+        {
+            match ndr::native::register_ndr_taskbar_identity(&executable) {
+                Ok(id) if options.smoke_taskbar => eprintln!("NDR taskbar identity: {id}"),
+                Ok(_) => {}
+                Err(error) => log::warn!("Could not register NDR taskbar identity: {error}"),
             }
         }
         let profile = options.profile_directory();
         let loaded = ndr::settings::Settings::load(&profile.join("settings.json"));
         let defaults;
-        let settings = match loaded.as_ref(){
-            Ok(settings)=>settings,
-            Err(_)=>{defaults=ndr::settings::Settings::default();&defaults}
+        let settings = match loaded.as_ref() {
+            Ok(settings) => settings,
+            Err(_) => {
+                defaults = ndr::settings::Settings::default();
+                &defaults
+            }
         };
         let (mut instance_guard, mut navigation) = (None::<ndr::lifecycle::InstanceGuard>, None);
         if settings.flag("UseSingleInstance", false) && options.smoke_seconds.is_none() {
@@ -275,40 +326,70 @@ fn main() {
         }
         let mut viewport = eframe::egui::ViewportBuilder::default()
             .with_title("NDR")
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/ndr-icon.png"))
-                .map_err(|e| format!("Invalid embedded NDR icon: {e}"))?)
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/ndr-icon.png"))
+                    .map_err(|e| format!("Invalid embedded NDR icon: {e}"))?,
+            )
             .with_inner_size([1400.0, 850.0]);
         // Preserve saved normal/restore bounds, enforcing the new minimum
         // for normal use only. Explicit small-screen smoke sizes remain testable.
         if options.smoke_seconds.is_none() {
-            use ndr::settings::{MAIN_WINDOW_MIN_WIDTH,MAIN_WINDOW_MIN_HEIGHT};
-            let frame=ndr::native::window_frame_points().unwrap_or((16.0,39.0));
-            viewport=viewport.with_min_inner_size(main_window_inner_size([MAIN_WINDOW_MIN_WIDTH as f32,MAIN_WINDOW_MIN_HEIGHT as f32],frame));
+            use ndr::settings::{MAIN_WINDOW_MIN_HEIGHT, MAIN_WINDOW_MIN_WIDTH};
+            let frame = ndr::native::window_frame_points().unwrap_or((16.0, 39.0));
+            viewport = viewport.with_min_inner_size(main_window_inner_size(
+                [MAIN_WINDOW_MIN_WIDTH as f32, MAIN_WINDOW_MIN_HEIGHT as f32],
+                frame,
+            ));
             let saved = settings.flag("HasWindowBounds", false);
-            let number = |key: &str, default: f64| if saved { settings.values.get(key).and_then(|v| v.as_f64()).unwrap_or(default) as f32 } else { default as f32 };
-            let (width,height)=(number("WindowWidth",MAIN_WINDOW_MIN_WIDTH).max(MAIN_WINDOW_MIN_WIDTH as f32),number("WindowHeight",MAIN_WINDOW_MIN_HEIGHT).max(MAIN_WINDOW_MIN_HEIGHT as f32));
+            let number = |key: &str, default: f64| {
+                if saved {
+                    settings
+                        .values
+                        .get(key)
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(default) as f32
+                } else {
+                    default as f32
+                }
+            };
+            let (width, height) = (
+                number("WindowWidth", MAIN_WINDOW_MIN_WIDTH).max(MAIN_WINDOW_MIN_WIDTH as f32),
+                number("WindowHeight", MAIN_WINDOW_MIN_HEIGHT).max(MAIN_WINDOW_MIN_HEIGHT as f32),
+            );
             let (mut left, mut top) = (number("WindowLeft", 10.0), number("WindowTop", 10.0));
             if let Some(screen) = ndr::native::virtual_screen_points() {
                 (left, top) = ndr::native::clamp_window_position(left, top, width, height, screen);
             }
             // Saved values are outer sizes including the frame like the original and C# version, so the frame and title bar are subtracted to open with the inner size.
-            let (frame_width,frame_height)=frame;
+            let (frame_width, frame_height) = frame;
             let maximized = saved && settings.flag("WindowMaximized", false);
-            let work = maximized.then(|| ndr::native::work_area_points(left + width / 2.0, top + height / 2.0)).flatten();
+            let work = maximized
+                .then(|| ndr::native::work_area_points(left + width / 2.0, top + height / 2.0))
+                .flatten();
             if let Some((work_left, work_top, work_width, work_height)) = work {
                 // Start maximized: winit with_maximized showed the window before the first frame and flickered. Draw into a hidden window of work area size, then maximize.
-                viewport = viewport.with_inner_size([(work_width - frame_width).max(250.0), (work_height - frame_height).max(250.0)]).with_position([work_left, work_top]);
+                viewport = viewport
+                    .with_inner_size([
+                        (work_width - frame_width).max(250.0),
+                        (work_height - frame_height).max(250.0),
+                    ])
+                    .with_position([work_left, work_top]);
                 options.maximize_restore = Some(((left, top, width, height), false));
             } else {
                 viewport = viewport
-                    .with_inner_size(main_window_inner_size([width,height],frame))
+                    .with_inner_size(main_window_inner_size([width, height], frame))
                     .with_position([left, top])
                     .with_maximized(maximized);
             }
         }
         if options.smoke_seconds.is_some() {
             // The startup check opens off screen, without taking focus and without a taskbar entry (it does not cover the user's screen).
-            viewport = viewport.with_min_inner_size([250.0,250.0]).with_inner_size(options.smoke_size.unwrap_or([1400.0, 850.0])).with_position([-30000.0, -30000.0]).with_active(false).with_taskbar(options.smoke_taskbar);
+            viewport = viewport
+                .with_min_inner_size([250.0, 250.0])
+                .with_inner_size(options.smoke_size.unwrap_or([1400.0, 850.0]))
+                .with_position([-30000.0, -30000.0])
+                .with_active(false)
+                .with_taskbar(options.smoke_taskbar);
         } else {
             ndr::cache::schedule_maintenance();
         }
@@ -317,18 +398,33 @@ fn main() {
             renderer: eframe::Renderer::Glow,
             ..Default::default()
         };
-        #[cfg(feature="allocation-audit")]
-        if allocation_audit::minimal_renderer_requested(options.profile.as_deref()){
-            std::fs::write(profile.join("allocation-minimal-marker"),b"minimal-glow-control")
-                .map_err(|e|e.to_string())?;
-            return eframe::run_native("NDR renderer control",native,
-                Box::new(move|_|Ok(Box::new(allocation_audit::MinimalRenderer{profile}))))
-                .map_err(|e|e.to_string());
+        #[cfg(feature = "allocation-audit")]
+        if allocation_audit::minimal_renderer_requested(options.profile.as_deref()) {
+            std::fs::write(
+                profile.join("allocation-minimal-marker"),
+                b"minimal-glow-control",
+            )
+            .map_err(|e| e.to_string())?;
+            return eframe::run_native(
+                "NDR renderer control",
+                native,
+                Box::new(move |_| Ok(Box::new(allocation_audit::MinimalRenderer { profile }))),
+            )
+            .map_err(|e| e.to_string());
         }
         eframe::run_native(
             "NDR",
             native,
-            Box::new(move |cc| Ok(Box::new(ui::StartupApp::new(cc, options, profile, loaded, navigation, instance_guard)))),
+            Box::new(move |cc| {
+                Ok(Box::new(ui::StartupApp::new(
+                    cc,
+                    options,
+                    profile,
+                    loaded,
+                    navigation,
+                    instance_guard,
+                )))
+            }),
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -343,7 +439,6 @@ fn main() {
     }
 }
 
-
 #[cfg(test)]
 mod options_tests {
     use super::Options;
@@ -356,12 +451,21 @@ mod options_tests {
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
         let parse = |list: Vec<String>| Options::parse_from(list.into_iter()).unwrap();
-        let options = parse(vec![format!("/DIR:\"{}\"", a.display()), format!("/dir2:{}", b.display()), "/pane:Single".into(), "C:\\stray".into(), "/unknown:x".into()]);
+        let options = parse(vec![
+            format!("/DIR:\"{}\"", a.display()),
+            format!("/dir2:{}", b.display()),
+            "/pane:Single".into(),
+            "C:\\stray".into(),
+            "/unknown:x".into(),
+        ]);
         assert_eq!(options.left.as_deref(), Some(a.as_path()));
         assert_eq!(options.right, None, "/dir is the left pane only");
         assert_eq!(options.dir2.as_deref(), Some(b.as_path()));
         assert_eq!(options.dual, Some(false));
-        let options = parse(vec![format!("/dir1:{}", root.join("missing").display()), "/pane:dual".into()]);
+        let options = parse(vec![
+            format!("/dir1:{}", root.join("missing").display()),
+            "/pane:dual".into(),
+        ]);
         assert_eq!(options.left, None, "paths that do not exist are ignored");
         assert_eq!(options.dual, Some(true));
         let options = parse(vec![format!("/userdir:{}", root.display())]);
@@ -384,17 +488,44 @@ mod options_tests {
         std::fs::write(older.join("settings.json"), "{\"Theme\":\"Dark\"}").unwrap();
         let folders = [old.clone(), older.clone()];
         assert_eq!(super::beside_profile(&beside, &folders), beside);
-        assert_eq!(std::fs::read_to_string(beside.join("settings.json")).unwrap(), "{\"Theme\":\"Black\"}", "the first old folder with settings wins");
-        assert_eq!(std::fs::read_to_string(beside.join("toolbar.xml")).unwrap(), "<toolbar/>");
-        assert_eq!(std::fs::read_to_string(beside.join("treedata").join("1234.xcd")).unwrap(), "tree");
-        assert!(!old.exists(), "the old folder is emptied and removed so only one settings file remains");
-        assert!(older.join("settings.json").is_file(), "other old folders are left alone");
-        let leftovers: Vec<_> = std::fs::read_dir(&beside).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(leftovers.len(), 3, "no write probe is left behind: {leftovers:?}");
+        assert_eq!(
+            std::fs::read_to_string(beside.join("settings.json")).unwrap(),
+            "{\"Theme\":\"Black\"}",
+            "the first old folder with settings wins"
+        );
+        assert_eq!(
+            std::fs::read_to_string(beside.join("toolbar.xml")).unwrap(),
+            "<toolbar/>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(beside.join("treedata").join("1234.xcd")).unwrap(),
+            "tree"
+        );
+        assert!(
+            !old.exists(),
+            "the old folder is emptied and removed so only one settings file remains"
+        );
+        assert!(
+            older.join("settings.json").is_file(),
+            "other old folders are left alone"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&beside)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            3,
+            "no write probe is left behind: {leftovers:?}"
+        );
         // Settings next to the executable are used as is (old folders are not checked again).
         std::fs::write(beside.join("settings.json"), "{}").unwrap();
         assert_eq!(super::beside_profile(&beside, &folders), beside);
-        assert_eq!(std::fs::read_to_string(beside.join("settings.json")).unwrap(), "{}");
+        assert_eq!(
+            std::fs::read_to_string(beside.join("settings.json")).unwrap(),
+            "{}"
+        );
         assert!(older.join("settings.json").is_file());
         // With no settings at all, the executable folder (created on the first save).
         let fresh = root.join("fresh");
@@ -407,5 +538,9 @@ mod options_tests {
 #[test]
 fn updated_flag_is_explicit_and_not_the_normal_startup_default() {
     assert!(!Options::parse_from(std::iter::empty()).unwrap().updated);
-    assert!(Options::parse_from(["--updated".to_owned()].into_iter()).unwrap().updated);
+    assert!(
+        Options::parse_from(["--updated".to_owned()].into_iter())
+            .unwrap()
+            .updated
+    );
 }

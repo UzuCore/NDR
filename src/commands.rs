@@ -50,7 +50,6 @@ mod tests {
         assert!(parse_windows_args("abc \"unfinished").is_err());
     }
 
-
     #[test]
     fn toolbar_parses_the_original_user_command_and_container_items() {
         // Original FUN_0047d98c kinds: InternalCommand 0, UserCommand 1, Separator 2, Container 3 (<subitems>, FUN_0047da78).
@@ -67,19 +66,46 @@ mod tests {
 </toolbar>"#;
         let config = parse_toolbar(xml).unwrap();
         assert_eq!(config.items.len(), 2);
-        assert_eq!((config.items[0].action.as_str(), config.items[0].caption.as_str(), config.items[0].icon.as_str()), ("user:notepad.exe %F", "Note", "tb_x.png"));
+        assert_eq!(
+            (
+                config.items[0].action.as_str(),
+                config.items[0].caption.as_str(),
+                config.items[0].icon.as_str()
+            ),
+            ("user:notepad.exe %F", "Note", "tb_x.png")
+        );
         let more = &config.items[1];
-        assert_eq!((more.action.as_str(), more.caption.as_str()), ("container:1", "More"));
-        let kinds: Vec<(ToolbarKind, &str)> = more.children.iter().map(|c| (c.kind.clone(), c.action.as_str())).collect();
-        assert_eq!(kinds, [(ToolbarKind::Command, "function:GoToParent"), (ToolbarKind::Separator, ""), (ToolbarKind::Command, "user:[Calc]calc.exe")]);
+        assert_eq!(
+            (more.action.as_str(), more.caption.as_str()),
+            ("container:1", "More")
+        );
+        let kinds: Vec<(ToolbarKind, &str)> = more
+            .children
+            .iter()
+            .map(|c| (c.kind.clone(), c.action.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (ToolbarKind::Command, "function:GoToParent"),
+                (ToolbarKind::Separator, ""),
+                (ToolbarKind::Command, "user:[Calc]calc.exe")
+            ]
+        );
         assert!(config.warning.is_some(), "a nested container is skipped");
     }
 
     #[test]
     fn toolbar_recycle_bin_sends_to_the_recycle_bin_like_the_original() {
         // Original FUN_00444710: a RecycleBin button click is FUN_0042f13c (Recycle Bin, permanent or shred delete by modifiers, Ctrl+Alt opens the Recycle Bin).
-        assert_eq!(toolbar_action("RecycleBin").as_deref(), Some("deleteToolbar"));
-        assert_ne!(toolbar_action("OpenRecycleBin").as_deref(), Some("deleteToolbar"));
+        assert_eq!(
+            toolbar_action("RecycleBin").as_deref(),
+            Some("deleteToolbar")
+        );
+        assert_ne!(
+            toolbar_action("OpenRecycleBin").as_deref(),
+            Some("deleteToolbar")
+        );
     }
     #[test]
     fn toolbar_preserves_icons_and_skips_unknown_commands() {
@@ -124,15 +150,11 @@ mod tests {
             }
         );
     }
-
 }
 use crate::{compat, settings::Settings};
 use quick_xml::{Reader, events::Event};
 use serde_json::Value;
-use std::{
-    fs,
-    path::Path,
-};
+use std::{fs, path::Path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionBinding {
@@ -247,7 +269,11 @@ pub fn prepare_function_key(
         }
         prompt = compat::take_parameter_prompt(&mut arguments);
     }
-    PreparedCommand::External { program, arguments, prompt }
+    PreparedCommand::External {
+        program,
+        arguments,
+        prompt,
+    }
 }
 
 fn split_program(line: &str) -> (String, String) {
@@ -344,12 +370,36 @@ pub struct ToolbarConfig {
 pub const DEFAULT_TOOLBAR_ICON_SET: &str = "01";
 pub const TOOLBAR_ICON_ORDER_VERSION: u64 = 2;
 pub const TOOLBAR_ICON_SET_NAMES: [&str; 30] = [
-    "Isometric", "Fluent", "Outline", "Filled", "Rounded", "Geometric", "Minimal",
-    "Glossy", "Subtle Gradient", "Monochrome", "High Contrast",
-    "Neon Line", "Soft Pastel", "Glassmorphism", "Skeuomorphic", "Pixel",
-    "Duotone", "Metallic", "Ribbon", "Technical", "Accent Block",
-    "Claymorphism", "Origami", "Holographic", "Stencil",
-    "Cut Paper", "Sticker", "Blueprint", "Crystal", "Soft Shadow",
+    "Isometric",
+    "Fluent",
+    "Outline",
+    "Filled",
+    "Rounded",
+    "Geometric",
+    "Minimal",
+    "Glossy",
+    "Subtle Gradient",
+    "Monochrome",
+    "High Contrast",
+    "Neon Line",
+    "Soft Pastel",
+    "Glassmorphism",
+    "Skeuomorphic",
+    "Pixel",
+    "Duotone",
+    "Metallic",
+    "Ribbon",
+    "Technical",
+    "Accent Block",
+    "Claymorphism",
+    "Origami",
+    "Holographic",
+    "Stencil",
+    "Cut Paper",
+    "Sticker",
+    "Blueprint",
+    "Crystal",
+    "Soft Shadow",
 ];
 
 /// Only known identifiers can select a resource; never interpret a setting as a path.
@@ -539,7 +589,9 @@ pub fn parse_toolbar(xml: &[u8]) -> Result<ToolbarConfig, String> {
                     return Err("Expected <toolbar>".into());
                 }
                 // Original FUN_0047ef08: FUN_0047e4e0 per <item>, and for a Container (kind 3) FUN_0047da78 per <item> of <subitems>.
-                let child_item = depth == 3 && name == "item" && current.as_ref().is_some_and(|c| c.2 == "subitems");
+                let child_item = depth == 3
+                    && name == "item"
+                    && current.as_ref().is_some_and(|c| c.2 == "subitems");
                 if (depth == 1 && name == "item") || child_item {
                     source_items += 1;
                     if source_items > 256 {
@@ -581,9 +633,13 @@ pub fn parse_toolbar(xml: &[u8]) -> Result<ToolbarConfig, String> {
                     } else {
                         current = Some(item);
                     }
-                } else if depth == 2 && let Some(current) = current.as_mut() {
+                } else if depth == 2
+                    && let Some(current) = current.as_mut()
+                {
                     current.2 = name.clone();
-                } else if depth == 4 && let Some(child) = child.as_mut() {
+                } else if depth == 4
+                    && let Some(child) = child.as_mut()
+                {
                     child.2 = name.clone();
                 }
                 if empty {
@@ -597,11 +653,19 @@ pub fn parse_toolbar(xml: &[u8]) -> Result<ToolbarConfig, String> {
                 }
             }
             Event::Text(text) => {
-                let target = if child.is_some() { &mut child } else { &mut current };
+                let target = if child.is_some() {
+                    &mut child
+                } else {
+                    &mut current
+                };
                 append_toolbar_text(target, &text.decode().map_err(|e| e.to_string())?);
             }
             Event::CData(text) => {
-                let target = if child.is_some() { &mut child } else { &mut current };
+                let target = if child.is_some() {
+                    &mut child
+                } else {
+                    &mut current
+                };
                 append_toolbar_text(target, &text.decode().map_err(|e| e.to_string())?);
             }
             Event::GeneralRef(reference) => {
@@ -619,7 +683,11 @@ pub fn parse_toolbar(xml: &[u8]) -> Result<ToolbarConfig, String> {
                         }
                         .to_owned()
                     };
-                let target = if child.is_some() { &mut child } else { &mut current };
+                let target = if child.is_some() {
+                    &mut child
+                } else {
+                    &mut current
+                };
                 append_toolbar_text(target, &value);
             }
             Event::End(tag) => {
@@ -656,9 +724,19 @@ pub fn parse_toolbar(xml: &[u8]) -> Result<ToolbarConfig, String> {
 }
 
 /// Finishes a sub-<item> of a Container: only InternalCommand, UserCommand and Separator are accepted (original FUN_0047da78).
-fn finish_toolbar_child(child: &mut Option<(String, ToolbarItem, String)>, current: &mut Option<(String, ToolbarItem, String)>, warning: &mut bool) {
-    let kind = child.as_ref().map(|c| c.0.to_ascii_lowercase()).unwrap_or_default();
-    if !matches!(kind.as_str(), "internalcommand" | "usercommand" | "separator") {
+fn finish_toolbar_child(
+    child: &mut Option<(String, ToolbarItem, String)>,
+    current: &mut Option<(String, ToolbarItem, String)>,
+    warning: &mut bool,
+) {
+    let kind = child
+        .as_ref()
+        .map(|c| c.0.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        kind.as_str(),
+        "internalcommand" | "usercommand" | "separator"
+    ) {
         *child = None;
         *warning = true;
         return;

@@ -1,84 +1,84 @@
-mod archive_dialog;
 mod archive_browse;
+mod archive_dialog;
 mod archive_edit;
 mod auto_view;
-mod skin_pane;
-mod empty_commands;
+mod cell_rows;
 mod commands;
 mod compare_dialog;
 mod completion_toast;
 mod date_time_picker;
-mod numeric_stepper;
-mod form_widgets;
 mod destination_dialog;
+mod detail_rows;
 mod dialogs;
 mod disk_copy_dialog;
 mod drag_drop;
-mod folder_tree_dialog;
+mod empty_commands;
 mod favorites_dialog;
-mod function_key_editor;
 mod file_commands;
 mod file_operation;
-mod vault_transfer_ui;
+mod folder_tree_dialog;
+mod form_widgets;
 mod ftp_pane;
-mod remote_tree;
+mod function_key_editor;
 mod grid;
-mod keyboard;
 mod job_scheduler;
+mod keyboard;
 mod list_export_dialog;
 mod list_keys;
-mod detail_rows;
-mod cell_rows;
 mod list_view;
 mod main_window;
 mod menu_data;
 mod msgbox;
+mod numeric_stepper;
 mod original_dialogs;
 mod pane_chrome;
 mod pane_commands;
 mod panes;
 mod quick_search;
 mod remote_sites;
+mod remote_tree;
 mod remote_window;
 mod rename_dialog;
 mod search_dialog;
 mod select_dialog;
 mod settings_window;
-mod shot;
 mod shortcut_window;
+mod shot;
+mod skin_pane;
 mod split_dialogs;
 mod system_commands;
 mod toolbar;
 mod tools_dialog;
+mod vault_transfer_ui;
 mod vault_window;
 #[cfg(feature = "winfsp-vault")]
 mod vault_winfsp;
 
 mod dinosaur_names;
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod parity_tests;
-#[cfg(test)]
 mod file_command_tests;
-#[cfg(test)]
-mod tools_tests;
-#[cfg(test)]
-mod remote_tests;
-#[cfg(test)]
-mod shortcut_tests;
-#[cfg(test)]
-mod settings_tests;
 #[cfg(test)]
 mod file_operation_tests;
 #[cfg(test)]
 mod main_window_tests;
+#[cfg(test)]
+mod parity_tests;
+#[cfg(test)]
+mod remote_tests;
+#[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
+mod shortcut_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tools_tests;
 mod user_commands;
 mod views;
 
 use crate::Options;
-use list_view::{DetailColumn, PaneView};
 use eframe::egui::{self, Color32, RichText};
+use list_view::{DetailColumn, PaneView};
 use ndr::{
     compat,
     fsops::{self, ConflictChoice, Entry, Event, Operation},
@@ -99,9 +99,17 @@ use std::{
 
 /// Deliver background results with an event-driven repaint, rather than
 /// requiring the settled UI to poll the channel every second.
-struct WakeSender<T> { tx: Sender<T>, ctx: egui::Context }
+struct WakeSender<T> {
+    tx: Sender<T>,
+    ctx: egui::Context,
+}
 impl<T> Clone for WakeSender<T> {
-    fn clone(&self) -> Self { Self { tx: self.tx.clone(), ctx: self.ctx.clone() } }
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            ctx: self.ctx.clone(),
+        }
+    }
 }
 impl<T> WakeSender<T> {
     fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
@@ -116,23 +124,28 @@ impl<T> WakeSender<T> {
 const FOLDER_CHANGE_DELAY: Duration = Duration::from_millis(150);
 const FOLDER_CHANGE_RESTART_LIMIT: u32 = 6;
 const FOLDER_CHANGE_BUSY_RETRY: Duration = Duration::from_millis(100);
-fn folder_change_due(now:Instant, previous:Option<(Instant,u32)>)->Option<(Instant,u32)>{
+fn folder_change_due(now: Instant, previous: Option<(Instant, u32)>) -> Option<(Instant, u32)> {
     match previous {
-        None=>Some((now+FOLDER_CHANGE_DELAY,0)),
-        Some((_,restarts)) if restarts<FOLDER_CHANGE_RESTART_LIMIT=>Some((now+FOLDER_CHANGE_DELAY,restarts+1)),
-        kept=>kept,
+        None => Some((now + FOLDER_CHANGE_DELAY, 0)),
+        Some((_, restarts)) if restarts < FOLDER_CHANGE_RESTART_LIMIT => {
+            Some((now + FOLDER_CHANGE_DELAY, restarts + 1))
+        }
+        kept => kept,
     }
 }
 
 #[test]
-fn batch716_folder_change_debounce_bounds_burst_and_does_not_starve(){
-    let start=Instant::now();
-    let mut due=folder_change_due(start,None);
-    assert_eq!(due,Some((start+FOLDER_CHANGE_DELAY,0)));
-    for i in 1..=30{
-        due=folder_change_due(start+Duration::from_millis(i*100),due);
+fn batch716_folder_change_debounce_bounds_burst_and_does_not_starve() {
+    let start = Instant::now();
+    let mut due = folder_change_due(start, None);
+    assert_eq!(due, Some((start + FOLDER_CHANGE_DELAY, 0)));
+    for i in 1..=30 {
+        due = folder_change_due(start + Duration::from_millis(i * 100), due);
     }
-    assert_eq!(due,Some((start+Duration::from_millis(600)+FOLDER_CHANGE_DELAY,6)));
+    assert_eq!(
+        due,
+        Some((start + Duration::from_millis(600) + FOLDER_CHANGE_DELAY, 6))
+    );
 }
 
 pub(super) fn resource_dir() -> PathBuf {
@@ -143,7 +156,8 @@ pub(super) fn resource_dir() -> PathBuf {
     // compile-time source directory. Keep all runtime resources beside NDR.exe;
     // if the user extracted an incomplete ZIP, fail with missing resources
     // instead of accidentally succeeding only on the build machine.
-    std::env::current_exe().ok()
+    std::env::current_exe()
+        .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
 }
@@ -167,51 +181,91 @@ struct ArchiveClipboard {
 /// Share only exact, verified ordinary local listings. Mutations detach
 /// the row vector; selection, navigation and presentation stay per pane.
 /// Vault/remote/archive/search rows never enter the shared snapshot path.
-#[derive(Clone,Default)]
+#[derive(Clone, Default)]
 struct PaneEntries(Arc<Vec<Entry>>);
-impl From<Vec<Entry>> for PaneEntries{
-    fn from(entries:Vec<Entry>)->Self{Self(Arc::new(entries))}
-}
-impl std::ops::Deref for PaneEntries{
-    type Target=Vec<Entry>;
-    fn deref(&self)->&Vec<Entry>{&self.0}
-}
-impl std::ops::DerefMut for PaneEntries{
-    fn deref_mut(&mut self)->&mut Vec<Entry>{Arc::make_mut(&mut self.0)}
-}
-impl<'a> IntoIterator for &'a PaneEntries{
-    type Item=&'a Entry;
-    type IntoIter=std::slice::Iter<'a,Entry>;
-    fn into_iter(self)->Self::IntoIter{self.iter()}
-}
-impl PaneEntries{
-    fn clear(&mut self){
-        if let Some(rows)=Arc::get_mut(&mut self.0){rows.clear();}
-        else{self.0=Arc::new(Vec::new());}
+impl From<Vec<Entry>> for PaneEntries {
+    fn from(entries: Vec<Entry>) -> Self {
+        Self(Arc::new(entries))
     }
-    fn exact_eq(&self,other:&Self)->bool{
-        Arc::ptr_eq(&self.0,&other.0)||(self.len()==other.len()&&self.iter().zip(other.iter()).all(|(a,b)|
-            a.path.as_os_str()==b.path.as_os_str()&&a.name==b.name&&a.size==b.size&&a.modified==b.modified
-            &&a.is_dir==b.is_dir&&a.hidden==b.hidden&&a.attributes==b.attributes&&a.drive==b.drive))
+}
+impl std::ops::Deref for PaneEntries {
+    type Target = Vec<Entry>;
+    fn deref(&self) -> &Vec<Entry> {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for PaneEntries {
+    fn deref_mut(&mut self) -> &mut Vec<Entry> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl<'a> IntoIterator for &'a PaneEntries {
+    type Item = &'a Entry;
+    type IntoIter = std::slice::Iter<'a, Entry>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl PaneEntries {
+    fn clear(&mut self) {
+        if let Some(rows) = Arc::get_mut(&mut self.0) {
+            rows.clear();
+        } else {
+            self.0 = Arc::new(Vec::new());
+        }
+    }
+    fn exact_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.len() == other.len()
+                && self.iter().zip(other.iter()).all(|(a, b)| {
+                    a.path.as_os_str() == b.path.as_os_str()
+                        && a.name == b.name
+                        && a.size == b.size
+                        && a.modified == b.modified
+                        && a.is_dir == b.is_dir
+                        && a.hidden == b.hidden
+                        && a.attributes == b.attributes
+                        && a.drive == b.drive
+                }))
     }
     #[cfg(test)]
-    fn share_if_exact(&mut self,other:&Self)->bool{
-        if !self.exact_eq(other){return false;}
-        self.0=other.0.clone();true
+    fn share_if_exact(&mut self, other: &Self) -> bool {
+        if !self.exact_eq(other) {
+            return false;
+        }
+        self.0 = other.0.clone();
+        true
     }
 }
 #[cfg(test)]
 #[test]
-fn batch2620_exact_entry_sharing_detaches_mutations_and_rejects_mismatches(){
-    let entry=Entry{path:PathBuf::from(r"C:\Case\file.txt"),name:"file.txt".into(),is_dir:false,size:7,modified:None,hidden:false,attributes:32,drive:false};
-    let mut a:PaneEntries=vec![entry.clone()].into();
-    let mut b:PaneEntries=vec![entry].into();
-    assert!(a.share_if_exact(&b));assert!(Arc::ptr_eq(&a.0,&b.0));
-    a[0].size=8;assert_eq!(b[0].size,7);assert!(!Arc::ptr_eq(&a.0,&b.0));
+fn batch2620_exact_entry_sharing_detaches_mutations_and_rejects_mismatches() {
+    let entry = Entry {
+        path: PathBuf::from(r"C:\Case\file.txt"),
+        name: "file.txt".into(),
+        is_dir: false,
+        size: 7,
+        modified: None,
+        hidden: false,
+        attributes: 32,
+        drive: false,
+    };
+    let mut a: PaneEntries = vec![entry.clone()].into();
+    let mut b: PaneEntries = vec![entry].into();
+    assert!(a.share_if_exact(&b));
+    assert!(Arc::ptr_eq(&a.0, &b.0));
+    a[0].size = 8;
+    assert_eq!(b[0].size, 7);
+    assert!(!Arc::ptr_eq(&a.0, &b.0));
     assert!(!a.share_if_exact(&b));
-    a[0].size=7;a[0].path=PathBuf::from(r"C:\case\file.txt");assert!(!a.share_if_exact(&b));
-    a[0].path=b[0].path.clone();assert!(a.share_if_exact(&b));
-    b.clear();assert_eq!(a.len(),1);assert!(b.is_empty());
+    a[0].size = 7;
+    a[0].path = PathBuf::from(r"C:\case\file.txt");
+    assert!(!a.share_if_exact(&b));
+    a[0].path = b[0].path.clone();
+    assert!(a.share_if_exact(&b));
+    b.clear();
+    assert_eq!(a.len(), 1);
+    assert!(b.is_empty());
 }
 struct Pane {
     path: PathBuf,
@@ -252,7 +306,7 @@ struct Pane {
     local_snapshot: Option<panes::DisplayedSnapshot>,
     // Valid only for a completed, prepared ordinary local listing, even
     // when it exceeds the persistent listing-cache row budget.
-    entry_share_revision:Option<u64>,
+    entry_share_revision: Option<u64>,
     link_recheck: Option<Instant>,
     /// Listing summary for the info bar (C# PaneState.UpdateSummary). None when a new listing arrives.
     summary: Option<main_window::PaneSummary>,
@@ -267,14 +321,14 @@ struct Pane {
     folder_sizes: HashMap<PathBuf, Option<String>>,
     /// Counted folder sizes (bytes). The original file info bar (FUN_0048a5cc) shows the entry size via FloatToStrF(ffNumber).
     folder_bytes: HashMap<PathBuf, u64>,
-    folder_hint_bytes: HashMap<PathBuf,u64>,
+    folder_hint_bytes: HashMap<PathBuf, u64>,
     /// Flag to stop counting folder sizes for the current listing (C# CancelFolderSizeJobs).
     /// Per-job automatic cancellation: scrolling can stop off-screen work
     /// without interrupting a visible row or an explicit manual calculation.
     folder_auto_pending: HashMap<PathBuf, Arc<AtomicBool>>,
-    folder_manual_pending: HashMap<PathBuf,Arc<AtomicBool>>,
+    folder_manual_pending: HashMap<PathBuf, Arc<AtomicBool>>,
     folder_auto_visible: HashSet<PathBuf>,
-    folder_auto_candidates: Vec<(u64,usize,usize)>,
+    folder_auto_candidates: Vec<(u64, usize, usize)>,
     folder_auto_times: HashMap<PathBuf, Instant>,
     folder_auto_paths: HashSet<PathBuf>,
     folder_auto_volume: Option<bool>,
@@ -358,8 +412,10 @@ struct Pane {
     item_pressed: bool,
 }
 impl Pane {
-    fn cancel_manual_folder_jobs(&mut self){
-        for (_,token) in self.folder_manual_pending.drain(){token.store(true,Ordering::Relaxed);}
+    fn cancel_manual_folder_jobs(&mut self) {
+        for (_, token) in self.folder_manual_pending.drain() {
+            token.store(true, Ordering::Relaxed);
+        }
     }
     fn cancel_automatic_folder_jobs(&mut self) {
         for (path, cancel) in self.folder_auto_pending.drain() {
@@ -388,7 +444,7 @@ impl Pane {
         Self {
             address: path.to_string_lossy().into_owned(),
             path: path.clone(),
-            entries:PaneEntries::default(),
+            entries: PaneEntries::default(),
             selected: BTreeSet::new(),
             cursor: 0,
             anchor: 0,
@@ -416,7 +472,7 @@ impl Pane {
             view: PaneView::default(),
             prepared_field_max: None,
             local_snapshot: None,
-            entry_share_revision:None,
+            entry_share_revision: None,
             link_recheck: None,
             summary: None,
             disk: None,
@@ -424,7 +480,7 @@ impl Pane {
             address_editing: false,
             folder_sizes: HashMap::new(),
             folder_bytes: HashMap::new(),
-            folder_hint_bytes:HashMap::new(),
+            folder_hint_bytes: HashMap::new(),
             folder_auto_pending: HashMap::new(),
             folder_manual_pending: HashMap::new(),
             folder_auto_visible: HashSet::new(),
@@ -489,7 +545,12 @@ impl Pane {
         } else {
             self.selected
                 .iter()
-                .filter_map(|i| self.entries.get(*i).filter(|e| !e.drive && !e.is_parent()).map(|e| e.path.clone()))
+                .filter_map(|i| {
+                    self.entries
+                        .get(*i)
+                        .filter(|e| !e.drive && !e.is_parent())
+                        .map(|e| e.path.clone())
+                })
                 .collect()
         }
     }
@@ -500,7 +561,9 @@ impl Pane {
     }
     /// Original Select (0x7dc834): drive entries and ".." are not selected (+0x67). Remove them from marked rows.
     pub(super) fn drop_drive_marks(&mut self) {
-        if self.selected.is_empty() { return; }
+        if self.selected.is_empty() {
+            return;
+        }
         // Parent and drive rows are stable prefix/suffix partitions.
         // Do not traverse tens of thousands of valid marked file indices
         // on every pointer movement or idle heartbeat.
@@ -517,7 +580,10 @@ impl Pane {
 /// produces no WM_CHAR, so it also does not reach quick search.
 pub(super) fn strip_numpad_events(raw: &mut egui::RawInput, vk: u16) {
     let (key, text) = match vk {
-        0x60..=0x69 => (egui::Key::from_name(&((vk - 0x60).to_string())), char::from_digit((vk - 0x60) as u32, 10).unwrap_or('0')),
+        0x60..=0x69 => (
+            egui::Key::from_name(&((vk - 0x60).to_string())),
+            char::from_digit((vk - 0x60) as u32, 10).unwrap_or('0'),
+        ),
         0x6a => (None, '*'),
         0x6b => (Some(egui::Key::Plus), '+'),
         0x6d => (Some(egui::Key::Minus), '-'),
@@ -526,11 +592,19 @@ pub(super) fn strip_numpad_events(raw: &mut egui::RawInput, vk: u16) {
         _ => return,
     };
     if let Some(key) = key {
-        if let Some(i) = raw.events.iter().position(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)) {
+        if let Some(i) = raw
+            .events
+            .iter()
+            .position(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key))
+        {
             raw.events.remove(i);
         }
     }
-    if let Some(i) = raw.events.iter().position(|e| matches!(e, egui::Event::Text(t) if t.chars().eq(std::iter::once(text)))) {
+    if let Some(i) = raw
+        .events
+        .iter()
+        .position(|e| matches!(e, egui::Event::Text(t) if t.chars().eq(std::iter::once(text))))
+    {
         raw.events.remove(i);
     }
 }
@@ -538,15 +612,39 @@ pub(super) fn strip_numpad_events(raw: &mut egui::RawInput, vk: u16) {
 /// and append the paste keys that egui-winit discarded (pastes - number of replaced Pastes).
 /// egui-winit also reports Ctrl+Shift+Delete (original Shred) as Cut: Cut is Delete when the Delete key is down or Shift is held without X
 /// (Shift+Delete, Ctrl+Shift+Delete), otherwise X. Previously a Cut with Ctrl held became Ctrl+Shift+X and Ctrl+Shift+Delete did nothing.
-pub(super) fn restore_clipboard_keys(raw: &mut egui::RawInput, pastes: u32, insert_down: bool, delete_down: bool, x_down: bool) {
+pub(super) fn restore_clipboard_keys(
+    raw: &mut egui::RawInput,
+    pastes: u32,
+    insert_down: bool,
+    delete_down: bool,
+    x_down: bool,
+) {
     let modifiers = raw.modifiers;
-    let key = |key: egui::Key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
-    let cut_key = if delete_down || (modifiers.shift && !x_down) { egui::Key::Delete } else { egui::Key::X };
-    let paste_key = if insert_down || (modifiers.shift && !modifiers.ctrl) { egui::Key::Insert } else { egui::Key::V };
+    let key = |key: egui::Key| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let cut_key = if delete_down || (modifiers.shift && !x_down) {
+        egui::Key::Delete
+    } else {
+        egui::Key::X
+    };
+    let paste_key = if insert_down || (modifiers.shift && !modifiers.ctrl) {
+        egui::Key::Insert
+    } else {
+        egui::Key::V
+    };
     let mut pasted = 0;
     for event in raw.events.iter_mut() {
         let replacement = match event {
-            egui::Event::Copy => Some(if insert_down { egui::Key::Insert } else { egui::Key::C }),
+            egui::Event::Copy => Some(if insert_down {
+                egui::Key::Insert
+            } else {
+                egui::Key::C
+            }),
             egui::Event::Cut => Some(cut_key),
             egui::Event::Paste(_) => {
                 pasted += 1;
@@ -563,31 +661,66 @@ pub(super) fn restore_clipboard_keys(raw: &mut egui::RawInput, pastes: u32, inse
     }
 }
 /// Restore native clipboard events with their actual per-press chords.
-pub(super) fn restore_captured_clipboard_keys(raw:&mut egui::RawInput,presses:Vec<ndr::shell_menu::ClipboardKeyPress>){
+pub(super) fn restore_captured_clipboard_keys(
+    raw: &mut egui::RawInput,
+    presses: Vec<ndr::shell_menu::ClipboardKeyPress>,
+) {
     use ndr::shell_menu::ClipboardKeyKind as K;
-    let mut remaining=presses.into_iter().map(Some).collect::<Vec<_>>();
-    let as_event=|press:ndr::shell_menu::ClipboardKeyPress| {
-        let key=match press.vk {
-            0x2d=>egui::Key::Insert,0x2e=>egui::Key::Delete,
-            0x43=>egui::Key::C,0x58=>egui::Key::X,0x56=>egui::Key::V,_=>return None,
+    let mut remaining = presses.into_iter().map(Some).collect::<Vec<_>>();
+    let as_event = |press: ndr::shell_menu::ClipboardKeyPress| {
+        let key = match press.vk {
+            0x2d => egui::Key::Insert,
+            0x2e => egui::Key::Delete,
+            0x43 => egui::Key::C,
+            0x58 => egui::Key::X,
+            0x56 => egui::Key::V,
+            _ => return None,
         };
-        Some(egui::Event::Key{key,physical_key:Some(key),pressed:true,repeat:false,
-            modifiers:egui::Modifiers{ctrl:press.ctrl,command:press.ctrl,shift:press.shift,alt:press.alt,..Default::default()}})
+        Some(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: press.ctrl,
+                command: press.ctrl,
+                shift: press.shift,
+                alt: press.alt,
+                ..Default::default()
+            },
+        })
     };
     for event in &mut raw.events {
-        let kind=match event {egui::Event::Copy=>K::Copy,egui::Event::Cut=>K::Cut,egui::Event::Paste(_)=>K::Paste,_=>continue};
-        if let Some(slot)=remaining.iter_mut().find(|p|p.is_some_and(|p|p.kind==kind)){
-            if let Some(key)=slot.take().and_then(as_event){*event=key;}
+        let kind = match event {
+            egui::Event::Copy => K::Copy,
+            egui::Event::Cut => K::Cut,
+            egui::Event::Paste(_) => K::Paste,
+            _ => continue,
+        };
+        if let Some(slot) = remaining
+            .iter_mut()
+            .find(|p| p.is_some_and(|p| p.kind == kind))
+        {
+            if let Some(key) = slot.take().and_then(as_event) {
+                *event = key;
+            }
         }
     }
     // No text on the clipboard: winit omits the paste event. Recover only
     // genuine native paste chords, never synthesize a missing delete/cut.
-    let mut unmatched=remaining.into_iter().flatten().filter(|p|p.kind==K::Paste&&!p.alt);
-    while let Some(press)=unmatched.next(){
-        let Some(event)=as_event(press)else{continue};
+    let mut unmatched = remaining
+        .into_iter()
+        .flatten()
+        .filter(|p| p.kind == K::Paste && !p.alt);
+    while let Some(press) = unmatched.next() {
+        let Some(event) = as_event(press) else {
+            continue;
+        };
         let already=raw.events.iter().any(|e|matches!((e,&event),
             (egui::Event::Key{key:a,modifiers:am,pressed:true,..},egui::Event::Key{key:b,modifiers:bm,..}) if a==b&&am==bm));
-        if !already{raw.events.push(event);}
+        if !already {
+            raw.events.push(event);
+        }
     }
 }
 
@@ -597,7 +730,15 @@ fn location_key(pane: &Pane) -> String {
         return format!("vault|{}", container.virtual_path().display());
     }
     match (&pane.archive, &pane.remote) {
-        (_, Some(remote)) => format!("ftp|{}|{}|{}", pane.tabs.get(pane.tab).map(|p|p.to_string_lossy()).unwrap_or_default(), remote.endpoint(), remote.path),
+        (_, Some(remote)) => format!(
+            "ftp|{}|{}|{}",
+            pane.tabs
+                .get(pane.tab)
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default(),
+            remote.endpoint(),
+            remote.path
+        ),
         (Some(archive), None) => format!("arc|{}|{}", archive.file.display(), archive.prefix),
         (None, None) => format!("dir|{}", pane.path.display()).to_lowercase(),
     }
@@ -609,14 +750,25 @@ fn parent_item_for(pane: &Pane) -> Option<Entry> {
         return (!path.is_empty()).then(|| Entry::parent_item(PathBuf::from(".."), None));
     }
     if let Some(location) = &pane.archive {
-        let modified = std::fs::metadata(&location.file).and_then(|m| m.modified()).ok();
-        return Some(Entry::parent_item(location.file.parent().map(Path::to_path_buf).unwrap_or_default(), modified));
+        let modified = std::fs::metadata(&location.file)
+            .and_then(|m| m.modified())
+            .ok();
+        return Some(Entry::parent_item(
+            location
+                .file
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            modified,
+        ));
     }
     local_parent_item(&pane.path)
 }
 
 fn local_parent_item(path: &Path) -> Option<Entry> {
-    if panes::is_drives(path) { return None; }
+    if panes::is_drives(path) {
+        return None;
+    }
     let parent = path.parent()?;
     // Original GetList (0x45a34c) keeps the ".." that FindFirstFileW(folder\*) reports, with its attributes and last write time (the parent
     // folder's on NTFS: "_H_S" below a drive root). Only when the listing has none does it add ".." with attribute 0x10 and GetFolderTime.
@@ -644,7 +796,7 @@ struct TypedSearch {
 #[derive(Default)]
 struct FolderLabelTrace {
     last: HashMap<PathBuf, String>,
-    first_exact_ms:HashMap<PathBuf,u64>,
+    first_exact_ms: HashMap<PathBuf, u64>,
     samples: u64,
     first_values: u64,
     markers_after_value: u64,
@@ -652,7 +804,7 @@ struct FolderLabelTrace {
     value_changes: u64,
 }
 impl FolderLabelTrace {
-    fn sample(&mut self, pane: &Pane, elapsed:Duration) {
+    fn sample(&mut self, pane: &Pane, elapsed: Duration) {
         for path in &pane.folder_auto_visible {
             // Manual size calculations deliberately retain their own
             // progress and incomplete-result notation.
@@ -660,8 +812,10 @@ impl FolderLabelTrace {
                 continue;
             }
             self.samples += 1;
-            if pane.folder_bytes.contains_key(path)&&self.first_exact_ms.len()<512{
-                self.first_exact_ms.entry(path.clone()).or_insert(elapsed.as_millis() as u64);
+            if pane.folder_bytes.contains_key(path) && self.first_exact_ms.len() < 512 {
+                self.first_exact_ms
+                    .entry(path.clone())
+                    .or_insert(elapsed.as_millis() as u64);
             }
             match pane.folder_size_display(path) {
                 Some(label) => {
@@ -675,7 +829,12 @@ impl FolderLabelTrace {
                         }
                     } else {
                         if self.last.len() >= 512 {
-                            if let Some(old) = self.last.keys().find(|p| !pane.folder_auto_visible.contains(*p)).cloned() {
+                            if let Some(old) = self
+                                .last
+                                .keys()
+                                .find(|p| !pane.folder_auto_visible.contains(*p))
+                                .cloned()
+                            {
                                 self.last.remove(&old);
                             }
                         }
@@ -703,12 +862,12 @@ struct Listing {
     pane: usize,
     generation: u64,
     result: Result<Vec<Entry>, String>,
-    folder_auto_volume:Option<bool>,
+    folder_auto_volume: Option<bool>,
     prepared: Option<panes::PreparedLocalListing>,
     cache_revision: Option<u64>,
     hardlinks: bool,
     partial: Option<panes::PartialLocalListing>,
-    timing_us: [u64;6],
+    timing_us: [u64; 6],
     /// Entries with Windows reserved device names omitted safely from this
     /// archive listing (the rest of the archive remains navigable).
     skipped_device_names: usize,
@@ -720,7 +879,7 @@ struct Job {
     serial: u64,
     reservation: Option<file_operation::TransferReservation>,
     folder_mutations: Option<pane_chrome::FolderMutationScope>,
-    tree_delete:Option<PathBuf>,
+    tree_delete: Option<PathBuf>,
     /// Apply-to-all conflicts are scoped to one copy job, never shared across
     /// concurrently running copy/move workers.
     conflict_policy: Option<ConflictChoice>,
@@ -732,7 +891,7 @@ struct Job {
     errors: Vec<String>,
     // Comment cleanup is auxiliary to successful deletion. Store one
     // detailed diagnostic and a count, not an unbounded list of warnings.
-    delete_comment_warning:Option<(usize,String)>,
+    delete_comment_warning: Option<(usize, String)>,
     title: String,
     finished: bool,
     /// Clipboard extraction displays a delayed, compact progress panel.
@@ -766,7 +925,7 @@ impl Job {
             serial: 0,
             reservation: None,
             folder_mutations: None,
-            tree_delete:None,
+            tree_delete: None,
             conflict_policy: None,
             receiver,
             cancel,
@@ -774,7 +933,7 @@ impl Job {
             files: 0,
             bytes: 0,
             errors: vec![],
-            delete_comment_warning:None,
+            delete_comment_warning: None,
             title,
             finished: false,
             archive_clipboard_started: None,
@@ -819,7 +978,9 @@ struct PasswordRequest {
     reply: Sender<Option<String>>,
 }
 enum AsyncResult {
-    FtpPasteMovedLocal { sequence: u32 },
+    FtpPasteMovedLocal {
+        sequence: u32,
+    },
     ArchiveClipboardReady {
         location: ArchiveLocation,
         keys: Vec<String>,
@@ -827,7 +988,11 @@ enum AsyncResult {
         sequence_before: u32,
         moving: bool,
     },
-    ArchiveClipboardMoveDone { archive: PathBuf, sequence: u32, remaining: Vec<String> },
+    ArchiveClipboardMoveDone {
+        archive: PathBuf,
+        sequence: u32,
+        remaining: Vec<String>,
+    },
     Text {
         title: String,
         text: String,
@@ -835,9 +1000,9 @@ enum AsyncResult {
 
     Image {
         key: views::ThumbnailKey,
-        cancel:Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
         image: Result<(usize, usize, Vec<u8>), String>,
-        credit:views::ThumbnailCredit,
+        credit: views::ThumbnailCredit,
     },
     Tree {
         /// Shell key (ndr::shell_tree: desktop = empty key).
@@ -848,16 +1013,50 @@ enum AsyncResult {
         directories: Option<Vec<ndr::shell_tree::ShellNode>>,
     },
     /// Original TNXShellChangeNotify thread notification (ThreadNotification 0x7b3830): the folder that panel was watching changed.
-    FolderChanged { pane: usize, path: PathBuf, watch: Arc<native::FolderWatchStop>, queued: Arc<AtomicBool> },
+    FolderChanged {
+        pane: usize,
+        path: PathBuf,
+        watch: Arc<native::FolderWatchStop>,
+        queued: Arc<AtomicBool>,
+    },
     ProtectedItems(file_commands::DeleteRun),
-    DeleteRoute { request:file_commands::DeleteRouteRequest, available:bool },
-    TreeDeleteChecked{path:PathBuf,gone:bool},
-    TreeDestinationChecked{serial:u64,shown:String,path:String,result:folder_tree_dialog::DirectoryCheck},
+    DeleteRoute {
+        request: file_commands::DeleteRouteRequest,
+        available: bool,
+    },
+    TreeDeleteChecked {
+        path: PathBuf,
+        gone: bool,
+    },
+    TreeDestinationChecked {
+        serial: u64,
+        shown: String,
+        path: String,
+        result: folder_tree_dialog::DirectoryCheck,
+    },
     AttributesApplied(pane_commands::AttributeRun),
-    SplitDone { source: PathBuf, outcome: Result<ndr::split::SplitResult, String>, cancelled: bool },
-    JoinDone { count: usize, outcome: Result<(), String>, cancelled: bool },
-    SearchInPane { pane: usize, root: PathBuf, outcome: Result<Vec<Entry>, String>, cancelled: bool, folder_auto_volume:bool },
-    CompareDone(compare_dialog::CompareRun, Result<(Vec<ndr::folder_compare::Difference>, Vec<String>), String>, bool),
+    SplitDone {
+        source: PathBuf,
+        outcome: Result<ndr::split::SplitResult, String>,
+        cancelled: bool,
+    },
+    JoinDone {
+        count: usize,
+        outcome: Result<(), String>,
+        cancelled: bool,
+    },
+    SearchInPane {
+        pane: usize,
+        root: PathBuf,
+        outcome: Result<Vec<Entry>, String>,
+        cancelled: bool,
+        folder_auto_volume: bool,
+    },
+    CompareDone(
+        compare_dialog::CompareRun,
+        Result<(Vec<ndr::folder_compare::Difference>, Vec<String>), String>,
+        bool,
+    ),
     SyncDone(Result<ndr::folder_compare::SyncResult, String>, bool),
     /// Warning box in C# RunSafely style (MessageBox(text, "NDR", warning)).
     Warning(String),
@@ -870,39 +1069,130 @@ enum AsyncResult {
     /// A drive was added or removed (GetLogicalDrives bits changed; original SHCNE_DRIVEADD/DRIVEREMOVED handler FUN_00442bc8).
     DrivesChanged,
     /// Remote command result (site number, command, "host:port", output or error).
-    RemoteCommand { site: String, command: String, host: String, result: Result<String, String> },
+    RemoteCommand {
+        site: String,
+        command: String,
+        host: String,
+        result: Result<String, String>,
+    },
     /// Automatic folder size display result (panel, listing generation, folder, text).
-    FolderSizeHint { pane: usize, path: PathBuf, bytes:u64, cancel: Arc<AtomicBool> },
-    FolderHintBatch { epoch:u64, values:Vec<(PathBuf,u64)> },
-    FolderSizeRow { pane: usize, path: PathBuf, bytes: u64, automatic: bool, complete: bool, watch: Option<Arc<native::FolderSizeWatch>>, stable: bool, scanned: bool, work: ndr::folder_cache::ScanWork, audit_at: Instant, media: native::FolderSizeMedia, cancel: Arc<AtomicBool> },
+    FolderSizeHint {
+        pane: usize,
+        path: PathBuf,
+        bytes: u64,
+        cancel: Arc<AtomicBool>,
+    },
+    FolderHintBatch {
+        epoch: u64,
+        values: Vec<(PathBuf, u64)>,
+    },
+    FolderSizeRow {
+        pane: usize,
+        path: PathBuf,
+        bytes: u64,
+        automatic: bool,
+        complete: bool,
+        watch: Option<Arc<native::FolderSizeWatch>>,
+        stable: bool,
+        scanned: bool,
+        work: ndr::folder_cache::ScanWork,
+        audit_at: Instant,
+        media: native::FolderSizeMedia,
+        cancel: Arc<AtomicBool>,
+    },
     /// Received an update feed.
     /// Update feed result. bool = the silent check at startup (original [+0x54]; for a new version, only the menu bar button).
-    Update(Result<ndr::update::HttpResponse, ndr::update::HttpError>, bool),
+    Update(
+        Result<ndr::update::HttpResponse, ndr::update::HttpError>,
+        bool,
+    ),
     UpdatePackage(Result<PathBuf, String>),
-    UpdateProgress { downloaded: usize, total: usize },
+    UpdateProgress {
+        downloaded: usize,
+        total: usize,
+    },
     UpdatePhase(ndr::update::UpdatePhase),
     /// Info bar disk data (panel, listing generation, (drive letter, free, total)).
-    DiskCapacity { pane: usize, serial: u64, disk: Option<(String, u64, u64)> },
+    DiskCapacity {
+        pane: usize,
+        serial: u64,
+        disk: Option<(String, u64, u64)>,
+    },
     /// A complete set of digests for one file, owned by one checksum dialog.
-    ChecksumDone { serial: u64, index:usize, result:Result<ndr::tools::Checksums,String> },
+    ChecksumDone {
+        serial: u64,
+        index: usize,
+        result: Result<ndr::tools::Checksums, String>,
+    },
     /// Read a shell overlay icon (C# ProcessShellOverlayIcons). None means use the extension icon.
-    OverlayIcon { path: PathBuf, image: Option<(usize, usize, Vec<u8>)> },
+    OverlayIcon {
+        path: PathBuf,
+        image: Option<(usize, usize, Vec<u8>)>,
+    },
     /// Original FUN_004408f8: panel FTP connection succeeded / failed.
-    FtpConnectFinished { pane: usize, serial: u64, request: Box<ftp_pane::PaneConnectRequest>, result: Result<ftp_pane::PaneRemote, String> },
+    FtpConnectFinished {
+        pane: usize,
+        serial: u64,
+        request: Box<ftp_pane::PaneConnectRequest>,
+        result: Result<ftp_pane::PaneRemote, String>,
+    },
     /// An FTP panel new-folder/rename finished (panel, name to place the cursor on, error).
-    FtpEdited { pane: usize, session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>, focus: Option<String>, error: Option<String> },
-    FtpReply { pane: usize, session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>, result: Result<String, String> },
+    FtpEdited {
+        pane: usize,
+        session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>,
+        focus: Option<String>,
+        error: Option<String>,
+    },
+    FtpReply {
+        pane: usize,
+        session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>,
+        result: Result<String, String>,
+    },
     /// An external copy program finished (result, status text afterward, clear the clipboard if this was a paste move).
-    ExternalCopy { result: Result<(), String>, status: Option<String>, clipboard_sequence:Option<u32> },
-    ExternalCopyFallback{sources:Vec<PathBuf>,destination:PathBuf,moving:bool,kind:file_operation::TransferKind,clipboard_sequence:Option<u32>},
-    DestinationRemembered{serial:u64,full:String,utc:String,exists:bool},
-    DestinationChecked{serial:u64,shown:String,path:PathBuf,kind:destination_dialog::DestinationCheckKind,exists:bool},
+    ExternalCopy {
+        result: Result<(), String>,
+        status: Option<String>,
+        clipboard_sequence: Option<u32>,
+    },
+    ExternalCopyFallback {
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        moving: bool,
+        kind: file_operation::TransferKind,
+        clipboard_sequence: Option<u32>,
+    },
+    DestinationRemembered {
+        serial: u64,
+        full: String,
+        utc: String,
+        exists: bool,
+    },
+    DestinationChecked {
+        serial: u64,
+        shown: String,
+        path: PathBuf,
+        kind: destination_dialog::DestinationCheckKind,
+        exists: bool,
+    },
     /// Archive entries were temporarily extracted (panel, archive file, password used, extracted paths, failures "name: error", whether to navigate into it if it is an archive).
-    ArchiveEntriesOpened { pane: usize, archive: PathBuf, password: Option<String>, opened: Vec<PathBuf>, failures: Vec<String>, navigate_archives: bool },
+    ArchiveEntriesOpened {
+        pane: usize,
+        archive: PathBuf,
+        password: Option<String>,
+        opened: Vec<PathBuf>,
+        failures: Vec<String>,
+        navigate_archives: bool,
+    },
     /// An archive extraction running without a job window asks for a password (reply via reply; None if cancelled).
-    ArchivePassword { archive: PathBuf, reply: Sender<Option<String>> },
+    ArchivePassword {
+        archive: PathBuf,
+        reply: Sender<Option<String>>,
+    },
     /// File to view/edit as text (archive entries are temporarily extracted paths).
-    TextSource { path: Result<PathBuf, String>, edit: bool },
+    TextSource {
+        path: Result<PathBuf, String>,
+        edit: bool,
+    },
 }
 struct TextDocument {
     title: String,
@@ -925,7 +1215,7 @@ pub struct App {
     show_results: bool,
     /// The ListFont name and bold/italic currently in the "list" font family (fonts are rebuilt when changed).
     list_font_name: Option<String>,
-    prepared_list_font:Option<startup::PreparedListFont>,
+    prepared_list_font: Option<startup::PreparedListFont>,
     tree_font_name: Option<String>,
     prepared_tree_font: Option<startup::PreparedListFont>,
     tree_font_size: f32,
@@ -951,15 +1241,15 @@ pub struct App {
     /// When a transfer started (for lFTPTransferred's KB/s).
     ftp_started: Option<std::time::Instant>,
     ftp_results: Arc<Mutex<Vec<ftp_pane::FtpResultRow>>>,
-    ftp_result_snapshot:Option<ftp_pane::FtpResultSnapshot>,
+    ftp_result_snapshot: Option<ftp_pane::FtpResultSnapshot>,
     ftp_pause: Arc<AtomicBool>,
     dark: bool,
     listing_tx: Sender<Listing>,
     listing_rx: Receiver<Listing>,
     async_tx: WakeSender<AsyncResult>,
     async_rx: Receiver<AsyncResult>,
-    delete_route_pending:Option<Arc<AtomicBool>>,
-    disk_queues:[main_window::DiskQueue;2],
+    delete_route_pending: Option<Arc<AtomicBool>>,
+    disk_queues: [main_window::DiskQueue; 2],
     job: Option<Job>,
     /// Independent local file jobs; the primary job keeps legacy operations compatible.
     background_jobs: Vec<Job>,
@@ -967,11 +1257,11 @@ pub struct App {
     // their filesystem work with scheduler-managed jobs until the runner returns.
     external_copy_scope: Option<pane_chrome::FolderMutationScope>,
     next_job_serial: u64,
-    destination_history_serial:u64,
-    destination_history_pending:usize,
-    destination_checks:std::collections::HashSet<u64>,
-    destination_history_applied:u64,
-    destination_history_floor:u64,
+    destination_history_serial: u64,
+    destination_history_pending: usize,
+    destination_checks: std::collections::HashSet<u64>,
+    destination_history_applied: u64,
+    destination_history_floor: u64,
     password_request: Option<PasswordRequest>,
     conflict_all: Option<ConflictChoice>,
     text: Option<TextDocument>,
@@ -1023,8 +1313,8 @@ pub struct App {
     images: HashMap<views::ThumbnailKey, views::CachedThumbnail>,
     image_bytes: usize,
     thumbnail_tx: Option<mpsc::SyncSender<views::ThumbnailRequest>>,
-    thumbnail_outstanding:Arc<std::sync::atomic::AtomicUsize>,
-    thumbnail_visible:HashSet<views::ThumbnailKey>,
+    thumbnail_outstanding: Arc<std::sync::atomic::AtomicUsize>,
+    thumbnail_visible: HashSet<views::ThumbnailKey>,
     /// C# FileVisualConverter.IconCache: a small shell icon per extension (lowercase, folder = "<DIR>"). None is remembered if unreadable.
     file_icons: HashMap<String, Option<egui::TextureHandle>>,
     file_icon_used: HashMap<String, Instant>,
@@ -1053,12 +1343,12 @@ pub struct App {
     overlay_pending: HashSet<PathBuf>,
     overlay_last_used: HashMap<PathBuf, Instant>,
     overlay_tx: Option<Sender<(PathBuf, u8)>>,
-    image_requests: HashMap<views::ThumbnailKey,Arc<AtomicBool>>,
+    image_requests: HashMap<views::ThumbnailKey, Arc<AtomicBool>>,
     /// Panel folder tree subfolders: (shell key, hidden folders included) -> children. Because the original miShowHiddenClick (0x4348e0) -> FUN_0048e564 changes
     /// the tree's hidden view (+0x3f8 bit 4) and rebuilds it, this is kept separately per panel hidden view.
     tree_cache: HashMap<(PathBuf, bool), Vec<ndr::shell_tree::ShellNode>>,
     tree_cache_revision: u64,
-    tree_cache_fetched: HashMap<(PathBuf,bool),Instant>,
+    tree_cache_fetched: HashMap<(PathBuf, bool), Instant>,
     folder_browse_cache: folder_tree_dialog::WarmTrees,
     folder_tree_writer: Option<folder_tree_dialog::TreeWriter>,
     /// Desktop root of the panel folder tree (read on first paint).
@@ -1123,15 +1413,15 @@ pub struct App {
     smoke_listing_trace: Vec<serde_json::Value>,
     smoke_listing_painted: usize,
     smoke_partial_lists: u64,
-    smoke_listing_timing: [Option<[u64;7]>;2],
-    smoke_first_listing_ms:[Option<u64>;2],
+    smoke_listing_timing: [Option<[u64; 7]>; 2],
+    smoke_first_listing_ms: [Option<u64>; 2],
     smoke_partial_rows: u64,
-    smoke_structural_lists:u64,
-    smoke_inserted_rows:u64,
-    smoke_removed_rows:u64,
+    smoke_structural_lists: u64,
+    smoke_inserted_rows: u64,
+    smoke_removed_rows: u64,
     smoke_prepared_lists: u64,
-    smoke_shared_preparations:u64,
-    smoke_startup:serde_json::Value,
+    smoke_shared_preparations: u64,
+    smoke_startup: serde_json::Value,
     /// When both panel listings were first fully read in the startup check (ms from start).
     smoke_loaded_ms: Option<u64>,
     /// Diagnostics ("tipwindow" sample): screen position of a separately shown tooltip window (left, top, width, height). Checks whether the window was actually created.
@@ -1141,9 +1431,9 @@ pub struct App {
     /// Bounded short scan lane plus the existing full recursive worker.
     folder_size_queue: pane_chrome::FolderSizeQueue,
     folder_size_workers: bool,
-    folder_size_owner:Option<pane_chrome::FolderWorkerOwner>,
+    folder_size_owner: Option<pane_chrome::FolderWorkerOwner>,
     folder_size_helper_started: bool,
-    folder_worker_stats:Arc<pane_chrome::FolderWorkerStats>,
+    folder_worker_stats: Arc<pane_chrome::FolderWorkerStats>,
     folder_size_shutdown: Arc<AtomicBool>,
     folder_size_purge: Arc<std::sync::atomic::AtomicU64>,
     folder_size_recent_reset: Arc<std::sync::atomic::AtomicU64>,
@@ -1151,10 +1441,10 @@ pub struct App {
     folder_size_done: Vec<Receiver<()>>,
     folder_size_cache: HashMap<PathBuf, pane_chrome::FolderSizeObservation>,
     // Prior-session hints are presentation-only, including across navigation.
-    folder_size_hints: HashMap<PathBuf,(u64,Instant)>,
-    folder_hint_checked: HashMap<PathBuf,Instant>,
+    folder_size_hints: HashMap<PathBuf, (u64, Instant)>,
+    folder_hint_checked: HashMap<PathBuf, Instant>,
     folder_hint_pending: bool,
-    folder_hint_epoch:u64,
+    folder_hint_epoch: u64,
     folder_schedule_turn: usize,
     folder_auto_busy: bool,
     /// Fetch the update feed (C# UpdateHttpClient). Swapped out in tests.
@@ -1171,7 +1461,7 @@ pub struct App {
     save_dialog: ndr::file_dialogs::SaveFileFn,
     /// F12 shortcut window (original fShortcut), only one.
     shortcut_window: Option<shortcut_window::ShortcutWindow>,
-    shortcut_map_cache: std::cell::RefCell<Option<(Option<String>,Arc<compat::ShortcutMap>)>>,
+    shortcut_map_cache: std::cell::RefCell<Option<(Option<String>, Arc<compat::ShortcutMap>)>>,
     /// Clipboard text writer (replaceable so tests never touch the user's real clipboard; C# `_setClipboardText`).
     clipboard_writer: fn(&str) -> Result<(), String>,
     /// Original miEmptyRecycleBinClick: SHEmptyRecycleBinW(window, NULL, 0) (shell confirmation dialog). Tests use a fake.
@@ -1183,7 +1473,7 @@ pub struct App {
     clipboard_files_reader: fn() -> Result<(Vec<PathBuf>, bool), String>,
     /// Network share auth requests from listings received inside a pending refresh (handled by the next poll).
     auth_pending: Vec<usize>,
-    navigation_auth_pending: Vec<(usize,u64,panes::LocalNavigation)>,
+    navigation_auth_pending: Vec<(usize, u64, panes::LocalNavigation)>,
     /// Numpad keys received by the original shortcut table (original name, Shift). raw_input_hook pushes them and keyboard executes them.
     pending_numpad: Vec<(String, bool)>,
     /// A single keyboard command awaiting a fresh, matching local listing.
@@ -1237,16 +1527,16 @@ pub struct App {
     /// Drive list cache of the panel list (original TNXDriveList slot, shared with the listing thread).
     drive_list: Arc<Mutex<panes::DriveListCache>>,
     listing_cache: Arc<ndr::listing_cache::ListingCache>,
-    listing_lanes:[panes::ListingLane;2],
-    network_navigation_lanes:[panes::ListingLane;2],
-    entry_retire:Option<mpsc::SyncSender<Arc<Vec<Entry>>>>,
-    listing_twin:Arc<panes::TwinPreparation>,
+    listing_lanes: [panes::ListingLane; 2],
+    network_navigation_lanes: [panes::ListingLane; 2],
+    entry_retire: Option<mpsc::SyncSender<Arc<Vec<Entry>>>>,
+    listing_twin: Arc<panes::TwinPreparation>,
     drive_cache_pending: bool,
     drive_cache_generation: u64,
     drive_list_seen: u64,
 }
-mod startup;
 mod loading_indicator;
+mod startup;
 pub use startup::StartupApp;
 
 impl App {
@@ -1302,16 +1592,25 @@ impl App {
         // passes a one-shot flag. Also recognize a recent completed managed
         // update from a previous release that did not pass that flag.
         let prior_update = if app.options.smoke_seconds.is_none() {
-            std::env::current_exe().ok().is_some_and(|exe|
-                ndr::update::consume_recent_update(&app.profile.join("cache").join("updates"), ndr::update::current_build(), &exe))
-        } else { false };
+            std::env::current_exe().ok().is_some_and(|exe| {
+                ndr::update::consume_recent_update(
+                    &app.profile.join("cache").join("updates"),
+                    ndr::update::current_build(),
+                    &exe,
+                )
+            })
+        } else {
+            false
+        };
         if app.options.updated || prior_update {
             app.about_command();
         }
         // C# startup: if CheckForUpdatesOnStartup and a feed exists, check for updates (except in the startup check run).
         // The silent check of the original FUN_00441dd8 ([+0x54] == 1): no box; for a new version, only the "New update" button on the menu bar.
         // Original initial value [Operation] checkupdate=1. If there is no feed (UpdateManifestUrl), no check is done.
-        if app.options.smoke_seconds.is_none() && app.settings.flag("CheckForUpdatesOnStartup", true) {
+        if app.options.smoke_seconds.is_none()
+            && app.settings.flag("CheckForUpdatesOnStartup", true)
+        {
             app.start_update_check(true);
         }
         app
@@ -1324,10 +1623,28 @@ impl App {
         Self::from_prepared_context(ctx, options, prepared, true)
     }
 
-    fn from_prepared_context(ctx: &egui::Context, options: Options, prepared: startup::PreparedStartup, foreground: bool) -> Self {
-        let startup::PreparedStartup { profile, settings, error, language, dual, panes_init, resources, language_pack, toolbar,list_font,tree_font,.. } = prepared;
-        let (_,initial_style,initial_size,_)=startup::list_font_config(&settings,&language);
-        let (_,tree_style,tree_size,_)=startup::tree_font_config(&settings,&language);
+    fn from_prepared_context(
+        ctx: &egui::Context,
+        options: Options,
+        prepared: startup::PreparedStartup,
+        foreground: bool,
+    ) -> Self {
+        let startup::PreparedStartup {
+            profile,
+            settings,
+            error,
+            language,
+            dual,
+            panes_init,
+            resources,
+            language_pack,
+            toolbar,
+            list_font,
+            tree_font,
+            ..
+        } = prepared;
+        let (_, initial_style, initial_size, _) = startup::list_font_config(&settings, &language);
+        let (_, tree_style, tree_size, _) = startup::tree_font_config(&settings, &language);
         let [left, right] = panes_init.map(|(tabs, tab, show_hidden)| {
             let mut pane = Pane::new(tabs[tab].clone(), show_hidden);
             pane.tabs = tabs;
@@ -1337,14 +1654,20 @@ impl App {
         // The double-click interval follows the Windows setting (GetDoubleClickTime, default 500ms).
         let (double_ms, _, _) = native::double_click_metrics();
         ctx.options_mut(|o| o.input_options.max_double_click_delay = double_ms as f64 / 1000.0);
-        let palette = system_commands::theme_palette(&settings.text("Theme", ndr::styles::DEFAULT_THEME));
+        let palette =
+            system_commands::theme_palette(&settings.text("Theme", ndr::styles::DEFAULT_THEME));
         let dark = palette.dark();
         ctx.set_theme(palette.egui_theme());
         ctx.set_visuals(system_commands::palette_visuals(&palette));
-        if foreground { set_app_fonts(ctx, None, false, 1.0, &language); }
+        if foreground {
+            set_app_fonts(ctx, None, false, 1.0, &language);
+        }
         let (listing_tx, listing_rx) = mpsc::channel();
         let (async_tx, async_rx) = mpsc::channel();
-        let async_tx = WakeSender { tx: async_tx, ctx: ctx.clone() };
+        let async_tx = WakeSender {
+            tx: async_tx,
+            ctx: ctx.clone(),
+        };
         let active = usize::from(settings.flag("StartWithRightPaneActive", false));
         let mut app = Self {
             options,
@@ -1359,11 +1682,11 @@ impl App {
             pane_message: None,
             show_results: false,
             list_font_name: None,
-            prepared_list_font:list_font,
-            tree_font_name:None,
-            prepared_tree_font:tree_font,
-            tree_font_size:tree_size,
-            tree_font_style:tree_style,
+            prepared_list_font: list_font,
+            tree_font_name: None,
+            prepared_tree_font: tree_font,
+            tree_font_size: tree_size,
+            tree_font_style: tree_style,
             list_font_style: initial_style,
             window_bounds: None,
             window_maximized: None,
@@ -1375,24 +1698,24 @@ impl App {
             drive_watch_stop: Arc::new(AtomicBool::new(false)),
             ftp_started: None,
             ftp_results: Arc::new(Mutex::new(Vec::new())),
-            ftp_result_snapshot:None,
+            ftp_result_snapshot: None,
             ftp_pause: Arc::new(AtomicBool::new(false)),
             dark,
             listing_tx,
             listing_rx,
             async_tx,
             async_rx,
-            delete_route_pending:None,
-            disk_queues:Default::default(),
+            delete_route_pending: None,
+            disk_queues: Default::default(),
             job: None,
             background_jobs: Vec::new(),
             external_copy_scope: None,
             next_job_serial: 0,
-            destination_history_serial:0,
-            destination_history_pending:0,
-            destination_checks:Default::default(),
-            destination_history_applied:0,
-            destination_history_floor:0,
+            destination_history_serial: 0,
+            destination_history_pending: 0,
+            destination_checks: Default::default(),
+            destination_history_applied: 0,
+            destination_history_floor: 0,
             password_request: None,
             conflict_all: None,
             text: None,
@@ -1430,8 +1753,8 @@ impl App {
             images: HashMap::new(),
             image_bytes: 0,
             thumbnail_tx: None,
-            thumbnail_outstanding:Default::default(),
-            thumbnail_visible:HashSet::new(),
+            thumbnail_outstanding: Default::default(),
+            thumbnail_visible: HashSet::new(),
             file_icons: HashMap::new(),
             file_icon_used: HashMap::new(),
             file_icon_failed_at: HashMap::new(),
@@ -1472,11 +1795,15 @@ impl App {
             vault_transfer: None,
             vault_clipboard: None,
             crumb_cache: Default::default(),
-            folder_size_queue: Arc::new((Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new(),Mutex::new(HashMap::new()))),
+            folder_size_queue: Arc::new((
+                Mutex::new(std::collections::VecDeque::new()),
+                std::sync::Condvar::new(),
+                Mutex::new(HashMap::new()),
+            )),
             folder_size_workers: false,
-            folder_size_owner:None,
-            folder_size_helper_started:false,
-            folder_worker_stats:Arc::new(pane_chrome::FolderWorkerStats::default()),
+            folder_size_owner: None,
+            folder_size_helper_started: false,
+            folder_worker_stats: Arc::new(pane_chrome::FolderWorkerStats::default()),
             folder_size_shutdown: Arc::new(AtomicBool::new(false)),
             folder_size_purge: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             folder_size_recent_reset: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1484,10 +1811,10 @@ impl App {
             folder_size_done: Vec::new(),
             folder_size_cache: HashMap::new(),
             folder_size_hints: HashMap::new(),
-            folder_hint_checked:HashMap::new(),
-            folder_hint_pending:false,
-            folder_hint_epoch:0,
-            folder_schedule_turn:0,
+            folder_hint_checked: HashMap::new(),
+            folder_hint_pending: false,
+            folder_hint_epoch: 0,
+            folder_schedule_turn: 0,
             folder_auto_busy: false,
             file_drag: None,
             native_drag_reset: None,
@@ -1512,13 +1839,15 @@ impl App {
             smoke_listing_trace: Vec::new(),
             smoke_listing_painted: 0,
             smoke_partial_lists: 0,
-            smoke_listing_timing:[None,None],
-            smoke_first_listing_ms:[None,None],
+            smoke_listing_timing: [None, None],
+            smoke_first_listing_ms: [None, None],
             smoke_partial_rows: 0,
-            smoke_structural_lists:0,smoke_inserted_rows:0,smoke_removed_rows:0,
+            smoke_structural_lists: 0,
+            smoke_inserted_rows: 0,
+            smoke_removed_rows: 0,
             smoke_prepared_lists: 0,
-            smoke_shared_preparations:0,
-            smoke_startup:serde_json::Value::Null,
+            smoke_shared_preparations: 0,
+            smoke_startup: serde_json::Value::Null,
             smoke_loaded_ms: None,
             smoke_tip_window: None,
             applied_alpha: -1.0,
@@ -1529,11 +1858,23 @@ impl App {
             program_runner: file_operation::run_program,
             save_dialog: ndr::file_dialogs::save_file,
             shortcut_window: None,
-            shortcut_map_cache:Default::default(),
+            shortcut_map_cache: Default::default(),
             clipboard_writer: native::clipboard_text,
-            shell_recycle_emptier: if cfg!(test) { || Err("not in tests".into()) } else { native::empty_recycle_bin_with_shell_ui },
-            file_clipboard: if cfg!(test) { |_, _| Ok(()) } else { native::clipboard_files },
-            clipboard_files_reader: if cfg!(test) { || Ok((vec![], false)) } else { native::read_clipboard_files },
+            shell_recycle_emptier: if cfg!(test) {
+                || Err("not in tests".into())
+            } else {
+                native::empty_recycle_bin_with_shell_ui
+            },
+            file_clipboard: if cfg!(test) {
+                |_, _| Ok(())
+            } else {
+                native::clipboard_files
+            },
+            clipboard_files_reader: if cfg!(test) {
+                || Ok((vec![], false))
+            } else {
+                native::read_clipboard_files
+            },
             auth_pending: Vec::new(),
             navigation_auth_pending: Vec::new(),
             pending_numpad: Vec::new(),
@@ -1544,9 +1885,21 @@ impl App {
             pending_shell_menu: None,
             current_directory: None,
             folder_picker: ndr::file_dialogs::browse_folder,
-            network_picker: if cfg!(test) { |_, _| None } else { ndr::file_dialogs::browse_network },
-            color_picker: if cfg!(test) { |_| None } else { native::choose_color },
-            font_picker: if cfg!(test) { |_, _, _| None } else { native::choose_font },
+            network_picker: if cfg!(test) {
+                |_, _| None
+            } else {
+                ndr::file_dialogs::browse_network
+            },
+            color_picker: if cfg!(test) {
+                |_| None
+            } else {
+                native::choose_color
+            },
+            font_picker: if cfg!(test) {
+                |_, _, _| None
+            } else {
+                native::choose_font
+            },
             popup: None,
             menu_access: None,
             menu_letter: None,
@@ -1564,11 +1917,15 @@ impl App {
             remote_hooks: remote_window::RemoteHooks::default(),
             drive_cache: None,
             drive_list: Default::default(),
-            listing_cache: if cfg!(test){Default::default()}else{ndr::listing_cache::ListingCache::managed()},
-            listing_lanes:Default::default(),
-            network_navigation_lanes:Default::default(),
-            entry_retire:None,
-            listing_twin:Default::default(),
+            listing_cache: if cfg!(test) {
+                Default::default()
+            } else {
+                ndr::listing_cache::ListingCache::managed()
+            },
+            listing_lanes: Default::default(),
+            network_navigation_lanes: Default::default(),
+            entry_retire: None,
+            listing_twin: Default::default(),
             drive_cache_pending: false,
             drive_cache_generation: 0,
             drive_list_seen: 0,
@@ -1611,10 +1968,23 @@ impl App {
     }
     /// The original/C# "Use transparent menus" (UseMenuAlpha, default on): when on, dims this frame's menu layers to MENU_ALPHA.
     fn fade_menus(&self, ctx: &egui::Context) {
-        fade_foreground_layers(ctx, if self.settings.flag("UseMenuAlpha", true) { MENU_ALPHA } else { 1.0 });
+        fade_foreground_layers(
+            ctx,
+            if self.settings.flag("UseMenuAlpha", true) {
+                MENU_ALPHA
+            } else {
+                1.0
+            },
+        );
     }
     /// Track window state (kept separate so it is testable). Changes nothing while minimized; updates position/size only for a normal window.
-    fn track_window(&mut self, outer: Option<egui::Rect>, inner: Option<egui::Rect>, maximized: Option<bool>, minimized: Option<bool>) {
+    fn track_window(
+        &mut self,
+        outer: Option<egui::Rect>,
+        inner: Option<egui::Rect>,
+        maximized: Option<bool>,
+        minimized: Option<bool>,
+    ) {
         if minimized == Some(true) {
             return;
         }
@@ -1639,8 +2009,15 @@ impl App {
         }
         // C# Closing: if WindowState is Normal, WindowLeft/Top/Width/Height, and always WindowMaximized and HasWindowBounds = true.
         if let Some((position, size)) = self.window_bounds {
-            for (key, value) in [("WindowLeft", position.x), ("WindowTop", position.y), ("WindowWidth", size.x), ("WindowHeight", size.y)] {
-                self.settings.values.insert(key.into(), serde_json::json!(value.round()));
+            for (key, value) in [
+                ("WindowLeft", position.x),
+                ("WindowTop", position.y),
+                ("WindowWidth", size.x),
+                ("WindowHeight", size.y),
+            ] {
+                self.settings
+                    .values
+                    .insert(key.into(), serde_json::json!(value.round()));
             }
         }
         if let Some(maximized) = self.window_maximized {
@@ -1655,7 +2032,9 @@ impl App {
                 let (path, tabs, selected) = self.panes[i].persisted_local_tabs();
                 self.settings.set_text(&format!("{name}Path"), path);
                 self.settings.set_strings(&format!("{name}Tabs"), tabs);
-                self.settings.values.insert(format!("Selected{name}Tab"), serde_json::json!(selected));
+                self.settings
+                    .values
+                    .insert(format!("Selected{name}Tab"), serde_json::json!(selected));
             }
             self.settings
                 .set_flag(&format!("{name}ShowHiddenFiles"), self.panes[i].show_hidden);
@@ -1663,7 +2042,8 @@ impl App {
         self.settings.set_text("Language", &self.language);
         // Theme and operating-system appearance are independent.
         self.settings.set_flag("DualPaneMode", self.dual);
-        let any_tree = self.settings.flag("ShowLeftFolderTree", false) || self.settings.flag("ShowRightFolderTree", false);
+        let any_tree = self.settings.flag("ShowLeftFolderTree", false)
+            || self.settings.flag("ShowRightFolderTree", false);
         self.settings.set_flag("ShowFolderTree", any_tree);
         match self.settings.save(&self.profile.join("settings.json")) {
             Ok(()) => {
@@ -1683,7 +2063,9 @@ impl App {
             return;
         }
         self.close_asking = true;
-        let title = self.language_pack.text("RES.TITLE_INFO", "nexusfile Information");
+        let title = self
+            .language_pack
+            .text("RES.TITLE_INFO", "nexusfile Information");
         let text = self.language_pack.text("RES.STILL_HAVE_OPERATION", "There is an working operation.\nDo you really want to quit this operation and close the program?");
         self.system_box(&title, &text, 0x2124, |app, answer, _| {
             app.close_asking = false;
@@ -1702,21 +2084,28 @@ impl App {
         // Parked connections own their own browse LRU. Retire expired
         // snapshots even while the visible pane is local or another server.
         for pane in &self.panes {
-            let parked = pane.remote_tabs.values().filter_map(|tab| match &tab.state {
-                ftp_pane::RemoteTabState::Parked { remote, .. } => Some(remote),
-                _ => None,
-            });
+            let parked = pane
+                .remote_tabs
+                .values()
+                .filter_map(|tab| match &tab.state {
+                    ftp_pane::RemoteTabState::Parked { remote, .. } => Some(remote),
+                    _ => None,
+                });
             for remote in pane.remote.iter().chain(parked) {
-                if let Ok(mut fs) = remote.fs.try_lock() { fs.prune_browse_cache(now); }
+                if let Ok(mut fs) = remote.fs.try_lock() {
+                    fs.prune_browse_cache(now);
+                }
             }
         }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if !self.folder_browse_cache.is_empty(){
+        if !self.folder_browse_cache.is_empty() {
             // Access/insert already prune synchronously; closed warm trees
             // need only the same 30-second idle maintenance as other caches.
-            ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
+            ctx.request_repaint_after(
+                Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()),
+            );
         }
         // Observe a newly-started foreground job before consuming its
         // completion event, even for very short copy/move operations.
@@ -1727,39 +2116,61 @@ impl App {
             self.folder_browse_cache.prune();
             // Drop expired browse snapshots during idle maintenance without
             // waiting on a connection performing network I/O.
-            let now=Instant::now();
+            let now = Instant::now();
             self.prune_remote_browse_caches(now);
-            if self.skin_crumb_menu.is_none()&&!egui::Popup::is_any_open(ctx){self.crumb_cache.prune_idle(now);}
+            if self.skin_crumb_menu.is_none() && !egui::Popup::is_any_open(ctx) {
+                self.crumb_cache.prune_idle(now);
+            }
             self.folder_size_prune_at = now;
         }
-        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||!self.crumb_cache.is_empty()
-            ||ndr::folder_index::shared().has_retained_snapshots()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
-            ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
+        if !self.folder_size_cache.is_empty()
+            || !self.tree_cache.is_empty()
+            || !self.crumb_cache.is_empty()
+            || ndr::folder_index::shared().has_retained_snapshots()
+            || self
+                .panes
+                .iter()
+                .any(|pane| pane.remote.is_some() || !pane.remote_tabs.is_empty())
+        {
+            ctx.request_repaint_after(
+                Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()),
+            );
         }
         let mut auth_panes = std::mem::take(&mut self.auth_pending);
         // A heavy directory copy can trigger bursts of watcher/listing
         // notifications. Keep the UI frame bounded instead of applying all
         // queued filesystem changes before handling pointer input.
-        let mut applied=0;
-        while applied<16{
-            let Ok(listing)=self.listing_rx.try_recv()else{break};
-            self.apply_listing(listing,&mut auth_panes);
-            applied+=1;
+        let mut applied = 0;
+        while applied < 16 {
+            let Ok(listing) = self.listing_rx.try_recv() else {
+                break;
+            };
+            self.apply_listing(listing, &mut auth_panes);
+            applied += 1;
         }
-        if applied==16{ctx.request_repaint();}
+        if applied == 16 {
+            ctx.request_repaint();
+        }
         self.after_listings(auth_panes, ctx);
         // A slow provider may complete after the ordinary directory rows.
         // Reconcile only the drive suffix after pending results settle.
         if !cfg!(test) && self.panes.iter().all(|p| !p.loading) {
-            if let Some((revision, items)) = panes::DriveListCache::update_since(&self.drive_list, self.drive_list_seen) {
+            if let Some((revision, items)) =
+                panes::DriveListCache::update_since(&self.drive_list, self.drive_list_seen)
+            {
                 self.drive_list_seen = revision;
                 self.update_destination_drives(&items);
                 self.update_folder_tree_drives(&items);
                 if self.settings.flag("ShowDriveList", true) {
                     for index in 0..self.panes.len() {
-                        if self.panes[index].remote.is_none() && self.panes[index].archive.is_none() && self.panes[index].vault.is_none() {
+                        if self.panes[index].remote.is_none()
+                            && self.panes[index].archive.is_none()
+                            && self.panes[index].vault.is_none()
+                        {
                             if self.apply_drive_snapshot(index, &items) {
-                                if self.settings.flag("ShowFolderDiskInfoBar", true) { self.update_disk_capacity(index); }
+                                if self.settings.flag("ShowFolderDiskInfoBar", true) {
+                                    self.update_disk_capacity(index);
+                                }
                             } else {
                                 // Recover only an inconsistent or failed view.
                                 let typed = std::mem::take(&mut self.typed_search[index]);
@@ -1771,7 +2182,8 @@ impl App {
                 }
             }
         }
-        self.listing_twin.retire_ready(self.panes.iter().all(|p|!p.loading));
+        self.listing_twin
+            .retire_ready(self.panes.iter().all(|p| !p.loading));
         self.update_folder_watches(ctx);
     }
 
@@ -1783,13 +2195,14 @@ impl App {
             let wanted = self.watch_wanted(index);
             let watching = wanted.is_some();
             if self.panes[index].watch.as_ref().map(|(p, _)| p.as_path()) != wanted {
-                let owned=wanted.map(Path::to_path_buf);
+                let owned = wanted.map(Path::to_path_buf);
                 self.arm_folder_watch(index, owned, ctx);
             }
             if let Some((due, _)) = self.panes[index].change_due {
                 if due <= now {
                     if self.panes[index].loading {
-                        self.panes[index].change_due = Some((now + FOLDER_CHANGE_BUSY_RETRY, FOLDER_CHANGE_RESTART_LIMIT));
+                        self.panes[index].change_due =
+                            Some((now + FOLDER_CHANGE_BUSY_RETRY, FOLDER_CHANGE_RESTART_LIMIT));
                         ctx.request_repaint_after(FOLDER_CHANGE_BUSY_RETRY);
                     } else {
                         self.panes[index].change_due = None;
@@ -1804,13 +2217,15 @@ impl App {
             } else if watching && !self.folder_auto_busy {
                 // A write through another hard-link name need not notify
                 // this directory. Only panes with observed links poll.
-                if let Some(due)=self.panes[index].link_recheck {
-                    if due<=now&&!self.panes[index].loading {
-                        self.panes[index].link_recheck=Some(now+Duration::from_secs(5));
-                        let typed=std::mem::take(&mut self.typed_search[index]);
+                if let Some(due) = self.panes[index].link_recheck {
+                    if due <= now && !self.panes[index].loading {
+                        self.panes[index].link_recheck = Some(now + Duration::from_secs(5));
+                        let typed = std::mem::take(&mut self.typed_search[index]);
                         self.refresh_after_folder_change(index);
-                        self.typed_search[index]=typed;
-                    }else if !self.panes[index].loading{ctx.request_repaint_after(due.saturating_duration_since(now));}
+                        self.typed_search[index] = typed;
+                    } else if !self.panes[index].loading {
+                        ctx.request_repaint_after(due.saturating_duration_since(now));
+                    }
                 }
             }
         }
@@ -1819,151 +2234,257 @@ impl App {
     /// Folder to watch: if watching is on and it is a local folder (not archive/FTP/My PC), that folder.
     fn watch_wanted(&self, index: usize) -> Option<&Path> {
         let pane = &self.panes[index];
-        (self.watch_folders && pane.vault.is_none() && pane.archive.is_none() && pane.remote.is_none() && !panes::is_drives(&pane.path)).then_some(pane.path.as_path())
+        (self.watch_folders
+            && pane.vault.is_none()
+            && pane.archive.is_none()
+            && pane.remote.is_none()
+            && !panes::is_drives(&pane.path))
+        .then_some(pane.path.as_path())
     }
 
     /// Stop the current watch (original FreeThread) and, if `wanted` exists, open a new watcher thread (original ResetThread -> FindFirstChangeNotificationW).
     /// A new watch only reports changes after it is opened. Pending changes (change_due) are also discarded (original Clear).
-    pub(super) fn arm_folder_watch(&mut self, index: usize, wanted: Option<PathBuf>, ctx: &egui::Context) {
-        let other=1-index;
-        if let Some((_,stop))=self.panes[index].watch.take(){
+    pub(super) fn arm_folder_watch(
+        &mut self,
+        index: usize,
+        wanted: Option<PathBuf>,
+        ctx: &egui::Context,
+    ) {
+        let other = 1 - index;
+        if let Some((_, stop)) = self.panes[index].watch.take() {
             // A same-directory WSL watcher can be shared by both panes.
             // Cancel only after its final subscriber navigates away.
-            if !self.panes[other].watch.as_ref().is_some_and(|(_,current)|Arc::ptr_eq(current,&stop)){
+            if !self.panes[other]
+                .watch
+                .as_ref()
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, &stop))
+            {
                 stop.cancel();
             }
         }
-        self.panes[index].change_due=None;
-        if let Some(path)=wanted{
-            if fsops::is_wsl_unc(&path)&&self.watch_wanted(other)==Some(path.as_path()){
-                if let Some((_,stop))=self.panes[other].watch.as_ref().filter(|(p,_)|p==&path){
-                    self.panes[index].watch=Some((path,stop.clone()));
+        self.panes[index].change_due = None;
+        if let Some(path) = wanted {
+            if fsops::is_wsl_unc(&path) && self.watch_wanted(other) == Some(path.as_path()) {
+                if let Some((_, stop)) =
+                    self.panes[other].watch.as_ref().filter(|(p, _)| p == &path)
+                {
+                    self.panes[index].watch = Some((path, stop.clone()));
                     return;
                 }
             }
             let stop = Arc::new(native::FolderWatchStop::new());
-            let (tx, watched, repaint, token) = (self.async_tx.clone(), path.clone(), ctx.clone(), stop.clone());
+            let (tx, watched, repaint, token) = (
+                self.async_tx.clone(),
+                path.clone(),
+                ctx.clone(),
+                stop.clone(),
+            );
             let queued = Arc::new(AtomicBool::new(false));
             native::spawn_folder_watch(path.clone(), stop.clone(), move || {
-                if !queued.swap(true, Ordering::AcqRel) && tx.send(AsyncResult::FolderChanged {
-                    pane: index, path: watched.clone(), watch: token.clone(), queued: queued.clone(),
-                }).is_ok() {
+                if !queued.swap(true, Ordering::AcqRel)
+                    && tx
+                        .send(AsyncResult::FolderChanged {
+                            pane: index,
+                            path: watched.clone(),
+                            watch: token.clone(),
+                            queued: queued.clone(),
+                        })
+                        .is_ok()
+                {
                     repaint.request_repaint();
                 }
             });
-            self.panes[index].watch=Some((path,stop));
+            self.panes[index].watch = Some((path, stop));
         }
     }
 
     /// Keep the original coalescing semantics, but use the shorter bounded delay.
     /// Notifications from a stopped old watch (the one before the new watch opened on re-read) are discarded.
-    pub(super) fn folder_changed(&mut self, index: usize, path: &Path, watch: &Arc<native::FolderWatchStop>) {
-        if index>=self.panes.len(){return;}
-        let now=Instant::now();
+    pub(super) fn folder_changed(
+        &mut self,
+        index: usize,
+        path: &Path,
+        watch: &Arc<native::FolderWatchStop>,
+    ) {
+        if index >= self.panes.len() {
+            return;
+        }
+        let now = Instant::now();
         // A WSL notification is associated with the shared token, not with
         // the pane which originally started the worker. Stale tokens cannot
         // wake a pane that navigated or reopened the directory.
-        let shared=fsops::is_wsl_unc(path);
-        for (i,pane) in self.panes.iter_mut().enumerate(){
-            if (shared||i==index)&&pane.watch.as_ref().is_some_and(|(p,current)|p==path&&Arc::ptr_eq(current,watch)){
-                pane.change_due=folder_change_due(now,pane.change_due);
+        let shared = fsops::is_wsl_unc(path);
+        for (i, pane) in self.panes.iter_mut().enumerate() {
+            if (shared || i == index)
+                && pane
+                    .watch
+                    .as_ref()
+                    .is_some_and(|(p, current)| p == path && Arc::ptr_eq(current, watch))
+            {
+                pane.change_due = folder_change_due(now, pane.change_due);
             }
         }
     }
     /// Puts one result of the listing thread into the pane (shared by poll and the waiting refresh, like the original).
-    fn retire_ordinary_listing(&mut self,old:Arc<Vec<Entry>>){
-        if old.len()<4096||Arc::strong_count(&old)!=1{return;}
-        if self.entry_retire.is_none(){
-            let (tx,rx)=mpsc::sync_channel::<Arc<Vec<Entry>>>(1);
-            if thread::Builder::new().name("ndr-entry-retire".into()).spawn(move||{
-                for entries in rx{drop(entries);}
-            }).is_err(){return;}
-            self.entry_retire=Some(tx);
+    fn retire_ordinary_listing(&mut self, old: Arc<Vec<Entry>>) {
+        if old.len() < 4096 || Arc::strong_count(&old) != 1 {
+            return;
         }
-        if let Err(error)=self.entry_retire.as_ref().unwrap().try_send(old){
-            if matches!(error,mpsc::TrySendError::Disconnected(_)){self.entry_retire=None;}
+        if self.entry_retire.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<Arc<Vec<Entry>>>(1);
+            if thread::Builder::new()
+                .name("ndr-entry-retire".into())
+                .spawn(move || {
+                    for entries in rx {
+                        drop(entries);
+                    }
+                })
+                .is_err()
+            {
+                return;
+            }
+            self.entry_retire = Some(tx);
+        }
+        if let Err(error) = self.entry_retire.as_ref().unwrap().try_send(old) {
+            if matches!(error, mpsc::TrySendError::Disconnected(_)) {
+                self.entry_retire = None;
+            }
             drop(error);
         }
     }
-    fn share_verified_local_entries(&mut self,index:usize){
-        let (left,right)=self.panes.split_at_mut(1);
-        let (pane,other)=if index==0{(&mut left[0],&right[0])}else{(&mut right[0],&left[0])};
-        let ordinary=|p:&Pane|!p.loading&&p.error.is_none()&&p.remote.is_none()&&p.archive.is_none()&&p.vault.is_none()
-            &&!panes::is_drives(&p.path)&&p.entry_share_revision==Some(p.thumb_content_revision);
-        if !ordinary(pane)||!ordinary(other)||pane.path.as_os_str()!=other.path.as_os_str(){return;}
-        if pane.entries.len()<4096||Arc::ptr_eq(&pane.entries.0,&other.entries.0)||!pane.entries.exact_eq(&other.entries){return;}
+    fn share_verified_local_entries(&mut self, index: usize) {
+        let (left, right) = self.panes.split_at_mut(1);
+        let (pane, other) = if index == 0 {
+            (&mut left[0], &right[0])
+        } else {
+            (&mut right[0], &left[0])
+        };
+        let ordinary = |p: &Pane| {
+            !p.loading
+                && p.error.is_none()
+                && p.remote.is_none()
+                && p.archive.is_none()
+                && p.vault.is_none()
+                && !panes::is_drives(&p.path)
+                && p.entry_share_revision == Some(p.thumb_content_revision)
+        };
+        if !ordinary(pane) || !ordinary(other) || pane.path.as_os_str() != other.path.as_os_str() {
+            return;
+        }
+        if pane.entries.len() < 4096
+            || Arc::ptr_eq(&pane.entries.0, &other.entries.0)
+            || !pane.entries.exact_eq(&other.entries)
+        {
+            return;
+        }
         // The cache's 100k-row bound is unrelated to exact equality of
         // two already-materialized local snapshots. Retire the duplicate
         // vector off the UI thread, with one bounded retirement slot.
-        if self.entry_retire.is_none(){
-            let (tx,rx)=mpsc::sync_channel::<Arc<Vec<Entry>>>(1);
-            if thread::Builder::new().name("ndr-entry-retire".into()).spawn(move||{
-                for entries in rx{drop(entries);}
-            }).is_err(){return;}
-            self.entry_retire=Some(tx);
+        if self.entry_retire.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<Arc<Vec<Entry>>>(1);
+            if thread::Builder::new()
+                .name("ndr-entry-retire".into())
+                .spawn(move || {
+                    for entries in rx {
+                        drop(entries);
+                    }
+                })
+                .is_err()
+            {
+                return;
+            }
+            self.entry_retire = Some(tx);
         }
-        let old=std::mem::replace(&mut pane.entries.0,other.entries.0.clone());
-        match self.entry_retire.as_ref().unwrap().try_send(old){
-            Ok(())=>{},
-            Err(mpsc::TrySendError::Full(old))=>pane.entries.0=old,
-            Err(mpsc::TrySendError::Disconnected(old))=>{pane.entries.0=old;self.entry_retire=None;},
+        let old = std::mem::replace(&mut pane.entries.0, other.entries.0.clone());
+        match self.entry_retire.as_ref().unwrap().try_send(old) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(old)) => pane.entries.0 = old,
+            Err(mpsc::TrySendError::Disconnected(old)) => {
+                pane.entries.0 = old;
+                self.entry_retire = None;
+            }
         }
     }
     fn apply_listing(&mut self, listing: Listing, auth_panes: &mut Vec<usize>) {
         if self.panes[listing.pane].generation != listing.generation {
             return;
         }
-        let applying=Instant::now();
-        let index=listing.pane;
-        let timing=listing.timing_us;
-        if let Some(mut request)=self.panes[index].pending_local_navigation.take(){
+        let applying = Instant::now();
+        let index = listing.pane;
+        let timing = listing.timing_us;
+        if let Some(mut request) = self.panes[index].pending_local_navigation.take() {
             // Never change the committed location until enumeration succeeds.
-            if !request.matches_pane(&self.panes[index]){
-                self.panes[index].loading=false;
+            if !request.matches_pane(&self.panes[index]) {
+                self.panes[index].loading = false;
                 return;
             }
-            if let Err(error)=&listing.result{
-                self.panes[index].loading=false;
-                self.panes[index].address=self.panes[index].path.to_string_lossy().into_owned();
-                if request.fallback_for_missing(error){
-                    self.retry_local_navigation(index,request);
-                }else if request.may_prompt_credentials(error){
-                    self.navigation_auth_pending.push((index,listing.generation,request));
-                }else{
-                    self.local_navigation_failed(&request.target,error);
+            if let Err(error) = &listing.result {
+                self.panes[index].loading = false;
+                self.panes[index].address = self.panes[index].path.to_string_lossy().into_owned();
+                if request.fallback_for_missing(error) {
+                    self.retry_local_navigation(index, request);
+                } else if request.may_prompt_credentials(error) {
+                    self.navigation_auth_pending
+                        .push((index, listing.generation, request));
+                } else {
+                    self.local_navigation_failed(&request.target, error);
                 }
                 return;
             }
-            if listing.prepared.as_ref().is_some_and(|prepared|prepared.plan!=panes::LocalListingPlan::capture(self,index)){
-                self.retry_local_navigation(index,request);
+            if listing.prepared.as_ref().is_some_and(|prepared| {
+                prepared.plan != panes::LocalListingPlan::capture(self, index)
+            }) {
+                self.retry_local_navigation(index, request);
                 return;
             }
-            self.commit_local_navigation(index,request);
+            self.commit_local_navigation(index, request);
         }
-        if let Ok(entries)=listing.result.as_ref(){
-            let pane=&self.panes[index];
-            let rows=if listing.partial.is_some(){&pane.entries}else{entries};
-            let discover=listing.cache_revision.is_some()&&rows.len()<=ndr::listing_cache::ALIAS_FULL_AUDIT_ROWS+1
-                &&rows.iter().any(|e|!e.is_dir&&!e.drive&&e.attributes&0x400==0);
+        if let Ok(entries) = listing.result.as_ref() {
+            let pane = &self.panes[index];
+            let rows = if listing.partial.is_some() {
+                &pane.entries
+            } else {
+                entries
+            };
+            let discover = listing.cache_revision.is_some()
+                && rows.len() <= ndr::listing_cache::ALIAS_FULL_AUDIT_ROWS + 1
+                && rows
+                    .iter()
+                    .any(|e| !e.is_dir && !e.drive && e.attributes & 0x400 == 0);
             // A large cached listing gets a sparse full audit, not a
             // 12-second full enumeration. The 30s cache age ensures an
             // authoritative read after that deadline.
-            let interval=if listing.hardlinks{Some(5)}else if discover{
-                Some(if rows.len()<=ndr::listing_cache::ALIAS_AUDIT_ROWS+1{12}else{120})
-            }else{None};
-            self.panes[index].link_recheck=interval.map(|seconds|Instant::now()+Duration::from_secs(seconds));
-        }else{self.panes[index].link_recheck=None;}
-        if listing.partial.is_some(){
-            if let Some(local)=listing.folder_auto_volume{self.panes[index].folder_auto_volume=Some(local);}
+            let interval = if listing.hardlinks {
+                Some(5)
+            } else if discover {
+                Some(if rows.len() <= ndr::listing_cache::ALIAS_AUDIT_ROWS + 1 {
+                    12
+                } else {
+                    120
+                })
+            } else {
+                None
+            };
+            self.panes[index].link_recheck =
+                interval.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+        } else {
+            self.panes[index].link_recheck = None;
+        }
+        if listing.partial.is_some() {
+            if let Some(local) = listing.folder_auto_volume {
+                self.panes[index].folder_auto_volume = Some(local);
+            }
             // Any ambiguity initiates a full enumeration inside this helper.
-            if self.try_apply_partial_listing(listing){
+            if self.try_apply_partial_listing(listing) {
                 self.crumb_cache.clear();
-                self.record_listing_timing(index,timing,applying);
+                self.record_listing_timing(index, timing, applying);
             }
             return;
         }
-        self.panes[listing.pane].local_snapshot=None;
-        if listing.prepared.as_ref().is_some_and(|prepared| prepared.plan != panes::LocalListingPlan::capture(self, listing.pane)) {
+        self.panes[listing.pane].local_snapshot = None;
+        if listing.prepared.as_ref().is_some_and(|prepared| {
+            prepared.plan != panes::LocalListingPlan::capture(self, listing.pane)
+        }) {
             // The original received order matters for "None" and stable
             // ties. Never re-sort a stale worker ordering after an option
             // changed; obtain a fresh listing with the new snapshot.
@@ -1978,19 +2499,29 @@ impl App {
         // diagnostic in the status bar instead.
         if let (Some(location), Err(error)) = (&self.panes[listing.pane].archive, &listing.result) {
             let archive = location.file.clone();
-            let template = self.catalog("NDR.UI_ARCHIVE_REOPEN_FAILED", "압축파일을 열지 못해 이전 폴더로 돌아왔습니다: %s (%s)", "Could not open archive; returned to the containing folder: %s (%s)");
+            let template = self.catalog(
+                "NDR.UI_ARCHIVE_REOPEN_FAILED",
+                "압축파일을 열지 못해 이전 폴더로 돌아왔습니다: %s (%s)",
+                "Could not open archive; returned to the containing folder: %s (%s)",
+            );
             let message = ndr::markup::substitute(&template, &[&archive.to_string_lossy(), error]);
-            let parent = archive.parent().map(Path::to_path_buf).unwrap_or_else(|| self.panes[listing.pane].path.clone());
+            let parent = archive
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.panes[listing.pane].path.clone());
             self.panes[listing.pane].archive = None;
             self.panes[listing.pane].error = None;
-            self.pending_focus[listing.pane] = archive.file_name().map(|name| name.to_string_lossy().into_owned());
+            self.pending_focus[listing.pane] = archive
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
             self.navigate(listing.pane, parent, false);
             self.status = message;
             return;
         }
         if listing.skipped_device_names > 0 {
             let template = self.catalog("NDR.UI_ARCHIVE_DEVICES_HIDDEN", "Windows 예약 장치명 항목 %d개를 숨겼습니다. 나머지 파일은 탐색·복사할 수 있습니다. 원본 압축파일은 변경되지 않습니다.", "%d Windows reserved-device archive entries hidden; remaining files can be browsed/copied. Original archive unchanged.");
-            self.status = ndr::markup::substitute(&template, &[&listing.skipped_device_names.to_string()]);
+            self.status =
+                ndr::markup::substitute(&template, &[&listing.skipped_device_names.to_string()]);
         }
         let skin = true;
         {
@@ -1999,8 +2530,9 @@ impl App {
                 return;
             }
             pane.loading = false;
-            let retire_old=pane.entry_share_revision==Some(pane.thumb_content_revision)&&pane.vault.is_none();
-            pane.entry_share_revision=None;
+            let retire_old = pane.entry_share_revision == Some(pane.thumb_content_revision)
+                && pane.vault.is_none();
+            pane.entry_share_revision = None;
             self.crumb_cache.clear();
             let pane = &mut self.panes[listing.pane];
             // The original refresh (FUN_00487ce8, mostly called with (1, 1) after refreshes and operations) keeps, when rereading the same folder, the marks (CopySelection ->
@@ -2009,16 +2541,28 @@ impl App {
             // disappear because the items are new. C# RefreshPaneAsync clears everything, so only the skin theme does this.
             // A failed same-location relist keeps the existing rows. Keep
             // their last displayed totals too, not just successful relists.
-            let kept = (skin && pane.listed.as_deref() == Some(location_key(pane).as_str())).then(|| {
-                let marks: Vec<String> = pane.selected.iter().filter_map(|&row| pane.entries.get(row)).filter(|e| !e.drive && !e.is_parent()).map(|e| e.name.clone()).collect();
-                (marks, pane.first_column, pane.cursor, self.pending_focus[listing.pane].is_some())
-            });
+            let kept =
+                (skin && pane.listed.as_deref() == Some(location_key(pane).as_str())).then(|| {
+                    let marks: Vec<String> = pane
+                        .selected
+                        .iter()
+                        .filter_map(|&row| pane.entries.get(row))
+                        .filter(|e| !e.drive && !e.is_parent())
+                        .map(|e| e.name.clone())
+                        .collect();
+                    (
+                        marks,
+                        pane.first_column,
+                        pane.cursor,
+                        self.pending_focus[listing.pane].is_some(),
+                    )
+                });
             pane.summary = None;
             if kept.is_none() && listing.result.is_ok() {
                 pane.cancel_manual_folder_jobs();
                 pane.cancel_automatic_folder_jobs();
                 pane.folder_auto_paths.clear();
-                pane.folder_auto_volume=None;
+                pane.folder_auto_volume = None;
                 pane.folder_sizes.clear();
                 pane.folder_bytes.clear();
                 pane.folder_hint_bytes.clear();
@@ -2031,22 +2575,38 @@ impl App {
                     // exposed document. Its on-disk .ndr file remains intact.
                     if prepared.is_none() && pane.archive.is_none() && pane.remote.is_none() {
                         for entry in &mut entries {
-                            if !entry.is_dir && !entry.drive
-                                && entry.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ndr")) {
+                            if !entry.is_dir
+                                && !entry.drive
+                                && entry
+                                    .path
+                                    .extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ndr"))
+                            {
                                 entry.is_dir = true;
                                 entry.attributes |= 0x10;
-                                entry.name = entry.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                                entry.name = entry
+                                    .path
+                                    .file_stem()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned();
                             }
                         }
                     }
                     // Original refresh (FUN_00487ce8): rereading the same folder keeps the cursor on the item with the same name (after copying to the other pane and so on).
                     let location = location_key(pane);
-                    if pane.listed.as_deref() == Some(location.as_str()) && self.pending_focus[listing.pane].is_none() {
-                        self.pending_focus[listing.pane] = pane.entries.get(pane.cursor).map(|e| e.name.clone());
+                    if pane.listed.as_deref() == Some(location.as_str())
+                        && self.pending_focus[listing.pane].is_none()
+                    {
+                        self.pending_focus[listing.pane] =
+                            pane.entries.get(pane.cursor).map(|e| e.name.clone());
                     }
                     pane.listed = Some(location);
                     // An archive subfolder listing carries its own ".." with the current folder's time (panes.rs); keep that time.
-                    let listed_parent_time = pane.archive.as_ref().and_then(|_| entries.iter().find(|e| e.is_parent()).map(|e| e.modified));
+                    let listed_parent_time = pane
+                        .archive
+                        .as_ref()
+                        .and_then(|_| entries.iter().find(|e| e.is_parent()).map(|e| e.modified));
                     if prepared.is_none() && !pane.filter.is_empty() {
                         // The original list mask (FUN_00459588) applies to files only: folders stay listed (seen in the running original with "*.txt").
                         // Previously folders whose names did not match were hidden.
@@ -2063,24 +2623,33 @@ impl App {
                             entries.insert(0, parent);
                         }
                     }
-                    if kept.is_some()&&!pane.folder_auto_paths.is_empty(){
+                    if kept.is_some() && !pane.folder_auto_paths.is_empty() {
                         // The root's own metadata can change without a
                         // recursive notification (rename/replacement). Drop
                         // only the deadline, not the displayed last value.
-                        let old:HashMap<&Path,_>=pane.entries.iter().filter(|e|pane.folder_auto_paths.contains(&e.path))
-                            .map(|e|(e.path.as_path(),(e.attributes,e.modified))).collect();
+                        let old: HashMap<&Path, _> = pane
+                            .entries
+                            .iter()
+                            .filter(|e| pane.folder_auto_paths.contains(&e.path))
+                            .map(|e| (e.path.as_path(), (e.attributes, e.modified)))
+                            .collect();
                         for e in &entries {
-                            if old.get(e.path.as_path()).is_some_and(|v|*v!=(e.attributes,e.modified)){
+                            if old
+                                .get(e.path.as_path())
+                                .is_some_and(|v| *v != (e.attributes, e.modified))
+                            {
                                 pane.folder_auto_times.remove(&e.path);
                                 self.folder_size_hints.remove(&e.path);
                                 self.folder_hint_checked.remove(&e.path);
-                                self.folder_hint_epoch=self.folder_hint_epoch.wrapping_add(1);
-                                if let Some(observation)=self.folder_size_cache.get_mut(&e.path){observation.invalidate_verification();}
+                                self.folder_hint_epoch = self.folder_hint_epoch.wrapping_add(1);
+                                if let Some(observation) = self.folder_size_cache.get_mut(&e.path) {
+                                    observation.invalidate_verification();
+                                }
                             }
                         }
                     }
-                    let retired=std::mem::replace(&mut pane.entries,entries.into());
-                    pane.folder_auto_volume=listing.folder_auto_volume;
+                    let retired = std::mem::replace(&mut pane.entries, entries.into());
+                    pane.folder_auto_volume = listing.folder_auto_volume;
                     pane.first_column = 0;
                     pane.shift_anchor = None;
                     pane.descriptions = listing.descriptions;
@@ -2089,11 +2658,16 @@ impl App {
                     pane.selected.clear();
                     pane.error = None;
                     pane.auth_prompted = false;
-                    if retire_old{self.retire_ordinary_listing(retired.0);}
+                    if retire_old {
+                        self.retire_ordinary_listing(retired.0);
+                    }
                 }
                 Err(e) => {
                     pane.error = Some(e);
-                    if pane.archive.is_none() && pane.path.to_string_lossy().starts_with("\\\\") && !pane.auth_prompted {
+                    if pane.archive.is_none()
+                        && pane.path.to_string_lossy().starts_with("\\\\")
+                        && !pane.auth_prompted
+                    {
                         pane.auth_prompted = true;
                         auth_panes.push(listing.pane);
                     }
@@ -2102,18 +2676,25 @@ impl App {
             if let Some(prepared) = prepared.take() {
                 let pane = &mut self.panes[listing.pane];
                 pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
-                pane.entry_share_revision=Some(pane.thumb_content_revision);
+                pane.entry_share_revision = Some(pane.thumb_content_revision);
                 pane.view = prepared.view;
-                pane.summary=Some(prepared.summary);
-                pane.prepared_field_max = prepared.field.map(|(plan, fm)| (pane.thumb_content_revision, plan, fm));
-                if let Some(revision)=listing.cache_revision.filter(|_|pane.prepared_field_max.is_some()){
-                    pane.local_snapshot=Some(panes::DisplayedSnapshot{
-                        revision,content_revision:pane.thumb_content_revision,plan:prepared.plan,
-                        day:prepared.day
+                pane.summary = Some(prepared.summary);
+                pane.prepared_field_max = prepared
+                    .field
+                    .map(|(plan, fm)| (pane.thumb_content_revision, plan, fm));
+                if let Some(revision) = listing
+                    .cache_revision
+                    .filter(|_| pane.prepared_field_max.is_some())
+                {
+                    pane.local_snapshot = Some(panes::DisplayedSnapshot {
+                        revision,
+                        content_revision: pane.thumb_content_revision,
+                        plan: prepared.plan,
+                        day: prepared.day,
                     });
                 }
                 self.smoke_prepared_lists += 1;
-                self.smoke_shared_preparations+=u64::from(prepared.shared);
+                self.smoke_shared_preparations += u64::from(prepared.shared);
             } else {
                 self.sort_pane(listing.pane);
             }
@@ -2130,7 +2711,11 @@ impl App {
             // SetScrollTop (old position): Details and Thumbnails keep the old position, only column-flowing lists do AdjustPage + SetItemIndex.
             let restore_top = kept.as_ref().is_some_and(|k| !k.3);
             if let Some(name) = self.pending_focus[listing.pane].take() {
-                if let Some(row) = pane.entries.iter().position(|e| ndr::names::equals_ignore_case(&e.name, &name)) {
+                if let Some(row) = pane
+                    .entries
+                    .iter()
+                    .position(|e| ndr::names::equals_ignore_case(&e.name, &name))
+                {
                     pane.cursor = row;
                     pane.selected.clear();
                     // Original FUN_00486694 -> SetItemIndex: scrolls the cursor item into view (that page when paging). Fixed: previously it stayed on the first page.
@@ -2147,22 +2732,34 @@ impl App {
             if let Some((marks, first_column, old_cursor, explicit)) = kept {
                 if !focused && !explicit && !pane.entries.is_empty() {
                     let drives = pane.entries.iter().filter(|e| e.drive).count();
-                    pane.cursor = if old_cursor < pane.entries.len() { old_cursor } else { (pane.entries.len() - drives).saturating_sub(1) };
+                    pane.cursor = if old_cursor < pane.entries.len() {
+                        old_cursor
+                    } else {
+                        (pane.entries.len() - drives).saturating_sub(1)
+                    };
                 }
                 // The original FileListChanged -> FixSelection selects the
                 // first matching new row for each marked name, ignoring case.
                 // For many marks, do ONE pass over the list using ordinal
                 // Windows comparisons instead of O(N * M) linear searches.
                 if marks.len() >= 8 {
-                    let eligible = pane.entries.iter().enumerate()
+                    let eligible = pane
+                        .entries
+                        .iter()
+                        .enumerate()
                         .filter(|(_, e)| !e.drive && !e.is_parent())
                         .map(|(index, e)| (index, e.name.as_str()));
-                    pane.selected.extend(ndr::names::restore_marked_rows(eligible, &marks));
+                    pane.selected
+                        .extend(ndr::names::restore_marked_rows(eligible, &marks));
                 } else {
                     // Avoid building a search tree for small, common
                     // selections where the simple linear scan is cheaper.
                     for name in &marks {
-                        if let Some(row) = pane.entries.iter().position(|e| !e.drive && !e.is_parent() && ndr::names::equals_ignore_case(&e.name, name)) {
+                        if let Some(row) = pane.entries.iter().position(|e| {
+                            !e.drive
+                                && !e.is_parent()
+                                && ndr::names::equals_ignore_case(&e.name, name)
+                        }) {
                             pane.selected.insert(row);
                         }
                     }
@@ -2171,36 +2768,57 @@ impl App {
                 // still exist, even if a relist completed while a scan ran.
                 // Do not remove observations just because a filter or the
                 // other pane temporarily hides the same directory.
-                let directories: std::collections::HashMap<&Path, bool> = if pane.folder_sizes.is_empty() && pane.folder_auto_paths.is_empty() && pane.folder_manual_pending.is_empty() {
-                    HashMap::new()
-                } else {
-                    pane.entries.iter().filter(|e| e.is_dir && !e.is_parent())
-                        .map(|e| (e.path.as_path(), !e.drive && e.attributes & 0x410 == 0x10)).collect()
-                };
+                let directories: std::collections::HashMap<&Path, bool> =
+                    if pane.folder_sizes.is_empty()
+                        && pane.folder_auto_paths.is_empty()
+                        && pane.folder_manual_pending.is_empty()
+                    {
+                        HashMap::new()
+                    } else {
+                        pane.entries
+                            .iter()
+                            .filter(|e| e.is_dir && !e.is_parent())
+                            .map(|e| (e.path.as_path(), !e.drive && e.attributes & 0x410 == 0x10))
+                            .collect()
+                    };
                 for path in &pane.folder_auto_paths {
                     if directories.get(path.as_path()) != Some(&true) {
-                        if let Some(observation)=self.folder_size_cache.get_mut(path) {
+                        if let Some(observation) = self.folder_size_cache.get_mut(path) {
                             observation.invalidate_verification();
                         }
                     }
                 }
-                pane.folder_sizes.retain(|path,_|!pane.folder_auto_paths.contains(path)||directories.get(path.as_path())==Some(&true));
+                pane.folder_sizes.retain(|path, _| {
+                    !pane.folder_auto_paths.contains(path)
+                        || directories.get(path.as_path()) == Some(&true)
+                });
                 pane.folder_auto_pending.retain(|path, token| {
                     let keep = directories.get(path.as_path()) == Some(&true);
-                    if !keep { token.store(true, Ordering::Relaxed); }
+                    if !keep {
+                        token.store(true, Ordering::Relaxed);
+                    }
                     keep
                 });
-                pane.folder_auto_paths.retain(|path| directories.get(path.as_path()) == Some(&true));
-                pane.folder_auto_times.retain(|path, _| pane.folder_auto_paths.contains(path));
-                pane.folder_auto_visible.retain(|path| directories.get(path.as_path()) == Some(&true));
-                pane.folder_manual_pending.retain(|path,token|{
-                    let keep=directories.contains_key(path.as_path());
-                    if !keep{token.store(true,Ordering::Relaxed);}
+                pane.folder_auto_paths
+                    .retain(|path| directories.get(path.as_path()) == Some(&true));
+                pane.folder_auto_times
+                    .retain(|path, _| pane.folder_auto_paths.contains(path));
+                pane.folder_auto_visible
+                    .retain(|path| directories.get(path.as_path()) == Some(&true));
+                pane.folder_manual_pending.retain(|path, token| {
+                    let keep = directories.contains_key(path.as_path());
+                    if !keep {
+                        token.store(true, Ordering::Relaxed);
+                    }
                     keep
                 });
-                pane.folder_sizes.retain(|path, _|directories.contains_key(path.as_path()));
-                pane.folder_bytes.retain(|path, _|pane.folder_sizes.contains_key(path));
-                pane.folder_hint_bytes.retain(|path,_|pane.folder_sizes.contains_key(path)&&!pane.folder_bytes.contains_key(path));
+                pane.folder_sizes
+                    .retain(|path, _| directories.contains_key(path.as_path()));
+                pane.folder_bytes
+                    .retain(|path, _| pane.folder_sizes.contains_key(path));
+                pane.folder_hint_bytes.retain(|path, _| {
+                    pane.folder_sizes.contains_key(path) && !pane.folder_bytes.contains_key(path)
+                });
 
                 pane.first_column = first_column;
                 // Original FileListChanged (0x7d79c8) -> AdjustPage (old cursor index, clamped to the list length), then FUN_00487ce8 does SetItemIndex.
@@ -2209,29 +2827,63 @@ impl App {
                     pane.adjust = Some((old_cursor.min(pane.entries.len() - 1), true));
                 }
             }
+            if pane.error.is_none() {
+                // A replacement listing ends the previous pointer range.
+                // Anchor the next Shift click to the restored cursor, not
+                // an index from a larger folder or the previous row order.
+                pane.anchor = pane.cursor;
+                pane.range_drag = None;
+            }
         }
-        if self.panes[index].error.is_none(){self.record_listing_timing(index,timing,applying);}
+        if self.panes[index].error.is_none() {
+            self.record_listing_timing(index, timing, applying);
+        }
     }
-    fn record_listing_timing(&mut self,index:usize,timing:[u64;6],applying:Instant){
-        self.smoke_listing_timing[index]=Some([timing[0],timing[1],timing[2],timing[3],timing[4],timing[5],applying.elapsed().as_micros() as u64]);
-        if self.options.smoke_seconds.is_some()&&self.options.report.is_some()&&self.smoke_listing_trace.len()<256{
-            let unix_us=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-            let pane=&self.panes[index];
-            self.smoke_listing_trace.push(serde_json::json!({"pane":index,"frame":self.frames,
+    fn record_listing_timing(&mut self, index: usize, timing: [u64; 6], applying: Instant) {
+        self.smoke_listing_timing[index] = Some([
+            timing[0],
+            timing[1],
+            timing[2],
+            timing[3],
+            timing[4],
+            timing[5],
+            applying.elapsed().as_micros() as u64,
+        ]);
+        if self.options.smoke_seconds.is_some()
+            && self.options.report.is_some()
+            && self.smoke_listing_trace.len() < 256
+        {
+            let unix_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64;
+            let pane = &self.panes[index];
+            self.smoke_listing_trace
+                .push(serde_json::json!({"pane":index,"frame":self.frames,
                 "count":pane.entries.len()-pane.drive_count(),"applyUnixUs":unix_us}));
         }
-        if self.smoke_first_listing_ms[index].is_none(){
-            self.smoke_first_listing_ms[index]=Some(self.started.elapsed().as_millis() as u64);
+        if self.smoke_first_listing_ms[index].is_none() {
+            self.smoke_first_listing_ms[index] = Some(self.started.elapsed().as_millis() as u64);
         }
     }
     /// Work after the list is put in (network share authentication etc.). Called by poll.
     fn after_listings(&mut self, auth_panes: Vec<usize>, ctx: &egui::Context) {
-        for (index,generation,mut request) in std::mem::take(&mut self.navigation_auth_pending){
-            if self.panes[index].generation!=generation||!request.matches_pane(&self.panes[index]){continue;}
-            match (self.system.connect_share)(&request.target.to_string_lossy()){
-                0=>{request.allow_auth=false;self.retry_local_navigation(index,request);}
-                1223=>{}
-                code=>self.local_navigation_failed(&request.target,&std::io::Error::from_raw_os_error(code as i32).to_string()),
+        for (index, generation, mut request) in std::mem::take(&mut self.navigation_auth_pending) {
+            if self.panes[index].generation != generation
+                || !request.matches_pane(&self.panes[index])
+            {
+                continue;
+            }
+            match (self.system.connect_share)(&request.target.to_string_lossy()) {
+                0 => {
+                    request.allow_auth = false;
+                    self.retry_local_navigation(index, request);
+                }
+                1223 => {}
+                code => self.local_navigation_failed(
+                    &request.target,
+                    &std::io::Error::from_raw_os_error(code as i32).to_string(),
+                ),
             }
         }
         // C# RefreshPaneAsync(allowNetworkAuthPrompt): when a UNC listing fails on credentials, the connect window -> one more read on success, a "network connection" warning on failure.
@@ -2246,9 +2898,25 @@ impl App {
                 1223 => {}
                 connection => {
                     let message = native::win32_message(connection);
-                    let text = self.catalog("NDR.NET_SHARE_AUTH_ERROR", "네트워크 공유 인증에 실패했습니다. Windows 오류 {0}: {1}", "Network share authentication failed. Windows error {0}: {1}").replace("{0}", &connection.to_string()).replace("{1}", &message);
-                    let title = self.catalog("NDR.NET_SHARE_AUTH_TITLE", "네트워크 연결", "Network connection");
-                    self.system_box(&title, &text, ndr::msgbox::MB_OK | ndr::msgbox::MB_ICONEXCLAMATION, |_, _, _| {});
+                    let text = self
+                        .catalog(
+                            "NDR.NET_SHARE_AUTH_ERROR",
+                            "네트워크 공유 인증에 실패했습니다. Windows 오류 {0}: {1}",
+                            "Network share authentication failed. Windows error {0}: {1}",
+                        )
+                        .replace("{0}", &connection.to_string())
+                        .replace("{1}", &message);
+                    let title = self.catalog(
+                        "NDR.NET_SHARE_AUTH_TITLE",
+                        "네트워크 연결",
+                        "Network connection",
+                    );
+                    self.system_box(
+                        &title,
+                        &text,
+                        ndr::msgbox::MB_OK | ndr::msgbox::MB_ICONEXCLAMATION,
+                        |_, _, _| {},
+                    );
                 }
             }
         }
@@ -2260,10 +2928,12 @@ impl App {
         // Apply one message at a time, so queued thumbnails and listings
         // are not kept in an additional heap array across this frame.
         // Preserve the original per-frame raw-message limit.
-        let mut applied=0;
-        while applied<96{
-            let Ok(result)=self.async_rx.try_recv()else{break};
-            applied+=1;
+        let mut applied = 0;
+        while applied < 96 {
+            let Ok(result) = self.async_rx.try_recv() else {
+                break;
+            };
+            applied += 1;
             match result {
                 AsyncResult::FtpPasteMovedLocal { sequence } => {
                     if self.clipboard_sequence == Some(sequence) {
@@ -2274,75 +2944,203 @@ impl App {
                         let _ = native::clipboard_text("");
                     }
                 }
-                AsyncResult::ArchiveClipboardReady { location, keys, stage, sequence_before, moving } => {
+                AsyncResult::ArchiveClipboardReady {
+                    location,
+                    keys,
+                    stage,
+                    sequence_before,
+                    moving,
+                } => {
                     self.archive_clipboard_ready(location, keys, stage, sequence_before, moving);
                 }
-                AsyncResult::ArchiveClipboardMoveDone { archive, sequence, remaining } => {
+                AsyncResult::ArchiveClipboardMoveDone {
+                    archive,
+                    sequence,
+                    remaining,
+                } => {
                     self.archive_clipboard_move_done(&archive, sequence, remaining);
                 }
-                AsyncResult::Text { title, text } => {
-                    self.text = Some(TextDocument { title, text })
+                AsyncResult::Text { title, text } => self.text = Some(TextDocument { title, text }),
+                AsyncResult::Image {
+                    key,
+                    image,
+                    cancel,
+                    credit: _credit,
+                } => {
+                    self.finish_thumbnail(ctx, key, cancel, image);
                 }
-                AsyncResult::Image { key, image, cancel, credit:_credit } => {
-                    self.finish_thumbnail(ctx,key,cancel,image);
-                }
-                AsyncResult::Tree { path, hidden, request, directories } => {
+                AsyncResult::Tree {
+                    path,
+                    hidden,
+                    request,
+                    directories,
+                } => {
                     self.apply_tree_children(path, hidden, request, directories);
                 }
-                AsyncResult::FolderChanged { pane, path, watch, queued } => {
+                AsyncResult::FolderChanged {
+                    pane,
+                    path,
+                    watch,
+                    queued,
+                } => {
                     queued.store(false, Ordering::Release);
                     self.folder_changed(pane, &path, &watch);
                 }
                 AsyncResult::ProtectedItems(run) => self.protected_step(run),
-                AsyncResult::DeleteRoute{request,available}=>self.apply_delete_route(request,available),
-                AsyncResult::TreeDeleteChecked{path,gone}=>self.folder_tree_delete_checked(&path,gone),
-                AsyncResult::TreeDestinationChecked{serial,shown,path,result}=>self.tree_destination_checked(serial,shown,path,result,ctx),
+                AsyncResult::DeleteRoute { request, available } => {
+                    self.apply_delete_route(request, available)
+                }
+                AsyncResult::TreeDeleteChecked { path, gone } => {
+                    self.folder_tree_delete_checked(&path, gone)
+                }
+                AsyncResult::TreeDestinationChecked {
+                    serial,
+                    shown,
+                    path,
+                    result,
+                } => self.tree_destination_checked(serial, shown, path, result, ctx),
                 AsyncResult::AttributesApplied(run) => self.attribute_step(run),
-                AsyncResult::SplitDone { source, outcome, cancelled } => self.split_done(source, outcome, cancelled),
-                AsyncResult::JoinDone { count, outcome, cancelled } => self.join_done(count, outcome, cancelled),
-                AsyncResult::SearchInPane { pane, root, outcome, cancelled,folder_auto_volume } => self.search_done(pane, root, outcome, cancelled,folder_auto_volume),
-                AsyncResult::CompareDone(run, outcome, cancelled) => self.compare_done(run, outcome, cancelled),
+                AsyncResult::SplitDone {
+                    source,
+                    outcome,
+                    cancelled,
+                } => self.split_done(source, outcome, cancelled),
+                AsyncResult::JoinDone {
+                    count,
+                    outcome,
+                    cancelled,
+                } => self.join_done(count, outcome, cancelled),
+                AsyncResult::SearchInPane {
+                    pane,
+                    root,
+                    outcome,
+                    cancelled,
+                    folder_auto_volume,
+                } => self.search_done(pane, root, outcome, cancelled, folder_auto_volume),
+                AsyncResult::CompareDone(run, outcome, cancelled) => {
+                    self.compare_done(run, outcome, cancelled)
+                }
                 AsyncResult::SyncDone(outcome, cancelled) => self.sync_done(outcome, cancelled),
-                AsyncResult::Warning(text) => self.system_box("NDR", &text, ndr::msgbox::MB_OK | ndr::msgbox::MB_ICONEXCLAMATION, |_, _, _| {}),
-                AsyncResult::MergeSources(output, sources) => self.merge_sources_ready(output, sources),
+                AsyncResult::Warning(text) => self.system_box(
+                    "NDR",
+                    &text,
+                    ndr::msgbox::MB_OK | ndr::msgbox::MB_ICONEXCLAMATION,
+                    |_, _, _| {},
+                ),
+                AsyncResult::MergeSources(output, sources) => {
+                    self.merge_sources_ready(output, sources)
+                }
                 AsyncResult::MergeDone(count, outcome) => self.merge_done(count, outcome),
                 AsyncResult::ArchiveStatus(text) => self.status = self.archive_error_text(&text),
-                AsyncResult::RemoteCommand { site, command, host, result } => self.remote_command_done(site, command, host, result),
-                AsyncResult::ExternalCopy{result,status,clipboard_sequence}=>self.external_copy_done(result,status,clipboard_sequence),
-                AsyncResult::ExternalCopyFallback{sources,destination,moving,kind,clipboard_sequence}=>self.external_copy_fallback(sources,destination,moving,kind,clipboard_sequence),
-                AsyncResult::DestinationRemembered{serial,full,utc,exists}=>self.destination_history_checked(serial,full,utc,exists),
-                AsyncResult::DestinationChecked{serial,shown,path,kind,exists}=>self.destination_checked(serial,shown,path,kind,exists,ctx),
-                AsyncResult::ArchiveEntriesOpened { pane, archive, password, opened, failures, navigate_archives } => self.archive_entries_opened(pane, archive, password, opened, failures, navigate_archives),
-                AsyncResult::ArchivePassword { archive, reply } => self.password_request = Some(PasswordRequest { archive, reply }),
+                AsyncResult::RemoteCommand {
+                    site,
+                    command,
+                    host,
+                    result,
+                } => self.remote_command_done(site, command, host, result),
+                AsyncResult::ExternalCopy {
+                    result,
+                    status,
+                    clipboard_sequence,
+                } => self.external_copy_done(result, status, clipboard_sequence),
+                AsyncResult::ExternalCopyFallback {
+                    sources,
+                    destination,
+                    moving,
+                    kind,
+                    clipboard_sequence,
+                } => self.external_copy_fallback(
+                    sources,
+                    destination,
+                    moving,
+                    kind,
+                    clipboard_sequence,
+                ),
+                AsyncResult::DestinationRemembered {
+                    serial,
+                    full,
+                    utc,
+                    exists,
+                } => self.destination_history_checked(serial, full, utc, exists),
+                AsyncResult::DestinationChecked {
+                    serial,
+                    shown,
+                    path,
+                    kind,
+                    exists,
+                } => self.destination_checked(serial, shown, path, kind, exists, ctx),
+                AsyncResult::ArchiveEntriesOpened {
+                    pane,
+                    archive,
+                    password,
+                    opened,
+                    failures,
+                    navigate_archives,
+                } => self.archive_entries_opened(
+                    pane,
+                    archive,
+                    password,
+                    opened,
+                    failures,
+                    navigate_archives,
+                ),
+                AsyncResult::ArchivePassword { archive, reply } => {
+                    self.password_request = Some(PasswordRequest { archive, reply })
+                }
                 AsyncResult::TextSource { path, edit } => self.text_source_ready(path, edit),
-                AsyncResult::FolderHintBatch{epoch,values}=>{
-                    self.folder_hint_pending=false;
-                    if epoch==self.folder_hint_epoch{
-                        for (path,bytes) in values{
-                            if !self.folder_size_cache.contains_key(&path){
-                                self.remember_folder_hint(path,bytes);
+                AsyncResult::FolderHintBatch { epoch, values } => {
+                    self.folder_hint_pending = false;
+                    if epoch == self.folder_hint_epoch {
+                        for (path, bytes) in values {
+                            if !self.folder_size_cache.contains_key(&path) {
+                                self.remember_folder_hint(path, bytes);
                             }
                         }
                         ctx.request_repaint();
                     }
                 }
-                AsyncResult::FolderSizeHint { pane, path, bytes, cancel } => {
-                    let text=ndr::parity::size_to_str(bytes,&self.settings.text("SizeUnit","Auto"),self.settings.flag("UseThousandsSeparator",true));
+                AsyncResult::FolderSizeHint {
+                    pane,
+                    path,
+                    bytes,
+                    cancel,
+                } => {
+                    let text = ndr::parity::size_to_str(
+                        bytes,
+                        &self.settings.text("SizeUnit", "Auto"),
+                        self.settings.flag("UseThousandsSeparator", true),
+                    );
                     let p = &mut self.panes[pane];
                     // A disk hint is a previously completed observation of
                     // this identity. It is presentation only until verified;
                     // do not insert it into folder_bytes or suppress a scan.
                     if !cancel.load(Ordering::Relaxed)
-                        && p.folder_auto_pending.get(&path).is_some_and(|token| Arc::ptr_eq(token, &cancel))
-                        && !p.folder_sizes.get(&path).is_some_and(Option::is_some) {
+                        && p.folder_auto_pending
+                            .get(&path)
+                            .is_some_and(|token| Arc::ptr_eq(token, &cancel))
+                        && !p.folder_sizes.get(&path).is_some_and(Option::is_some)
+                    {
                         p.folder_auto_hints += 1;
-                        Self::insert_folder_hint(&mut self.folder_size_hints,path.clone(),bytes);
-                        p.folder_hint_bytes.insert(path.clone(),bytes);
+                        Self::insert_folder_hint(&mut self.folder_size_hints, path.clone(), bytes);
+                        p.folder_hint_bytes.insert(path.clone(), bytes);
                         p.folder_sizes.insert(path, Some(text));
                         ctx.request_repaint();
                     }
                 }
-                AsyncResult::FolderSizeRow { pane, path, bytes, automatic, complete, watch, stable, scanned, work, audit_at, media, cancel } => {
+                AsyncResult::FolderSizeRow {
+                    pane,
+                    path,
+                    bytes,
+                    automatic,
+                    complete,
+                    watch,
+                    stable,
+                    scanned,
+                    work,
+                    audit_at,
+                    media,
+                    cancel,
+                } => {
                     // Original FUN_0048ee0c: finds the row whose folder + name equals the counted path (lstrcmpiW), stores the 64-bit size
                     // (+0x20/+0x24) and the count (+0x60), marks it counted (+0x68 = 1) and repaints. Rows are keyed by path here.
                     // An automatic job is tied to its unique token and
@@ -2350,24 +3148,49 @@ impl App {
                     // Navigation, hiding/removal, and cancellation retire
                     // the token. Manual jobs still use the listing epoch.
                     let valid = if automatic {
-                        self.panes[pane].folder_auto_pending.get(&path).is_some_and(|token| Arc::ptr_eq(token, &cancel))
-                    } else { self.panes[pane].folder_manual_pending.get(&path).is_some_and(|token|Arc::ptr_eq(token,&cancel)) };
+                        self.panes[pane]
+                            .folder_auto_pending
+                            .get(&path)
+                            .is_some_and(|token| Arc::ptr_eq(token, &cancel))
+                    } else {
+                        self.panes[pane]
+                            .folder_manual_pending
+                            .get(&path)
+                            .is_some_and(|token| Arc::ptr_eq(token, &cancel))
+                    };
                     if valid && !cancel.load(Ordering::Relaxed) {
-                        let auto_enabled=self.settings.flag(if pane==0{"LeftAutoFolderSize"}else{"RightAutoFolderSize"},false);
-                        let track=automatic||auto_enabled&&watch.is_some()&&self.panes[pane].vault.is_none()
-                            &&self.panes[pane].archive.is_none()&&self.panes[pane].remote.is_none();
+                        let auto_enabled = self.settings.flag(
+                            if pane == 0 {
+                                "LeftAutoFolderSize"
+                            } else {
+                                "RightAutoFolderSize"
+                            },
+                            false,
+                        );
+                        let track = automatic
+                            || auto_enabled
+                                && watch.is_some()
+                                && self.panes[pane].vault.is_none()
+                                && self.panes[pane].archive.is_none()
+                                && self.panes[pane].remote.is_none();
                         if track && complete && stable {
                             self.folder_size_hints.remove(&path);
                             self.cache_folder_size(path.clone(), bytes, watch, audit_at, media);
                         }
                         if automatic {
                             self.panes[pane].folder_auto_pending.remove(&path);
-                            if scanned { self.panes[pane].folder_auto_scans += 1; }
+                            if scanned {
+                                self.panes[pane].folder_auto_scans += 1;
+                            }
                             self.panes[pane].folder_auto_visited += work.visited;
                             self.panes[pane].folder_auto_reused += work.reused;
-                            let interval = if !complete { media.verify_interval() }
-                                else if !stable { media.check_interval() * 2 }
-                                else { media.check_interval() };
+                            let interval = if !complete {
+                                media.verify_interval()
+                            } else if !stable {
+                                media.check_interval() * 2
+                            } else {
+                                media.check_interval()
+                            };
                             let due = self.folder_check_deadline(interval);
                             self.record_folder_size_time(pane, &path, due);
                             // Automatic displays are last-known-good values.
@@ -2382,33 +3205,52 @@ impl App {
                             self.panes[pane].folder_manual_pending.remove(&path);
                             if track {
                                 self.panes[pane].folder_auto_paths.insert(path.clone());
-                                let interval=if complete&&stable{media.check_interval()}else{media.verify_interval()};
-                                let due=self.folder_check_deadline(interval);
-                                self.record_folder_size_time(pane,&path,due);
-                            }else if auto_enabled {
+                                let interval = if complete && stable {
+                                    media.check_interval()
+                                } else {
+                                    media.verify_interval()
+                                };
+                                let due = self.folder_check_deadline(interval);
+                                self.record_folder_size_time(pane, &path, due);
+                            } else if auto_enabled {
                                 // A watchless result or an option changed
                                 // while the manual scan ran. Let automatic
                                 // verification enroll the row on the next paint.
                                 self.panes[pane].folder_auto_times.remove(&path);
                             }
-                            if !complete||!stable {
+                            if !complete || !stable {
                                 // A partial manual sum is not an exact byte
                                 // total. Keep a prior complete display if any.
-                                let p=&mut self.panes[pane];
-                                if p.folder_sizes.get(&path).is_some_and(Option::is_some){continue}
-                                if !stable{p.folder_sizes.remove(&path);continue}
-                                let size=ndr::parity::size_to_str(bytes,&self.settings.text("SizeUnit","Auto"),self.settings.flag("UseThousandsSeparator",true));
-                                p.folder_sizes.insert(path,Some(format!("≥ {size}")));
+                                let p = &mut self.panes[pane];
+                                if p.folder_sizes.get(&path).is_some_and(Option::is_some) {
+                                    continue;
+                                }
+                                if !stable {
+                                    p.folder_sizes.remove(&path);
+                                    continue;
+                                }
+                                let size = ndr::parity::size_to_str(
+                                    bytes,
+                                    &self.settings.text("SizeUnit", "Auto"),
+                                    self.settings.flag("UseThousandsSeparator", true),
+                                );
+                                p.folder_sizes.insert(path, Some(format!("≥ {size}")));
                                 ctx.request_repaint();
-                                continue
+                                continue;
                             }
                         }
                         // Always format on delivery using the CURRENT
                         // settings, not the unit captured before a long scan.
-                        let text=ndr::parity::size_to_str(bytes,&self.settings.text("SizeUnit","Auto"),self.settings.flag("UseThousandsSeparator",true));
+                        let text = ndr::parity::size_to_str(
+                            bytes,
+                            &self.settings.text("SizeUnit", "Auto"),
+                            self.settings.flag("UseThousandsSeparator", true),
+                        );
                         let p = &mut self.panes[pane];
                         p.folder_hint_bytes.remove(&path);
-                        if p.folder_bytes.get(&path) != Some(&bytes) || p.folder_sizes.get(&path).and_then(Option::as_ref) != Some(&text) {
+                        if p.folder_bytes.get(&path) != Some(&bytes)
+                            || p.folder_sizes.get(&path).and_then(Option::as_ref) != Some(&text)
+                        {
                             p.folder_bytes.insert(path.clone(), bytes);
                             p.folder_sizes.insert(path, Some(text));
                             ctx.request_repaint();
@@ -2426,13 +3268,35 @@ impl App {
                     }
                 }
                 AsyncResult::UpdatePhase(phase) => {
-                    if let Some(progress) = self.update_progress.as_mut() { progress.phase = phase; }
+                    if let Some(progress) = self.update_progress.as_mut() {
+                        progress.phase = phase;
+                    }
                 }
-                AsyncResult::DiskCapacity{pane,serial,disk}=>self.finish_disk_capacity(pane,serial,disk),
-                AsyncResult::ChecksumDone { serial,index,result } => self.checksum_done(serial,index,result),
-                AsyncResult::FtpConnectFinished { pane, serial, request, result } => self.ftp_connect_finished(pane, serial, *request, result),
-                AsyncResult::FtpEdited { pane, session, focus, error } => self.ftp_edited(pane, session, focus, error),
-                AsyncResult::FtpReply { pane, session, result } => self.ftp_reply(pane, session, result),
+                AsyncResult::DiskCapacity { pane, serial, disk } => {
+                    self.finish_disk_capacity(pane, serial, disk)
+                }
+                AsyncResult::ChecksumDone {
+                    serial,
+                    index,
+                    result,
+                } => self.checksum_done(serial, index, result),
+                AsyncResult::FtpConnectFinished {
+                    pane,
+                    serial,
+                    request,
+                    result,
+                } => self.ftp_connect_finished(pane, serial, *request, result),
+                AsyncResult::FtpEdited {
+                    pane,
+                    session,
+                    focus,
+                    error,
+                } => self.ftp_edited(pane, session, focus, error),
+                AsyncResult::FtpReply {
+                    pane,
+                    session,
+                    result,
+                } => self.ftp_reply(pane, session, result),
                 AsyncResult::OverlayIcon { path, image } => {
                     self.overlay_pending.remove(&path);
                     if let Some(Some(old)) = self.overlay_icons.remove(&path) {
@@ -2440,15 +3304,18 @@ impl App {
                     }
                     self.trim_overlay_icons(&path);
                     self.overlay_last_used.insert(path.clone(), Instant::now());
-                    let texture = image.filter(|(width, height, rgba)| {
-                        views::valid_small_icon_pixels(*width, *height, rgba)
-                    }).map(|(width, height, rgba)| {
-                        self.shared_overlay_texture(ctx, &path, width, height, rgba)
-                    });
+                    let texture = image
+                        .filter(|(width, height, rgba)| {
+                            views::valid_small_icon_pixels(*width, *height, rgba)
+                        })
+                        .map(|(width, height, rgba)| {
+                            self.shared_overlay_texture(ctx, &path, width, height, rgba)
+                        });
                     if texture.is_some() {
                         self.overlay_icon_failed_at.remove(&path);
                     } else {
-                        self.overlay_icon_failed_at.insert(path.clone(), Instant::now());
+                        self.overlay_icon_failed_at
+                            .insert(path.clone(), Instant::now());
                         ctx.request_repaint_after(Duration::from_secs(3));
                     }
                     self.overlay_icons.insert(path, texture);
@@ -2464,7 +3331,9 @@ impl App {
                 AsyncResult::DrivesChanged => self.drives_changed(),
             }
         }
-        if applied==96{ctx.request_repaint();}
+        if applied == 96 {
+            ctx.request_repaint();
+        }
     }
 
     /// Original FUN_00442bc8 -> FUN_00442d80: when a drive appears or disappears, each pane rebuilds its drive rows (FUN_00459628: re-appends the drive items at the end of
@@ -2490,7 +3359,13 @@ impl App {
 /// C# RestorePaneTabs: keeps only saved tabs whose folders exist, and selects the saved selected tab (SelectedLeftTab, original index) if it remains.
 /// With no tab left, one start folder. Difference: C# ignores the command line and start folder when tabs exist, but NDR, for a given folder (fixed),
 /// selects that folder's tab or adds it at the front (earlier NDR behavior). Returns (tab list, selected tab index).
-pub(super) fn restore_tabs(saved: &[String], selected: Option<usize>, start: &Path, fixed: bool, mut exists: impl FnMut(&Path) -> bool) -> (Vec<PathBuf>, usize) {
+pub(super) fn restore_tabs(
+    saved: &[String],
+    selected: Option<usize>,
+    start: &Path,
+    fixed: bool,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> (Vec<PathBuf>, usize) {
     let mut tabs = Vec::with_capacity(saved.len().max(1));
     let mut restored = None;
     for (index, path) in saved.iter().enumerate() {
@@ -2522,14 +3397,20 @@ const OPAQUE_LAYERS: &str = "ndr-opaque-foreground-layers";
 
 /// Excludes things drawn on the foreground layer that are not menus (egui::Modal windows etc.) from this frame's menu transparency.
 pub(super) fn keep_opaque(ctx: &egui::Context, id: egui::Id) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(OPAQUE_LAYERS)).push(id));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<egui::Id>>(egui::Id::new(OPAQUE_LAYERS))
+            .push(id)
+    });
 }
 
 /// Original windows (VCL TForm) move by dragging the title bar. egui::Modal is fixed at the center, so it is placed offset by the dragged amount (ctx temp data).
 /// A new window (new id) starts centered like the original poOwnerFormCenter / poMainFormCenter.
 pub(super) fn movable_modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
-    let offset = ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("ndr-drag-offset"))).unwrap_or_default();
-    egui::Modal::new(id).area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, offset))
+    let offset = ctx
+        .data(|d| d.get_temp::<egui::Vec2>(id.with("ndr-drag-offset")))
+        .unwrap_or_default();
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(egui::Align2::CENTER_CENTER, offset))
 }
 
 /// Dragging the title bar area (`rect`, passed without the close button) moves that window (id of `movable_modal`).
@@ -2542,10 +3423,20 @@ pub(super) fn drag_title(ui: &egui::Ui, id: egui::Id, rect: egui::Rect) {
         let screen = ctx.content_rect();
         let center = rect.center() + delta;
         let delta = egui::vec2(
-            if (screen.left()..=screen.right()).contains(&center.x) { delta.x } else { 0.0 },
-            if (screen.top()..=screen.bottom()).contains(&center.y) { delta.y } else { 0.0 },
+            if (screen.left()..=screen.right()).contains(&center.x) {
+                delta.x
+            } else {
+                0.0
+            },
+            if (screen.top()..=screen.bottom()).contains(&center.y) {
+                delta.y
+            } else {
+                0.0
+            },
         );
-        ctx.data_mut(|d| *d.get_temp_mut_or_default::<egui::Vec2>(id.with("ndr-drag-offset")) += delta);
+        ctx.data_mut(|d| {
+            *d.get_temp_mut_or_default::<egui::Vec2>(id.with("ndr-drag-offset")) += delta
+        });
         ctx.request_repaint();
     }
 }
@@ -2557,7 +3448,11 @@ pub(super) fn drag_title(ui: &egui::Ui, id: egui::Id, rect: egui::Rect) {
 pub(super) fn modal_title_start(ui: &mut egui::Ui, title: &str) -> egui::Rect {
     system_commands::form_style(ui);
     let row = ui.horizontal(|ui| {
-        ui.label(RichText::new(title).strong().family(egui::FontFamily::Name(BOLD_FONT_FAMILY.into())));
+        ui.label(
+            RichText::new(title)
+                .strong()
+                .family(egui::FontFamily::Name(BOLD_FONT_FAMILY.into())),
+        );
         ui.add_space(ui.spacing().interact_size.y + 4.0);
     });
     row.response.rect
@@ -2565,46 +3460,67 @@ pub(super) fn modal_title_start(ui: &mut egui::Ui, title: &str) -> egui::Rect {
 
 /// Draw the close mark from its actual hit rectangle rather than relying on
 /// a font's multiplication-sign baseline (which varies with locale and DPI).
-pub(super) fn popup_close_button(ui:&mut egui::Ui,rect:Option<egui::Rect>)->egui::Response{
-    let button=egui::Button::new("").small();
-    let response=if let Some(rect)=rect{ui.put(rect,button)}else{
-        let side=ui.text_style_height(&egui::TextStyle::Button).max(14.0);
-        ui.add_sized([side+4.0,side],button)
+pub(super) fn popup_close_button(ui: &mut egui::Ui, rect: Option<egui::Rect>) -> egui::Response {
+    let button = egui::Button::new("").small();
+    let response = if let Some(rect) = rect {
+        ui.put(rect, button)
+    } else {
+        let side = ui.text_style_height(&egui::TextStyle::Button).max(14.0);
+        ui.add_sized([side + 4.0, side], button)
     };
-    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),"\u{00d7}"));
-    if ui.is_rect_visible(response.rect){
-        let (a,b,c,d)=popup_close_segments(response.rect);
-        let stroke=egui::Stroke::new(1.3_f32,ui.style().interact(&response).fg_stroke.color);
-        ui.painter().line_segment([a,b],stroke);
-        ui.painter().line_segment([c,d],stroke);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "\u{00d7}")
+    });
+    if ui.is_rect_visible(response.rect) {
+        let (a, b, c, d) = popup_close_segments(response.rect);
+        let stroke = egui::Stroke::new(1.3_f32, ui.style().interact(&response).fg_stroke.color);
+        ui.painter().line_segment([a, b], stroke);
+        ui.painter().line_segment([c, d], stroke);
     }
     response
 }
-fn popup_close_segments(rect:egui::Rect)->(egui::Pos2,egui::Pos2,egui::Pos2,egui::Pos2){
-    let c=rect.center();let r=(rect.width().min(rect.height())*0.23).clamp(2.0,5.0);
-    (c+egui::vec2(-r,-r),c+egui::vec2(r,r),c+egui::vec2(-r,r),c+egui::vec2(r,-r))
+fn popup_close_segments(rect: egui::Rect) -> (egui::Pos2, egui::Pos2, egui::Pos2, egui::Pos2) {
+    let c = rect.center();
+    let r = (rect.width().min(rect.height()) * 0.23).clamp(2.0, 5.0);
+    (
+        c + egui::vec2(-r, -r),
+        c + egui::vec2(r, r),
+        c + egui::vec2(-r, r),
+        c + egui::vec2(r, -r),
+    )
 }
 #[test]
-fn batch7021_popup_close_mark_centered_at_compact_sizes(){
-    for (w,h) in [(12.,12.),(22.,18.),(30.,24.)]{
-        let rect=egui::Rect::from_min_size(egui::pos2(17.25,33.75),egui::vec2(w,h));
-        let (a,b,c,d)=popup_close_segments(rect);
-        assert_eq!(a.lerp(b,0.5),rect.center());assert_eq!(c.lerp(d,0.5),rect.center());
-        assert!(rect.contains(a)&&rect.contains(b)&&rect.contains(c)&&rect.contains(d));
+fn batch7021_popup_close_mark_centered_at_compact_sizes() {
+    for (w, h) in [(12., 12.), (22., 18.), (30., 24.)] {
+        let rect = egui::Rect::from_min_size(egui::pos2(17.25, 33.75), egui::vec2(w, h));
+        let (a, b, c, d) = popup_close_segments(rect);
+        assert_eq!(a.lerp(b, 0.5), rect.center());
+        assert_eq!(c.lerp(d, 0.5), rect.center());
+        assert!(rect.contains(a) && rect.contains(b) && rect.contains(c) && rect.contains(d));
     }
 }
 /// Second half of `modal_title_start`: true when the close button is pressed. Dragging the rest of the row moves the window.
 pub(super) fn modal_title_finish(ui: &mut egui::Ui, id: egui::Id, row: egui::Rect) -> bool {
     let right = ui.min_rect().right().max(row.right());
     let side = row.height();
-    let button = egui::Rect::from_min_size(egui::pos2(right - side, row.top()), egui::vec2(side, side));
-    let close = popup_close_button(ui,Some(button)).clicked();
-    drag_title(ui, id, egui::Rect::from_min_max(row.min, egui::pos2(button.left() - 2.0, row.bottom())));
+    let button =
+        egui::Rect::from_min_size(egui::pos2(right - side, row.top()), egui::vec2(side, side));
+    let close = popup_close_button(ui, Some(button)).clicked();
+    drag_title(
+        ui,
+        id,
+        egui::Rect::from_min_max(row.min, egui::pos2(button.left() - 2.0, row.bottom())),
+    );
     close
 }
 
 /// One title bar row (bold title + close button on the right). Dragging the row moves the window. True when the close button is pressed.
-pub(super) fn popup_title_row(ui: &mut egui::Ui, title: &str, width: Option<f32>, closable: bool) -> (bool, egui::Rect) {
+pub(super) fn popup_title_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    width: Option<f32>,
+    closable: bool,
+) -> (bool, egui::Rect) {
     system_commands::form_style(ui);
     let mut close = false;
     let mut button_left = None;
@@ -2612,10 +3528,14 @@ pub(super) fn popup_title_row(ui: &mut egui::Ui, title: &str, width: Option<f32>
         if let Some(width) = width {
             ui.set_width(width);
         }
-        ui.label(RichText::new(title).strong().family(egui::FontFamily::Name(BOLD_FONT_FAMILY.into())));
+        ui.label(
+            RichText::new(title)
+                .strong()
+                .family(egui::FontFamily::Name(BOLD_FONT_FAMILY.into())),
+        );
         if closable {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let response = popup_close_button(ui,None);
+                let response = popup_close_button(ui, None);
                 button_left = Some(response.rect.left());
                 close = response.clicked();
             });
@@ -2628,7 +3548,12 @@ pub(super) fn popup_title_row(ui: &mut egui::Ui, title: &str, width: Option<f32>
     (close, rect)
 }
 
-pub(super) fn modal_title_bar(ui: &mut egui::Ui, id: egui::Id, title: &str, width: Option<f32>) -> bool {
+pub(super) fn modal_title_bar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    title: &str,
+    width: Option<f32>,
+) -> bool {
     let (close, rect) = popup_title_row(ui, title, width, true);
     drag_title(ui, id, rect);
     close
@@ -2637,11 +3562,19 @@ pub(super) fn modal_title_bar(ui: &mut egui::Ui, id: egui::Id, title: &str, widt
 /// The list of a drop-down (egui ComboBox) is also a foreground Popup but not a menu. The original and C# version make only menus transparent, so
 /// the list layer (egui: button id.with("popup")) is excluded from this frame's menu transparency. ComboBoxes are opened with this instead of show_ui.
 pub(super) trait ComboOpaque {
-    fn show_opaque<R>(self, ui: &mut egui::Ui, menu_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>>;
+    fn show_opaque<R>(
+        self,
+        ui: &mut egui::Ui,
+        menu_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>>;
 }
 
 impl ComboOpaque for egui::ComboBox {
-    fn show_opaque<R>(self, ui: &mut egui::Ui, menu_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    fn show_opaque<R>(
+        self,
+        ui: &mut egui::Ui,
+        menu_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
         let shown = self.show_ui(ui, menu_contents);
         keep_opaque(ui.ctx(), shown.response.id.with("popup"));
         shown
@@ -2652,7 +3585,9 @@ impl ComboOpaque for egui::ComboBox {
 /// (egui menus are not separate windows, so whole layers are faded after drawing). Non-menu things on the foreground layer (original windows opened with egui::Modal,
 /// message boxes, progress windows, pane notices) are layers announced with `keep_opaque` and stay as is. With alpha 1 only the announced list is cleared.
 pub(super) fn fade_foreground_layers(ctx: &egui::Context, alpha: f32) {
-    let opaque: Vec<egui::Id> = ctx.data_mut(|d| d.remove_temp::<Vec<egui::Id>>(egui::Id::new(OPAQUE_LAYERS))).unwrap_or_default();
+    let opaque: Vec<egui::Id> = ctx
+        .data_mut(|d| d.remove_temp::<Vec<egui::Id>>(egui::Id::new(OPAQUE_LAYERS)))
+        .unwrap_or_default();
     if alpha >= 1.0 {
         return;
     }
@@ -2660,7 +3595,9 @@ pub(super) fn fade_foreground_layers(ctx: &egui::Context, alpha: f32) {
     let layers: Vec<egui::LayerId> = ctx
         .memory(|m| m.areas().visible_layer_ids())
         .into_iter()
-        .filter(|layer| layer.order == egui::Order::Foreground && *layer != skip && !opaque.contains(&layer.id))
+        .filter(|layer| {
+            layer.order == egui::Order::Foreground && *layer != skip && !opaque.contains(&layer.id)
+        })
         .collect();
     if layers.is_empty() {
         return;
@@ -2670,11 +3607,14 @@ pub(super) fn fade_foreground_layers(ctx: &egui::Context, alpha: f32) {
             if let Some(list) = graphics.get_mut(layer) {
                 for index in 0..list.next_idx().0 {
                     list.mutate_shape(egui::layers::ShapeIdx(index), |clipped| {
-                        egui::epaint::shape_transform::adjust_colors(&mut clipped.shape, move |color| {
-                            if *color != Color32::PLACEHOLDER {
-                                *color = color.gamma_multiply(alpha);
-                            }
-                        });
+                        egui::epaint::shape_transform::adjust_colors(
+                            &mut clipped.shape,
+                            move |color| {
+                                if *color != Color32::PLACEHOLDER {
+                                    *color = color.gamma_multiply(alpha);
+                                }
+                            },
+                        );
                     });
                 }
             }
@@ -2691,16 +3631,33 @@ pub(super) const BASE_TEXT_SIZE: f32 = 12.0;
 /// Applies underline (4) and strikeout (8) of the original ListFont style to list text (bold and italic come from the font files of the "list" family).
 pub(super) fn list_text(text: impl Into<String>, style: u8) -> RichText {
     let text = RichText::new(text);
-    let text = if style & 4 != 0 { text.underline() } else { text };
-    if style & 8 != 0 { text.strikethrough() } else { text }
+    let text = if style & 4 != 0 {
+        text.underline()
+    } else {
+        text
+    };
+    if style & 8 != 0 {
+        text.strikethrough()
+    } else {
+        text
+    }
 }
 
 /// Apply the underline and strikeout bits to the actual measured tree
 /// text bounds, including selected rows and ancestor hints.
-pub(super) fn tree_text_effects(painter: &egui::Painter, drawn: egui::Rect, color: Color32, style: u8) {
+pub(super) fn tree_text_effects(
+    painter: &egui::Painter,
+    drawn: egui::Rect,
+    color: Color32,
+    style: u8,
+) {
     let stroke = egui::Stroke::new(1.0_f32, color);
-    if style & 4 != 0 { painter.hline(drawn.x_range(), drawn.bottom() - 1.5, stroke); }
-    if style & 8 != 0 { painter.hline(drawn.x_range(), drawn.center().y, stroke); }
+    if style & 4 != 0 {
+        painter.hline(drawn.x_range(), drawn.bottom() - 1.5, stroke);
+    }
+    if style & 8 != 0 {
+        painter.hline(drawn.x_range(), drawn.center().y, stroke);
+    }
 }
 
 /// App fonts: Malgun Gothic (Korean) before the egui defaults, and Segoe UI, the default font of Vista and later, at the very front like original WinMain (0x403568)
@@ -2727,7 +3684,9 @@ fn cjk_ink_center(bytes: &[u8], index: u32) -> Option<f32> {
     use ab_glyph::{Font, FontRef};
     let font = FontRef::try_from_slice_and_index(bytes, index).ok()?;
     let em = font.units_per_em()?;
-    if em <= 0.0 { return None; }
+    if em <= 0.0 {
+        return None;
+    }
     let line = font.height_unscaled() + font.line_gap_unscaled();
     // Common ideographs, excluding punctuation and small kana which have
     // deliberately different optical centers.
@@ -2738,36 +3697,84 @@ fn cjk_ink_center(bytes: &[u8], index: u32) -> Option<f32> {
             let bounds = font.outline(id)?.bounds;
             Some((font.ascent_unscaled() - (bounds.min.y + bounds.max.y) * 0.5 - line * 0.5) / em)
         }).collect();
-    if centers.len() < 4 { return None; }
+    if centers.len() < 4 {
+        return None;
+    }
     centers.sort_by(f32::total_cmp);
     let mid = centers.len() / 2;
-    Some(if centers.len() % 2 == 0 { (centers[mid-1] + centers[mid]) * 0.5 } else { centers[mid] })
+    Some(if centers.len() % 2 == 0 {
+        (centers[mid - 1] + centers[mid]) * 0.5
+    } else {
+        centers[mid]
+    })
 }
 fn cjk_vertical_tweak(bytes: &[u8], reference: f32) -> egui::FontTweak {
     let y = cjk_ink_center(bytes, 0).map_or(0.0, |center| (reference - center).clamp(-0.35, 0.35));
-    egui::FontTweak { y_offset_factor: y, ..Default::default() }
+    egui::FontTweak {
+        y_offset_factor: y,
+        ..Default::default()
+    }
 }
 
-pub(super) fn set_app_fonts(ctx: &egui::Context, list_font: Option<(&'static [u8], u32)>, list_bold: bool, list_korean_scale: f32, language: &str) {
-    set_app_fonts_with_tree(ctx, list_font, list_bold, list_korean_scale, None, false, 1.0, language);
+pub(super) fn set_app_fonts(
+    ctx: &egui::Context,
+    list_font: Option<(&'static [u8], u32)>,
+    list_bold: bool,
+    list_korean_scale: f32,
+    language: &str,
+) {
+    set_app_fonts_with_tree(
+        ctx,
+        list_font,
+        list_bold,
+        list_korean_scale,
+        None,
+        false,
+        1.0,
+        language,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_app_fonts_with_tree(ctx: &egui::Context, list_font: Option<(&'static [u8], u32)>, list_bold: bool, list_korean_scale: f32,
-    tree_font: Option<(&'static [u8], u32)>, tree_bold: bool, tree_korean_scale: f32, language: &str) {
+fn set_app_fonts_with_tree(
+    ctx: &egui::Context,
+    list_font: Option<(&'static [u8], u32)>,
+    list_bold: bool,
+    list_korean_scale: f32,
+    tree_font: Option<(&'static [u8], u32)>,
+    tree_bold: bool,
+    tree_korean_scale: f32,
+    language: &str,
+) {
     // Font files are memory-mapped (native::mapped_file) and passed as 'static: egui does not copy borrowed fonts (a Vec would be copied once more).
-    let font = |path: &str| native::mapped_file(Path::new(path)).map(|bytes| Arc::new(egui::FontData::from_static(bytes)));
+    let font = |path: &str| {
+        native::mapped_file(Path::new(path))
+            .map(|bytes| Arc::new(egui::FontData::from_static(bytes)))
+    };
     let scaled = |path: &str| {
-        native::mapped_file(Path::new(path)).map(|bytes| Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak { scale: list_korean_scale, ..Default::default() })))
+        native::mapped_file(Path::new(path)).map(|bytes| {
+            Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+                scale: list_korean_scale,
+                ..Default::default()
+            }))
+        })
     };
     let mut fonts = egui::FontDefinitions::default();
     if let Some(data) = font("C:/Windows/Fonts/malgun.ttf") {
         fonts.font_data.insert("Korean".into(), data);
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().insert(0, "Korean".into());
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "Korean".into());
         }
     }
-    let mut korean_first = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut korean_first = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     if (list_korean_scale - 1.0).abs() > 0.001 {
         if let Some(data) = scaled("C:/Windows/Fonts/malgun.ttf") {
             fonts.font_data.insert("ListKorean".into(), data);
@@ -2784,25 +3791,39 @@ fn set_app_fonts_with_tree(ctx: &egui::Context, list_font: Option<(&'static [u8]
     }
     if let Some(data) = font("C:/Windows/Fonts/segoeui.ttf") {
         fonts.font_data.insert("UI".into(), data);
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "UI".into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "UI".into());
     }
     // Optional Windows CJK fonts keep their autonyms readable in every UI
     // language without shipping a large FontCollection or changing Latin metrics.
-    let windows = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:/Windows".into());
-    static CJK_TWEAKS:std::sync::OnceLock<[Option<(&'static [u8],egui::FontTweak)>;3]>=std::sync::OnceLock::new();
-    let cjk=CJK_TWEAKS.get_or_init(||{
-        let reference=native::mapped_file(&windows.join("Fonts").join("malgun.ttf"))
-            .and_then(|bytes|cjk_ink_center(bytes,0)).unwrap_or(0.03);
-        ["YuGothM.ttc","msyh.ttc","msjh.ttc"].map(|file|{
-            let bytes=native::mapped_file(&windows.join("Fonts").join(file))?;
-            Some((bytes,cjk_vertical_tweak(bytes,reference)))
+    let windows = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "C:/Windows".into());
+    static CJK_TWEAKS: std::sync::OnceLock<[Option<(&'static [u8], egui::FontTweak)>; 3]> =
+        std::sync::OnceLock::new();
+    let cjk = CJK_TWEAKS.get_or_init(|| {
+        let reference = native::mapped_file(&windows.join("Fonts").join("malgun.ttf"))
+            .and_then(|bytes| cjk_ink_center(bytes, 0))
+            .unwrap_or(0.03);
+        ["YuGothM.ttc", "msyh.ttc", "msjh.ttc"].map(|file| {
+            let bytes = native::mapped_file(&windows.join("Fonts").join(file))?;
+            Some((bytes, cjk_vertical_tweak(bytes, reference)))
         })
     });
     let preferred = preferred_cjk_font(language);
     let mut script_fallbacks = Vec::new();
-    for (name, data) in ["Japanese","ChineseSimplified","ChineseTraditional"].into_iter().zip(cjk) {
-        if let Some((bytes,tweak))=data {
-            fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes).tweak(*tweak)));
+    for (name, data) in ["Japanese", "ChineseSimplified", "ChineseTraditional"]
+        .into_iter()
+        .zip(cjk)
+    {
+        if let Some((bytes, tweak)) = data {
+            fonts.font_data.insert(
+                name.into(),
+                Arc::new(egui::FontData::from_static(bytes).tweak(*tweak)),
+            );
             script_fallbacks.push(name.to_owned());
         }
     }
@@ -2811,10 +3832,14 @@ fn set_app_fonts_with_tree(ctx: &egui::Context, list_font: Option<(&'static [u8]
         // preferred CJK face precedes Korean only for these three locales.
         for name in &script_fallbacks {
             if Some(name.as_str()) == preferred {
-                let before_korean = family.iter().position(|n| matches!(n.as_str(), "Korean" | "ListKorean" | "KoreanBold"))
+                let before_korean = family
+                    .iter()
+                    .position(|n| matches!(n.as_str(), "Korean" | "ListKorean" | "KoreanBold"))
                     .unwrap_or(family.len());
                 family.insert(before_korean, name.clone());
-            } else { family.push(name.clone()); }
+            } else {
+                family.push(name.clone());
+            }
         }
     };
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
@@ -2830,18 +3855,39 @@ fn set_app_fonts_with_tree(ctx: &egui::Context, list_font: Option<(&'static [u8]
             list.insert(0, "ListFont".into());
             list
         }
-        None => fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default(),
+        None => fonts
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default(),
     };
-    fonts.families.insert(egui::FontFamily::Name(LIST_FONT_FAMILY.into()), list);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(LIST_FONT_FAMILY.into()), list);
     // Tree preferences are independent of the list and base UI families.
-    let mut tree = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut tree = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     if tree_bold || (tree_korean_scale - 1.0).abs() > 0.001 {
-        let file = if tree_bold { "malgunbd.ttf" } else { "malgun.ttf" };
+        let file = if tree_bold {
+            "malgunbd.ttf"
+        } else {
+            "malgun.ttf"
+        };
         if let Some(bytes) = native::mapped_file(&windows.join("Fonts").join(file)) {
-            fonts.font_data.insert("TreeKorean".into(), Arc::new(egui::FontData::from_static(bytes)
-                .tweak(egui::FontTweak { scale: tree_korean_scale, ..Default::default() })));
+            fonts.font_data.insert(
+                "TreeKorean".into(),
+                Arc::new(egui::FontData::from_static(bytes).tweak(egui::FontTweak {
+                    scale: tree_korean_scale,
+                    ..Default::default()
+                })),
+            );
             for name in &mut tree {
-                if name == "Korean" { *name = "TreeKorean".into(); }
+                if name == "Korean" {
+                    *name = "TreeKorean".into();
+                }
             }
         }
     }
@@ -2851,19 +3897,34 @@ fn set_app_fonts_with_tree(ctx: &egui::Context, list_font: Option<(&'static [u8]
         fonts.font_data.insert("TreeFont".into(), Arc::new(data));
         tree.insert(0, "TreeFont".into());
     }
-    fonts.families.insert(egui::FontFamily::Name(TREE_FONT_FAMILY.into()), tree);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(TREE_FONT_FAMILY.into()), tree);
     // NXLabel markup <b> (original TNXLabel: the bold face of that font): Segoe UI Bold -> Malgun Gothic Bold -> normal font. The normal font when the files are missing.
-    let mut bold = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
-    for (name, file) in [("KoreanBoldUI", "C:/Windows/Fonts/malgunbd.ttf"), ("UIBold", "C:/Windows/Fonts/segoeuib.ttf")] {
+    let mut bold = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (name, file) in [
+        ("KoreanBoldUI", "C:/Windows/Fonts/malgunbd.ttf"),
+        ("UIBold", "C:/Windows/Fonts/segoeuib.ttf"),
+    ] {
         if let Some(data) = font(file) {
             fonts.font_data.insert(name.into(), data);
             let position = if name == "KoreanBoldUI" && preferred.is_some() {
-                bold.iter().position(|n| Some(n.as_str()) == preferred).map_or(0, |i| i + 1)
-            } else { 0 };
+                bold.iter()
+                    .position(|n| Some(n.as_str()) == preferred)
+                    .map_or(0, |i| i + 1)
+            } else {
+                0
+            };
             bold.insert(position, name.into());
         }
     }
-    fonts.families.insert(egui::FontFamily::Name(BOLD_FONT_FAMILY.into()), bold);
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(BOLD_FONT_FAMILY.into()), bold);
     ctx.set_fonts(fonts);
 }
 
@@ -2875,27 +3936,46 @@ impl eframe::App for App {
     /// and drops paste when the clipboard has no text. When no text field has focus they are turned back into key events so the original shortcuts
     /// (miEditCopy, miEditCut, miEditPaste) receive them.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        #[cfg(feature="allocation-audit")]
-        if self.msgboxes.is_empty() && self.original_dialogs.last().is_some_and(|d|matches!(d.kind,original_dialogs::DialogKind::Settings(_))){
-            crate::allocation_audit::inject_settings_escape(self.options.profile.as_deref(),raw_input);
+        #[cfg(feature = "allocation-audit")]
+        if self.msgboxes.is_empty()
+            && self
+                .original_dialogs
+                .last()
+                .is_some_and(|d| matches!(d.kind, original_dialogs::DialogKind::Settings(_)))
+        {
+            crate::allocation_audit::inject_settings_escape(
+                self.options.profile.as_deref(),
+                raw_input,
+            );
         }
-        let dialog_ime=self.msgboxes.is_empty()
-            && !self.job.as_ref().is_some_and(|j|j.modal.is_some())
-            && self.original_dialogs.last().is_some_and(|d|!matches!(d.kind,original_dialogs::DialogKind::EditShortcut(_)));
-        original_dialogs::protect_dialog_ime(ctx,raw_input,dialog_ime);
+        let dialog_ime = self.msgboxes.is_empty()
+            && !self.job.as_ref().is_some_and(|j| j.modal.is_some())
+            && self
+                .original_dialogs
+                .last()
+                .is_some_and(|d| !matches!(d.kind, original_dialogs::DialogKind::EditShortcut(_)));
+        original_dialogs::protect_dialog_ime(ctx, raw_input, dialog_ime);
         if let Some(button) = self.native_drag_reset.take() {
             // Outside every widget, before any new physical input. Never
             // let the synthetic release click a row or repeat the drop.
-            raw_input.events.splice(0..0, [
-                egui::Event::PointerButton { pos: egui::pos2(-100.0, -100.0), button, pressed: false, modifiers: raw_input.modifiers },
-                egui::Event::PointerGone,
-            ]);
+            raw_input.events.splice(
+                0..0,
+                [
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(-100.0, -100.0),
+                        button,
+                        pressed: false,
+                        modifiers: raw_input.modifiers,
+                    },
+                    egui::Event::PointerGone,
+                ],
+            );
         }
         // Memory: the egui glyph atlas width is the GPU maximum texture size (NVIDIA 32768 -> 16384), so a few more rows cost tens of MB.
         // At 2048 it grows downward only as needed (the real limit on the rendering side stays the same).
         raw_input.max_texture_side = Some(raw_input.max_texture_side.unwrap_or(2048).min(2048));
         let clipboard_keys = ndr::shell_menu::take_clipboard_keys();
-        let native_alt_keys=ndr::shell_menu::take_native_alt_keys();
+        let native_alt_keys = ndr::shell_menu::take_native_alt_keys();
         let numpad = ndr::shell_menu::take_numpad_keys();
         let context_keys = ndr::shell_menu::take_context_keys();
         // Windows delivers Alt+key as WM_SYSCHAR, which never types: in the original, Alt+` (FocusAddressBar) opens the address field with the whole
@@ -2903,36 +3983,69 @@ impl eframe::App for App {
         // Alt held; AltGr (Ctrl+Alt) still types.
         let mut alt_held = raw_input.modifiers.alt && !raw_input.modifiers.ctrl;
         raw_input.events.retain(|event| match event {
-            egui::Event::Key { modifiers, pressed: true, .. } => {
+            egui::Event::Key {
+                modifiers,
+                pressed: true,
+                ..
+            } => {
                 alt_held = modifiers.alt && !modifiers.ctrl;
                 true
             }
             egui::Event::Text(_) => !alt_held,
             _ => true,
         });
-        let text_focus = ctx.memory(|m| m.focused()).is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
+        let text_focus = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some());
         // Restore Alt chords before egui sees the frame, even if the
         // framework lost its focus flag while this window is foreground.
-        let focused=raw_input.focused||(!native_alt_keys.is_empty()&&self.hwnd!=0&&native::is_foreground(self.hwnd));
-        let list_click=!native_alt_keys.is_empty()&&self.list_press_pane(ctx,&raw_input.events).is_some();
+        let focused = raw_input.focused
+            || (!native_alt_keys.is_empty() && self.hwnd != 0 && native::is_foreground(self.hwnd));
+        let list_click =
+            !native_alt_keys.is_empty() && self.list_press_pane(ctx, &raw_input.events).is_some();
         let alt_q=native_alt_keys.iter().any(|p|p.vk==b'Q' as u16&&!p.shift)
             ||raw_input.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Q,pressed:true,modifiers:m,..} if m.alt&&!m.ctrl&&!m.shift));
-        let blocked=self.keyboard_blocked(ctx);
-        let recovered=if focused&&(!text_focus||list_click)&&!blocked{
-            raw_input.focused=true;
-            let custom=self.settings.values.get("OriginalShortcutMapText").and_then(|v|v.as_str());
-            keyboard::restore_native_alt_shortcuts(raw_input,&native_alt_keys,custom)
-        }else{0};
-        if alt_q{
-            self.trace_auto_extract("raw",&format!("native={} recovered={} focused={} text_focus={} list_click={} blocked={}",native_alt_keys.len(),recovered,focused,text_focus,list_click,blocked));
+        let blocked = self.keyboard_blocked(ctx);
+        let recovered = if focused && (!text_focus || list_click) && !blocked {
+            raw_input.focused = true;
+            let custom = self
+                .settings
+                .values
+                .get("OriginalShortcutMapText")
+                .and_then(|v| v.as_str());
+            keyboard::restore_native_alt_shortcuts(raw_input, &native_alt_keys, custom)
+        } else {
+            0
+        };
+        if alt_q {
+            self.trace_auto_extract(
+                "raw",
+                &format!(
+                    "native={} recovered={} focused={} text_focus={} list_click={} blocked={}",
+                    native_alt_keys.len(),
+                    recovered,
+                    focused,
+                    text_focus,
+                    list_click,
+                    blocked
+                ),
+            );
         }
         if !text_focus && raw_input.focused {
-            restore_captured_clipboard_keys(raw_input,clipboard_keys);
+            restore_captured_clipboard_keys(raw_input, clipboard_keys);
             // Fallback for dedicated clipboard keys or an unavailable
             // native subclass; existing text-widget behavior is untouched.
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_DELETE, VK_INSERT};
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyState, VK_DELETE, VK_INSERT,
+            };
             let down = |vk: i32| unsafe { GetKeyState(vk) } < 0;
-            restore_clipboard_keys(raw_input,0,down(VK_INSERT as i32),down(VK_DELETE as i32),down(b'X' as i32));
+            restore_clipboard_keys(
+                raw_input,
+                0,
+                down(VK_INSERT as i32),
+                down(VK_DELETE as i32),
+                down(b'X' as i32),
+            );
             if !self.keyboard_blocked(ctx) {
                 for (vk, ctrl, shift, alt) in numpad {
                     if let Some(original) = self.numpad_shortcut(vk, ctrl, shift, alt) {
@@ -2941,7 +4054,11 @@ impl eframe::App for App {
                     } else if matches!(vk, 0x6e | 0x6f) {
                         // Fixed: egui reports numpad '.' (VK_DECIMAL) and '/' (VK_DIVIDE) as the same Key as the main '.' and '/'. In the original they are different keys,
                         // so they do not act as '.' (parent folder) or '/' (miCommandLine). Only the press events are removed; the characters (quick search) stay.
-                        let key = if vk == 0x6e { egui::Key::Period } else { egui::Key::Slash };
+                        let key = if vk == 0x6e {
+                            egui::Key::Period
+                        } else {
+                            egui::Key::Slash
+                        };
                         if let Some(i) = raw_input.events.iter().position(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)) {
                             raw_input.events.remove(i);
                         }
@@ -2959,11 +4076,13 @@ impl eframe::App for App {
         self.pending_close_request |= ctx.input(|i| i.viewport().close_requested());
         if self.pending_close_request {
             self.pending_shell_menu = None;
-            self.skin_crumb_menu=None;
+            self.skin_crumb_menu = None;
         } else {
             self.poll_shell_menu(ctx, ndr::shell_menu::show);
         }
-        if self.skin_crumb_menu.is_none()&&!egui::Popup::is_any_open(ctx){self.crumb_cache.cancel_read();}
+        if self.skin_crumb_menu.is_none() && !egui::Popup::is_any_open(ctx) {
+            self.crumb_cache.cancel_read();
+        }
         // Count left button presses by the Windows double-click rule (so presses in frames that do not draw the list are not missed).
         let _ = panes::windows_double_press(ctx);
         // Fixed (user report: flicker when starting maximized): winit with_maximized showed an empty window with ShowWindow(SW_MAXIMIZE) before the first frame.
@@ -2972,7 +4091,10 @@ impl eframe::App for App {
             Some((restore, true)) => {
                 native::maximize_with_restore(self.hwnd, restore);
                 self.options.maximize_restore = None;
-                self.window_bounds = Some((egui::pos2(restore.0, restore.1), egui::vec2(restore.2, restore.3)));
+                self.window_bounds = Some((
+                    egui::pos2(restore.0, restore.1),
+                    egui::vec2(restore.2, restore.3),
+                ));
                 self.window_maximized = Some(true);
             }
             Some((restore, false)) => {
@@ -2985,7 +4107,12 @@ impl eframe::App for App {
         if self.options.smoke_seconds.is_none() && self.options.maximize_restore.is_none() {
             let (outer, inner, maximized, minimized) = ctx.input(|i| {
                 let viewport = i.viewport();
-                (viewport.outer_rect, viewport.inner_rect, viewport.maximized, viewport.minimized)
+                (
+                    viewport.outer_rect,
+                    viewport.inner_rect,
+                    viewport.maximized,
+                    viewport.minimized,
+                )
             });
             self.track_window(outer, inner, maximized, minimized);
         }
@@ -2993,8 +4120,12 @@ impl eframe::App for App {
             self.apply_preferences(ctx);
             self.preferences_dirty = false;
         }
-        if self.close_when_idle && self.job.as_ref().is_none_or(|j| j.finished)
-            && self.background_jobs.iter().all(|j| j.finished) && self.external_copy_scope.is_none() && !self.list_export_busy() {
+        if self.close_when_idle
+            && self.job.as_ref().is_none_or(|j| j.finished)
+            && self.background_jobs.iter().all(|j| j.finished)
+            && self.external_copy_scope.is_none()
+            && !self.list_export_busy()
+        {
             self.close_when_idle = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3046,48 +4177,77 @@ impl eframe::App for App {
         self.poll(ctx);
         self.vault_security_tick(ctx);
         self.vault_transfer_tick(ctx);
-        let late_keyboard=self.keyboard_after_list_press(ctx);
-        if !late_keyboard{self.keyboard(ctx);}
+        let late_keyboard = self.keyboard_after_list_press(ctx);
+        if !late_keyboard {
+            self.keyboard(ctx);
+        }
         self.sync_current_directory();
         for pane in &mut self.panes {
             pane.drop_drive_marks();
         }
         // Original menu bar background (tbMainMenuAdvancedCustomDraw): [Menu] mmainback.
         let skin_now = self.current_skin();
-        let menu_style=skin_pane::prepare_menu_style(ctx,skin_now.as_ref());
+        let menu_style = skin_pane::prepare_menu_style(ctx, skin_now.as_ref());
         let menu_frame = match menu_style {
-            Some((background,_,_)) => egui::Frame::side_top_panel(&ctx.style()).fill(background),
+            Some((background, _, _)) => egui::Frame::side_top_panel(&ctx.style()).fill(background),
             None => egui::Frame::side_top_panel(&ctx.style()),
         };
         // 18 px menu buttons + 2 px above (text row as on the captured original) + 1 px below = the original 21 px bar.
-        let menu_frame = menu_frame.inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 1 });
+        let menu_frame = menu_frame.inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 2,
+            bottom: 1,
+        });
         // Original tbMainMenu (TfMain DFM Height 21, ButtonHeight 21; pToolbar Top 21) has no separator under it: the toolbar starts on the next
         // pixel row. Previously egui's default panel separator added a 1 px 0x303030 line and the panel was 22 px, pushing everything below down.
-        let menu_rows=self.menu_rows(ctx,(ctx.content_rect().width()-16.0).max(1.0));
-        let menu_height=21.0+(menu_rows.len().saturating_sub(1) as f32)*(ctx.style().spacing.interact_size.y+ctx.style().spacing.item_spacing.y);
-        egui::TopBottomPanel::top("menu").frame(menu_frame).exact_height(menu_height).show_separator_line(false).show(ctx, |ui| {
-            let gap=self.menu_with_rows(ui,menu_rows);
-            self.paint_original_search_text(ui,gap);
-        });
+        let menu_rows = self.menu_rows(ctx, (ctx.content_rect().width() - 16.0).max(1.0));
+        let menu_height = 21.0
+            + (menu_rows.len().saturating_sub(1) as f32)
+                * (ctx.style().spacing.interact_size.y + ctx.style().spacing.item_spacing.y);
+        egui::TopBottomPanel::top("menu")
+            .frame(menu_frame)
+            .exact_height(menu_height)
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                let gap = self.menu_with_rows(ui, menu_rows);
+                self.paint_original_search_text(ui, gap);
+            });
         // Original TfMain: menu bar (tbMainMenu), toolbar (pToolbar), two panes, function key row (bbFunctions). There is no status bar.
         if let Some(skin) = skin_now {
             // Original pToolbar (alTop): height tbheight (black 51), background image and image buttons (toolbar.rs skin_toolbar).
             if self.settings.flag("ShowToolBar", true) {
                 let height = self.toolbar_height();
-                egui::TopBottomPanel::top("toolbar").exact_height(height).frame(egui::Frame::NONE).show_separator_line(false).show(ctx, |ui| self.skin_toolbar(ui, ctx, &skin));
+                egui::TopBottomPanel::top("toolbar")
+                    .exact_height(height)
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| self.skin_toolbar(ui, ctx, &skin));
             }
             // Original bbFunctions (DFM Height 20): F2-F8 cells (user_commands.rs skin_function_key_bar). Turned off, no row at all.
             // NDR status text does not exist in the original (the window has no status bar), so it is overlaid briefly above the function key row without shrinking the list.
             let function_bar = self.settings.flag("ShowFunctionBar", true);
             if function_bar {
-                egui::TopBottomPanel::bottom("functionbar").exact_height(20.0).frame(egui::Frame::NONE).show_separator_line(false).show(ctx, |ui| self.skin_function_key_bar(ui, ctx, &skin));
+                egui::TopBottomPanel::bottom("functionbar")
+                    .exact_height(20.0)
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ctx, |ui| self.skin_function_key_bar(ui, ctx, &skin));
             }
             let _ = self.skin_status_overlay(ctx, if function_bar { 20.0 } else { 0.0 });
         }
         if self.show_results {
             // Original pBottom Height 100 (22 <-> 100 with btnFTPShowDetail), resized with splBottom.
-            let panel = egui::TopBottomPanel::bottom(if self.results_collapsed { "ftp-results-collapsed" } else { "ftp-results" });
-            let panel = if self.results_collapsed { panel.resizable(false).exact_height(24.0) } else { panel.resizable(true).default_height(100.0) };
+            let panel = egui::TopBottomPanel::bottom(if self.results_collapsed {
+                "ftp-results-collapsed"
+            } else {
+                "ftp-results"
+            });
+            let panel = if self.results_collapsed {
+                panel.resizable(false).exact_height(24.0)
+            } else {
+                panel.resizable(true).default_height(100.0)
+            };
             panel.show(ctx, |ui| self.ftp_results_ui(ui));
         }
         // The original folder view (Alt+F3) is drawn per pane left of the list (pane_ui -> pane_tree_ui).
@@ -3102,80 +4262,114 @@ impl eframe::App for App {
         }
         // Original TfMain: panes (frames) fill the space between pToolbar (alTop) and bbFunctions (alBottom) without gaps (FUN_0043d7c0: pane width = window width -
         // visible VertSplitter and pVertBar widths). Fixed: previously the egui default panel margin (8) and gaps left 13 px above, 9 below and 16 in the middle.
-        egui::CentralPanel::default().frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0)).show(ctx, |ui| {
-            if self.dual {
-                // Between the panes: the original pVertBar (DFM Width 18, alRight), or VertSplitter (Width 4, clBlack) when the bar is hidden. Dragging sets the width (LeftPaneWidth %, 20-80),
-                // a double click makes equal widths (original pmiFrameWidthSame).
-                let full = ui.available_rect_before_wrap();
-                let show_bar = self.settings.flag("ShowVerticalBar", true);
-                let (bar, gap) = (if show_bar { 18.0 } else { 4.0 }, 0.0);
-                let usable = (full.width() - bar - 2.0 * gap).max(0.0);
-                let left_width = usable * self.left_pane_ratio();
-                let left = egui::Rect::from_min_size(full.min, egui::vec2(left_width, full.height()));
-                let middle = egui::Rect::from_min_size(egui::pos2(left.max.x + gap, full.min.y), egui::vec2(bar, full.height()));
-                let right = egui::Rect::from_min_size(egui::pos2(middle.max.x + gap, full.min.y), egui::vec2((usable - left_width).max(0.0), full.height()));
-                let divider = ui.interact(middle, egui::Id::new("ndr-pane-divider"), egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-                if panes::windows_double_clicked(&divider) {
-                    self.set_left_pane_width(50.0);
-                    self.save();
-                } else if divider.dragged() {
-                    if let (Some(pointer), true) = (divider.interact_pointer_pos(), usable > 0.0) {
-                        self.set_left_pane_width(((pointer.x - full.min.x - gap - bar / 2.0) / usable * 100.0) as f64);
-                    }
-                } else if divider.drag_stopped() {
-                    self.save();
-                }
-                // Original pmVertBar (pVertBarContextPopup, right-click outside the buttons): equal widths / left width => right width /
-                // left width <= right width. The last two (pmiFrameWidth 0x43d960) set 50:50 and change the window width to twice that side's pane width.
-                let mut frame_action = None;
-                skin_pane::context_menu(&divider, |ui| {
-                    let label = |key: &str, fallback: &str| self.language_pack.text(&format!("Menu.{key}"), fallback).replace('&', "");
-                    for (index, key, fallback) in [(0, "pmiFrameWidthSame", "Equalize Width"), (1, "pmiFrameWidthLeftToRight", "Left Width => Right Width"), (2, "pmiFrameWidthRightToLeft", "Left Width <= Right Width")] {
-                        if ui.button(label(key, fallback)).clicked() {
-                            frame_action = Some(index);
-                            ui.close();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(0.0))
+            .show(ctx, |ui| {
+                if self.dual {
+                    // Between the panes: the original pVertBar (DFM Width 18, alRight), or VertSplitter (Width 4, clBlack) when the bar is hidden. Dragging sets the width (LeftPaneWidth %, 20-80),
+                    // a double click makes equal widths (original pmiFrameWidthSame).
+                    let full = ui.available_rect_before_wrap();
+                    let show_bar = self.settings.flag("ShowVerticalBar", true);
+                    let (bar, gap) = (if show_bar { 18.0 } else { 4.0 }, 0.0);
+                    let usable = (full.width() - bar - 2.0 * gap).max(0.0);
+                    let left_width = usable * self.left_pane_ratio();
+                    let left =
+                        egui::Rect::from_min_size(full.min, egui::vec2(left_width, full.height()));
+                    let middle = egui::Rect::from_min_size(
+                        egui::pos2(left.max.x + gap, full.min.y),
+                        egui::vec2(bar, full.height()),
+                    );
+                    let right = egui::Rect::from_min_size(
+                        egui::pos2(middle.max.x + gap, full.min.y),
+                        egui::vec2((usable - left_width).max(0.0), full.height()),
+                    );
+                    let divider = ui
+                        .interact(
+                            middle,
+                            egui::Id::new("ndr-pane-divider"),
+                            egui::Sense::click_and_drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    if panes::windows_double_clicked(&divider) {
+                        self.set_left_pane_width(50.0);
+                        self.save();
+                    } else if divider.dragged() {
+                        if let (Some(pointer), true) =
+                            (divider.interact_pointer_pos(), usable > 0.0)
+                        {
+                            self.set_left_pane_width(
+                                ((pointer.x - full.min.x - gap - bar / 2.0) / usable * 100.0)
+                                    as f64,
+                            );
                         }
+                    } else if divider.drag_stopped() {
+                        self.save();
                     }
-                });
-                if let Some(index) = frame_action {
-                    let right_width = usable - left_width;
-                    self.set_left_pane_width(50.0);
-                    self.save();
-                    let delta = match index {
-                        1 => left_width - right_width,
-                        2 => right_width - left_width,
-                        _ => 0.0,
-                    };
-                    if delta != 0.0 {
-                        if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2((inner.width() + delta).max(200.0), inner.height())));
+                    // Original pmVertBar (pVertBarContextPopup, right-click outside the buttons): equal widths / left width => right width /
+                    // left width <= right width. The last two (pmiFrameWidth 0x43d960) set 50:50 and change the window width to twice that side's pane width.
+                    let mut frame_action = None;
+                    skin_pane::context_menu(&divider, |ui| {
+                        let label = |key: &str, fallback: &str| {
+                            self.language_pack
+                                .text(&format!("Menu.{key}"), fallback)
+                                .replace('&', "")
+                        };
+                        for (index, key, fallback) in [
+                            (0, "pmiFrameWidthSame", "Equalize Width"),
+                            (1, "pmiFrameWidthLeftToRight", "Left Width => Right Width"),
+                            (2, "pmiFrameWidthRightToLeft", "Left Width <= Right Width"),
+                        ] {
+                            if ui.button(label(key, fallback)).clicked() {
+                                frame_action = Some(index);
+                                ui.close();
+                            }
                         }
-                    }
-                }
-                if !show_bar {
-                    let splitter=if self.dark{Color32::BLACK}else{ui.visuals().window_stroke().color};
-                    ui.painter().rect_filled(middle,0.0,splitter);
-                }
-                // Fixed: each pane is clipped to its own area (when dragged narrow, the address bar, info bar and list spilled over the next pane and the vertical bar).
-                ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-                    ui.set_clip_rect(left.intersect(ui.clip_rect()));
-                    self.pane_ui(ui, 0, ctx)
-                });
-                if show_bar {
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(middle), |ui| {
-                        ui.set_clip_rect(middle.intersect(ui.clip_rect()));
-                        self.vertical_bar(ui, ctx)
                     });
+                    if let Some(index) = frame_action {
+                        let right_width = usable - left_width;
+                        self.set_left_pane_width(50.0);
+                        self.save();
+                        let delta = match index {
+                            1 => left_width - right_width,
+                            2 => right_width - left_width,
+                            _ => 0.0,
+                        };
+                        if delta != 0.0 {
+                            if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                    egui::vec2((inner.width() + delta).max(200.0), inner.height()),
+                                ));
+                            }
+                        }
+                    }
+                    if !show_bar {
+                        let splitter = if self.dark {
+                            Color32::BLACK
+                        } else {
+                            ui.visuals().window_stroke().color
+                        };
+                        ui.painter().rect_filled(middle, 0.0, splitter);
+                    }
+                    // Fixed: each pane is clipped to its own area (when dragged narrow, the address bar, info bar and list spilled over the next pane and the vertical bar).
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+                        ui.set_clip_rect(left.intersect(ui.clip_rect()));
+                        self.pane_ui(ui, 0, ctx)
+                    });
+                    if show_bar {
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(middle), |ui| {
+                            ui.set_clip_rect(middle.intersect(ui.clip_rect()));
+                            self.vertical_bar(ui, ctx)
+                        });
+                    }
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+                        ui.set_clip_rect(right.intersect(ui.clip_rect()));
+                        self.pane_ui(ui, 1, ctx)
+                    });
+                } else {
+                    self.pane_ui(ui, self.active, ctx);
                 }
-                ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-                    ui.set_clip_rect(right.intersect(ui.clip_rect()));
-                    self.pane_ui(ui, 1, ctx)
-                });
-            } else {
-                self.pane_ui(ui, self.active, ctx);
-            }
-        });
-        if late_keyboard{
+            });
+        if late_keyboard {
             self.release_list_text_focus(ctx);
             self.keyboard(ctx);
             self.sync_current_directory();
@@ -3191,11 +4385,24 @@ impl eframe::App for App {
         self.vault_mount_ui(ctx);
         self.vault_transfer_progress_ui(ctx);
         #[cfg(feature = "allocation-audit")]
-        if crate::allocation_audit::direct_open(self.options.profile.as_deref(), self.hwnd != 0 && self.original_dialogs.is_empty() && self.msgboxes.is_empty() && self.job.is_none(), ctx) {
+        if crate::allocation_audit::direct_open(
+            self.options.profile.as_deref(),
+            self.hwnd != 0
+                && self.original_dialogs.is_empty()
+                && self.msgboxes.is_empty()
+                && self.job.is_none(),
+            ctx,
+        ) {
             self.open_settings_window();
         }
         #[cfg(feature = "allocation-audit")]
-        if self.msgboxes.is_empty() && self.original_dialogs.last().is_some_and(|d| matches!(d.kind, original_dialogs::DialogKind::Settings(_))) && crate::allocation_audit::settings_cancel_requested(self.options.profile.as_deref()) {
+        if self.msgboxes.is_empty()
+            && self
+                .original_dialogs
+                .last()
+                .is_some_and(|d| matches!(d.kind, original_dialogs::DialogKind::Settings(_)))
+            && crate::allocation_audit::settings_cancel_requested(self.options.profile.as_deref())
+        {
             self.answer_dialog(original_dialogs::DialogResult::Settings(None), ctx);
         }
         self.original_dialog_ui(ctx);
@@ -3207,10 +4414,10 @@ impl eframe::App for App {
         self.completion_toasts_ui(ctx);
         self.fade_menus(ctx);
         if let Some(seconds) = self.options.smoke_seconds {
-            let diagnostic_start=Instant::now();
+            let diagnostic_start = Instant::now();
             if self.options.report.is_some() {
                 for (trace, pane) in self.smoke_folder_labels.iter_mut().zip(&self.panes) {
-                    trace.sample(pane,self.started.elapsed());
+                    trace.sample(pane, self.started.elapsed());
                 }
             }
             self.shot_step(ctx);
@@ -3225,21 +4432,29 @@ impl eframe::App for App {
             }
             // Keep the historical metric and record initial frames too.
             let ms = frame_started.elapsed().as_secs_f64() * 1000.0;
-            if self.options.report.is_some(){
-                if self.smoke_frame_samples_ms.len()<8192 {
+            if self.options.report.is_some() {
+                if self.smoke_frame_samples_ms.len() < 8192 {
                     self.smoke_frame_samples_ms.push(ms);
-                    self.smoke_before_diagnostics_ms.push(diagnostic_start.duration_since(frame_started).as_secs_f64()*1000.0);
-                    self.smoke_diagnostics_ms.push(diagnostic_start.elapsed().as_secs_f64()*1000.0);
+                    self.smoke_before_diagnostics_ms.push(
+                        diagnostic_start.duration_since(frame_started).as_secs_f64() * 1000.0,
+                    );
+                    self.smoke_diagnostics_ms
+                        .push(diagnostic_start.elapsed().as_secs_f64() * 1000.0);
                 }
-                if self.smoke_listing_painted<self.smoke_listing_trace.len(){
-                    let unix_us=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                    for event in &mut self.smoke_listing_trace[self.smoke_listing_painted..]{
-                        event["drawCompleteUnixUs"]=unix_us.into();
+                if self.smoke_listing_painted < self.smoke_listing_trace.len() {
+                    let unix_us = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_micros() as u64;
+                    for event in &mut self.smoke_listing_trace[self.smoke_listing_painted..] {
+                        event["drawCompleteUnixUs"] = unix_us.into();
                     }
-                    self.smoke_listing_painted=self.smoke_listing_trace.len();
+                    self.smoke_listing_painted = self.smoke_listing_trace.len();
                 }
             }
-            if self.frames <= 3 { self.smoke_initial_max_ms = self.smoke_initial_max_ms.max(ms); }
+            if self.frames <= 3 {
+                self.smoke_initial_max_ms = self.smoke_initial_max_ms.max(ms);
+            }
             if self.frames > 3 {
                 self.smoke_slowest_frame_ms = self.smoke_slowest_frame_ms.max(ms);
                 if ms > 50.0 {
@@ -3251,7 +4466,9 @@ impl eframe::App for App {
                 self.smoke_loaded_ms = Some(self.started.elapsed().as_millis() as u64);
             }
             if self.started.elapsed() < Duration::from_secs(seconds) {
-                ctx.request_repaint_after(Duration::from_secs(seconds).saturating_sub(self.started.elapsed()));
+                ctx.request_repaint_after(
+                    Duration::from_secs(seconds).saturating_sub(self.started.elapsed()),
+                );
             }
             if self.started.elapsed() >= Duration::from_secs(seconds) {
                 if let Some(path) = &self.options.report {
@@ -3260,8 +4477,14 @@ impl eframe::App for App {
                     let viewport = ctx.content_rect();
                     let native_scale = ctx.input(|i| i.viewport().native_pixels_per_point);
                     let folder_stats = |p: &Pane| {
-                        let completed = p.folder_auto_paths.iter().filter_map(|path| p.folder_bytes.get(path));
-                        let (count, bytes) = completed.fold((0usize, 0u64), |(count, total), size| (count + 1, total.saturating_add(*size)));
+                        let completed = p
+                            .folder_auto_paths
+                            .iter()
+                            .filter_map(|path| p.folder_bytes.get(path));
+                        let (count, bytes) = completed
+                            .fold((0usize, 0u64), |(count, total), size| {
+                                (count + 1, total.saturating_add(*size))
+                            });
                         serde_json::json!({"completed":count,"pending":p.folder_auto_pending.len(),"bytes":bytes,"requests":p.folder_auto_requests,"scans":p.folder_auto_scans,"visited":p.folder_auto_visited,"reused":p.folder_auto_reused,"hints":p.folder_auto_hints,"displayed":p.folder_auto_paths.len()})
                     };
                     let mut report = serde_json::json!({"language":self.language,"frames":self.frames,"leftCount":items(&self.panes[0]),"rightCount":items(&self.panes[1]),"leftDrives":self.panes[0].drive_count(),"rightDrives":self.panes[1].drive_count(),"leftError":self.panes[0].error,"rightError":self.panes[1].error,"leftLoading":self.panes[0].loading,"rightLoading":self.panes[1].loading,"profile":self.profile,"runtime":"Rust","renderer":"OpenGL","foreground":self.smoke_foreground,"repaintCauses":self.smoke_repaint_causes,"slowestFrameMs":(self.smoke_slowest_frame_ms * 10.0).round() / 10.0,"slowFrames":self.smoke_slow_frames,"initialMaxFrameMs":self.smoke_initial_max_ms,"preparedLists":self.smoke_prepared_lists,"sharedPreparations":self.smoke_shared_preparations,"partialLists":self.smoke_partial_lists,"partialRows":self.smoke_partial_rows,"structuralLists":self.smoke_structural_lists,"insertedRows":self.smoke_inserted_rows,"removedRows":self.smoke_removed_rows,"firstListingMs":self.smoke_first_listing_ms,
@@ -3269,27 +4492,49 @@ impl eframe::App for App {
                         "paneSummary":self.panes.each_ref().map(|p|p.summary.as_ref().map(|s|serde_json::json!({"bytes":s.bytes,"files":s.files,"folders":s.folders}))),"listingCache":self.listing_cache.report(),"startup":self.smoke_startup,"loadedMs":self.smoke_loaded_ms,"tipWindow":self.smoke_tip_window,"viewportPoints":[viewport.width(),viewport.height()],"nativePixelsPerPoint":native_scale,"pixelsPerPoint":ctx.pixels_per_point(),"folderSizes":[folder_stats(&self.panes[0]),folder_stats(&self.panes[1])],"folderLabelTrace":self.smoke_folder_labels.each_ref().map(FolderLabelTrace::report),"folderCacheEntries":self.folder_size_cache.len(),"folderCacheWatches":self.folder_size_cache.values().filter(|v|v.watch.is_some()).count()});
                     report["folderRows"]=serde_json::json!(self.panes.each_ref().map(|p|p.folder_sizes.iter().map(|(path,label)|
                         serde_json::json!({"path":path.to_string_lossy(),"label":label,"bytes":p.folder_bytes.get(path),"hintBytes":p.folder_hint_bytes.get(path),"pending":p.folder_auto_pending.contains_key(path)||p.folder_manual_pending.contains_key(path)})).collect::<Vec<_>>()));
-                    report["frameSamplesMs"]=serde_json::json!(self.smoke_frame_samples_ms);
-                    report["frameBeforeDiagnosticsMs"]=serde_json::json!(self.smoke_before_diagnostics_ms);
-                    report["frameDiagnosticsMs"]=serde_json::json!(self.smoke_diagnostics_ms);
-                    report["listingTrace"]=serde_json::json!(self.smoke_listing_trace);
+                    report["frameSamplesMs"] = serde_json::json!(self.smoke_frame_samples_ms);
+                    report["frameBeforeDiagnosticsMs"] =
+                        serde_json::json!(self.smoke_before_diagnostics_ms);
+                    report["frameDiagnosticsMs"] = serde_json::json!(self.smoke_diagnostics_ms);
+                    report["listingTrace"] = serde_json::json!(self.smoke_listing_trace);
                     report["folderVisible"]=serde_json::json!(self.panes.each_ref().map(|p|{
                         let mut paths:Vec<_>=p.folder_auto_visible.iter().collect();paths.sort();
                         paths.into_iter().map(|path|serde_json::json!({"path":path.to_string_lossy(),"label":p.folder_size_display(path),"bytes":p.folder_bytes.get(path),"hintBytes":p.folder_hint_bytes.get(path)})).collect::<Vec<_>>()
                     }));
-                    report["sharedEntryRows"]=serde_json::json!(Arc::ptr_eq(&self.panes[0].entries.0,&self.panes[1].entries.0));
-                    report["entryCount"]=serde_json::json!(self.panes.each_ref().map(|p|p.entries.len()));
-                    report["thumbnailOutstanding"]=self.thumbnail_outstanding.load(Ordering::Acquire).into();
-                    report["thumbnailCacheBytes"]=self.image_bytes.into();
-                    report["folderScheduler"]=self.folder_worker_stats.report();
-                    report["folderFirstExactMs"]=serde_json::json!(self.smoke_folder_labels.each_ref().map(|t|&t.first_exact_ms));
-                    report["folderTour"]=serde_json::json!(self.smoke_folder_tour);
+                    report["sharedEntryRows"] = serde_json::json!(Arc::ptr_eq(
+                        &self.panes[0].entries.0,
+                        &self.panes[1].entries.0
+                    ));
+                    report["entryCount"] =
+                        serde_json::json!(self.panes.each_ref().map(|p| p.entries.len()));
+                    report["thumbnailOutstanding"] =
+                        self.thumbnail_outstanding.load(Ordering::Acquire).into();
+                    report["thumbnailCacheBytes"] = self.image_bytes.into();
+                    report["folderScheduler"] = self.folder_worker_stats.report();
+                    report["folderFirstExactMs"] = serde_json::json!(
+                        self.smoke_folder_labels
+                            .each_ref()
+                            .map(|t| &t.first_exact_ms)
+                    );
+                    report["folderTour"] = serde_json::json!(self.smoke_folder_tour);
                     report["folderPages"]=serde_json::json!(self.panes.each_ref().map(|p|serde_json::json!({"rows":p.page.rows,"columns":p.page.columns,"first":p.first_column})));
                     report["overlayPaths"] = self.overlay_icons.len().into();
-                    report["overlaySharedTextures"] = self.overlay_icons.values().filter_map(|t|t.as_ref()).map(|t|t.id())
-                        .filter(|id|self.icon_pool_by_id.contains_key(id)).collect::<HashSet<_>>().len().into();
+                    report["overlaySharedTextures"] = self
+                        .overlay_icons
+                        .values()
+                        .filter_map(|t| t.as_ref())
+                        .map(|t| t.id())
+                        .filter(|id| self.icon_pool_by_id.contains_key(id))
+                        .collect::<HashSet<_>>()
+                        .len()
+                        .into();
                     report["sharedIconTextures"] = self.overlay_texture_pool.len().into();
-                    report["aboutText"]=serde_json::json!(self.msgboxes.iter().find(|b|b.program_icon).map(|b|&b.text));
+                    report["aboutText"] = serde_json::json!(
+                        self.msgboxes
+                            .iter()
+                            .find(|b| b.program_icon)
+                            .map(|b| &b.text)
+                    );
                     let _ = std::fs::write(
                         path,
                         serde_json::to_vec_pretty(&report).unwrap_or_default(),
@@ -3307,8 +4552,8 @@ impl eframe::App for App {
         if let Some(focused_id) = ctx.memory(|memory| memory.focused()) {
             ctx.accesskit_node_builder(focused_id, |_| {});
         }
-        #[cfg(feature="allocation-audit")]
-        crate::allocation_audit::renderer_probe(self.options.profile.as_deref(),ctx);
+        #[cfg(feature = "allocation-audit")]
+        crate::allocation_audit::renderer_probe(self.options.profile.as_deref(), ctx);
         // The close event is delivered once, even if egui repeats the layout pass.
         if !ctx.will_discard() && std::mem::take(&mut self.pending_close_request) {
             let working = self.job.as_ref().is_some_and(|j| !j.finished)
@@ -3318,16 +4563,23 @@ impl eframe::App for App {
             }
             // Disk image creation receives a cancel request when necessary.
             let disk_busy = self.disk_copy_blocks_close();
-            let vault_busy = self.vault_transfer.as_ref().is_some_and(|job| job.finished.is_none());
+            let vault_busy = self
+                .vault_transfer
+                .as_ref()
+                .is_some_and(|job| job.finished.is_none());
             if vault_busy {
                 self.status = self.vault_status(
                     "암호화 파일 전송을 완료하거나 취소한 후 종료하세요.",
-                    "Finish or cancel the encrypted transfer before exiting.");
+                    "Finish or cancel the encrypted transfer before exiting.",
+                );
             }
             let external_busy = self.external_copy_scope.is_some();
             let export_busy = self.list_export_busy();
             if external_busy || export_busy {
-                self.status = self.language_pack.text("NDR.OP_JOB_FINISH_FIRST", "Finish the current operation first.");
+                self.status = self.language_pack.text(
+                    "NDR.OP_JOB_FINISH_FIRST",
+                    "Finish the current operation first.",
+                );
             }
             if working || disk_busy || vault_busy || external_busy || export_busy {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3335,7 +4587,11 @@ impl eframe::App for App {
                 // Freeze opens after handling this frame's input and navigation.
                 #[cfg(feature = "winfsp-vault")]
                 if vault_winfsp::VaultTreeMount::prepare_shutdown(
-                    &self.vault_trees, &self.vault_mounts).is_err() {
+                    &self.vault_trees,
+                    &self.vault_mounts,
+                )
+                .is_err()
+                {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     self.status = self.vault_status(
                         "암호화 드라이브에 열린 파일이나 저장되지 않은 변경 사항이 있습니다. 외부 프로그램을 닫고 다시 종료해 주세요.",
@@ -3352,20 +4608,37 @@ impl eframe::App for App {
         // Protocol logs only change during remote I/O. WakeSender wakes
         // completion events even if a worker cleared busy immediately before
         // sending; idle connected panes need no extra periodic UI refresh.
-        let interactive=self.panes.iter().any(|p|p.remote_tabs.values().any(ftp_pane::RemoteTab::connecting)||p.remote.as_ref().is_some_and(|r|r.busy.load(Ordering::Relaxed))||p.vault.is_some())
-            || !self.original_dialogs.is_empty() || self.update_progress.is_some()
-            || !self.vault_sessions.is_empty() || self.vault_transfer.is_some()
-            || self.disk_copy_active() || self.password_request.is_some()
+        let interactive = self.panes.iter().any(|p| {
+            p.remote_tabs.values().any(ftp_pane::RemoteTab::connecting)
+                || p.remote
+                    .as_ref()
+                    .is_some_and(|r| r.busy.load(Ordering::Relaxed))
+                || p.vault.is_some()
+        }) || !self.original_dialogs.is_empty()
+            || self.update_progress.is_some()
+            || !self.vault_sessions.is_empty()
+            || self.vault_transfer.is_some()
+            || self.disk_copy_active()
+            || self.password_request.is_some()
             || self.pending_shell_menu.is_some();
         #[cfg(feature = "winfsp-vault")]
-        let interactive = interactive || !self.vault_trees.is_empty() || !self.vault_mounts.is_empty();
-        let heartbeat = if fast { 33 } else if interactive { 500 } else { 2000 };
+        let interactive =
+            interactive || !self.vault_trees.is_empty() || !self.vault_mounts.is_empty();
+        let heartbeat = if fast {
+            33
+        } else if interactive {
+            500
+        } else {
+            2000
+        };
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.flush_folder_tree_cache();
         for pane in &mut self.panes {
-            if let Some((_,stop))=pane.watch.take(){stop.cancel();}
+            if let Some((_, stop)) = pane.watch.take() {
+                stop.cancel();
+            }
             pane.listing_cancel.store(true, Ordering::Relaxed);
             pane.cancel_manual_folder_jobs();
             for cancel in pane.folder_auto_pending.values() {
@@ -3388,7 +4661,9 @@ impl eframe::App for App {
                 eprintln!("NDR WinFsp encrypted directory unmount at shutdown failed: {error}");
             }
         }
-        for index in 0..2 { self.discard_vault(index); }
+        for index in 0..2 {
+            self.discard_vault(index);
+        }
         self.vault_sessions.clear();
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
@@ -3407,7 +4682,9 @@ impl eframe::App for App {
         // OS will release all remaining sockets when the process exits;
         // don't let an unresponsive server prevent normal shutdown.
         for pane in &mut self.panes {
-            if let Some(remote) = pane.remote.take() { ftp_pane::close_later(remote); }
+            if let Some(remote) = pane.remote.take() {
+                ftp_pane::close_later(remote);
+            }
             for (_, slot) in std::mem::take(&mut pane.remote_tabs) {
                 if let ftp_pane::RemoteTabState::Parked { remote, .. } = slot.state {
                     ftp_pane::close_later(remote);
@@ -3415,9 +4692,9 @@ impl eframe::App for App {
             }
         }
         // Cache is disposable: never let a slow volume hold up exit.
-        let deadline=Instant::now()+Duration::from_millis(300);
-        for done in self.folder_size_done.drain(..){
-            let _=done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let deadline = Instant::now() + Duration::from_millis(300);
+        for done in self.folder_size_done.drain(..) {
+            let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
     }
 }
@@ -3451,10 +4728,18 @@ fn localized_byte_size(language: &compat::Language, bytes: u64) -> String {
 #[test]
 fn localized_byte_size_follows_selected_catalog() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages");
-    for (code, expected) in [("en", "15 bytes"), ("de", "15 Bytes"), ("ja", "15バイト"), ("ko", "15바이트")] {
+    for (code, expected) in [
+        ("en", "15 bytes"),
+        ("de", "15 Bytes"),
+        ("ja", "15バイト"),
+        ("ko", "15바이트"),
+    ] {
         let lang = compat::Language::load(&root, code);
         assert_eq!(localized_byte_size(&lang, 15), expected);
-        assert_eq!(localized_byte_size(&lang, 2048), native::format_byte_size(2048));
+        assert_eq!(
+            localized_byte_size(&lang, 2048),
+            native::format_byte_size(2048)
+        );
     }
 }
 

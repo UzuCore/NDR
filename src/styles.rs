@@ -10,10 +10,17 @@ pub const THEMES: [&str; 3] = ["GitHub", "Nexus", "Classic"];
 
 /// Black is the prior name of Nexus and still uses its existing resource path.
 pub fn canonical_theme_name(value: &str) -> &'static str {
-    let value=value.trim();
-    if value.eq_ignore_ascii_case("classic"){"Classic"}
-    else if ["black","nexus","dark","gray","grey"].iter().any(|name|value.eq_ignore_ascii_case(name)){"Nexus"}
-    else{DEFAULT_THEME}
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("classic") {
+        "Classic"
+    } else if ["black", "nexus", "dark", "gray", "grey"]
+        .iter()
+        .any(|name| value.eq_ignore_ascii_case(name))
+    {
+        "Nexus"
+    } else {
+        DEFAULT_THEME
+    }
 }
 
 pub fn theme_skin_directory(theme: &str) -> Option<&'static str> {
@@ -70,69 +77,109 @@ pub const DEFAULT_ELEMENTS: &[(&str, &str)] = &[
 ];
 
 pub fn default_element_color(key: &str) -> Option<&'static str> {
-    DEFAULT_ELEMENTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| *value)
+    DEFAULT_ELEMENTS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| *value)
 }
 
 // Each skin has a complete role palette. The historical default table above
 // also remains the key ordering and fallback for legacy imported .col files.
 const GITHUB_ELEMENTS: &[(&str, &str)] = &[
     // GitHub has its own surfaces and selection, but shares Nexus ink.
-    ("NXBACK", "0D1117"), ("NXSELECT", "58A6FF"), ("NXLINE", "30363D"),
-    ("NXTBACK", "0D1117"), ("NXTLINE", "46515E"),
+    ("NXBACK", "0D1117"),
+    ("NXSELECT", "58A6FF"),
+    ("NXLINE", "30363D"),
+    ("NXTBACK", "0D1117"),
+    ("NXTLINE", "46515E"),
 ];
 
 // Preserve the Nexus file classification palette; its tree is dark too.
 const NEXUS_TREE_ELEMENTS: &[(&str, &str)] = &[
-    ("NXTBACK", "101112"), ("NXTFORE", "C6C7C9"),
-    ("NXTOPENED", "EF7070"), ("NXTFOCUSED", "80A6ED"),
-    ("NXTLINE", "494A4D"), ("NXTHINT", "A1A2A5"),
+    ("NXTBACK", "101112"),
+    ("NXTFORE", "C6C7C9"),
+    ("NXTOPENED", "EF7070"),
+    ("NXTFOCUSED", "80A6ED"),
+    ("NXTLINE", "494A4D"),
+    ("NXTHINT", "A1A2A5"),
 ];
 
 // Classic uses its own light file and tree palette.
 const CLASSIC_ELEMENTS: &[(&str, &str)] = &[
-    ("NXBACK", "FAFAFB"), ("NXFORE", "202020"),
-    ("NXFOLDER", "202020"), ("NXDRIVE", "202020"),
-    ("NXREADONLY", "404040"), ("NXHIDDEN", "606060"),
-    ("NXDESC", "505050"), ("NXMB", "505050"), ("NXGB", "505050"),
-    ("NXSIZE", "505050"), ("NXTIME", "505050"), ("NXATTR", "505050"),
-    ("NXSELECT", "245FAD"), ("NXLINE", "BDC1C7"),
-    ("NXTBACK", "FAFAFB"), ("NXTFORE", "202020"),
-    ("NXTOPENED", "202020"), ("NXTFOCUSED", "202020"),
-    ("NXTLINE", "9A9FA7"), ("NXTHINT", "505050"),
+    ("NXBACK", "FAFAFB"),
+    ("NXFORE", "202020"),
+    ("NXFOLDER", "202020"),
+    ("NXDRIVE", "202020"),
+    ("NXREADONLY", "404040"),
+    ("NXHIDDEN", "606060"),
+    ("NXDESC", "505050"),
+    ("NXMB", "505050"),
+    ("NXGB", "505050"),
+    ("NXSIZE", "505050"),
+    ("NXTIME", "505050"),
+    ("NXATTR", "505050"),
+    ("NXSELECT", "245FAD"),
+    ("NXLINE", "BDC1C7"),
+    ("NXTBACK", "FAFAFB"),
+    ("NXTFORE", "202020"),
+    ("NXTOPENED", "202020"),
+    ("NXTFOCUSED", "202020"),
+    ("NXTLINE", "9A9FA7"),
+    ("NXTHINT", "505050"),
 ];
 
 /// WCAG relative luminance, using the stored sRGB colors (opaque surfaces).
 pub fn luminance(c: Rgba) -> f64 {
     // An eight-bit input has only 256 possible sRGB transfer values.
     // Exact same formula, computed once rather than per cell/role.
-    static LINEAR:std::sync::OnceLock<[f64;256]>=std::sync::OnceLock::new();
-    let linear=LINEAR.get_or_init(||std::array::from_fn(|i|{
-        let v=i as f64/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}
-    }));
-    0.2126*linear[c[0] as usize]+0.7152*linear[c[1] as usize]+0.0722*linear[c[2] as usize]
+    static LINEAR: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    let linear = LINEAR.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    0.2126 * linear[c[0] as usize] + 0.7152 * linear[c[1] as usize] + 0.0722 * linear[c[2] as usize]
 }
 
-pub fn contrast_ratio(a:Rgba,b:Rgba)->f64{
-    let (a,b)=(luminance(a),luminance(b));
-    (a.max(b)+0.05)/(a.min(b)+0.05)
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// Readable display color without changing a saved palette or losing the
 /// original hue unnecessarily. Already readable colors are bit-identical.
-pub fn readable_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
-    if contrast_ratio(fore,back)>=minimum{return fore}
-    let black=[0,0,0,255];let white=[255,255,255,255];
-    let ink=if contrast_ratio(black,back)>=contrast_ratio(white,back){black}else{white};
-    let target=minimum.min(contrast_ratio(ink,back));
-    let mix=|n:u16|{
-        let mut c=fore;
-        for i in 0..3{c[i]=((u16::from(fore[i])*(255-n)+u16::from(ink[i])*n+127)/255) as u8;}
+pub fn readable_on(fore: Rgba, back: Rgba, minimum: f64) -> Rgba {
+    if contrast_ratio(fore, back) >= minimum {
+        return fore;
+    }
+    let black = [0, 0, 0, 255];
+    let white = [255, 255, 255, 255];
+    let ink = if contrast_ratio(black, back) >= contrast_ratio(white, back) {
+        black
+    } else {
+        white
+    };
+    let target = minimum.min(contrast_ratio(ink, back));
+    let mix = |n: u16| {
+        let mut c = fore;
+        for i in 0..3 {
+            c[i] = ((u16::from(fore[i]) * (255 - n) + u16::from(ink[i]) * n + 127) / 255) as u8;
+        }
         c
     };
-    let (mut lo,mut hi)=(0u16,255u16);
-    while lo<hi{
-        let mid=(lo+hi)/2;
-        if contrast_ratio(mix(mid),back)>=target{hi=mid}else{lo=mid+1}
+    let (mut lo, mut hi) = (0u16, 255u16);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if contrast_ratio(mix(mid), back) >= target {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
     }
     mix(hi)
 }
@@ -140,90 +187,175 @@ pub fn readable_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
 /// Classic keeps authored/imported colors intact, but displays neutral ink.
 /// For a user-supplied dark background, choose sufficiently light gray
 /// rather than making the text unreadable just to preserve a dark shade.
-pub fn classic_text_on(fore:Rgba,back:Rgba,minimum:f64)->Rgba{
-    let gray=((299*u32::from(fore[0])+587*u32::from(fore[1])+114*u32::from(fore[2])+500)/1000) as u8;
-    readable_on([gray,gray,gray,255],back,minimum)
+pub fn classic_text_on(fore: Rgba, back: Rgba, minimum: f64) -> Rgba {
+    let gray =
+        ((299 * u32::from(fore[0]) + 587 * u32::from(fore[1]) + 114 * u32::from(fore[2]) + 500)
+            / 1000) as u8;
+    readable_on([gray, gray, gray, 255], back, minimum)
 }
 
 #[test]
-fn batch1411_classic_ink_is_neutral_and_contrasting(){
-    let bg=parse_color(theme_element_color("Classic","NXBACK").unwrap()).unwrap();
-    for key in ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
-        let c=parse_color(theme_element_color("Classic",key).unwrap()).unwrap();
-        assert_eq!([c[0],c[0],c[0]],c[..3],"{key}");assert!(contrast_ratio(c,bg)>=5.5,"{key}");
+fn batch1411_classic_ink_is_neutral_and_contrasting() {
+    let bg = parse_color(theme_element_color("Classic", "NXBACK").unwrap()).unwrap();
+    for key in [
+        "NXFORE",
+        "NXFOLDER",
+        "NXDRIVE",
+        "NXREADONLY",
+        "NXHIDDEN",
+        "NXDESC",
+        "NXMB",
+        "NXGB",
+        "NXSIZE",
+        "NXTIME",
+        "NXATTR",
+        "NXTFORE",
+        "NXTOPENED",
+        "NXTFOCUSED",
+        "NXTHINT",
+    ] {
+        let c = parse_color(theme_element_color("Classic", key).unwrap()).unwrap();
+        assert_eq!([c[0], c[0], c[0]], c[..3], "{key}");
+        assert!(contrast_ratio(c, bg) >= 5.5, "{key}");
     }
-    for back in [[250,250,251,255],[16,16,16,255]]{
-        for c in [[255,255,0,255],[255,0,0,255],[0,0,255,255],[25,25,25,255]]{
-            let adjusted=classic_text_on(c,back,5.5);
-            assert_eq!([adjusted[0];3],adjusted[..3]);assert!(contrast_ratio(adjusted,back)>=5.5);
-            assert_eq!(classic_text_on(adjusted,back,5.5),adjusted);
+    for back in [[250, 250, 251, 255], [16, 16, 16, 255]] {
+        for c in [
+            [255, 255, 0, 255],
+            [255, 0, 0, 255],
+            [0, 0, 255, 255],
+            [25, 25, 25, 255],
+        ] {
+            let adjusted = classic_text_on(c, back, 5.5);
+            assert_eq!([adjusted[0]; 3], adjusted[..3]);
+            assert!(contrast_ratio(adjusted, back) >= 5.5);
+            assert_eq!(classic_text_on(adjusted, back, 5.5), adjusted);
         }
     }
-    for v in 0..=255u8{let f=f64::from(v)/255.;let linear=if f<=0.04045{f/12.92}else{((f+0.055)/1.055).powf(2.4)};assert!((luminance([v,v,v,255])-linear).abs()<1e-15);}
+    for v in 0..=255u8 {
+        let f = f64::from(v) / 255.;
+        let linear = if f <= 0.04045 {
+            f / 12.92
+        } else {
+            ((f + 0.055) / 1.055).powf(2.4)
+        };
+        assert!((luminance([v, v, v, 255]) - linear).abs() < 1e-15);
+    }
 }
 
 /// Theme defaults are only used when a user override does not supply the role.
 pub fn theme_element_color(theme: &str, key: &str) -> Option<&'static str> {
-    let elements=match canonical_theme_name(theme){
-        "GitHub"=>GITHUB_ELEMENTS,
-        "Classic"=>CLASSIC_ELEMENTS,
-        _=>NEXUS_TREE_ELEMENTS,
+    let elements = match canonical_theme_name(theme) {
+        "GitHub" => GITHUB_ELEMENTS,
+        "Classic" => CLASSIC_ELEMENTS,
+        _ => NEXUS_TREE_ELEMENTS,
     };
-    if let Some((_, color)) = elements.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)) {
+    if let Some((_, color)) = elements
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
         return Some(*color);
     }
-    if canonical_theme_name(theme)=="GitHub"{
-        if let Some((_,color))=NEXUS_TREE_ELEMENTS.iter().find(|(name,_)|name.eq_ignore_ascii_case(key)){return Some(*color);}
+    if canonical_theme_name(theme) == "GitHub"
+        && let Some((_, color)) = NEXUS_TREE_ELEMENTS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        return Some(*color);
     }
     default_element_color(key)
 }
 
 #[test]
-fn batch1291_classic_defaults_and_display_contrast(){
-    let back=parse_color(theme_element_color("Classic","NXBACK").unwrap()).unwrap();
-    assert!(luminance(back)>0.9);
-    for key in ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXSELECT"]{
-        let c=parse_color(theme_element_color("Classic",key).unwrap()).unwrap();
-        assert!(contrast_ratio(c,back)>=4.5,"{key} {:?}",c);
+fn batch1291_classic_defaults_and_display_contrast() {
+    let back = parse_color(theme_element_color("Classic", "NXBACK").unwrap()).unwrap();
+    assert!(luminance(back) > 0.9);
+    for key in [
+        "NXFORE",
+        "NXFOLDER",
+        "NXDRIVE",
+        "NXREADONLY",
+        "NXHIDDEN",
+        "NXDESC",
+        "NXMB",
+        "NXGB",
+        "NXSIZE",
+        "NXTIME",
+        "NXATTR",
+        "NXSELECT",
+    ] {
+        let c = parse_color(theme_element_color("Classic", key).unwrap()).unwrap();
+        assert!(contrast_ratio(c, back) >= 4.5, "{key} {:?}", c);
     }
-    let tree=parse_color(theme_element_color("Classic","NXTBACK").unwrap()).unwrap();
-    for key in ["NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
-        let c=parse_color(theme_element_color("Classic",key).unwrap()).unwrap();
-        assert!(contrast_ratio(c,tree)>=4.5,"{key}");
+    let tree = parse_color(theme_element_color("Classic", "NXTBACK").unwrap()).unwrap();
+    for key in ["NXTFORE", "NXTOPENED", "NXTFOCUSED", "NXTHINT"] {
+        let c = parse_color(theme_element_color("Classic", key).unwrap()).unwrap();
+        assert!(contrast_ratio(c, tree) >= 4.5, "{key}");
     }
-    for (color,_) in crate::listing::DEFAULT_EXTENSION_COLORS{
-        let color=parse_color(color).unwrap();
-        let adjusted=readable_on(color,back,5.5);
-        assert!(contrast_ratio(adjusted,back)>=5.5);
-        if contrast_ratio(color,back)>=5.5{assert_eq!(color,adjusted);}
+    for (color, _) in crate::listing::DEFAULT_EXTENSION_COLORS {
+        let color = parse_color(color).unwrap();
+        let adjusted = readable_on(color, back, 5.5);
+        assert!(contrast_ratio(adjusted, back) >= 5.5);
+        if contrast_ratio(color, back) >= 5.5 {
+            assert_eq!(color, adjusted);
+        }
     }
-    for value in 0..=255u8{
-        let bg=[value,value,value,255];
-        let adjusted=readable_on([value,value,value,255],bg,4.5);
-        assert!(contrast_ratio(adjusted,bg)>=4.5);
+    for value in 0..=255u8 {
+        let bg = [value, value, value, 255];
+        let adjusted = readable_on([value, value, value, 255], bg, 4.5);
+        assert!(contrast_ratio(adjusted, bg) >= 4.5);
     }
-    assert_eq!(theme_element_color("Nexus","NXFORE"),Some("C6C7C9"));
-    assert_eq!(theme_element_color("GitHub","NXFOLDER"),Some("EF4242"));
+    assert_eq!(theme_element_color("Nexus", "NXFORE"), Some("C6C7C9"));
+    assert_eq!(theme_element_color("GitHub", "NXFOLDER"), Some("EF4242"));
 }
 
 #[test]
 fn dark_skin_ink_is_shared_classic_is_independent_and_cyan_migrates() {
     for (key, _) in DEFAULT_ELEMENTS {
         for theme in THEMES {
-            assert!(theme_element_color(theme,key).and_then(parse_color).is_some(),"{theme} {key}");
+            assert!(
+                theme_element_color(theme, key)
+                    .and_then(parse_color)
+                    .is_some(),
+                "{theme} {key}"
+            );
         }
     }
-    for key in ["NXFORE","NXFOLDER","NXDRIVE","NXREADONLY","NXHIDDEN","NXDESC","NXMB","NXGB","NXSIZE","NXTIME","NXATTR","NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
-        let colors=THEMES.map(|theme|theme_element_color(theme,key));
-        assert_eq!(colors[0],colors[1],"{key}");assert_ne!(colors[0],colors[2],"{key}");
+    for key in [
+        "NXFORE",
+        "NXFOLDER",
+        "NXDRIVE",
+        "NXREADONLY",
+        "NXHIDDEN",
+        "NXDESC",
+        "NXMB",
+        "NXGB",
+        "NXSIZE",
+        "NXTIME",
+        "NXATTR",
+        "NXTFORE",
+        "NXTOPENED",
+        "NXTFOCUSED",
+        "NXTHINT",
+    ] {
+        let colors = THEMES.map(|theme| theme_element_color(theme, key));
+        assert_eq!(colors[0], colors[1], "{key}");
+        assert_ne!(colors[0], colors[2], "{key}");
     }
-    for key in ["NXBACK","NXSELECT","NXLINE","NXTBACK","NXTLINE"]{
-        let colors=THEMES.map(|theme|theme_element_color(theme,key));assert_ne!(colors[0],colors[1],"{key}");assert_ne!(colors[0],colors[2],"{key}");
+    for key in ["NXBACK", "NXSELECT", "NXLINE", "NXTBACK", "NXTLINE"] {
+        let colors = THEMES.map(|theme| theme_element_color(theme, key));
+        assert_ne!(colors[0], colors[1], "{key}");
+        assert_ne!(colors[0], colors[2], "{key}");
     }
-    for theme in THEMES{
-        let bg=parse_color(theme_element_color(theme,"NXTBACK").unwrap()).unwrap();
-        for key in ["NXTFORE","NXTOPENED","NXTFOCUSED","NXTHINT"]{
-            assert!(contrast_ratio(parse_color(theme_element_color(theme,key).unwrap()).unwrap(),bg)>=4.5,"{theme} {key}");
+    for theme in THEMES {
+        let bg = parse_color(theme_element_color(theme, "NXTBACK").unwrap()).unwrap();
+        for key in ["NXTFORE", "NXTOPENED", "NXTFOCUSED", "NXTHINT"] {
+            assert!(
+                contrast_ratio(
+                    parse_color(theme_element_color(theme, key).unwrap()).unwrap(),
+                    bg
+                ) >= 4.5,
+                "{theme} {key}"
+            );
         }
     }
     assert_eq!(theme_element_color(DEFAULT_THEME, "NXBACK"), Some("0D1117"));
@@ -238,7 +370,12 @@ fn rgb_color_section(section: &str) -> bool {
 }
 
 fn has_rgb_color_section(text: &str) -> bool {
-    text.lines().any(|line| line.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')).is_some_and(rgb_color_section))
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(rgb_color_section)
+    })
 }
 
 fn rgb_hex(color: Rgba) -> String {
@@ -314,16 +451,23 @@ impl ColorMap {
     /// Older color files (see `parse`): `OLD = decimal TColor` lines, then "[Ext]" with `ext = decimal TColor`.
     fn parse_legacy(text: &str) -> Result<Self, String> {
         const OLD_NAMES: [&str; 20] = [
-            "BACK", "NORMAL", "FOLDER", "DRIVE", "READONLY", "HIDDEN", "DESCRIPT", "MB", "MB", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "LINE",
-            "TBACK", "TNORMAL", "TOPEN", "TFOCUS", "TLINE", "THINT",
+            "BACK", "NORMAL", "FOLDER", "DRIVE", "READONLY", "HIDDEN", "DESCRIPT", "MB", "MB",
+            "NORMAL", "NORMAL", "NORMAL", "NORMAL", "LINE", "TBACK", "TNORMAL", "TOPEN", "TFOCUS",
+            "TLINE", "THINT",
         ];
         // TColor 0x00BBGGRR; system colors (negative) and other values keep the default.
         let tcolor = |value: &str| -> Option<Rgba> {
-            let number = value.trim().parse::<i64>().ok().filter(|n| (0..=0xFF_FFFF).contains(n))? as u32;
+            let number = value
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|n| (0..=0xFF_FFFF).contains(n))? as u32;
             Some([number as u8, (number >> 8) as u8, (number >> 16) as u8, 255])
         };
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let ext_at = lines.iter().position(|line| line.eq_ignore_ascii_case("[Ext]"));
+        let ext_at = lines
+            .iter()
+            .position(|line| line.eq_ignore_ascii_case("[Ext]"));
         let value_of = |name: &str| {
             lines[..ext_at.unwrap_or(lines.len())]
                 .iter()
@@ -338,7 +482,10 @@ impl ColorMap {
             }
         }
         if let Some(at) = ext_at {
-            for (key, value) in lines[at + 1..].iter().filter_map(|line| line.split_once('=')) {
+            for (key, value) in lines[at + 1..]
+                .iter()
+                .filter_map(|line| line.split_once('='))
+            {
                 if let (Some(key), Some(color)) = (extension_key(key), tcolor(value)) {
                     map.extensions.insert(key, color);
                 }
@@ -381,9 +528,7 @@ impl ColorMap {
         self.elements
             .get(&key.to_ascii_uppercase())
             .copied()
-            .or_else(|| {
-                default_element_color(key).and_then(parse_color)
-            })
+            .or_else(|| default_element_color(key).and_then(parse_color))
     }
     pub fn extension(&self, extension: &str) -> Option<Rgba> {
         self.extensions.get(&extension_key(extension)?).copied()
@@ -404,34 +549,49 @@ pub struct Skin {
 // The INI maps already contain lowercase keys. Common ASCII lookups
 // use a bounded stack buffer, including colors queried every frame.
 // Keep full Unicode lowercasing for arbitrary skin key spellings.
-fn skin_key<T>(section:&str,key:&str,f:impl FnOnce(&str)->T)->T{
-    let len=section.len().saturating_add(key.len()).saturating_add(1);
-    if len<=128&&section.is_ascii()&&key.is_ascii(){
-        let mut bytes=[0u8;128];
+fn skin_key<T>(section: &str, key: &str, f: impl FnOnce(&str) -> T) -> T {
+    let len = section.len().saturating_add(key.len()).saturating_add(1);
+    if len <= 128 && section.is_ascii() && key.is_ascii() {
+        let mut bytes = [0u8; 128];
         bytes[..section.len()].copy_from_slice(section.as_bytes());
-        bytes[section.len()]=b'.';
-        bytes[section.len()+1..len].copy_from_slice(key.as_bytes());
+        bytes[section.len()] = b'.';
+        bytes[section.len() + 1..len].copy_from_slice(key.as_bytes());
         bytes[..len].make_ascii_lowercase();
         f(std::str::from_utf8(&bytes[..len]).expect("ASCII key"))
-    }else{f(&format!("{section}.{key}").to_lowercase())}
+    } else {
+        f(&format!("{section}.{key}").to_lowercase())
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn batch2320_skin_keys_match_unicode_and_long_reference(){
-    for (a,b) in [("List","lFILEBack"),("Menu","MMAINBACK"),("",""),("UNICODE","İΣ"),("A","long") ]{
-        assert_eq!(skin_key(a,b,str::to_owned),format!("{a}.{b}").to_lowercase());
+fn batch2320_skin_keys_match_unicode_and_long_reference() {
+    for (a, b) in [
+        ("List", "lFILEBack"),
+        ("Menu", "MMAINBACK"),
+        ("", ""),
+        ("UNICODE", "İΣ"),
+        ("A", "long"),
+    ] {
+        assert_eq!(
+            skin_key(a, b, str::to_owned),
+            format!("{a}.{b}").to_lowercase()
+        );
     }
-    let long="A".repeat(500);
-    assert_eq!(skin_key(&long,"KEY",str::to_owned),format!("{long}.KEY").to_lowercase());
+    let long = "A".repeat(500);
+    assert_eq!(
+        skin_key(&long, "KEY", str::to_owned),
+        format!("{long}.KEY").to_lowercase()
+    );
 }
 
 impl Skin {
     pub fn load(directory: &Path, theme: &str) -> Result<Self, String> {
-        let skin_dir = theme_skin_directory(theme)
-            .ok_or_else(|| format!("No NDR skin for theme: {theme}"))?;
+        let skin_dir =
+            theme_skin_directory(theme).ok_or_else(|| format!("No NDR skin for theme: {theme}"))?;
         let theme_name = canonical_theme_name(theme);
-        let directory = std::fs::canonicalize(directory.join(skin_dir)).map_err(|e| e.to_string())?;
+        let directory =
+            std::fs::canonicalize(directory.join(skin_dir)).map_err(|e| e.to_string())?;
         let bytes = std::fs::read(directory.join("conf.ini")).map_err(|e| e.to_string())?;
         let text = crate::compat::decode(&bytes, false);
         let mut values = BTreeMap::new();
@@ -475,16 +635,18 @@ impl Skin {
 
     /// Original skin reader FUN_00463798: Values[key] through FUN_00463444 (exactly six hex digits RRGGBB, otherwise the default color).
     pub fn color(&self, section: &str, key: &str) -> Option<Rgba> {
-        skin_key(section,key,|k|self.colors.get(k).copied())
+        skin_key(section, key, |k| self.colors.get(k).copied())
     }
     /// Original skin readers FUN_0046385c (Values[key] with StrToIntDef, default otherwise) and FUN_0046366e (the string value or default).
     pub fn positive_integer(&self, section: &str, key: &str, fallback: u32) -> u32 {
-        skin_key(section,key,|k|self.values.get(k).and_then(|v|v.parse::<u32>().ok()))
-            .filter(|v| (1..=256).contains(v))
-            .unwrap_or(fallback)
+        skin_key(section, key, |k| {
+            self.values.get(k).and_then(|v| v.parse::<u32>().ok())
+        })
+        .filter(|v| (1..=256).contains(v))
+        .unwrap_or(fallback)
     }
     pub fn asset(&self, section: &str, key: &str) -> Option<PathBuf> {
-        skin_key(section,key,|k|self.values.get(k)).and_then(|file|self.image_path(file))
+        skin_key(section, key, |k| self.values.get(k)).and_then(|file| self.image_path(file))
     }
     /// Resolve only existing files beneath the canonical skin directory, including a symlink escape check.
     pub fn image_path(&self, file_name: &str) -> Option<PathBuf> {
@@ -507,8 +669,16 @@ impl Skin {
 /// Original skin BMPs (toolbar_back.bmp, btnbar_back.bmp, btnbar_divider.bmp): only uncompressed 24/32-bit BITMAPINFOHEADER.
 /// (width, height, RGBA top to bottom). A 32-bit image whose alpha is all 0 is treated as opaque (GDI BitBlt ignores alpha).
 pub fn decode_bmp(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u16_at = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
     if bytes.get(..2) != Some(b"BM") {
         return Err("Not a BMP file".into());
     }
@@ -520,13 +690,22 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         u16_at(28).ok_or("Truncated BMP")?,
         u32_at(30).ok_or("Truncated BMP")?,
     );
-    if header < 40 || compression != 0 || !matches!(bits, 24 | 32) || width <= 0 || height == 0 || width > 4096 || height.unsigned_abs() > 4096 {
+    if header < 40
+        || compression != 0
+        || !matches!(bits, 24 | 32)
+        || width <= 0
+        || height == 0
+        || width > 4096
+        || height.unsigned_abs() > 4096
+    {
         return Err("Unsupported BMP".into());
     }
     let (width, rows) = (width as usize, height.unsigned_abs() as usize);
     let channels = bits as usize / 8;
     let stride = (width * channels).div_ceil(4) * 4;
-    let data = bytes.get(offset..offset + stride * rows).ok_or("Truncated BMP pixels")?;
+    let data = bytes
+        .get(offset..offset + stride * rows)
+        .ok_or("Truncated BMP pixels")?;
     let mut rgba = vec![0u8; width * rows * 4];
     let mut any_alpha = false;
     for row in 0..rows {
@@ -540,7 +719,10 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
         }
     }
     if channels == 4 && !any_alpha {
-        rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        rgba.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p[3] = 255);
     }
     Ok((width, rows, rgba))
 }
@@ -549,11 +731,25 @@ mod tests {
     use super::*;
     #[test]
     fn original_skin_bitmaps_decode() {
-        for (file, size) in [("toolbar_back.bmp", (8, 36)), ("btnbar_back.bmp", (8, 22)), ("btnbar_divider.bmp", (1, 14))] {
-            let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/Resources/Skins/black/").to_owned() + file).unwrap();
+        for (file, size) in [
+            ("toolbar_back.bmp", (8, 36)),
+            ("btnbar_back.bmp", (8, 22)),
+            ("btnbar_divider.bmp", (1, 14)),
+        ] {
+            let bytes = std::fs::read(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/Resources/Skins/black/").to_owned() + file,
+            )
+            .unwrap();
             let (width, height, rgba) = decode_bmp(&bytes).unwrap();
-            assert_eq!((width, height, rgba.len()), (size.0, size.1, size.0 * size.1 * 4), "{file}");
-            assert!(rgba.chunks_exact(4).all(|p| p[3] == 255), "{file} is opaque");
+            assert_eq!(
+                (width, height, rgba.len()),
+                (size.0, size.1, size.0 * size.1 * 4),
+                "{file}"
+            );
+            assert!(
+                rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+                "{file} is opaque"
+            );
         }
         assert!(decode_bmp(b"PNG").is_err());
     }
@@ -577,13 +773,33 @@ mod tests {
     /// The color maps bundled like the original <program folder>\colors (black, blue, brown, nocolor, white1-3) all load with their base colors.
     #[test]
     fn bundled_color_maps_load() {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources").join("Colors");
-        let mut names: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("Resources")
+            .join("Colors");
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
-        assert_eq!(names, ["black.col", "blue.col", "brown.col", "nocolor.col", "white1.col", "white2.col", "white3.col"]);
+        assert_eq!(
+            names,
+            [
+                "black.col",
+                "blue.col",
+                "brown.col",
+                "nocolor.col",
+                "white1.col",
+                "white2.col",
+                "white3.col"
+            ]
+        );
         for name in names {
             let map = ColorMap::load(&folder.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(map.elements.contains_key("NXBACK") && map.elements.contains_key("NXFORE"), "{name}: {:?}", map.elements.keys().collect::<Vec<_>>());
+            assert!(
+                map.elements.contains_key("NXBACK") && map.elements.contains_key("NXFORE"),
+                "{name}: {:?}",
+                map.elements.keys().collect::<Vec<_>>()
+            );
         }
     }
     #[test]
@@ -607,35 +823,56 @@ mod tests {
         assert_eq!(map.element("NXFORE"), Some([0xC0, 0xC0, 0xC0, 255]));
         assert_eq!(map.element("NXFOLDER"), Some([0xEA, 0x22, 0x22, 255]));
         assert_eq!(map.element("NXGB"), Some([0xFF, 0, 0, 255]), "GB reads MB");
-        assert_eq!(map.element("NXSELECT"), Some([0xC0, 0xC0, 0xC0, 255]), "selection reads NORMAL");
+        assert_eq!(
+            map.element("NXSELECT"),
+            Some([0xC0, 0xC0, 0xC0, 255]),
+            "selection reads NORMAL"
+        );
         assert_eq!(map.element("NXTFOCUSED"), Some([0, 0, 0xFF, 255]));
-        assert_eq!(map.element("NXHIDDEN"), default_element_color("NXHIDDEN").and_then(parse_color), "a system color keeps the NDR default");
+        assert_eq!(
+            map.element("NXHIDDEN"),
+            default_element_color("NXHIDDEN").and_then(parse_color),
+            "a system color keeps the NDR default"
+        );
         assert_eq!(map.extension("exe"), Some([0, 0xFF, 0, 255]));
     }
     #[test]
-    fn batch706_skin_clones_share_immutable_tables(){
-        let skin=Skin::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins"),"Nexus").unwrap();
-        let other=skin.clone();
-        assert!(std::sync::Arc::ptr_eq(&skin.values,&other.values));
-        assert!(std::sync::Arc::ptr_eq(&skin.colors,&other.colors));
-        assert_eq!(skin.theme_name(),other.theme_name());
+    fn batch706_skin_clones_share_immutable_tables() {
+        let skin = Skin::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins"),
+            "Nexus",
+        )
+        .unwrap();
+        let other = skin.clone();
+        assert!(std::sync::Arc::ptr_eq(&skin.values, &other.values));
+        assert!(std::sync::Arc::ptr_eq(&skin.colors, &other.colors));
+        assert_eq!(skin.theme_name(), other.theme_name());
     }
 
     #[test]
     #[ignore = "explicit theme clone comparison"]
-    fn batch706_skin_clone_benchmark(){
-        let skin=Skin::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins"),"Nexus").unwrap();
-        for _ in 0..3{
-            let t=std::time::Instant::now();
-            for _ in 0..10000{
-                std::hint::black_box((skin.values.as_ref().clone(),skin.colors.as_ref().clone()));
+    fn batch706_skin_clone_benchmark() {
+        let skin = Skin::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Skins"),
+            "Nexus",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..10000 {
+                std::hint::black_box((skin.values.as_ref().clone(), skin.colors.as_ref().clone()));
             }
-            let old=t.elapsed();
-            let t=std::time::Instant::now();
-            for _ in 0..10000{
+            let old = t.elapsed();
+            let t = std::time::Instant::now();
+            for _ in 0..10000 {
                 std::hint::black_box(skin.clone());
             }
-            println!("B706 keys={} old_us={} new_us={}",skin.values.len()+skin.colors.len(),old.as_micros(),t.elapsed().as_micros());
+            println!(
+                "B706 keys={} old_us={} new_us={}",
+                skin.values.len() + skin.colors.len(),
+                old.as_micros(),
+                t.elapsed().as_micros()
+            );
         }
     }
 
@@ -646,7 +883,10 @@ mod tests {
             "Black",
         )
         .unwrap();
-        assert_eq!(skin.color("Menu", "mmainback"), Some([0x2B, 0x2C, 0x2E, 255]));
+        assert_eq!(
+            skin.color("Menu", "mmainback"),
+            Some([0x2B, 0x2C, 0x2E, 255])
+        );
         assert_eq!(skin.positive_integer("Toolbar", "tbheight", 10), 36);
         assert!(skin.asset("Toolbar", "tbbackimg").is_some());
     }

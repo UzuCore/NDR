@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 /// FUN_00485bbc(focusedOnly false), C# `OpenAllSelectedItems`: marked items in list order, otherwise the focused item.
 /// The Rust list has no ".." or drive rows, so their exclusion rules are not needed.
 pub fn collect_items(len: usize, marked: &BTreeSet<usize>, cursor: Option<usize>) -> Vec<usize> {
-    let marked: Vec<usize> = marked.iter().copied().filter(|index| *index < len).collect();
+    let marked: Vec<usize> = marked
+        .iter()
+        .copied()
+        .filter(|index| *index < len)
+        .collect();
     if !marked.is_empty() {
         return marked;
     }
@@ -25,7 +29,11 @@ pub enum PathPart {
 #[derive(Clone, Debug)]
 pub enum ItemPath<'a> {
     Local(&'a str),
-    Archive { archive: &'a str, key: &'a str, name: &'a str },
+    Archive {
+        archive: &'a str,
+        key: &'a str,
+        name: &'a str,
+    },
     Remote(&'a str),
 }
 
@@ -62,32 +70,49 @@ fn part_of(item: &ItemPath<'_>, part: PathPart) -> String {
 
 /// CopyPathToClipboard (0x43317c), C# `CopyPathToClipboard`: nothing is copied without items (None). Shift doubles the backslashes.
 /// Joined with CRLF, no trailing line break.
-pub fn copy_path_text(items: &[ItemPath<'_>], part: PathPart, escape_backslashes: bool) -> Option<String> {
+pub fn copy_path_text(
+    items: &[ItemPath<'_>],
+    part: PathPart,
+    escape_backslashes: bool,
+) -> Option<String> {
     if items.is_empty() {
         return None;
     }
     let lines: Vec<String> = items
         .iter()
         .map(|item| part_of(item, part))
-        .map(|line| if escape_backslashes { line.replace('\\', "\\\\") } else { line })
+        .map(|line| {
+            if escape_backslashes {
+                line.replace('\\', "\\\\")
+            } else {
+                line
+            }
+        })
         .collect();
     Some(lines.join("\r\n").trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// FUN_00437828, C# `OriginalFindInList`: from the item after the cursor to the end, then from the start up to the cursor.
 /// With prefix, StrCmpNIW prefix match, otherwise StrStrIW substring match (empty text finds nothing). Without a cursor the first item is used (NDR difference).
-pub fn find_in_list(names: &[String], cursor: Option<usize>, text: &str, prefix: bool) -> Option<usize> {
+pub fn find_in_list(
+    names: &[String],
+    cursor: Option<usize>,
+    text: &str,
+    prefix: bool,
+) -> Option<usize> {
     if names.is_empty() {
         return None;
     }
     let start = cursor.unwrap_or(0).min(names.len() - 1);
-    (1..=names.len()).map(|offset| (start + offset) % names.len()).find(|&index| {
-        if prefix {
-            names::starts_with_ignore_case(&names[index], text)
-        } else {
-            names::contains_ignore_case(&names[index], text)
-        }
-    })
+    (1..=names.len())
+        .map(|offset| (start + offset) % names.len())
+        .find(|&index| {
+            if prefix {
+                names::starts_with_ignore_case(&names[index], text)
+            } else {
+                names::contains_ignore_case(&names[index], text)
+            }
+        })
 }
 
 /// miFindNextClick (0x437cd8, internal FindNext), the search C# `FindNextQuickSearchMatch` chooses:
@@ -106,13 +131,20 @@ pub fn find_next_query<'a>(typed: &'a str, last_find: &'a str) -> Option<(&'a st
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InternalCommand {
     None,
-    CopyToOther { source: usize, moving: bool },
-    CopyActiveToOther { moving: bool },
+    CopyToOther {
+        source: usize,
+        moving: bool,
+    },
+    CopyActiveToOther {
+        moving: bool,
+    },
     FindNext,
     ExchangePath,
     ShowPathHistory,
     FocusAddressBar,
-    SelectAll { with_folders: bool },
+    SelectAll {
+        with_folders: bool,
+    },
     SelectCurrentAndMove,
     /// Original internal command 0x2a "Select": flips only the cursor item's selection (the cursor stays).
     SelectCurrent,
@@ -129,18 +161,37 @@ pub enum InternalCommand {
 /// Picks the same action as the C# table from the name part of "#name[:argument]" (case-insensitive). 0 = left, 1 = right pane.
 pub fn internal_command(name: &str) -> InternalCommand {
     use InternalCommand::*;
-    let name = name.split(':').next().unwrap_or("").trim().to_ascii_uppercase();
+    let name = name
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
     match name.as_str() {
         "NONE" => None,
-        "COPYTOLEFT" => CopyToOther { source: 1, moving: false },
-        "COPYTORIGHT" => CopyToOther { source: 0, moving: false },
-        "MOVETOLEFT" => CopyToOther { source: 1, moving: true },
-        "MOVETORIGHT" => CopyToOther { source: 0, moving: true },
+        "COPYTOLEFT" => CopyToOther {
+            source: 1,
+            moving: false,
+        },
+        "COPYTORIGHT" => CopyToOther {
+            source: 0,
+            moving: false,
+        },
+        "MOVETOLEFT" => CopyToOther {
+            source: 1,
+            moving: true,
+        },
+        "MOVETORIGHT" => CopyToOther {
+            source: 0,
+            moving: true,
+        },
         "FINDNEXT" => FindNext,
         "EXCHANGEPATH" => ExchangePath,
         "SHOWPATHHISTORY" => ShowPathHistory,
         "FOCUSADDRESSBAR" => FocusAddressBar,
-        "SELECTALL" => SelectAll { with_folders: false },
+        "SELECTALL" => SelectAll {
+            with_folders: false,
+        },
         "SELECTALLWITHFOLDER" => SelectAll { with_folders: true },
         "SELECTCURRANDMOVE" => SelectCurrentAndMove,
         "DESELECTALL" => DeselectAll,
@@ -221,14 +272,21 @@ pub fn matches_filter(pattern: &str, name: &str) -> bool {
 /// a candidate suffix, and use the existing SIMD memchr dependency on longer
 /// names. Unicode matching callers still use their original folding path.
 pub fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some((&first, tail)) = needle.split_first() else { return true };
-    let Some(last) = haystack.len().checked_sub(needle.len()) else { return false };
+    let Some((&first, tail)) = needle.split_first() else {
+        return true;
+    };
+    let Some(last) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
     let lo = first.to_ascii_lowercase();
     let hi = first.to_ascii_uppercase();
     let starts = &haystack[..=last];
-    let matches = |i: usize| haystack[i+1..i+needle.len()].eq_ignore_ascii_case(tail);
+    let matches = |i: usize| haystack[i + 1..i + needle.len()].eq_ignore_ascii_case(tail);
     if starts.len() < 32 {
-        starts.iter().enumerate().any(|(i,&b)| (b == lo || b == hi) && matches(i))
+        starts
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| (b == lo || b == hi) && matches(i))
     } else if lo == hi {
         memchr::memchr_iter(lo, starts).any(matches)
     } else {
@@ -240,14 +298,26 @@ pub fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 fn ascii_substring_candidate_scan_matches_reference() {
     let alphabet = b"aAbBcC0123.-_\x80\xff";
     let mut seed = 27u32;
-    let mut bytes = |n: usize| -> Vec<u8> { (0..n).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); alphabet[(seed as usize >> 16) % alphabet.len()] }).collect() };
-    for len in [0,1,3,15,31,32,33,63,64,128,260] {
-        for n in [0,1,2,3,8,16,32,64,261] {
+    let mut bytes = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                alphabet[(seed as usize >> 16) % alphabet.len()]
+            })
+            .collect()
+    };
+    for len in [0, 1, 3, 15, 31, 32, 33, 63, 64, 128, 260] {
+        for n in [0, 1, 2, 3, 8, 16, 32, 64, 261] {
             for _ in 0..25 {
-                let h=bytes(len); let p=bytes(n);
-                let expected=p.is_empty() || h.windows(p.len()).any(|w|w.eq_ignore_ascii_case(&p));
-                assert_eq!(ascii_contains_ignore_case(&h,&p),expected);
-                if n>0 && n<=len { let start=(len-n)/2; assert!(ascii_contains_ignore_case(&h,&h[start..start+n])); }
+                let h = bytes(len);
+                let p = bytes(n);
+                let expected =
+                    p.is_empty() || h.windows(p.len()).any(|w| w.eq_ignore_ascii_case(&p));
+                assert_eq!(ascii_contains_ignore_case(&h, &p), expected);
+                if n > 0 && n <= len {
+                    let start = (len - n) / 2;
+                    assert!(ascii_contains_ignore_case(&h, &h[start..start + n]));
+                }
             }
         }
     }
@@ -257,57 +327,89 @@ fn ascii_substring_candidate_scan_matches_reference() {
 pub struct CompiledFilter {
     masks: Vec<CompiledMask>,
 }
-struct CompiledMask{
-    tokens:Vec<Token>,
-    ascii:Option<AsciiMask>,
+struct CompiledMask {
+    tokens: Vec<Token>,
+    ascii: Option<AsciiMask>,
 }
-enum AsciiMask{
-    All,Exact(Vec<u8>),Prefix(Vec<u8>),Suffix(Vec<u8>),Contains(Vec<u8>),
+enum AsciiMask {
+    All,
+    Exact(Vec<u8>),
+    Prefix(Vec<u8>),
+    Suffix(Vec<u8>),
+    Contains(Vec<u8>),
 }
-impl AsciiMask{
-    fn compile(tokens:&[Token])->Option<Self>{
-        if tokens.is_empty(){return None}
-        if tokens.iter().all(|t|*t==Token::Star){return Some(Self::All)}
-        let leading=tokens.first()==Some(&Token::Star);
-        let trailing=tokens.last()==Some(&Token::Star);
-        let middle=&tokens[usize::from(leading)..tokens.len()-usize::from(trailing)];
-        let bytes=middle.iter().map(|t|match t{
-            Token::Char(c) if c.is_ascii()=>Some(*c as u8),
-            _=>None,
-        }).collect::<Option<Vec<u8>>>()?;
-        if bytes.is_empty(){return None}
-        Some(match (leading,trailing){
-            (false,false)=>Self::Exact(bytes),(false,true)=>Self::Prefix(bytes),
-            (true,false)=>Self::Suffix(bytes),(true,true)=>Self::Contains(bytes),
+impl AsciiMask {
+    fn compile(tokens: &[Token]) -> Option<Self> {
+        if tokens.is_empty() {
+            return None;
+        }
+        if tokens.iter().all(|t| *t == Token::Star) {
+            return Some(Self::All);
+        }
+        let leading = tokens.first() == Some(&Token::Star);
+        let trailing = tokens.last() == Some(&Token::Star);
+        let middle = &tokens[usize::from(leading)..tokens.len() - usize::from(trailing)];
+        let bytes = middle
+            .iter()
+            .map(|t| match t {
+                Token::Char(c) if c.is_ascii() => Some(*c as u8),
+                _ => None,
+            })
+            .collect::<Option<Vec<u8>>>()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(match (leading, trailing) {
+            (false, false) => Self::Exact(bytes),
+            (false, true) => Self::Prefix(bytes),
+            (true, false) => Self::Suffix(bytes),
+            (true, true) => Self::Contains(bytes),
         })
     }
-    fn matches(&self,name:&[u8])->bool{
-        if name.is_empty(){return false}
-        match self{
-            Self::All=>true,
-            Self::Exact(p)=>name.eq_ignore_ascii_case(p),
-            Self::Prefix(p)=>name.get(..p.len()).is_some_and(|s|s.eq_ignore_ascii_case(p)),
-            Self::Suffix(p)=>name.len().checked_sub(p.len()).is_some_and(|n|name[n..].eq_ignore_ascii_case(p)),
-            Self::Contains(p)=>ascii_contains_ignore_case(name,p),
+    fn matches(&self, name: &[u8]) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        match self {
+            Self::All => true,
+            Self::Exact(p) => name.eq_ignore_ascii_case(p),
+            Self::Prefix(p) => name
+                .get(..p.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(p)),
+            Self::Suffix(p) => name
+                .len()
+                .checked_sub(p.len())
+                .is_some_and(|n| name[n..].eq_ignore_ascii_case(p)),
+            Self::Contains(p) => ascii_contains_ignore_case(name, p),
         }
     }
 }
 impl CompiledFilter {
     pub fn new(pattern: &str) -> Self {
         Self {
-            masks: pattern.split(';').map(str::trim).filter(|mask| !mask.is_empty()).map(|mask|{
-                let tokens=expression_tokens(mask);
-                let ascii=AsciiMask::compile(&tokens);
-                CompiledMask{tokens,ascii}
-            }).collect(),
+            masks: pattern
+                .split(';')
+                .map(str::trim)
+                .filter(|mask| !mask.is_empty())
+                .map(|mask| {
+                    let tokens = expression_tokens(mask);
+                    let ascii = AsciiMask::compile(&tokens);
+                    CompiledMask { tokens, ascii }
+                })
+                .collect(),
         }
     }
     pub fn matches(&self, name: &str) -> bool {
-        if self.masks.is_empty(){return true}
-        let ascii=name.is_ascii();
-        self.masks.iter().any(|mask|{
-            if ascii&&let Some(fast)=&mask.ascii{fast.matches(name.as_bytes())}
-            else{match_tokens(&mask.tokens,name)}
+        if self.masks.is_empty() {
+            return true;
+        }
+        let ascii = name.is_ascii();
+        self.masks.iter().any(|mask| {
+            if ascii && let Some(fast) = &mask.ascii {
+                fast.matches(name.as_bytes())
+            } else {
+                match_tokens(&mask.tokens, name)
+            }
         })
     }
 }
@@ -410,10 +512,24 @@ fn group_thousands(integer: &str) -> String {
 /// .NET number format "N{decimals}" (thousands) or "0.##..." (trailing zeros omitted).
 fn format_number(value: f64, decimals: usize, thousands: bool, trim: bool) -> String {
     let text = format!("{value:.decimals$}");
-    let (integer, fraction) = text.split_once('.').map_or((text.as_str(), ""), |(i, f)| (i, f));
-    let integer = if thousands { group_thousands(integer) } else { integer.to_owned() };
-    let fraction = if trim { fraction.trim_end_matches('0') } else { fraction };
-    if fraction.is_empty() { integer } else { format!("{integer}.{fraction}") }
+    let (integer, fraction) = text
+        .split_once('.')
+        .map_or((text.as_str(), ""), |(i, f)| (i, f));
+    let integer = if thousands {
+        group_thousands(integer)
+    } else {
+        integer.to_owned()
+    };
+    let fraction = if trim {
+        fraction.trim_end_matches('0')
+    } else {
+        fraction
+    };
+    if fraction.is_empty() {
+        integer
+    } else {
+        format!("{integer}.{fraction}")
+    }
 }
 
 /// Original TNXCustomFileListView::SizeToStr (0x7df870): list size cell text. unit = SizeUnit (Auto, B, KB, MB, GB = 0-4 of original +0x318),
@@ -429,10 +545,21 @@ pub fn size_to_str(size: u64, unit: &str, comma: bool) -> String {
     let fixed = |q: u128, digits: u32, comma: bool| {
         let factor = 10u128.pow(digits);
         let integer = (q / factor).to_string();
-        let integer = if comma { group_thousands(&integer) } else { integer };
-        if digits == 0 { integer } else { format!("{integer}.{:0width$}", q % factor, width = digits as usize) }
+        let integer = if comma {
+            group_thousands(&integer)
+        } else {
+            integer
+        };
+        if digits == 0 {
+            integer
+        } else {
+            format!("{integer}.{:0width$}", q % factor, width = digits as usize)
+        }
     };
-    let requested = ["auto", "b", "kb", "mb", "gb"].iter().position(|u| u.eq_ignore_ascii_case(unit)).unwrap_or(0);
+    let requested = ["auto", "b", "kb", "mb", "gb"]
+        .iter()
+        .position(|u| u.eq_ignore_ascii_case(unit))
+        .unwrap_or(0);
     if requested > 0 {
         let power = (requested - 1) as u32;
         if power == 0 {
@@ -454,7 +581,13 @@ pub fn size_to_str(size: u64, unit: &str, comma: bool) -> String {
     } else {
         return size.to_string();
     };
-    let digits = if mantissa >= 100 * 1024 { 0 } else if mantissa >= 10 * 1024 { 1 } else { 2 };
+    let digits = if mantissa >= 100 * 1024 {
+        0
+    } else if mantissa >= 10 * 1024 {
+        1
+    } else {
+        2
+    };
     // Floor(v x 10^digits) / 10^digits, v = mantissa / 1024 (FUN_00535544 = Trunc, minus one when Frac < 0, i.e. Math.Floor).
     // Fixed: previously rounded half to even, so 353,836 bytes showed "346 KB" where the running original shows "345 KB".
     let numerator = mantissa as u128 * 10u128.pow(digits);
@@ -466,16 +599,16 @@ pub fn size_to_str(size: u64, unit: &str, comma: bool) -> String {
 /// "Auto" divides by 1024 with B as an integer and others one decimal.
 pub fn format_size(size: u64, unit: &str, thousands: bool) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if !unit.eq_ignore_ascii_case("Auto") {
-        if let Some(requested) = UNITS.iter().position(|u| u.eq_ignore_ascii_case(unit)) {
-            let value = size as f64 / 1024f64.powi(requested as i32);
-            let text = if requested == 0 {
-                format_number(value, 0, thousands, false)
-            } else {
-                format_number(value, 2, thousands, !thousands)
-            };
-            return format!("{text} {}", UNITS[requested]);
-        }
+    if !unit.eq_ignore_ascii_case("Auto")
+        && let Some(requested) = UNITS.iter().position(|u| u.eq_ignore_ascii_case(unit))
+    {
+        let value = size as f64 / 1024f64.powi(requested as i32);
+        let text = if requested == 0 {
+            format_number(value, 0, thousands, false)
+        } else {
+            format_number(value, 2, thousands, !thousands)
+        };
+        return format!("{text} {}", UNITS[requested]);
     }
     let mut value = size as f64;
     let mut index = 0;
@@ -486,7 +619,11 @@ pub fn format_size(size: u64, unit: &str, thousands: bool) -> String {
     if index == 0 {
         return format!("{} B", format_number(size as f64, 0, thousands, false));
     }
-    format!("{} {}", format_number(value, 1, thousands, !thousands), UNITS[index])
+    format!(
+        "{} {}",
+        format_number(value, 1, thousands, !thousands),
+        UNITS[index]
+    )
 }
 
 /// .NET Path.GetExtension(name): from the last '.' (including the dot). Empty when the dot is last.
@@ -523,7 +660,12 @@ pub fn list_stem(name: &str) -> &str {
 
 /// C# SelectQuickSearchMatch: starts at the cursor item (0 without a cursor or at the last item, the next item with cycle_from_next).
 /// Goes around once from there, first StrCmpNIW prefix matches, otherwise StrStrIW substring matches.
-pub fn quick_search_match(names: &[String], cursor: Option<usize>, query: &str, cycle_from_next: bool) -> Option<usize> {
+pub fn quick_search_match(
+    names: &[String],
+    cursor: Option<usize>,
+    query: &str,
+    cycle_from_next: bool,
+) -> Option<usize> {
     if query.is_empty() || names.is_empty() {
         return None;
     }
@@ -534,9 +676,15 @@ pub fn quick_search_match(names: &[String], cursor: Option<usize>, query: &str, 
         Some(index) => (index + usize::from(cycle_from_next)) % count,
     };
     let find = |substring: bool| {
-        (0..count).map(|offset| (start + offset) % count).find(|index| {
-            if substring { names::contains_ignore_case(&names[*index], query) } else { names::starts_with_ignore_case(&names[*index], query) }
-        })
+        (0..count)
+            .map(|offset| (start + offset) % count)
+            .find(|index| {
+                if substring {
+                    names::contains_ignore_case(&names[*index], query)
+                } else {
+                    names::starts_with_ignore_case(&names[*index], query)
+                }
+            })
     };
     find(false).or_else(|| find(true))
 }
@@ -546,13 +694,17 @@ mod tests {
     // Before Batch 76: build scalar vectors for every comparison.
     fn filter_reference(mask: &str, name: &str) -> bool {
         use super::{Token, ordinal_upper};
-        if mask.is_empty() || name.is_empty() { return false; }
+        if mask.is_empty() || name.is_empty() {
+            return false;
+        }
         let mut chars = mask.chars();
         let mut tokens = Vec::new();
         while let Some(c) = chars.next() {
             tokens.push(match c {
-                '*' => Token::Star, '?' => Token::One,
-                '\\' => Token::Char(chars.next().unwrap_or('\\')), c => Token::Char(c),
+                '*' => Token::Star,
+                '?' => Token::One,
+                '\\' => Token::Char(chars.next().unwrap_or('\\')),
+                c => Token::Char(c),
             });
         }
         let name: Vec<char> = name.chars().collect();
@@ -560,13 +712,29 @@ mod tests {
         let mut backtrack = None;
         while n < name.len() {
             match tokens.get(t) {
-                Some(Token::Star) => { backtrack = Some((t, n)); t += 1; continue; }
-                Some(Token::One) => { t += 1; n += 1; continue; }
-                Some(Token::Char(c)) if ordinal_upper(*c) == ordinal_upper(name[n]) => { t += 1; n += 1; continue; }
+                Some(Token::Star) => {
+                    backtrack = Some((t, n));
+                    t += 1;
+                    continue;
+                }
+                Some(Token::One) => {
+                    t += 1;
+                    n += 1;
+                    continue;
+                }
+                Some(Token::Char(c)) if ordinal_upper(*c) == ordinal_upper(name[n]) => {
+                    t += 1;
+                    n += 1;
+                    continue;
+                }
                 _ => {}
             }
             match backtrack {
-                Some((star, from)) => { t = star + 1; n = from + 1; backtrack = Some((star, n)); }
+                Some((star, from)) => {
+                    t = star + 1;
+                    n = from + 1;
+                    backtrack = Some((star, n));
+                }
                 None => return false,
             }
         }
@@ -574,20 +742,47 @@ mod tests {
     }
 
     fn old_filter(pattern: &str, name: &str) -> bool {
-        let masks: Vec<_> = pattern.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let masks: Vec<_> = pattern
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         masks.is_empty() || masks.iter().any(|mask| filter_reference(mask, name))
     }
 
     #[test]
     fn compiled_filter_matches_unicode_and_escaped_reference() {
-        let alphabet = ["a", "A", "0", "*", "?", "\\", ".", ";", "\u{ac00}", "\u{1f680}", "\u{00df}", "\u{0130}", "\u{03c2}", "\u{0301}"];
+        let alphabet = [
+            "a",
+            "A",
+            "0",
+            "*",
+            "?",
+            "\\",
+            ".",
+            ";",
+            "\u{ac00}",
+            "\u{1f680}",
+            "\u{00df}",
+            "\u{0130}",
+            "\u{03c2}",
+            "\u{0301}",
+        ];
         let mut names = vec![String::new(), "report-01.TXT".into(), "aaabbb".into()];
         for a in alphabet {
             for b in alphabet {
                 names.push(format!("{a}{b}"));
             }
         }
-        let mut masks = vec!["".into(), "*".into(), "?".into(), " ; ; ".into(), "*.TXT; report-??.csv".into(), "*a*b*".into(), "*?*?*".into()];
+        let mut masks = vec![
+            "".into(),
+            "*".into(),
+            "?".into(),
+            " ; ; ".into(),
+            "*.TXT; report-??.csv".into(),
+            "*a*b*".into(),
+            "*?*?*".into(),
+        ];
         for a in alphabet {
             for b in alphabet {
                 masks.push(format!("{a}{b}"));
@@ -597,53 +792,95 @@ mod tests {
         for mask in masks {
             let compiled = super::CompiledFilter::new(&mask);
             for name in &names {
-                assert_eq!(compiled.matches(name), old_filter(&mask, name), "filter={mask:?}, name={name:?}");
-                assert_eq!(super::matches_simple_expression(&mask, name), filter_reference(&mask, name), "expression={mask:?}, name={name:?}");
+                assert_eq!(
+                    compiled.matches(name),
+                    old_filter(&mask, name),
+                    "filter={mask:?}, name={name:?}"
+                );
+                assert_eq!(
+                    super::matches_simple_expression(&mask, name),
+                    filter_reference(&mask, name),
+                    "expression={mask:?}, name={name:?}"
+                );
             }
         }
     }
 
     #[test]
     #[ignore = "explicit compiled-mask comparison"]
-    fn batch771_ascii_mask_benchmark(){
-        let names:Vec<_>=(0..100_000).map(|i|format!("file-{i:06}.{}",["txt","csv","log","png","zip"][i%5])).collect();
-        let pattern="*.TXT;file-03????.csv;*.zip;file-000001.log;*123*";
-        let reference:Vec<_>=pattern.split(';').map(expression_tokens).collect();
-        let filter=CompiledFilter::new(pattern);
-        for _ in 0..3{
-            let t=std::time::Instant::now();
-            let old:Vec<_>=names.iter().enumerate().filter_map(|(i,n)|reference.iter().any(|p|match_tokens(p,n)).then_some(i)).collect();
-            let before=t.elapsed();
-            let t=std::time::Instant::now();
-            let new:Vec<_>=names.iter().enumerate().filter_map(|(i,n)|filter.matches(n).then_some(i)).collect();
-            let after=t.elapsed();
-            assert_eq!(old,new);
-            println!("B771 names={} matched={} old_us={} new_us={}",names.len(),new.len(),before.as_micros(),after.as_micros());
+    fn batch771_ascii_mask_benchmark() {
+        let names: Vec<_> = (0..100_000)
+            .map(|i| format!("file-{i:06}.{}", ["txt", "csv", "log", "png", "zip"][i % 5]))
+            .collect();
+        let pattern = "*.TXT;file-03????.csv;*.zip;file-000001.log;*123*";
+        let reference: Vec<_> = pattern.split(';').map(expression_tokens).collect();
+        let filter = CompiledFilter::new(pattern);
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let old: Vec<_> = names
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| reference.iter().any(|p| match_tokens(p, n)).then_some(i))
+                .collect();
+            let before = t.elapsed();
+            let t = std::time::Instant::now();
+            let new: Vec<_> = names
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| filter.matches(n).then_some(i))
+                .collect();
+            let after = t.elapsed();
+            assert_eq!(old, new);
+            println!(
+                "B771 names={} matched={} old_us={} new_us={}",
+                names.len(),
+                new.len(),
+                before.as_micros(),
+                after.as_micros()
+            );
         }
     }
 
     #[test]
     #[ignore = "explicit Release benchmark"]
     fn benchmark_compiled_filter_100k() {
-        let names: Vec<_> = (0..100000).map(|i| format!("file-{i:06}.{}", ["txt","csv","log","png","zip"][i%5])).collect();
+        let names: Vec<_> = (0..100000)
+            .map(|i| format!("file-{i:06}.{}", ["txt", "csv", "log", "png", "zip"][i % 5]))
+            .collect();
         let pattern = "*.TXT;file-03????.csv;*.zip;file-000001.log";
         let mut old = Vec::new();
         let mut new = Vec::new();
         for i in 0..13 {
             let before = || {
                 let t = std::time::Instant::now();
-                let rows: Vec<_> = names.iter().enumerate().filter_map(|(i,s)| old_filter(pattern,s).then_some(i)).collect();
-                (t.elapsed().as_secs_f64()*1000.0,rows)
+                let rows: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| old_filter(pattern, s).then_some(i))
+                    .collect();
+                (t.elapsed().as_secs_f64() * 1000.0, rows)
             };
             let after = || {
                 let t = std::time::Instant::now();
                 let filter = super::CompiledFilter::new(pattern);
-                let rows: Vec<_> = names.iter().enumerate().filter_map(|(i,s)| filter.matches(s).then_some(i)).collect();
-                (t.elapsed().as_secs_f64()*1000.0,rows)
+                let rows: Vec<_> = names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| filter.matches(s).then_some(i))
+                    .collect();
+                (t.elapsed().as_secs_f64() * 1000.0, rows)
             };
-            let (a,b) = if i%2==0 { (before(),after()) } else { let b=after();(before(),b) };
-            assert_eq!(a.1,b.1);
-            if i>0 { old.push(a.0);new.push(b.0); }
+            let (a, b) = if i % 2 == 0 {
+                (before(), after())
+            } else {
+                let b = after();
+                (before(), b)
+            };
+            assert_eq!(a.1, b.1);
+            if i > 0 {
+                old.push(a.0);
+                new.push(b.0);
+            }
         }
         eprintln!("BATCH76 filter100k old_ms={old:?} new_ms={new:?}");
     }
@@ -656,7 +893,11 @@ mod tests {
     #[test]
     fn item_collection_marks_then_focus() {
         let marked: BTreeSet<usize> = [3, 1].into_iter().collect();
-        assert_eq!(collect_items(5, &marked, Some(0)), vec![1, 3], "marked items in list order");
+        assert_eq!(
+            collect_items(5, &marked, Some(0)),
+            vec![1, 3],
+            "marked items in list order"
+        );
         assert_eq!(collect_items(5, &BTreeSet::new(), Some(2)), vec![2]);
         assert!(collect_items(0, &BTreeSet::new(), Some(0)).is_empty());
         assert!(collect_items(2, &[7].into_iter().collect(), None).is_empty());
@@ -664,33 +905,101 @@ mod tests {
 
     #[test]
     fn copy_path_matches_copypathtoclipboard() {
-        let items = [ItemPath::Local(r"C:\work\a.txt"), ItemPath::Local(r"C:\b.txt")];
-        assert_eq!(copy_path_text(&items, PathPart::Full, false).unwrap(), "C:\\work\\a.txt\r\nC:\\b.txt");
-        assert_eq!(copy_path_text(&items, PathPart::Name, false).unwrap(), "a.txt\r\nb.txt");
-        assert_eq!(copy_path_text(&items, PathPart::Folder, false).unwrap(), "C:\\work\r\nC:\\");
-        assert_eq!(copy_path_text(&items[..1], PathPart::Full, true).unwrap(), r"C:\\work\\a.txt");
-        assert!(copy_path_text(&[], PathPart::Full, false).is_none(), "nothing collected, nothing copied");
-        let archive = [ItemPath::Archive { archive: r"C:\x.zip", key: "dir/one.txt", name: "one.txt" }];
-        assert_eq!(copy_path_text(&archive, PathPart::Full, false).unwrap(), r"C:\x.zip!/dir/one.txt");
-        assert_eq!(copy_path_text(&archive, PathPart::Folder, false).unwrap(), r"C:\x.zip!/dir");
+        let items = [
+            ItemPath::Local(r"C:\work\a.txt"),
+            ItemPath::Local(r"C:\b.txt"),
+        ];
+        assert_eq!(
+            copy_path_text(&items, PathPart::Full, false).unwrap(),
+            "C:\\work\\a.txt\r\nC:\\b.txt"
+        );
+        assert_eq!(
+            copy_path_text(&items, PathPart::Name, false).unwrap(),
+            "a.txt\r\nb.txt"
+        );
+        assert_eq!(
+            copy_path_text(&items, PathPart::Folder, false).unwrap(),
+            "C:\\work\r\nC:\\"
+        );
+        assert_eq!(
+            copy_path_text(&items[..1], PathPart::Full, true).unwrap(),
+            r"C:\\work\\a.txt"
+        );
+        assert!(
+            copy_path_text(&[], PathPart::Full, false).is_none(),
+            "nothing collected, nothing copied"
+        );
+        let archive = [ItemPath::Archive {
+            archive: r"C:\x.zip",
+            key: "dir/one.txt",
+            name: "one.txt",
+        }];
+        assert_eq!(
+            copy_path_text(&archive, PathPart::Full, false).unwrap(),
+            r"C:\x.zip!/dir/one.txt"
+        );
+        assert_eq!(
+            copy_path_text(&archive, PathPart::Folder, false).unwrap(),
+            r"C:\x.zip!/dir"
+        );
         let remote = [ItemPath::Remote("/pub/file.bin"), ItemPath::Remote("/top")];
-        assert_eq!(copy_path_text(&remote, PathPart::Name, false).unwrap(), "file.bin\r\ntop");
-        assert_eq!(copy_path_text(&remote, PathPart::Folder, false).unwrap(), "/pub\r\n/");
+        assert_eq!(
+            copy_path_text(&remote, PathPart::Name, false).unwrap(),
+            "file.bin\r\ntop"
+        );
+        assert_eq!(
+            copy_path_text(&remote, PathPart::Folder, false).unwrap(),
+            "/pub\r\n/"
+        );
     }
 
     #[test]
     fn find_follows_fun_00437828() {
-        let names = n(&["folder1", "alpha.txt", "Alphabet.doc", "beta.txt", "gamma.log"]);
+        let names = n(&[
+            "folder1",
+            "alpha.txt",
+            "Alphabet.doc",
+            "beta.txt",
+            "gamma.log",
+        ]);
         assert_eq!(find_in_list(&names, Some(0), "PHA", false), Some(1));
-        assert_eq!(find_in_list(&names, Some(1), "PHA", false), Some(2), "continues after the cursor");
-        assert_eq!(find_in_list(&names, Some(2), "PHA", false), Some(1), "wraps to the top");
-        assert_eq!(find_in_list(&names, Some(1), "alpha.txt", false), Some(1), "the cursor item itself is checked last");
-        assert_eq!(find_in_list(&names, Some(0), "", false), None, "StrStrIW: empty text finds nothing");
+        assert_eq!(
+            find_in_list(&names, Some(1), "PHA", false),
+            Some(2),
+            "continues after the cursor"
+        );
+        assert_eq!(
+            find_in_list(&names, Some(2), "PHA", false),
+            Some(1),
+            "wraps to the top"
+        );
+        assert_eq!(
+            find_in_list(&names, Some(1), "alpha.txt", false),
+            Some(1),
+            "the cursor item itself is checked last"
+        );
+        assert_eq!(
+            find_in_list(&names, Some(0), "", false),
+            None,
+            "StrStrIW: empty text finds nothing"
+        );
         assert_eq!(find_in_list(&names, Some(0), "zzz", false), None);
-        assert_eq!(find_in_list(&names, Some(0), "G", true), Some(4), "prefix search");
-        assert_eq!(find_in_list(&names, Some(0), "eta", true), None, "prefix only, no substring fallback");
+        assert_eq!(
+            find_in_list(&names, Some(0), "G", true),
+            Some(4),
+            "prefix search"
+        );
+        assert_eq!(
+            find_in_list(&names, Some(0), "eta", true),
+            None,
+            "prefix only, no substring fallback"
+        );
         assert_eq!(find_in_list(&[], Some(0), "a", false), None);
-        assert_eq!(find_in_list(&names, None, "fold", false), Some(0), "no cursor counts as the first item (NDR deviation)");
+        assert_eq!(
+            find_in_list(&names, None, "fold", false),
+            Some(0),
+            "no cursor counts as the first item (NDR deviation)"
+        );
     }
 
     #[test]
@@ -703,15 +1012,30 @@ mod tests {
     #[test]
     fn internal_commands_match_the_csharp_table() {
         use InternalCommand::*;
-        assert_eq!(internal_command("CopyToLeft"), CopyToOther { source: 1, moving: false });
+        assert_eq!(
+            internal_command("CopyToLeft"),
+            CopyToOther {
+                source: 1,
+                moving: false
+            }
+        );
         assert_eq!(internal_command("#ignored"), Unknown);
-        assert_eq!(internal_command("MoveToRight:arg"), CopyToOther { source: 0, moving: true });
+        assert_eq!(
+            internal_command("MoveToRight:arg"),
+            CopyToOther {
+                source: 0,
+                moving: true
+            }
+        );
         assert_eq!(internal_command("Select"), SelectCurrent);
         assert_eq!(internal_command("FolderTree"), Menu("folderTree"));
         assert_eq!(internal_command("Favorites"), FavoritesMenu);
         assert_eq!(internal_command("OpenRecycleBin"), Menu("openRecycle"));
         assert_eq!(internal_command("none"), None);
-        assert_eq!(internal_command("SelectAllWithFolder"), SelectAll { with_folders: true });
+        assert_eq!(
+            internal_command("SelectAllWithFolder"),
+            SelectAll { with_folders: true }
+        );
     }
 
     #[test]
@@ -723,26 +1047,63 @@ mod tests {
         assert!(matches_filter("", "anything"));
         assert!(matches_filter("*.TXT; report-??.csv", "notes.txt"));
         assert!(matches_filter("*.txt;report-??.csv", "Report-01.CSV"));
-        assert!(!matches_filter("*.txt;report-??.csv", "report-1.csv"), "? is exactly one character");
+        assert!(
+            !matches_filter("*.txt;report-??.csv", "report-1.csv"),
+            "? is exactly one character"
+        );
         assert!(matches_simple_expression("*", "x"));
-        assert!(!matches_simple_expression("*", ""), "an empty name never matches");
+        assert!(
+            !matches_simple_expression("*", ""),
+            "an empty name never matches"
+        );
         assert!(!matches_simple_expression("", "x"));
         assert!(matches_simple_expression("a*b*c", "aXbYbZc"));
         assert!(!matches_simple_expression("a*b", "ab c"));
         assert!(matches_simple_expression("*한글*", "새 한글 문서.txt"));
-        assert!(matches_simple_expression("\\*x", "*x"), "backslash escapes the next character");
+        assert!(
+            matches_simple_expression("\\*x", "*x"),
+            "backslash escapes the next character"
+        );
         assert!(!matches_simple_expression("\\*x", "ax"));
-        assert!(!matches_simple_expression("*.*", "noext"), "no implicit DOS *.* rule");
+        assert!(
+            !matches_simple_expression("*.*", "noext"),
+            "no implicit DOS *.* rule"
+        );
     }
 
     #[test]
     fn quick_search_prefix_first_then_substring() {
-        let names: Vec<String> = ["folder1", "alpha.txt", "Alphabet.doc", "beta.txt", "gamma.log"].iter().map(|s| s.to_string()).collect();
+        let names: Vec<String> = [
+            "folder1",
+            "alpha.txt",
+            "Alphabet.doc",
+            "beta.txt",
+            "gamma.log",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(quick_search_match(&names, Some(0), "al", false), Some(1));
-        assert_eq!(quick_search_match(&names, Some(1), "al", false), Some(1), "the cursor item itself first");
-        assert_eq!(quick_search_match(&names, Some(1), "al", true), Some(2), "cycle from the next item");
-        assert_eq!(quick_search_match(&names, Some(4), "g", false), Some(4), "last item: start from the top, wrap to it");
-        assert_eq!(quick_search_match(&names, Some(0), "eta", false), Some(3), "no prefix hit: substring");
+        assert_eq!(
+            quick_search_match(&names, Some(1), "al", false),
+            Some(1),
+            "the cursor item itself first"
+        );
+        assert_eq!(
+            quick_search_match(&names, Some(1), "al", true),
+            Some(2),
+            "cycle from the next item"
+        );
+        assert_eq!(
+            quick_search_match(&names, Some(4), "g", false),
+            Some(4),
+            "last item: start from the top, wrap to it"
+        );
+        assert_eq!(
+            quick_search_match(&names, Some(0), "eta", false),
+            Some(3),
+            "no prefix hit: substring"
+        );
         assert_eq!(quick_search_match(&names, Some(0), "ETA.T", false), Some(3));
         assert_eq!(quick_search_match(&names, None, "zz", false), None);
         assert_eq!(quick_search_match(&[], Some(0), "a", false), None);
@@ -762,7 +1123,11 @@ mod tests {
         assert_eq!(size_to_str(353_836, "Auto", true), "345 KB");
         assert_eq!(size_to_str(9_006, "Auto", true), "8.79 KB");
         assert_eq!(size_to_str(1_023_999, "Auto", true), "999 KB");
-        assert_eq!(size_to_str(1_024_000, "Auto", true), "0.97 MB", "1000 KB and above is MB");
+        assert_eq!(
+            size_to_str(1_024_000, "Auto", true),
+            "0.97 MB",
+            "1000 KB and above is MB"
+        );
         assert_eq!(size_to_str(1_234_567, "Auto", true), "1.17 MB");
         assert_eq!(size_to_str(5 << 30, "Auto", true), "5.00 GB");
         assert_eq!(size_to_str(2_000_000_000_000, "Auto", true), "1.81 TB");
@@ -770,7 +1135,11 @@ mod tests {
         assert_eq!(size_to_str(1_234_567, "B", true), "1,234,567");
         assert_eq!(size_to_str(1_234_567, "B", false), "1234567");
         assert_eq!(size_to_str(1_234_567, "KB", true), "1,205.63 KB");
-        assert_eq!(size_to_str(128, "KB", false), "0.13 KB", "FloatToText rounds half up");
+        assert_eq!(
+            size_to_str(128, "KB", false),
+            "0.13 KB",
+            "FloatToText rounds half up"
+        );
         assert_eq!(size_to_str(1_234_567, "MB", false), "1.18 MB");
         assert_eq!(size_to_str(2_000_000_000_000, "GB", true), "1,862.65 GB");
     }
@@ -779,7 +1148,11 @@ mod tests {
     fn size_text_follows_formatsize() {
         assert_eq!(format_size(999, "Auto", true), "999 B");
         assert_eq!(format_size(1_234_567, "Auto", true), "1.2 MB");
-        assert_eq!(format_size(1024, "Auto", false), "1 KB", "0.# drops a zero fraction");
+        assert_eq!(
+            format_size(1024, "Auto", false),
+            "1 KB",
+            "0.# drops a zero fraction"
+        );
         assert_eq!(format_size(1536, "Auto", false), "1.5 KB");
         assert_eq!(format_size(1_234_567, "B", true), "1,234,567 B");
         assert_eq!(format_size(1_234_567, "b", false), "1234567 B");
@@ -787,13 +1160,31 @@ mod tests {
         assert_eq!(format_size(1536, "KB", false), "1.5 KB");
         assert_eq!(format_size(2_000_000_000_000, "GB", true), "1,862.65 GB");
         assert_eq!(format_size(5, "XB", true), "5 B", "unknown unit: automatic");
-        assert_eq!((dotnet_extension("a.tar.gz"), dotnet_stem("a.tar.gz")), (".gz", "a.tar"));
-        assert_eq!((dotnet_extension(".gitignore"), dotnet_stem(".gitignore")), (".gitignore", ""));
-        assert_eq!((dotnet_extension("name."), dotnet_extension("noext")), ("", ""));
+        assert_eq!(
+            (dotnet_extension("a.tar.gz"), dotnet_stem("a.tar.gz")),
+            (".gz", "a.tar")
+        );
+        assert_eq!(
+            (dotnet_extension(".gitignore"), dotnet_stem(".gitignore")),
+            (".gitignore", "")
+        );
+        assert_eq!(
+            (dotnet_extension("name."), dotnet_extension("noext")),
+            ("", "")
+        );
         // List: a leading dot is part of the name.
-        assert_eq!((list_stem(".gitconfig"), list_extension(".gitconfig")), (".gitconfig", ""));
-        assert_eq!((list_stem(".config.json"), list_extension(".config.json")), (".config", ".json"));
-        assert_eq!((list_stem("a.tar.gz"), list_extension("a.tar.gz")), ("a.tar", ".gz"));
+        assert_eq!(
+            (list_stem(".gitconfig"), list_extension(".gitconfig")),
+            (".gitconfig", "")
+        );
+        assert_eq!(
+            (list_stem(".config.json"), list_extension(".config.json")),
+            (".config", ".json")
+        );
+        assert_eq!(
+            (list_stem("a.tar.gz"), list_extension("a.tar.gz")),
+            ("a.tar", ".gz")
+        );
         assert_eq!((list_stem("name."), list_extension("name.")), ("name.", ""));
     }
 }

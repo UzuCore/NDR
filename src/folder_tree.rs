@@ -50,7 +50,10 @@ pub fn path_level(path: &str) -> usize {
     if chars.len() <= 3 {
         return 0;
     }
-    let count = chars[..chars.len() - 1].iter().filter(|c| **c == '\\').count() as isize;
+    let count = chars[..chars.len() - 1]
+        .iter()
+        .filter(|c| **c == '\\')
+        .count() as isize;
     let count = if chars[0] == '\\' { count - 3 } else { count };
     count.max(0) as usize
 }
@@ -60,7 +63,9 @@ pub fn parse_line(text: &str) -> Option<Line> {
     let expanded: u8 = text.get(..1)?.parse().ok()?;
     let level: usize = text.get(1..3)?.trim().parse().ok()?;
     let name = text.get(3..)?;
-    if name.is_empty() { return None; }
+    if name.is_empty() {
+        return None;
+    }
     Some((expanded != 0, level, name.to_owned()))
 }
 
@@ -70,23 +75,32 @@ pub fn format_line(expanded: bool, level: usize, name: &str) -> String {
 }
 
 fn same_name(a: &str, b: &str) -> bool {
-    if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) }
-    else { a.to_lowercase() == b.to_lowercase() }
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// lstrcmpiW order (case-insensitive).
 fn name_order(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii()&&b.is_ascii(){
-        ascii_name_order(a.as_bytes(),b.as_bytes())
-    }else{a.to_lowercase().cmp(&b.to_lowercase())}
+    if a.is_ascii() && b.is_ascii() {
+        ascii_name_order(a.as_bytes(), b.as_bytes())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
 }
 
 fn ascii_name_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    for (&x,&y) in a.iter().zip(b) {
-        if x == y { continue; }
-        let order=x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
-        if order != Ordering::Equal { return order; }
+    for (&x, &y) in a.iter().zip(b) {
+        if x == y {
+            continue;
+        }
+        let order = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if order != Ordering::Equal {
+            return order;
+        }
     }
     a.len().cmp(&b.len())
 }
@@ -101,7 +115,19 @@ impl Tree {
     }
 
     fn push(&mut self, name: &str, level: usize, expanded: bool) -> usize {
-        self.items.push(Item { name: name.to_owned(), level, expanded, parent: None, child: None, next: None, row: 0 });
+        self.push_owned(name.to_owned(), level, expanded)
+    }
+
+    fn push_owned(&mut self, name: String, level: usize, expanded: bool) -> usize {
+        self.items.push(Item {
+            name,
+            level,
+            expanded,
+            parent: None,
+            child: None,
+            next: None,
+            row: 0,
+        });
         self.removed.push(false);
         self.items.len() - 1
     }
@@ -121,11 +147,12 @@ impl Tree {
         let first = self.items[parent].child?;
         self.items[item].level = self.items[sibling].level;
         self.items[item].parent = Some(parent);
-        let name = self.items[item].name.clone();
         let mut before = None;
         let mut cursor = Some(first);
         while let Some(at) = cursor {
-            if name_order(&name, &self.items[at].name) != std::cmp::Ordering::Greater {
+            if name_order(&self.items[item].name, &self.items[at].name)
+                != std::cmp::Ordering::Greater
+            {
                 break;
             }
             before = Some(at);
@@ -153,23 +180,26 @@ impl Tree {
                 self.items[parent].child = Some(item);
                 Some(item)
             }
-            Some(first) => {
-                let name = self.items[item].name.clone();
-                if self.children(parent).any(|c| same_name(&self.items[c].name, &name)) {
-                    return None;
-                }
-                self.insert_beside(first, item)
-            }
+            Some(first) => self.insert_beside(first, item),
         }
     }
 
     /// FUN_007e4904: inserts a new name under `parent` (level = parent + 1). None when the name exists.
     pub fn add_child(&mut self, parent: usize, name: &str) -> Option<usize> {
+        // Reject duplicate membership before allocating a node or copying
+        // its name. No caller has received an ID for a rejected insertion.
+        if self
+            .children(parent)
+            .any(|c| same_name(&self.items[c].name, name))
+        {
+            return None;
+        }
         let level = self.items[parent].level + 1;
         let item = self.push(name, level, true);
         let added = self.insert_child(parent, item);
         if added.is_none() {
-            self.removed[item] = true;
+            let _ = self.items.pop();
+            let _ = self.removed.pop();
         }
         added
     }
@@ -185,7 +215,7 @@ impl Tree {
         Self::from_owned_lines(lines.to_vec())
     }
 
-    pub fn from_owned_lines(lines:Vec<Line>)->Option<Tree>{
+    pub fn from_owned_lines(lines: Vec<Line>) -> Option<Tree> {
         let mut tree = Tree::default();
         let base = lines.first()?.1;
         // Link siblings in input order, then sort each sibling set once.
@@ -196,30 +226,57 @@ impl Tree {
         tree.removed.reserve(lines.len());
         for (expanded, level, name) in lines {
             let relative = level.checked_sub(base)?;
-            if relative > parents.len() || (relative == 0 && tree.root.is_some()) { return None; }
-            let item=tree.items.len();
-            tree.items.push(Item{name,level,expanded,parent:None,child:None,next:None,row:0});
+            if relative > parents.len() || (relative == 0 && tree.root.is_some()) {
+                return None;
+            }
+            let item = tree.items.len();
+            tree.items.push(Item {
+                name,
+                level,
+                expanded,
+                parent: None,
+                child: None,
+                next: None,
+                row: 0,
+            });
             tree.removed.push(false);
             tails.push(None);
-            if relative == 0 { tree.root = Some(item); }
-            else {
+            if relative == 0 {
+                tree.root = Some(item);
+            } else {
                 let parent = parents[relative - 1];
                 tree.items[item].parent = Some(parent);
-                if let Some(tail) = tails[parent] { tree.items[tail].next = Some(item); }
-                else { tree.items[parent].child = Some(item); }
+                if let Some(tail) = tails[parent] {
+                    tree.items[tail].next = Some(item);
+                } else {
+                    tree.items[parent].child = Some(item);
+                }
                 tails[parent] = Some(item);
             }
             parents.truncate(relative);
             parents.push(item);
         }
         for parent in 0..tree.items.len() {
-            let Some(first) = tree.items[parent].child else { continue };
-            if tree.items[first].next.is_none() { continue; }
-            if tree.children(parent).all(|i|tree.items[i].next.is_none_or(|n|name_order(&tree.items[i].name,&tree.items[n].name).is_lt())){continue;}
+            let Some(first) = tree.items[parent].child else {
+                continue;
+            };
+            if tree.items[first].next.is_none() {
+                continue;
+            }
+            if tree.children(parent).all(|i| {
+                tree.items[i]
+                    .next
+                    .is_none_or(|n| name_order(&tree.items[i].name, &tree.items[n].name).is_lt())
+            }) {
+                continue;
+            }
             let mut children: Vec<_> = tree.children(parent).collect();
-            children.sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
+            children
+                .sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
             tree.items[parent].child = children.first().copied();
-            for (n, &i) in children.iter().enumerate() { tree.items[i].next = children.get(n + 1).copied(); }
+            for (n, &i) in children.iter().enumerate() {
+                tree.items[i].next = children.get(n + 1).copied();
+            }
         }
         tree.root?;
         tree.assign_rows();
@@ -228,8 +285,13 @@ impl Tree {
 
     /// Cache input must not contain duplicate case-insensitive siblings.
     /// from_owned_lines has sorted each sibling chain.
-    pub(crate) fn unique_sorted_siblings(&self)->bool{
-        self.items.iter().enumerate().all(|(i,item)|!self.is_live(i)||item.next.is_none_or(|n|name_order(&item.name,&self.items[n].name).is_lt()))
+    pub(crate) fn unique_sorted_siblings(&self) -> bool {
+        self.items.iter().enumerate().all(|(i, item)| {
+            !self.is_live(i)
+                || item
+                    .next
+                    .is_none_or(|n| name_order(&item.name, &self.items[n].name).is_lt())
+        })
     }
 
     /// FUN_007e5330 and FUN_007e5230: all items in preorder (regardless of visibility) as lines.
@@ -279,20 +341,26 @@ impl Tree {
         let mut top = i;
         let mut parent = self.items[i].parent;
         while let Some(p) = parent {
-            if !self.items[p].expanded { top = p; }
+            if !self.items[p].expanded {
+                top = p;
+            }
             parent = self.items[p].parent;
         }
         self.next_from_visible(top)
     }
 
     /// Preorder successor of an already visible node.
-    pub fn next_from_visible(&self,top:usize)->Option<usize>{
-        if self.items[top].expanded{
-            if let Some(c)=self.items[top].child{return Some(c)}
+    pub fn next_from_visible(&self, top: usize) -> Option<usize> {
+        if self.items[top].expanded
+            && let Some(c) = self.items[top].child
+        {
+            return Some(c);
         }
-        let mut at=Some(top);
+        let mut at = Some(top);
         while let Some(c) = at {
-            if let Some(n) = self.items[c].next { return Some(n); }
+            if let Some(n) = self.items[c].next {
+                return Some(n);
+            }
             at = self.items[c].parent;
         }
         None
@@ -347,7 +415,9 @@ impl Tree {
 
     /// IsFirstChild 0x7e4410.
     pub fn is_first_child(&self, i: usize) -> bool {
-        self.items[i].parent.is_some_and(|p| self.items[p].child == Some(i))
+        self.items[i]
+            .parent
+            .is_some_and(|p| self.items[p].child == Some(i))
     }
 
     /// HasAsParent 0x7e4644: whether `ancestor` is an ancestor of `i`.
@@ -370,7 +440,11 @@ impl Tree {
         self.row_starts.clear();
         self.row_starts.push(root);
         let (mut row, mut previous_level, mut last) = (0, 0, root);
-        let mut at = if self.items[root].expanded{self.items[root].child}else{None};
+        let mut at = if self.items[root].expanded {
+            self.items[root].child
+        } else {
+            None
+        };
         while let Some(i) = at {
             if self.items[i].level <= previous_level {
                 row += 1;
@@ -390,65 +464,93 @@ impl Tree {
         let item = &self.items[i];
         if item.level == 0 && item.parent.is_none() {
             let mut name = item.name.clone();
-            if !name.is_empty() && (name.contains(':') || name.starts_with(['/', '\\'])) && !name.ends_with('\\') {
+            if !name.is_empty()
+                && (name.contains(':') || name.starts_with(['/', '\\']))
+                && !name.ends_with('\\')
+            {
                 name.push('\\');
             }
             return name;
         }
-        let mut path=PathBuf::new();
-        let mut ancestors=Vec::new();
-        self.write_full_path(i,&mut path,&mut ancestors);
-        path.into_os_string().into_string().unwrap_or_else(|s|s.to_string_lossy().into_owned())
+        let mut path = PathBuf::new();
+        let mut ancestors = Vec::new();
+        self.write_full_path(i, &mut path, &mut ancestors);
+        path.into_os_string()
+            .into_string()
+            .unwrap_or_else(|s| s.to_string_lossy().into_owned())
     }
 
     /// Reuse the path and ancestor buffers during a full-tree search. Keep
     /// Windows PathBuf joining semantics, including UNC and verbatim roots.
-    pub fn write_full_path(&self,i:usize,path:&mut PathBuf,ancestors:&mut Vec<usize>){
-        path.clear();ancestors.clear();
-        let mut at=i;
-        while let Some(parent)=self.items[at].parent{
-            ancestors.push(at);at=parent;
+    pub fn write_full_path(&self, i: usize, path: &mut PathBuf, ancestors: &mut Vec<usize>) {
+        path.clear();
+        ancestors.clear();
+        let mut at = i;
+        while let Some(parent) = self.items[at].parent {
+            ancestors.push(at);
+            at = parent;
         }
-        let root=&self.items[at];
+        let root = &self.items[at];
         path.as_mut_os_string().push(&root.name);
-        if root.level==0&&!root.name.is_empty()&&(root.name.contains(':')||root.name.starts_with(['/', '\\']))&&!root.name.ends_with('\\'){
+        if root.level == 0
+            && !root.name.is_empty()
+            && (root.name.contains(':') || root.name.starts_with(['/', '\\']))
+            && !root.name.ends_with('\\')
+        {
             path.as_mut_os_string().push("\\");
         }
-        for &part in ancestors.iter().rev(){path.push(&self.items[part].name);}
+        for &part in ancestors.iter().rev() {
+            path.push(&self.items[part].name);
+        }
     }
 
     /// FUN_007e5594: the item for a path. The root when the path is not longer than the root. Names are case-insensitive.
     pub fn find_path(&self, path: &str) -> Option<usize> {
         let root = self.root?;
-        let path = if path.contains('/') { std::borrow::Cow::Owned(path.replace('/', "\\")) } else { std::borrow::Cow::Borrowed(path) };
+        let path = if path.contains('/') {
+            std::borrow::Cow::Owned(path.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
         let trimmed = path.trim_end_matches('\\');
         let root_text = self.full_path(root);
         let root_trim = root_text.trim_end_matches('\\');
-        if same_name(trimmed,root_trim){return Some(root);}
-        if !trimmed.get(..root_trim.len()).is_some_and(|p|same_name(p,root_trim)){return None;}
-        let rest=&trimmed[root_trim.len()..];
-        if !rest.starts_with('\\'){return None;}
+        if same_name(trimmed, root_trim) {
+            return Some(root);
+        }
+        if !trimmed
+            .get(..root_trim.len())
+            .is_some_and(|p| same_name(p, root_trim))
+        {
+            return None;
+        }
+        let rest = &trimmed[root_trim.len()..];
+        if !rest.starts_with('\\') {
+            return None;
+        }
         let mut at = root;
         for part in rest.split('\\').filter(|p| !p.is_empty()) {
-            at = self.children(at).find(|c| same_name(&self.items[*c].name, part))?;
+            at = self
+                .children(at)
+                .find(|c| same_name(&self.items[*c].name, part))?;
         }
         Some(at)
     }
 
     /// Expand 0x7e4544 / Collapse 0x7e4498 (all descendants too with recurse). Recounts rows.
     pub fn set_expanded(&mut self, i: usize, expanded: bool, recurse: bool) {
-        self.set_expanded_inner(i,expanded,recurse);
+        self.set_expanded_inner(i, expanded, recurse);
         self.assign_rows();
     }
 
-    fn set_expanded_inner(&mut self,i:usize,expanded:bool,recurse:bool){
-        self.items[i].expanded=expanded;
+    fn set_expanded_inner(&mut self, i: usize, expanded: bool, recurse: bool) {
+        self.items[i].expanded = expanded;
         if recurse {
-            let level=self.items[i].level;
-            let mut at=self.items[i].child;
-            while let Some(c)=at{
-                self.items[c].expanded=expanded;
-                at=self.next_any(c).filter(|&n|self.items[n].level>level);
+            let level = self.items[i].level;
+            let mut at = self.items[i].child;
+            while let Some(c) = at {
+                self.items[c].expanded = expanded;
+                at = self.next_any(c).filter(|&n| self.items[n].level > level);
             }
         }
     }
@@ -456,214 +558,330 @@ impl Tree {
     /// Expand the entire connected tree without a temporary DFS stack.
     /// The caller must have current row geometry before this operation.
     /// Reopening Find Folder on an already expanded tree does not recount rows.
-    pub fn expand_all(&mut self)->bool{
-        let Some(root)=self.root else{return false;};
-        let mut changed=false;
-        for (item,removed) in self.items.iter_mut().zip(&self.removed){
-            if !*removed&&!item.expanded{item.expanded=true;changed=true;}
+    pub fn expand_all(&mut self) -> bool {
+        let Some(root) = self.root else {
+            return false;
+        };
+        let mut changed = false;
+        for (item, removed) in self.items.iter_mut().zip(&self.removed) {
+            if !*removed && !item.expanded {
+                item.expanded = true;
+                changed = true;
+            }
         }
-        if changed||self.row_starts.first()!=Some(&root){self.assign_rows();}
+        if changed || self.row_starts.first() != Some(&root) {
+            self.assign_rows();
+        }
         changed
     }
 
-    pub fn set_children_expanded(&mut self,parent:usize,expanded:bool){
-        let children:Vec<_>=self.children(parent).collect();
-        for child in children{self.set_expanded_inner(child,expanded,true);}
+    pub fn set_children_expanded(&mut self, parent: usize, expanded: bool) {
+        let children: Vec<_> = self.children(parent).collect();
+        for child in children {
+            self.set_expanded_inner(child, expanded, true);
+        }
         self.assign_rows();
     }
 
     /// MakeVisible 0x7e45c8: expands all ancestors.
     pub fn make_visible(&mut self, i: usize) {
-        let mut at=self.items[i].parent;
-        let mut changed=false;
-        while let Some(p)=at{
-            changed|=!self.items[p].expanded;
-            self.items[p].expanded=true;
-            at=self.items[p].parent;
+        let mut at = self.items[i].parent;
+        let mut changed = false;
+        while let Some(p) = at {
+            changed |= !self.items[p].expanded;
+            self.items[p].expanded = true;
+            at = self.items[p].parent;
         }
-        if changed{self.assign_rows();}
+        if changed {
+            self.assign_rows();
+        }
     }
 
     /// Copy expansion state only for common nodes of a partial and a
     /// complete tree. Linear sibling merges avoid constructing full paths
     /// or repeating wide sibling searches when the cold scan finishes.
-    pub fn inherit_expansion(&mut self, previous:&Tree) {
-        let (Some(root),Some(old_root))=(self.root,previous.root)else{return;};
-        if !same_name(&self.items[root].name,&previous.items[old_root].name){return;}
-        let mut stack=vec![(root,old_root)];
-        let mut changed=false;
-        while let Some((i,j))=stack.pop(){
-            changed|=self.items[i].expanded!=previous.items[j].expanded;
-            self.items[i].expanded=previous.items[j].expanded;
-            let(mut child,mut old)=(self.items[i].child,previous.items[j].child);
-            while let (Some(c),Some(o))=(child,old){
-                match name_order(&self.items[c].name,&previous.items[o].name){
-                    std::cmp::Ordering::Less=>child=self.items[c].next,
-                    std::cmp::Ordering::Greater=>old=previous.items[o].next,
-                    std::cmp::Ordering::Equal=>{
-                        stack.push((c,o));child=self.items[c].next;old=previous.items[o].next;
+    pub fn inherit_expansion(&mut self, previous: &Tree) {
+        let (Some(root), Some(old_root)) = (self.root, previous.root) else {
+            return;
+        };
+        if !same_name(&self.items[root].name, &previous.items[old_root].name) {
+            return;
+        }
+        let mut stack = vec![(root, old_root)];
+        let mut changed = false;
+        while let Some((i, j)) = stack.pop() {
+            changed |= self.items[i].expanded != previous.items[j].expanded;
+            self.items[i].expanded = previous.items[j].expanded;
+            let (mut child, mut old) = (self.items[i].child, previous.items[j].child);
+            while let (Some(c), Some(o)) = (child, old) {
+                match name_order(&self.items[c].name, &previous.items[o].name) {
+                    std::cmp::Ordering::Less => child = self.items[c].next,
+                    std::cmp::Ordering::Greater => old = previous.items[o].next,
+                    std::cmp::Ordering::Equal => {
+                        stack.push((c, o));
+                        child = self.items[c].next;
+                        old = previous.items[o].next;
                     }
                 }
             }
         }
-        if changed{self.assign_rows();}
+        if changed {
+            self.assign_rows();
+        }
     }
 
     /// Bounded estimate including tombstones, for the warm cache.
     pub fn estimated_bytes(&self) -> usize {
-        self.items.capacity().saturating_mul(std::mem::size_of::<Item>())
-            .saturating_add(self.items.iter().map(|i|i.name.capacity()).sum::<usize>())
-            .saturating_add(self.row_starts.capacity().saturating_mul(std::mem::size_of::<usize>()))
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Item>())
+            .saturating_add(self.items.iter().map(|i| i.name.capacity()).sum::<usize>())
+            .saturating_add(
+                self.row_starts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
             .saturating_add(self.removed.capacity().div_ceil(8))
     }
 
     /// Reconcile only the directly enumerated children. Never erase cached
     /// subtrees on a failed/incomplete enumeration.
-    pub fn refresh_children(&mut self, parent: usize, path: &Path, options: &ScanOptions) -> Option<bool> {
-        let names=checked_child_folder_names(path,options)?;
-        self.reconcile_children(parent,names)
+    pub fn refresh_children(
+        &mut self,
+        parent: usize,
+        path: &Path,
+        options: &ScanOptions,
+    ) -> Option<bool> {
+        let names = checked_child_folder_names(path, options)?;
+        self.reconcile_children(parent, names)
     }
 
     /// A worker provides a complete sorted direct-child snapshot. Preserve
     /// IDs of surviving nodes and never follow reparse points from cached data.
-    pub fn reconcile_children(&mut self,parent:usize,names:Vec<String>)->Option<bool>{
-        self.reconcile_children_with_renames(parent,names).map(|(changed,_)|changed)
+    pub fn reconcile_children(&mut self, parent: usize, names: Vec<String>) -> Option<bool> {
+        self.reconcile_children_with_renames(parent, names)
+            .map(|(changed, _)| changed)
     }
     /// Also report exact-spelling edits of retained IDs. New and retired
     /// nodes do not change any other live item's full path.
-    pub(crate) fn reconcile_children_with_renames(&mut self,parent:usize,names:Vec<String>)->Option<(bool,bool)>{
-        use std::collections::{HashMap, HashSet};
-        if !self.is_live(parent)||self.items[parent].level>=99{return None}
+    pub(crate) fn reconcile_children_with_renames(
+        &mut self,
+        parent: usize,
+        names: Vec<String>,
+    ) -> Option<(bool, bool)> {
+        use std::collections::HashMap;
+        if !self.is_live(parent) || self.items[parent].level >= 99 {
+            return None;
+        }
         // Most observations are identical. Avoid the temporary index,
         // cloned lowercase names and relinking work on a clean refresh.
         // Strictly ordered names also exclude ambiguous case-folded ties.
-        if names.windows(2).all(|pair|name_order(&pair[0],&pair[1]).is_lt())
-            && self.children(parent).map(|i|self.items[i].name.as_str()).eq(names.iter().map(String::as_str)){
-            return Some((false,false))
+        let names_ordered = names
+            .windows(2)
+            .all(|pair| name_order(&pair[0], &pair[1]).is_lt());
+        if names_ordered
+            && self
+                .children(parent)
+                .map(|i| self.items[i].name.as_str())
+                .eq(names.iter().map(String::as_str))
+        {
+            return Some((false, false));
         }
-        let existing:Vec<_>=self.children(parent).collect();
-        if names.windows(2).all(|pair|name_order(&pair[0],&pair[1]).is_lt())
-            && existing.windows(2).all(|pair|name_order(&self.items[pair[0]].name,&self.items[pair[1]].name).is_lt()){
-            return self.merge_children(parent,existing,names)
+        let existing: Vec<_> = self.children(parent).collect();
+        if names_ordered
+            && existing.windows(2).all(|pair| {
+                name_order(&self.items[pair[0]].name, &self.items[pair[1]].name).is_lt()
+            })
+        {
+            return self.merge_children(parent, existing, names);
         }
-        let mut by_name:HashMap<String,usize>=existing.iter().map(|&i|(self.items[i].name.to_lowercase(),i)).collect();
-        if by_name.len()!=existing.len(){return None;}
-        let mut ordered=Vec::with_capacity(names.len());
-        let mut changed=false;let mut renamed=false;
-        for name in names{
-            let i=if let Some(i)=by_name.remove(&name.to_lowercase()){
-                if self.items[i].name!=name{self.items[i].name=name;changed=true;renamed=true;}
+        let mut by_name: HashMap<String, usize> = existing
+            .iter()
+            .map(|&i| (self.items[i].name.to_lowercase(), i))
+            .collect();
+        if by_name.len() != existing.len() {
+            return None;
+        }
+        let mut ordered = Vec::with_capacity(names.len());
+        let mut changed = false;
+        let mut renamed = false;
+        for name in names {
+            let i = if let Some(i) = by_name.remove(&name.to_lowercase()) {
+                if self.items[i].name != name {
+                    self.items[i].name = name;
+                    changed = true;
+                    renamed = true;
+                }
                 i
-            }else{
-                changed=true;
-                let i=self.push(&name,self.items[parent].level+1,true);
-                self.items[i].parent=Some(parent);
+            } else {
+                changed = true;
+                let i = self.push_owned(name, self.items[parent].level + 1, true);
+                self.items[i].parent = Some(parent);
                 i
             };
             ordered.push(i);
         }
-        if existing!=ordered{
-            changed=true;
-            let retained:HashSet<_>=ordered.iter().copied().collect();
-            for i in existing.into_iter().filter(|i|!retained.contains(i)){
-                let mut stack=vec![i];
-                while let Some(c)=stack.pop(){self.removed[c]=true;stack.extend(self.children(c));self.items[c].name=String::new();}
-                self.items[i].child=None;self.items[i].next=None;
+        if existing != ordered {
+            changed = true;
+            self.retire_subtrees(by_name.into_values().collect());
+            self.items[parent].child = ordered.first().copied();
+            for (n, &i) in ordered.iter().enumerate() {
+                self.items[i].next = ordered.get(n + 1).copied();
             }
-            self.items[parent].child=ordered.first().copied();
-            for (n,&i) in ordered.iter().enumerate(){self.items[i].next=ordered.get(n+1).copied();}
         }
-        Some((changed,renamed))
+        Some((changed, renamed))
     }
 
     /// Sorted physical names and existing links form two monotonic streams.
     /// A real update needs no per-sibling hash keys or retained-ID set.
-    fn merge_children(&mut self,parent:usize,existing:Vec<usize>,names:Vec<String>)->Option<(bool,bool)>{
-        use std::cmp::Ordering::{Less,Equal,Greater};
-        let mut old=existing.iter().copied().peekable();
-        let mut ordered=Vec::with_capacity(names.len());
-        let mut retired=Vec::new();let mut changed=false;let mut renamed=false;
-        for name in names{
-            loop{
-                let Some(i)=old.peek().copied()else{break};
-                if name_order(&self.items[i].name,&name)!=Less{break}
+    fn merge_children(
+        &mut self,
+        parent: usize,
+        existing: Vec<usize>,
+        names: Vec<String>,
+    ) -> Option<(bool, bool)> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let mut old = existing.iter().copied().peekable();
+        let mut ordered = Vec::with_capacity(names.len());
+        let mut retired = Vec::new();
+        let mut changed = false;
+        let mut renamed = false;
+        for name in names {
+            while let Some(i) = old.peek().copied() {
+                if name_order(&self.items[i].name, &name) != Less {
+                    break;
+                }
                 retired.push(old.next().unwrap());
             }
-            let i=match old.peek().copied().map(|i|name_order(&self.items[i].name,&name)){
-                Some(Equal)=>{
-                    let i=old.next().unwrap();
-                    if self.items[i].name!=name{self.items[i].name=name;changed=true;renamed=true;}
+            let i = match old
+                .peek()
+                .copied()
+                .map(|i| name_order(&self.items[i].name, &name))
+            {
+                Some(Equal) => {
+                    let i = old.next().unwrap();
+                    if self.items[i].name != name {
+                        self.items[i].name = name;
+                        changed = true;
+                        renamed = true;
+                    }
                     i
                 }
-                Some(Greater)|None=>{
-                    changed=true;
-                    let i=self.push(&name,self.items[parent].level+1,true);
-                    self.items[i].parent=Some(parent);i
+                Some(Greater) | None => {
+                    changed = true;
+                    let i = self.push_owned(name, self.items[parent].level + 1, true);
+                    self.items[i].parent = Some(parent);
+                    i
                 }
-                Some(Less)=>unreachable!(),
+                Some(Less) => unreachable!(),
             };
             ordered.push(i);
         }
         retired.extend(old);
-        if !retired.is_empty()||existing!=ordered{
-            changed=true;
-            let mut stack=Vec::new();
-            for i in retired{
-                stack.push(i);
-                while let Some(c)=stack.pop(){
-                    self.removed[c]=true;
-                    stack.extend(self.children(c));
-                    self.items[c].name=String::new();
-                    self.items[c].child=None;
-                    self.items[c].next=None;
-                }
+        if !retired.is_empty() || existing != ordered {
+            changed = true;
+            self.retire_subtrees(retired);
+            self.items[parent].child = ordered.first().copied();
+            for (n, &i) in ordered.iter().enumerate() {
+                self.items[i].next = ordered.get(n + 1).copied();
             }
-            self.items[parent].child=ordered.first().copied();
-            for (n,&i) in ordered.iter().enumerate(){self.items[i].next=ordered.get(n+1).copied();}
         }
-        Some((changed,renamed))
+        Some((changed, renamed))
     }
 
     /// A warm open revalidates only the chosen ancestor chain and direct
     /// children. Other branches remain a snapshot until explicitly refreshed.
-    pub fn refresh_path(&mut self, root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool)->bool{
-        self.refresh_path_with_cache(root,target,options,cancel,None)
+    pub fn refresh_path(
+        &mut self,
+        root: &Path,
+        target: &Path,
+        options: &ScanOptions,
+        cancel: &AtomicBool,
+    ) -> bool {
+        self.refresh_path_with_cache(root, target, options, cancel, None)
     }
 
-    pub fn refresh_path_with_cache(&mut self,root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->bool{
-        let root_text=root.to_string_lossy();
-        let mut chain=Vec::new();let mut reached=false;
-        for p in target.ancestors(){
+    pub fn refresh_path_with_cache(
+        &mut self,
+        root: &Path,
+        target: &Path,
+        options: &ScanOptions,
+        cancel: &AtomicBool,
+        cache: Option<&crate::listing_cache::ListingCache>,
+    ) -> bool {
+        let root_text = root.to_string_lossy();
+        let mut chain = Vec::new();
+        let mut reached = false;
+        for p in target.ancestors() {
             chain.push(p);
-            if same_name(p.to_string_lossy().trim_end_matches('\\'),root_text.trim_end_matches('\\')){reached=true;break;}
+            if same_name(
+                p.to_string_lossy().trim_end_matches('\\'),
+                root_text.trim_end_matches('\\'),
+            ) {
+                reached = true;
+                break;
+            }
         }
-        if !reached{return false;}
-        let mut changed=false;
-        for p in chain.into_iter().rev(){
-            if cancel.load(Ordering::Relaxed){break;}
-            let text=p.to_string_lossy();
-            let Some(i)=self.find_path(&text).filter(|&i|same_name(self.full_path(i).trim_end_matches('\\'),text.trim_end_matches('\\')))else{break;};
-            if self.items[i].level>=99{break;}
-            match read_child_names(p,options,cancel,cache).and_then(|names|self.reconcile_children(i,names)) {
+        if !reached {
+            return false;
+        }
+        let mut changed = false;
+        for p in chain.into_iter().rev() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let text = p.to_string_lossy();
+            let Some(i) = self.find_path(&text).filter(|&i| {
+                same_name(
+                    self.full_path(i).trim_end_matches('\\'),
+                    text.trim_end_matches('\\'),
+                )
+            }) else {
+                break;
+            };
+            if self.items[i].level >= 99 {
+                break;
+            }
+            match read_child_names(p, options, cancel, cache)
+                .and_then(|names| self.reconcile_children(i, names))
+            {
                 Some(updated) => changed |= updated,
                 None => break,
             }
         }
-        if changed{self.assign_rows();}
+        if changed {
+            self.assign_rows();
+        }
         changed
     }
 
-    pub fn is_live(&self,i:usize)->bool{
-        self.removed.get(i).is_some_and(|removed|!removed)
+    pub fn is_live(&self, i: usize) -> bool {
+        self.removed.get(i).is_some_and(|removed| !removed)
     }
 
     /// Reclaim deleted slots only after ownership leaves the UI; no live
     /// row indices are invalidated. Avoid a second representation for the
     /// common case where the tree has no substantial fragmentation.
-    pub fn compact_retired(&mut self){
-        let dead=self.removed.iter().filter(|r|**r).count();
-        if dead<256||dead<self.items.len()/4{return}
-        if let Some(compact)=Self::from_owned_lines(self.to_lines()){*self=compact;}
+    pub fn compact_retired(&mut self) {
+        let dead = self.removed.iter().filter(|r| **r).count();
+        if dead < 256 || dead < self.items.len() / 4 {
+            return;
+        }
+        if let Some(compact) = Self::from_owned_lines(self.to_lines()) {
+            *self = compact;
+        }
+    }
+
+    // Surviving IDs remain stable, but deleted names and links are never
+    // needed by a tombstone. Share this release path with reconciliation.
+    fn retire_subtrees(&mut self, mut pending: Vec<usize>) {
+        while let Some(i) = pending.pop() {
+            pending.extend(self.children(i));
+            self.removed[i] = true;
+            self.items[i].name = String::new();
+            self.items[i].child = None;
+            self.items[i].next = None;
+        }
     }
 
     /// FUN_007e4a24 (focus handling is the caller's): removes it from the sibling chain and deletes its descendants.
@@ -677,13 +895,7 @@ impl Tree {
         } else if self.root == Some(i) {
             self.root = None;
         }
-        let mut stack = vec![i];
-        while let Some(c) = stack.pop() {
-            self.removed[c] = true;
-            stack.extend(self.children(c));
-        }
-        self.items[i].next = None;
-        self.items[i].child = None;
+        self.retire_subtrees(vec![i]);
         self.assign_rows();
     }
 
@@ -697,10 +909,17 @@ impl Tree {
             let mut tail: Option<usize> = None;
             for c in other.children(from) {
                 // The incoming tree's children are already sorted.
-                let added = self.push(&other.items[c].name, self.items[to].level + 1, other.items[c].expanded);
+                let added = self.push(
+                    &other.items[c].name,
+                    self.items[to].level + 1,
+                    other.items[c].expanded,
+                );
                 self.items[added].parent = Some(to);
-                if let Some(tail) = tail { self.items[tail].next = Some(added); }
-                else { self.items[to].child = Some(added); }
+                if let Some(tail) = tail {
+                    self.items[tail].next = Some(added);
+                } else {
+                    self.items[to].child = Some(added);
+                }
                 tail = Some(added);
                 stack.push((c, added));
             }
@@ -711,17 +930,38 @@ impl Tree {
 
     /// QuickSearch 0x7e885c: the item after `from` (or `from` itself with `include_from`) whose name starts with `prefix` (StrCmpNIW). When none to the end,
     /// continues from the root's first item up to before `from`. With `all` collapsed items are checked too (+0x34c).
-    pub fn quick_search(&self, from: usize, prefix: &str, include_from: bool, all: bool) -> Option<usize> {
+    pub fn quick_search(
+        &self,
+        from: usize,
+        prefix: &str,
+        include_from: bool,
+        all: bool,
+    ) -> Option<usize> {
         let root = self.root?;
-        let step = |i: usize| if all { self.next_any(i) } else { self.next_visible(i) };
+        let step = |i: usize| {
+            if all {
+                self.next_any(i)
+            } else {
+                self.next_visible(i)
+            }
+        };
         let prefix_lower = prefix.to_lowercase();
         let matches = |i: usize| {
             let name = &self.items[i].name;
             if name.is_ascii() && prefix.is_ascii() {
-                name.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-            } else { name.to_lowercase().starts_with(&prefix_lower) }
+                name.get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+            } else {
+                name.to_lowercase().starts_with(&prefix_lower)
+            }
         };
-        let mut at = if include_from { Some(from) } else if self.last == Some(from) && !all { Some(root) } else { step(from) };
+        let mut at = if include_from {
+            Some(from)
+        } else if self.last == Some(from) && !all {
+            Some(root)
+        } else {
+            step(from)
+        };
         while let Some(i) = at {
             if i != root && matches(i) {
                 return Some(i);
@@ -755,36 +995,71 @@ pub struct PrefixSearch {
     ascii: bool,
 }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum PrefixResult { Pending, Found(usize), Missing }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixResult {
+    Pending,
+    Found(usize),
+    Missing,
+}
 
 impl PrefixSearch {
-    pub fn new(tree:&Tree,from:usize,prefix:&str,include_from:bool)->Self{
-        let next=if tree.is_live(from){if include_from{Some(from)}else{tree.next_any(from)}}else{None};
-        Self{origin:from,next,wrapped:false,prefix:prefix.to_owned(),lower:prefix.to_lowercase(),ascii:prefix.is_ascii()}
+    pub fn new(tree: &Tree, from: usize, prefix: &str, include_from: bool) -> Self {
+        let next = if tree.is_live(from) {
+            if include_from {
+                Some(from)
+            } else {
+                tree.next_any(from)
+            }
+        } else {
+            None
+        };
+        Self {
+            origin: from,
+            next,
+            wrapped: false,
+            prefix: prefix.to_owned(),
+            lower: prefix.to_lowercase(),
+            ascii: prefix.is_ascii(),
+        }
     }
-    fn matches(&self,name:&str)->bool{
+    fn matches(&self, name: &str) -> bool {
         // Only examine the relevant prefix bytes on the common ASCII
         // path; preserve Unicode lowercase semantics for other names.
-        if self.ascii{
-            if let Some(head)=name.get(..self.prefix.len()).filter(|h|h.is_ascii()){
+        if self.ascii {
+            if let Some(head) = name.get(..self.prefix.len()).filter(|h| h.is_ascii()) {
                 return head.eq_ignore_ascii_case(&self.prefix);
             }
-            if name.is_ascii(){return false;}
+            if name.is_ascii() {
+                return false;
+            }
         }
         name.to_lowercase().starts_with(&self.lower)
     }
-    pub fn advance(&mut self,tree:&Tree,limit:usize,budget:std::time::Duration)->PrefixResult{
-        let started=std::time::Instant::now();
-        for visited in 0..limit{
-            if self.next.is_none()&&!self.wrapped{
-                self.wrapped=true;self.next=tree.root;
+    pub fn advance(
+        &mut self,
+        tree: &Tree,
+        limit: usize,
+        budget: std::time::Duration,
+    ) -> PrefixResult {
+        let started = std::time::Instant::now();
+        for visited in 0..limit {
+            if self.next.is_none() && !self.wrapped {
+                self.wrapped = true;
+                self.next = tree.root;
             }
-            let Some(i)=self.next else{return PrefixResult::Missing;};
-            if self.wrapped&&i==self.origin{return PrefixResult::Missing;}
-            self.next=tree.next_any(i);
-            if Some(i)!=tree.root&&self.matches(&tree.items[i].name){return PrefixResult::Found(i);}
-            if visited%64==63&&started.elapsed()>=budget{return PrefixResult::Pending;}
+            let Some(i) = self.next else {
+                return PrefixResult::Missing;
+            };
+            if self.wrapped && i == self.origin {
+                return PrefixResult::Missing;
+            }
+            self.next = tree.next_any(i);
+            if Some(i) != tree.root && self.matches(&tree.items[i].name) {
+                return PrefixResult::Found(i);
+            }
+            if visited % 64 == 63 && started.elapsed() >= budget {
+                return PrefixResult::Pending;
+            }
         }
         PrefixResult::Pending
     }
@@ -804,16 +1079,23 @@ pub struct ScanOptions {
 /// FindFirstFileW(path\*) of RefreshFirstLevel 0x7e99e0: folder names directly below (without "." and "..", hidden ones only with show_hidden).
 /// Same filter as scan (reparse points and excluded paths are left out).
 pub fn child_folder_names(folder: &Path, options: &ScanOptions) -> Vec<String> {
-    let Ok(read) = fs::read_dir(folder) else { return vec![] };
-    let excluded=excluded_keys(options);
+    let Ok(read) = fs::read_dir(folder) else {
+        return vec![];
+    };
+    let excluded = excluded_keys(options);
     read.flatten()
         .filter_map(|entry| {
             let meta = entry.metadata().ok()?;
-            if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 || (!options.show_hidden && hidden(&meta)) {
+            if !meta.is_dir()
+                || meta.file_attributes() & 0x400 != 0
+                || (!options.show_hidden && hidden(&meta))
+            {
                 return None;
             }
             // No path allocation or case folding when no exclusion is configured.
-            if !excluded.is_empty()&&excluded.contains(&entry.path().to_string_lossy().to_lowercase()){
+            if !excluded.is_empty()
+                && excluded.contains(&entry.path().to_string_lossy().to_lowercase())
+            {
                 return None;
             }
             Some(entry.file_name().to_string_lossy().into_owned())
@@ -821,38 +1103,67 @@ pub fn child_folder_names(folder: &Path, options: &ScanOptions) -> Vec<String> {
         .collect()
 }
 
-fn checked_child_folder_names(folder:&Path,options:&ScanOptions)->Option<Vec<String>>{
-    read_child_names(folder,options,&AtomicBool::new(false),None)
+fn checked_child_folder_names(folder: &Path, options: &ScanOptions) -> Option<Vec<String>> {
+    read_child_names(folder, options, &AtomicBool::new(false), None)
 }
 
 /// Strict direct enumeration for warm F10 validation and live refresh.
 /// Fall back to fresh filesystem data when a pane snapshot is unavailable.
-pub fn read_child_names(folder:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<Vec<String>>{
-    if cancel.load(Ordering::Relaxed){return None;}
-    let excluded=excluded_keys(options);
-    let mut names=if let Some(names)=cache.and_then(|c|c.current_folder_names(folder,options.show_hidden,cancel)){
+pub fn read_child_names(
+    folder: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    cache: Option<&crate::listing_cache::ListingCache>,
+) -> Option<Vec<String>> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let excluded = excluded_keys(options);
+    let mut names = if let Some(names) =
+        cache.and_then(|c| c.current_folder_names(folder, options.show_hidden, cancel))
+    {
         // The listing cache already checks current access, plain path,
         // volume identity and notification revision. Avoid a second
         // metadata walk on a proven cache hit.
         names
-    }else{
-        let meta=crate::fsops::plain_metadata(folder).ok()??;
-        if !meta.is_dir()||meta.file_attributes()&0x400!=0{return None;}
-        let rows=crate::folder_index::shared().read(folder,cancel,cache.is_none()).ok()?;
-        if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(folder).is_err(){return None;}
-        return names_from_directories(folder,options,&rows);
+    } else {
+        let meta = crate::fsops::plain_metadata(folder).ok()??;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+        let rows = crate::folder_index::shared()
+            .read(folder, cancel, cache.is_none())
+            .ok()?;
+        if cancel.load(Ordering::Relaxed) || crate::fsops::ensure_plain_path(folder).is_err() {
+            return None;
+        }
+        return names_from_directories(folder, options, &rows);
     };
-    if !excluded.is_empty(){names.retain(|n|!excluded.contains(&folder.join(n).to_string_lossy().to_lowercase()));}
-    if !sort_unique_child_names(&mut names) { return None; }
+    if !excluded.is_empty() {
+        names.retain(|n| !excluded.contains(&folder.join(n).to_string_lossy().to_lowercase()));
+    }
+    if !sort_unique_child_names(&mut names) {
+        return None;
+    }
     (!cancel.load(Ordering::Relaxed)).then_some(names)
 }
 
 /// Provider-independent filtering over the shared raw physical index.
-pub(crate) fn names_from_directories(folder:&Path,options:&ScanOptions,rows:&[crate::folder_index::Directory])->Option<Vec<String>>{
-    let excluded=excluded_keys(options);
-    let mut names:Vec<_>=rows.iter().filter(|row|row.physical()&&row.visible(options.show_hidden))
-        .filter(|row|excluded.is_empty()||!excluded.contains(&folder.join(&row.name).to_string_lossy().to_lowercase()))
-        .map(|row|row.name.to_string_lossy().into_owned()).collect();
+pub(crate) fn names_from_directories(
+    folder: &Path,
+    options: &ScanOptions,
+    rows: &[crate::folder_index::Directory],
+) -> Option<Vec<String>> {
+    let excluded = excluded_keys(options);
+    let mut names: Vec<_> = rows
+        .iter()
+        .filter(|row| row.physical() && row.visible(options.show_hidden))
+        .filter(|row| {
+            excluded.is_empty()
+                || !excluded.contains(&folder.join(&row.name).to_string_lossy().to_lowercase())
+        })
+        .map(|row| row.name.to_string_lossy().into_owned())
+        .collect();
     sort_unique_child_names(&mut names).then_some(names)
 }
 
@@ -860,7 +1171,11 @@ pub(crate) fn names_from_directories(folder:&Path,options:&ScanOptions,rows:&[cr
 // allocating a lowercase sort key for every entry in that common ASCII case.
 // Unsorted and Unicode input still uses exactly the old stable key ordering.
 fn sort_unique_child_names(names: &mut [String]) -> bool {
-    if names.iter().all(|s|s.is_ascii()) && names.windows(2).all(|w| ascii_name_order(w[0].as_bytes(),w[1].as_bytes()) == std::cmp::Ordering::Less) {
+    if names.iter().all(|s| s.is_ascii())
+        && names
+            .windows(2)
+            .all(|w| ascii_name_order(w[0].as_bytes(), w[1].as_bytes()) == std::cmp::Ordering::Less)
+    {
         return true;
     }
     names.sort_by_cached_key(|s| s.to_lowercase());
@@ -869,7 +1184,15 @@ fn sort_unique_child_names(names: &mut [String]) -> bool {
 
 #[test]
 fn sorted_child_names_fast_path_preserves_unicode_order_and_duplicate_rejection() {
-    for input in [vec![], vec!["a"], vec!["A", "b", "C"], vec!["Z", "b", "a"], vec!["a", "A"], vec!["\u{212a}", "k"], vec!["\u{ac00}", "Z", "\u{0130}", "i"]] {
+    for input in [
+        vec![],
+        vec!["a"],
+        vec!["A", "b", "C"],
+        vec!["Z", "b", "a"],
+        vec!["a", "A"],
+        vec!["\u{212a}", "k"],
+        vec!["\u{ac00}", "Z", "\u{0130}", "i"],
+    ] {
         let mut names: Vec<_> = input.into_iter().map(str::to_owned).collect();
         let mut expected = names.clone();
         expected.sort_by_cached_key(|s| s.to_lowercase());
@@ -881,36 +1204,82 @@ fn sorted_child_names_fast_path_preserves_unicode_order_and_duplicate_rejection(
 
 /// Watch one selected local physical directory, not the whole drive.
 /// Blocking metadata and notification waits stay on the owning worker.
-pub fn watch_child_names(folder:&Path,options:&ScanOptions,stop:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>,mut publish:impl FnMut(Vec<String>)){
+pub fn watch_child_names(
+    folder: &Path,
+    options: &ScanOptions,
+    stop: &AtomicBool,
+    cache: Option<&crate::listing_cache::ListingCache>,
+    mut publish: impl FnMut(Vec<String>),
+) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{Foundation::{INVALID_HANDLE_VALUE,WAIT_OBJECT_0,WAIT_TIMEOUT},Storage::FileSystem::{FindFirstChangeNotificationW,FindNextChangeNotification,FindCloseChangeNotification,FILE_NOTIFY_CHANGE_DIR_NAME,FILE_NOTIFY_CHANGE_ATTRIBUTES,FILE_NOTIFY_CHANGE_SECURITY},System::Threading::WaitForSingleObject};
-    if !crate::listing_cache::supported_local_path(folder)||crate::fsops::ensure_plain_path(folder).is_err(){return}
-    let Some(identity)=crate::native::folder_size_identity(folder)else{return};
-    let wide:Vec<u16>=folder.as_os_str().encode_wide().chain(Some(0)).collect();
-    let handle=unsafe{FindFirstChangeNotificationW(wide.as_ptr(),0,FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_ATTRIBUTES|FILE_NOTIFY_CHANGE_SECURITY)};
-    if handle.is_null()||handle==INVALID_HANDLE_VALUE{return}
+    use windows_sys::Win32::{
+        Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+            FILE_NOTIFY_CHANGE_SECURITY, FindCloseChangeNotification, FindFirstChangeNotificationW,
+            FindNextChangeNotification,
+        },
+        System::Threading::WaitForSingleObject,
+    };
+    if !crate::listing_cache::supported_local_path(folder)
+        || crate::fsops::ensure_plain_path(folder).is_err()
+    {
+        return;
+    }
+    let Some(identity) = crate::native::folder_size_identity(folder) else {
+        return;
+    };
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        FindFirstChangeNotificationW(
+            wide.as_ptr(),
+            0,
+            FILE_NOTIFY_CHANGE_DIR_NAME
+                | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                | FILE_NOTIFY_CHANGE_SECURITY,
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
     struct Watch(windows_sys::Win32::Foundation::HANDLE);
-    impl Drop for Watch{fn drop(&mut self){unsafe{FindCloseChangeNotification(self.0);}}}
-    let _watch=Watch(handle);
-    let mut previous:Option<Vec<String>>=None;
-    loop{
-        if stop.load(Ordering::Relaxed)||crate::native::folder_size_identity(folder)!=Some(identity){break}
-        if let Some(names)=read_child_names(folder,options,stop,cache){
-            if !stop.load(Ordering::Relaxed)&&crate::native::folder_size_identity(folder)==Some(identity)
-                && previous.as_ref()!=Some(&names){
-                previous=Some(names.clone());publish(names);
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            unsafe {
+                FindCloseChangeNotification(self.0);
             }
         }
-        loop{
-            if stop.load(Ordering::Relaxed){return}
-            match unsafe{WaitForSingleObject(handle,200)}{
-                WAIT_TIMEOUT=>continue,
-                WAIT_OBJECT_0=>{
-                    if unsafe{FindNextChangeNotification(handle)}==0{return}
+    }
+    let _watch = Watch(handle);
+    let mut previous: Option<Vec<String>> = None;
+    loop {
+        if stop.load(Ordering::Relaxed)
+            || crate::native::folder_size_identity(folder) != Some(identity)
+        {
+            break;
+        }
+        if let Some(names) = read_child_names(folder, options, stop, cache)
+            && !stop.load(Ordering::Relaxed)
+            && crate::native::folder_size_identity(folder) == Some(identity)
+            && previous.as_ref() != Some(&names)
+        {
+            previous = Some(names.clone());
+            publish(names);
+        }
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match unsafe { WaitForSingleObject(handle, 200) } {
+                WAIT_TIMEOUT => continue,
+                WAIT_OBJECT_0 => {
+                    if unsafe { FindNextChangeNotification(handle) } == 0 {
+                        return;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(80));
                     break;
                 }
-                _=>return,
+                _ => return,
             }
         }
     }
@@ -923,18 +1292,39 @@ pub fn is_hidden_folder(path: &Path) -> bool {
 
 /// ScanDirectory 0x7e988c + ScanDir 0x7e9634: folders only, from `path`, as lines. First line = `path` (the root path at level 0, otherwise the name, expanded 1).
 /// Child line expanded = (level - (start level + 1) < 2). Stops when `cancel` is set (+0x390). `progress` fires for each folder entered (OnScan).
-fn scan_root_line(path:&Path)->Line{
-    let text=path.to_string_lossy();
-    let level=path_level(&text);
-    let name=if level==0{root_of(&text)}else{path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()};
-    (true,level,name)
+fn scan_root_line(path: &Path) -> Line {
+    let text = path.to_string_lossy();
+    let level = path_level(&text);
+    let name = if level == 0 {
+        root_of(&text)
+    } else {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    (true, level, name)
 }
 
-pub fn scan(path: &Path, options: &ScanOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> Vec<Line> {
-    let mut lines=vec![scan_root_line(path)];
-    let base=lines[0].1+1;
-    if let Ok(read)=fs::read_dir(path){
-        scan_dir(read,base,base,options,&excluded_keys(options),cancel,progress,&mut lines,false);
+pub fn scan(
+    path: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> Vec<Line> {
+    let mut lines = vec![scan_root_line(path)];
+    let base = lines[0].1 + 1;
+    if let Ok(read) = fs::read_dir(path) {
+        scan_dir(
+            read,
+            base,
+            base,
+            options,
+            &excluded_keys(options),
+            cancel,
+            progress,
+            &mut lines,
+            false,
+        );
     }
     lines
 }
@@ -948,117 +1338,270 @@ fn root_of(path: &str) -> String {
 }
 
 fn excluded_keys(options: &ScanOptions) -> std::collections::HashSet<String> {
-    options.excluded.iter().map(|s| s.trim_end_matches('\\').to_lowercase()).collect()
+    options
+        .excluded
+        .iter()
+        .map(|s| s.trim_end_matches('\\').to_lowercase())
+        .collect()
 }
 
 /// A complete result can be published or saved. In checked mode an
 /// interrupted provider enumeration must not masquerade as an empty tree.
 /// Access-denied and concurrently removed children keep the legacy skip
 /// semantics; other errors preserve the preceding valid snapshot.
-fn scan_dir(read: fs::ReadDir, level: usize, base: usize, options: &ScanOptions, excluded: &std::collections::HashSet<String>, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path), out: &mut Vec<Line>, checked:bool)->bool {
-    let skippable=|e:&std::io::Error|matches!(e.kind(),std::io::ErrorKind::PermissionDenied|std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory);
+fn scan_dir(
+    read: fs::ReadDir,
+    level: usize,
+    base: usize,
+    options: &ScanOptions,
+    excluded: &std::collections::HashSet<String>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+    out: &mut Vec<Line>,
+    checked: bool,
+) -> bool {
+    let skippable = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::NotADirectory
+        )
+    };
     let mut names: Vec<(String, PathBuf)> = vec![];
     for entry in read {
-        if cancel.load(Ordering::Relaxed) {return false;}
-        let entry=match entry{Ok(entry)=>entry,Err(_error)if !checked=>continue,Err(_)=>return false};
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_error) if !checked => continue,
+            Err(_) => return false,
+        };
         // DirEntry already knows the type on Windows. Do not request
         // metadata for ordinary files while building a directory-only tree.
-        match entry.file_type(){
-            Ok(kind)if !kind.is_dir()||kind.is_symlink()=>continue,
-            Ok(_)=>{},
-            Err(error)if !checked||skippable(&error)=>continue,
-            Err(_)=>return false,
+        match entry.file_type() {
+            Ok(kind) if !kind.is_dir() || kind.is_symlink() => continue,
+            Ok(_) => {}
+            Err(error) if !checked || skippable(&error) => continue,
+            Err(_) => return false,
         }
-        let meta=match entry.metadata(){Ok(meta)=>meta,Err(error)if !checked||skippable(&error)=>continue,Err(_)=>return false};
-        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {continue;}
-        if !options.show_hidden && hidden(&meta) {continue;}
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(error) if !checked || skippable(&error) => continue,
+            Err(_) => return false,
+        };
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            continue;
+        }
+        if !options.show_hidden && hidden(&meta) {
+            continue;
+        }
         let path = entry.path();
-        if !excluded.is_empty() && excluded.contains(&path.to_string_lossy().to_lowercase()) {continue;}
+        if !excluded.is_empty() && excluded.contains(&path.to_string_lossy().to_lowercase()) {
+            continue;
+        }
         names.push((entry.file_name().to_string_lossy().into_owned(), path));
     }
     for (name, path) in names {
-        if cancel.load(Ordering::Relaxed) {return false;}
-        let children=match fs::read_dir(&path){
-            Ok(children)=>children,
-            Err(error)if !checked||skippable(&error)=>continue,
-            Err(_)=>return false,
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let children = match fs::read_dir(&path) {
+            Ok(children) => children,
+            Err(error) if !checked || skippable(&error) => continue,
+            Err(_) => return false,
         };
         progress(&path);
         out.push((level.saturating_sub(base) < 2, level, name));
         if options.max_level.is_none_or(|max| max == 0 || level < max)
-            && !scan_dir(children, level + 1, base, options, excluded, cancel, progress, out,checked) {
+            && !scan_dir(
+                children,
+                level + 1,
+                base,
+                options,
+                excluded,
+                cancel,
+                progress,
+                out,
+                checked,
+            )
+        {
             return false;
         }
     }
     !cancel.load(Ordering::Relaxed)
 }
 
-fn build_from_read(root:&Path,read:fs::ReadDir,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),checked:bool)->Option<Tree>{
-    let mut lines=vec![(true,0,root.to_string_lossy().into_owned())];
-    let complete=scan_dir(read,1,2,options,&excluded_keys(options),cancel,progress,&mut lines,checked);
-    if checked&&!complete{return None;}
+fn build_from_read(
+    root: &Path,
+    read: fs::ReadDir,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+    checked: bool,
+) -> Option<Tree> {
+    let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+    let complete = scan_dir(
+        read,
+        1,
+        2,
+        options,
+        &excluded_keys(options),
+        cancel,
+        progress,
+        &mut lines,
+        checked,
+    );
+    if checked && !complete {
+        return None;
+    }
     Tree::from_owned_lines(lines)
 }
 
 /// First useful cold view: the root, target's ancestor chain and direct
 /// children. The complete configured-depth scan continues separately.
-pub fn preview_path(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<Tree>{
-    preview_path_coverage(root,target,options,cancel,cache).map(|(tree,_)|tree)
+pub fn preview_path(
+    root: &Path,
+    target: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    cache: Option<&crate::listing_cache::ListingCache>,
+) -> Option<Tree> {
+    preview_path_coverage(root, target, options, cancel, cache).map(|(tree, _)| tree)
 }
 /// A partial model is distinct from a complete configured-depth scan:
 /// only parents whose entire direct child list was verified are known.
-pub fn preview_path_coverage(root:&Path,target:&Path,options:&ScanOptions,cancel:&AtomicBool,cache:Option<&crate::listing_cache::ListingCache>)->Option<(Tree,std::collections::HashSet<usize>)>{
-    preview_with_reader(root,target,options,cancel,|path|read_child_names(path,options,cancel,cache))
+pub fn preview_path_coverage(
+    root: &Path,
+    target: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    cache: Option<&crate::listing_cache::ListingCache>,
+) -> Option<(Tree, std::collections::HashSet<usize>)> {
+    preview_with_reader(root, target, options, cancel, |path| {
+        read_child_names(path, options, cancel, cache)
+    })
 }
 
-pub fn preview_with_reader(root:&Path,target:&Path,_options:&ScanOptions,cancel:&AtomicBool,mut read:impl FnMut(&Path)->Option<Vec<String>>)->Option<(Tree,std::collections::HashSet<usize>)>{
-    let mut tree=Tree::with_root(&root.to_string_lossy());
-    let mut known=std::collections::HashSet::new();
-    let names=read(root)?;
-    let parent=tree.root?;
-    tree.reconcile_children(parent,names)?;
+pub fn preview_with_reader(
+    root: &Path,
+    target: &Path,
+    _options: &ScanOptions,
+    cancel: &AtomicBool,
+    mut read: impl FnMut(&Path) -> Option<Vec<String>>,
+) -> Option<(Tree, std::collections::HashSet<usize>)> {
+    let mut tree = Tree::with_root(&root.to_string_lossy());
+    let mut known = std::collections::HashSet::new();
+    let names = read(root)?;
+    let parent = tree.root?;
+    tree.reconcile_children(parent, names)?;
     known.insert(parent);
-    let mut chain=Vec::new();
-    let mut reached=false;
-    for path in target.ancestors(){
-        if same_name(path.to_string_lossy().trim_end_matches('\\'),root.to_string_lossy().trim_end_matches('\\')){reached=true;break;}
+    let mut chain = Vec::new();
+    let mut reached = false;
+    for path in target.ancestors() {
+        if same_name(
+            path.to_string_lossy().trim_end_matches('\\'),
+            root.to_string_lossy().trim_end_matches('\\'),
+        ) {
+            reached = true;
+            break;
+        }
         chain.push(path);
     }
-    if reached{
-        for path in chain.into_iter().rev(){
-            if cancel.load(Ordering::Relaxed){return None;}
-            let Some(i)=tree.find_path(&path.to_string_lossy())else{break;};
-            let Some(names)=read(path)else{break;};
-            if tree.reconcile_children(i,names).is_none(){break;}
+    if reached {
+        for path in chain.into_iter().rev() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let Some(i) = tree.find_path(&path.to_string_lossy()) else {
+                break;
+            };
+            let Some(names) = read(path) else {
+                break;
+            };
+            if tree.reconcile_children(i, names).is_none() {
+                break;
+            }
             known.insert(i);
         }
     }
-    if cancel.load(Ordering::Relaxed){return None;}
-    for (i,item) in tree.items.iter_mut().enumerate(){item.expanded=known.contains(&i)&&item.level<=3;}
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    for (i, item) in tree.items.iter_mut().enumerate() {
+        item.expanded = known.contains(&i) && item.level <= 3;
+    }
     tree.assign_rows();
-    Some((tree,known))
+    Some((tree, known))
 }
 
 /// Explicit full refresh retains the original configured depth.
-pub fn build(root: &Path, options: &ScanOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(&Path)) -> Tree {
-    fs::read_dir(root).ok().and_then(|read|build_from_read(root,read,options,cancel,progress,false))
-        .unwrap_or_else(||Tree::with_root(&root.to_string_lossy()))
+pub fn build(
+    root: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> Tree {
+    fs::read_dir(root)
+        .ok()
+        .and_then(|read| build_from_read(root, read, options, cancel, progress, false))
+        .unwrap_or_else(|| Tree::with_root(&root.to_string_lossy()))
 }
-pub fn build_checked(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Tree>{
-    if cancel.load(Ordering::Relaxed){return None;}
-    build_from_read(root,fs::read_dir(root).ok()?,options,cancel,progress,true)
+pub fn build_checked(
+    root: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> Option<Tree> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    build_from_read(
+        root,
+        fs::read_dir(root).ok()?,
+        options,
+        cancel,
+        progress,
+        true,
+    )
 }
-pub fn scan_checked(path:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<Tree>{
-    if cancel.load(Ordering::Relaxed){return None;}
-    let read=fs::read_dir(path).ok()?;
-    let mut lines=vec![scan_root_line(path)];
-    let base=lines[0].1+1;
-    if !scan_dir(read,base,base,options,&excluded_keys(options),cancel,progress,&mut lines,true){return None;}
+pub fn scan_checked(
+    path: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Path),
+) -> Option<Tree> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let read = fs::read_dir(path).ok()?;
+    let mut lines = vec![scan_root_line(path)];
+    let base = lines[0].1 + 1;
+    if !scan_dir(
+        read,
+        base,
+        base,
+        options,
+        &excluded_keys(options),
+        cancel,
+        progress,
+        &mut lines,
+        true,
+    ) {
+        return None;
+    }
     Tree::from_owned_lines(lines)
 }
 
 /// FUN_007e3e7c: the tree file. With tfileinroot and not CD or removable, "root\treeinfo.xcd", otherwise `folder`\<volume serial>.xcd.
-pub fn tree_file_name(root: &Path, in_root: bool, removable_or_cd: bool, serial: &str, folder: &Path) -> PathBuf {
+pub fn tree_file_name(
+    root: &Path,
+    in_root: bool,
+    removable_or_cd: bool,
+    serial: &str,
+    folder: &Path,
+) -> PathBuf {
     // Compatibility helper: the legacy root-write flag is deliberately
     // ignored. New F10 caches use cache_file below.
     let _ = (root, in_root, removable_or_cd);
@@ -1068,12 +1611,23 @@ pub fn tree_file_name(root: &Path, in_root: bool, removable_or_cd: bool, serial:
 /// Separate roots/volumes, visibility, exclusion rules and scan depth.
 /// A legacy XCD has no such provenance, so never import it as a verified
 /// new cache. Leave legacy files untouched and rebuild on first use.
-pub fn cache_file(folder: &Path, root: &Path, serial: Option<u32>, options: &ScanOptions) -> PathBuf {
+pub fn cache_file(
+    folder: &Path,
+    root: &Path,
+    serial: Option<u32>,
+    options: &ScanOptions,
+) -> PathBuf {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut excluded: Vec<_> = excluded_keys(options).into_iter().collect();
     excluded.sort_unstable();
-    let key = (root.to_string_lossy().to_lowercase(), serial, options.show_hidden, options.max_level, excluded);
+    let key = (
+        root.to_string_lossy().to_lowercase(),
+        serial,
+        options.show_hidden,
+        options.max_level,
+        excluded,
+    );
     hash.update(serde_json::to_vec(&key).expect("serializable cache key"));
     folder.join(format!("tree-v2-{:x}.xcd", hash.finalize()))
 }
@@ -1085,14 +1639,29 @@ pub fn load_file(path: &Path) -> Option<Tree> {
     use std::io::Read;
     crate::fsops::ensure_plain_path(path).ok()?;
     let mut bytes = Vec::new();
-    fs::File::open(path).ok()?.take(MAX_TREE_CACHE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_TREE_CACHE_BYTES || bytes.len() % 2 != 0 { return None; }
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    fs::File::open(path)
+        .ok()?
+        .take(MAX_TREE_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_TREE_CACHE_BYTES || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     let text = String::from_utf16(&units).ok()?;
     let mut lines = vec![];
     for line in text.split(['\r', '\n']).filter(|l| !l.is_empty()) {
         let parsed = parse_line(line)?;
-        if !lines.is_empty() && (parsed.2 == "." || parsed.2 == ".." || parsed.2.contains(['\\','/',':','\0'])) { return None; }
+        if !lines.is_empty()
+            && (parsed.2 == "." || parsed.2 == ".." || parsed.2.contains(['\\', '/', ':', '\0']))
+        {
+            return None;
+        }
         lines.push(parsed);
     }
     Tree::from_owned_lines(lines)
@@ -1107,11 +1676,15 @@ pub fn save_file(tree: &Tree, path: &Path) -> Result<(), String> {
     let mut at = tree.root;
     while let Some(i) = at {
         let item = &tree.items[i];
-        if item.level > 99 || item.name.contains(['\r','\n','\0']) { return Err("unrepresentable tree record".into()); }
+        if item.level > 99 || item.name.contains(['\r', '\n', '\0']) {
+            return Err("unrepresentable tree record".into());
+        }
         for unit in format_line(item.expanded, item.level, &item.name).encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        if bytes.len() as u64 > MAX_TREE_CACHE_BYTES { return Err("tree cache exceeds limit".into()); }
+        if bytes.len() as u64 > MAX_TREE_CACHE_BYTES {
+            return Err("tree cache exceeds limit".into());
+        }
         at = tree.next_any(i);
     }
     crate::settings::atomic_write(path, &bytes)
@@ -1121,29 +1694,55 @@ pub fn save_file(tree: &Tree, path: &Path) -> Result<(), String> {
 /// current file or unknown legacy files. Refuse reparse paths.
 pub fn prune_cache(folder: &Path, keep: &Path) {
     use std::os::windows::fs::OpenOptionsExt;
-    if crate::fsops::ensure_plain_path(folder).is_err() { return; }
-    let Ok(read) = fs::read_dir(folder) else { return };
+    if crate::fsops::ensure_plain_path(folder).is_err() {
+        return;
+    }
+    let Ok(read) = fs::read_dir(folder) else {
+        return;
+    };
     let mut files = Vec::new();
     for entry in read.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Some(key) = name.strip_prefix("tree-v2-").and_then(|s| s.strip_suffix(".xcd")) else { continue };
-        if key.len()!=64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
-        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 { continue; }
-        let Ok(modified) = meta.modified() else { continue };
+        let Some(key) = name
+            .strip_prefix("tree-v2-")
+            .and_then(|s| s.strip_suffix(".xcd"))
+        else {
+            continue;
+        };
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         files.push((modified, meta.len(), entry.path()));
     }
     files.sort_by_key(|f| f.0);
     let mut total = files.iter().map(|f| f.1).sum::<u64>();
     let mut count = files.len();
     for (_, bytes, path) in files {
-        if total <= 128 * 1024 * 1024 && count <= 8 { break; }
-        if path == keep || crate::fsops::ensure_plain_path(&path).is_err() { continue; }
-        let Ok(guard) = fs::OpenOptions::new().read(true).share_mode(0).open(&path) else { continue };
+        if total <= 128 * 1024 * 1024 && count <= 8 {
+            break;
+        }
+        if path == keep || crate::fsops::ensure_plain_path(&path).is_err() {
+            continue;
+        }
+        let Ok(guard) = fs::OpenOptions::new().read(true).share_mode(0).open(&path) else {
+            continue;
+        };
         // Only own disposable files; never truncate any hardlinked data.
         drop(guard);
-        if fs::remove_file(path).is_ok() { total = total.saturating_sub(bytes); count -= 1; }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(bytes);
+            count -= 1;
+        }
     }
 }
 
@@ -1152,10 +1751,18 @@ mod tests {
     use super::*;
 
     fn sample() -> Tree {
-        let lines: Vec<Line> = [(true, 0, "C:\\"), (true, 1, "b"), (true, 2, "b1"), (true, 2, "b2"), (true, 1, "a"), (false, 1, "c"), (true, 2, "c1")]
-            .iter()
-            .map(|(e, l, n)| (*e, *l, n.to_string()))
-            .collect();
+        let lines: Vec<Line> = [
+            (true, 0, "C:\\"),
+            (true, 1, "b"),
+            (true, 2, "b1"),
+            (true, 2, "b2"),
+            (true, 1, "a"),
+            (false, 1, "c"),
+            (true, 2, "c1"),
+        ]
+        .iter()
+        .map(|(e, l, n)| (*e, *l, n.to_string()))
+        .collect();
         Tree::from_lines(&lines).unwrap()
     }
 
@@ -1164,235 +1771,532 @@ mod tests {
     }
 
     #[test]
-    fn batch1111_selected_branch_watch_create_rename_delete_and_stop(){
-        let root=std::env::temp_dir().join(format!("ndr-tree-watch-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fn batch1111_selected_branch_watch_create_rename_delete_and_stop() {
+        let root = std::env::temp_dir().join(format!(
+            "ndr-tree-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(root.join("a")).unwrap();
-        let stop=std::sync::Arc::new(AtomicBool::new(false));
-        let flag=stop.clone();let path=root.clone();
-        let (tx,rx)=std::sync::mpsc::channel();
-        let worker=std::thread::spawn(move||watch_child_names(&path,&ScanOptions::default(),&flag,None,|names|{let _=tx.send(names);}));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let path = root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            watch_child_names(&path, &ScanOptions::default(), &flag, None, |names| {
+                let _ = tx.send(names);
+            })
+        });
         struct Stop(std::sync::Arc<AtomicBool>);
-        impl Drop for Stop{fn drop(&mut self){self.0.store(true,Ordering::Relaxed);}}
-        let guard=Stop(stop.clone());
-        let wait=|expected:&[&str]|{
-            let until=std::time::Instant::now()+std::time::Duration::from_secs(5);
-            loop{
-                let names=rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("watch did not publish");
-                if names==expected{break}
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let guard = Stop(stop.clone());
+        let wait = |expected: &[&str]| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let names = rx
+                    .recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+                    .expect("watch did not publish");
+                if names == expected {
+                    break;
+                }
             }
         };
         wait(&["a"]);
-        fs::create_dir(root.join("b")).unwrap();wait(&["a","b"]);
-        fs::rename(root.join("b"),root.join("c")).unwrap();wait(&["a","c"]);
-        fs::remove_dir(root.join("a")).unwrap();wait(&["c"]);
-        drop(guard);worker.join().unwrap();fs::remove_dir_all(root).unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        wait(&["a", "b"]);
+        fs::rename(root.join("b"), root.join("c")).unwrap();
+        wait(&["a", "c"]);
+        fs::remove_dir(root.join("a")).unwrap();
+        wait(&["c"]);
+        drop(guard);
+        worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn batch1161_bulk_expansion_matches_repeated_recounts(){
-        let mut lines=vec![(true,0,"C:\\".to_owned())];
-        for i in 0..1024{
-            lines.push((i%2==0,1,format!("folder-{i:04}")));
-            lines.push((true,2,"child".into()));lines.push((false,3,"deep".into()));
+    fn batch1161_bulk_expansion_matches_repeated_recounts() {
+        let mut lines = vec![(true, 0, "C:\\".to_owned())];
+        for i in 0..1024 {
+            lines.push((i % 2 == 0, 1, format!("folder-{i:04}")));
+            lines.push((true, 2, "child".into()));
+            lines.push((false, 3, "deep".into()));
         }
-        let mut old=Tree::from_lines(&lines).unwrap();
-        let mut new=old.clone();
-        for expanded in [false,true,false,true]{
-            let root=old.root.unwrap();
-            let children:Vec<_>=old.children(root).collect();
-            let at=std::time::Instant::now();
-            for child in children{old.set_expanded(child,expanded,true);}
-            let old_ms=at.elapsed().as_secs_f64()*1000.;
-            let at=std::time::Instant::now();
-            new.set_children_expanded(new.root.unwrap(),expanded);
-            let new_ms=at.elapsed().as_secs_f64()*1000.;
-            assert_eq!(old.to_lines(),new.to_lines());
-            assert_eq!(old.row_starts,new.row_starts);
-            assert_eq!(old.max_level,new.max_level);
-            assert_eq!(old.last,new.last);
-            for (i,(a,b)) in old.items.iter().zip(&new.items).enumerate(){
-                if old.is_visible(i){assert_eq!(a.row,b.row);}
+        let mut old = Tree::from_lines(&lines).unwrap();
+        let mut new = old.clone();
+        for expanded in [false, true, false, true] {
+            let root = old.root.unwrap();
+            let children: Vec<_> = old.children(root).collect();
+            let at = std::time::Instant::now();
+            for child in children {
+                old.set_expanded(child, expanded, true);
             }
-            println!("B1161 expanded={expanded} nodes={} repeated_ms={old_ms:.3} single_ms={new_ms:.3}",new.count());
+            let old_ms = at.elapsed().as_secs_f64() * 1000.;
+            let at = std::time::Instant::now();
+            new.set_children_expanded(new.root.unwrap(), expanded);
+            let new_ms = at.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(old.to_lines(), new.to_lines());
+            assert_eq!(old.row_starts, new.row_starts);
+            assert_eq!(old.max_level, new.max_level);
+            assert_eq!(old.last, new.last);
+            for (i, (a, b)) in old.items.iter().zip(&new.items).enumerate() {
+                if old.is_visible(i) {
+                    assert_eq!(a.row, b.row);
+                }
+            }
+            println!(
+                "B1161 expanded={expanded} nodes={} repeated_ms={old_ms:.3} single_ms={new_ms:.3}",
+                new.count()
+            );
         }
     }
 
     #[test]
-    fn batch1221_sorted_reconciliation_preserves_live_nodes_and_renames(){
-        let lines=vec![(true,0,"C:\\".into()),(true,1,"Alpha".into()),(false,2,"child".into()),(true,1,"Beta".into()),(false,2,"retired".into()),(true,1,"Delta".into()),(true,1,"Omega".into())];
-        let mut tree=Tree::from_lines(&lines).unwrap();
-        let parent=tree.root.unwrap();
-        let alpha=tree.find_path("C:\\Alpha").unwrap();
-        let child=tree.find_path("C:\\Alpha\\child").unwrap();
-        let beta=tree.find_path("C:\\Beta").unwrap();
-        let retired=tree.find_path("C:\\Beta\\retired").unwrap();
-        let delta=tree.find_path("C:\\Delta").unwrap();
-        let before=tree.to_lines();
-        assert_eq!(tree.reconcile_children_with_renames(parent,["Alpha","Beta","Delta","Omega"].map(str::to_owned).to_vec()),Some((false,false)));
-        assert_eq!(tree.to_lines(),before);
-        assert_eq!(tree.reconcile_children_with_renames(parent,["Alpha","Charlie","Delta","Omega"].map(str::to_owned).to_vec()),Some((true,false)));
-        assert_eq!(tree.reconcile_children_with_renames(parent,["alpha","Charlie","Delta","Omega","Zulu"].map(str::to_owned).to_vec()),Some((true,true)));
+    fn batch1221_sorted_reconciliation_preserves_live_nodes_and_renames() {
+        let lines = vec![
+            (true, 0, "C:\\".into()),
+            (true, 1, "Alpha".into()),
+            (false, 2, "child".into()),
+            (true, 1, "Beta".into()),
+            (false, 2, "retired".into()),
+            (true, 1, "Delta".into()),
+            (true, 1, "Omega".into()),
+        ];
+        let mut tree = Tree::from_lines(&lines).unwrap();
+        let parent = tree.root.unwrap();
+        let alpha = tree.find_path("C:\\Alpha").unwrap();
+        let child = tree.find_path("C:\\Alpha\\child").unwrap();
+        let beta = tree.find_path("C:\\Beta").unwrap();
+        let retired = tree.find_path("C:\\Beta\\retired").unwrap();
+        let delta = tree.find_path("C:\\Delta").unwrap();
+        let before = tree.to_lines();
+        assert_eq!(
+            tree.reconcile_children_with_renames(
+                parent,
+                ["Alpha", "Beta", "Delta", "Omega"]
+                    .map(str::to_owned)
+                    .to_vec()
+            ),
+            Some((false, false))
+        );
+        assert_eq!(tree.to_lines(), before);
+        assert_eq!(
+            tree.reconcile_children_with_renames(
+                parent,
+                ["Alpha", "Charlie", "Delta", "Omega"]
+                    .map(str::to_owned)
+                    .to_vec()
+            ),
+            Some((true, false))
+        );
+        assert_eq!(
+            tree.reconcile_children_with_renames(
+                parent,
+                ["alpha", "Charlie", "Delta", "Omega", "Zulu"]
+                    .map(str::to_owned)
+                    .to_vec()
+            ),
+            Some((true, true))
+        );
         tree.assign_rows();
-        assert_eq!(tree.find_path("C:\\alpha"),Some(alpha));
-        assert_eq!(tree.find_path("C:\\alpha\\child"),Some(child));
-        assert_eq!(tree.find_path("C:\\Delta"),Some(delta));
-        assert!(!tree.is_live(beta)&&!tree.is_live(retired));
-        assert_eq!(tree.children(parent).map(|i|tree.items[i].name.as_str()).collect::<Vec<_>>(),vec!["alpha","Charlie","Delta","Omega","Zulu"]);
+        assert_eq!(tree.find_path("C:\\alpha"), Some(alpha));
+        assert_eq!(tree.find_path("C:\\alpha\\child"), Some(child));
+        assert_eq!(tree.find_path("C:\\Delta"), Some(delta));
+        assert!(!tree.is_live(beta) && !tree.is_live(retired));
+        assert_eq!(
+            tree.children(parent)
+                .map(|i| tree.items[i].name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "Charlie", "Delta", "Omega", "Zulu"]
+        );
         assert!(tree.find_path("C:\\Beta").is_none());
-        let saved=tree.to_lines();
-        assert_eq!(Tree::from_lines(&saved).unwrap().to_lines(),saved);
+        let saved = tree.to_lines();
+        assert_eq!(Tree::from_lines(&saved).unwrap().to_lines(), saved);
     }
 
     #[test]
-    fn batch1141_compact_retired_tree_preserves_live_paths_and_expansion(){
-        let mut lines=vec![(true,0,"C:\\".to_owned())];
-        lines.extend((0..1024).map(|i|(i%2==0,1,format!("folder-{i:04}"))));
-        let mut tree=Tree::from_lines(&lines).unwrap();
-        let names:Vec<_>=(512..1024).map(|i|format!("folder-{i:04}")).collect();
-        assert_eq!(tree.reconcile_children(tree.root.unwrap(),names),Some(true));
+    fn repeated_duplicate_insertion_preserves_storage_links_and_ids() {
+        let mut tree = Tree::with_root("C:\\");
+        let root = tree.root.unwrap();
+        let beta = tree.add_child(root, "Beta").unwrap();
+        let alpha = tree.add_child(root, "Alpha").unwrap();
+        let unicode = tree.add_child(root, "Ärger").unwrap();
+        tree.add_child(beta, "child").unwrap();
         tree.assign_rows();
-        let before=tree.estimated_bytes();
-        let expected=tree.to_lines();
-        tree.compact_retired();
-        assert_eq!(tree.to_lines(),expected);
-        assert_eq!(tree.items.len(),513);
-        assert!(tree.estimated_bytes()<before);
-    }
-
-    #[test]
-    fn batch1001_bulk_restore_preserves_order_and_rejects_bad_records(){
-        let mut lines=vec![(true,0,"C:\\".to_owned())];
-        for i in (0..4096).rev(){
-            lines.push((i%2==0,1,format!("folder-{i:05}")));
-            if i%8==0{lines.push((true,2,format!("child-{i:05}")));}
-        }
-        let tree=Tree::from_lines(&lines).unwrap();
-        let names:Vec<_>=tree.children(tree.root.unwrap()).map(|i|tree.items[i].name.as_str()).collect();
-        assert_eq!(names.len(),4096);
-        assert!(names.windows(2).all(|p|p[0]<p[1]));
-        let saved=tree.to_lines();
-        assert_eq!(Tree::from_lines(&saved).unwrap().to_lines(),saved);
-        assert_eq!(tree.find_path("C:\\folder-00008\\child-00008").map(|i|tree.items[i].name.as_str()),Some("child-00008"));
-        assert!(tree.find_path("D:\\folder-00008").is_none());
-        assert!(Tree::from_lines(&[(true,0,"C:\\".into()),(true,2,"bad".into())]).is_none());
-        assert!(Tree::from_lines(&[(true,0,"C:\\".into()),(true,0,"D:\\".into())]).is_none());
-    }
-
-    #[test]
-    fn batch1055_cache_identity_corruption_and_bounded_storage(){
-        let root=std::env::temp_dir().join(format!("ndr-tree-cache-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        let cache=root.join("cache/folder_tree");
-        let drive=root.join("drive");fs::create_dir_all(&drive).unwrap();
-        let options=ScanOptions::default();
-        let file=cache_file(&cache,&drive,Some(1),&options);
-        assert_eq!(file.parent(),Some(cache.as_path()));
-        assert_ne!(file,cache_file(&cache,&drive,Some(2),&options));
-        assert_ne!(file,cache_file(&cache,&drive,Some(1),&ScanOptions{show_hidden:true,..options.clone()}));
-        assert_ne!(file,cache_file(&cache,&drive,Some(1),&ScanOptions{max_level:Some(2),..options.clone()}));
-        assert_ne!(file,cache_file(&cache,&root.join("other"),Some(1),&options));
-        let tree=sample();save_file(&tree,&file).unwrap();
-        assert_eq!(load_file(&file).unwrap().to_lines(),tree.to_lines());
-        assert!(!drive.join("treeinfo.xcd").exists());
-        let original=fs::read(&file).unwrap();
-        let bad=cache.join("corrupt.xcd");
-        fs::write(&bad,[1,2,3]).unwrap();assert!(load_file(&bad).is_none());
-        let bytes:Vec<_>="1 0C:\\\r\n1 1..\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        fs::write(&bad,bytes).unwrap();assert!(load_file(&bad).is_none());
-        let unknown=cache.join("preserve.txt");fs::write(&unknown,b"untouched").unwrap();
-        for serial in 10..22{let f=cache_file(&cache,&drive,Some(serial),&options);save_file(&tree,&f).unwrap();}
-        prune_cache(&cache,&file);
-        let count=fs::read_dir(&cache).unwrap().flatten().filter(|e|e.file_name().to_string_lossy().starts_with("tree-v2-")).count();
-        assert!(count<=8);
-        assert_eq!(fs::read(&file).unwrap(),original);
-        assert_eq!(fs::read(&unknown).unwrap(),b"untouched");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn batch1066_warm_path_refresh_keeps_subtrees_and_observes_changes(){
-        let root=std::env::temp_dir().join(format!("ndr-tree-refresh-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        for d in ["a/keep/deep","a/remove","b/untouched/child"]{fs::create_dir_all(root.join(d)).unwrap();}
-        let options=ScanOptions::default();
-        let mut tree=build(&root,&options,&AtomicBool::new(false),&mut |_|{});
-        let target=root.join("a");
-        let keep=tree.find_path(&root.join("a/keep/deep").to_string_lossy()).unwrap();
-        let other=tree.find_path(&root.join("b/untouched/child").to_string_lossy()).unwrap();
-        fs::remove_dir(root.join("a/remove")).unwrap();fs::create_dir(root.join("a/added")).unwrap();
-        assert!(tree.refresh_path(&root,&target,&options,&AtomicBool::new(false)));
-        assert!(tree.find_path(&root.join("a/added").to_string_lossy()).is_some());
-        assert!(tree.find_path(&root.join("a/remove").to_string_lossy()).is_none());
-        assert_eq!(tree.find_path(&root.join("a/keep/deep").to_string_lossy()),Some(keep));
-        assert_eq!(tree.find_path(&root.join("b/untouched/child").to_string_lossy()),Some(other));
-        let snapshot=tree.to_lines();let a=tree.find_path(&target.to_string_lossy()).unwrap();
-        assert!(tree.refresh_children(a,&root.join("missing"),&options).is_none());
-        assert_eq!(tree.to_lines(),snapshot);
-        assert!(!tree.refresh_path(&root,&target,&options,&AtomicBool::new(true)));
-        assert_eq!(tree.to_lines(),snapshot);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[ignore="explicit wide-tree performance benchmark"]
-    fn batch1025_wide_tree_restore_benchmark(){
-        let rows=4096usize;
-        let mut lines=vec![(true,0,"C:\\".into())];
-        lines.extend((0..rows).map(|i|(true,1,format!("folder-{i:05}"))));
-        let mut old_times=vec![];let mut new_times=vec![];
-        for _ in 0..3{
-            let at=std::time::Instant::now();
-            let mut old=Tree::with_root("C:\\");let r=old.root.unwrap();
-            for l in &lines[1..]{old.add_child(r,&l.2);}
-            old.assign_rows();
-            old_times.push(at.elapsed().as_secs_f64()*1000.);
-            let at=std::time::Instant::now();
-            let new=Tree::from_lines(&lines).unwrap();
-            new_times.push(at.elapsed().as_secs_f64()*1000.);
-            assert_eq!(old.to_lines(),new.to_lines());
-        }
-        let mut large=vec![(true,0,"C:\\".into())];
-        large.extend((0..100000).map(|i|(true,1,format!("folder-{i:06}"))));
-        let at=std::time::Instant::now();
-        let tree=Tree::from_lines(&large).unwrap();
-        println!("B1025 rows={rows} old_ms={old_times:?} new_ms={new_times:?} rows100k_ms={:.3} resident_bytes={}",at.elapsed().as_secs_f64()*1000.,tree.estimated_bytes());
-        assert_eq!(tree.count(),100001);
-    }
-
-    #[test]
-    fn full_expansion_and_reusable_paths_preserve_tree_geometry(){
-        for root in ["C:\\", "D:", "\\\\server\\share", "\\\\?\\C:\\long", "relative", "\u{d55c}\u{ae00}"]{
-            let mut t=Tree::from_owned_lines(vec![(true,0,root.into()),(false,1,"Alpha".into()),(false,2,"\u{03a3}\u{d55c}".into()),(false,1,"Beta".into()),(false,2,"leaf".into()),(false,1,"Retired".into())]).unwrap();
-            let dead=t.children(t.root.unwrap()).last().unwrap();t.remove(dead);
-            let mut reference=t.clone();let r=reference.root.unwrap();reference.set_expanded(r,true,true);
-            assert!(t.expand_all());assert_eq!(t.items,reference.items);assert_eq!(t.row_starts,reference.row_starts);assert_eq!(t.max_level,reference.max_level);assert_eq!(t.last,reference.last);
-            assert!(!t.expand_all());assert!(!t.is_live(dead));assert!(!t.items[dead].expanded);
-            let mut buffer=PathBuf::new();let mut ancestors=Vec::new();
-            let mut at=t.root;
-            while let Some(i)=at{
-                let mut parts=vec![];let mut n=i;
-                while let Some(parent)=t.items[n].parent{parts.push(&t.items[n].name);n=parent;}
-                let mut root=t.items[n].name.clone();
-                if !root.is_empty()&&(root.contains(':')||root.starts_with(['/', '\\']))&&!root.ends_with('\\'){root.push('\\');}
-                let mut expected=PathBuf::from(root);for part in parts.into_iter().rev(){expected.push(part);}
-                t.write_full_path(i,&mut buffer,&mut ancestors);
-                assert_eq!(buffer.as_os_str(),expected.as_os_str());assert_eq!(t.full_path(i),expected.to_string_lossy());
-                at=t.next_any(i);
+        let items = tree.items.clone();
+        let removed = tree.removed.clone();
+        let rows = tree.row_starts.clone();
+        let bytes = tree.estimated_bytes();
+        let count = tree.count();
+        for _ in 0..512 {
+            for name in ["Alpha", "alpha", "ALPHA", "Ärger", "ärger"] {
+                assert!(tree.add_child(root, name).is_none());
             }
-            let a=t.children(t.root.unwrap()).next().unwrap();let b=t.items[a].next.unwrap();t.set_expanded(a,false,true);
-            assert!(!t.items[a].expanded&&t.items[b].expanded);assert!(t.expand_all());
+        }
+        assert_eq!(tree.count(), count);
+        assert_eq!(tree.estimated_bytes(), bytes);
+        assert_eq!(tree.items, items);
+        assert_eq!(tree.removed, removed);
+        assert_eq!(tree.row_starts, rows);
+        assert_eq!(tree.find_path("C:\\Alpha"), Some(alpha));
+        assert_eq!(tree.find_path("C:\\Beta"), Some(beta));
+        assert_eq!(tree.find_path("C:\\Ärger"), Some(unicode));
+        let next = tree.items.len();
+        assert_eq!(tree.add_child(root, "Delta"), Some(next));
+        assert_eq!(
+            tree.children(root).collect::<Vec<_>>(),
+            vec![alpha, beta, next, unicode]
+        );
+    }
+
+    #[test]
+    fn subtree_retirement_releases_names_and_preserves_surviving_ids() {
+        let lines = vec![
+            (true, 0, "C:\\".into()),
+            (true, 1, format!("Alpha{}", "x".repeat(4096))),
+            (true, 2, "child".into()),
+            (true, 3, "leaf".into()),
+            (true, 1, "Beta".into()),
+        ];
+        let original = Tree::from_owned_lines(lines).unwrap();
+        let root = original.root.unwrap();
+        let removed = original.items[root].child.unwrap();
+        let kept = original.items[removed].next.unwrap();
+        for mode in 0..3 {
+            let mut tree = original.clone();
+            if mode == 2 {
+                tree.items[removed].name.replace_range(..5, "Zulu_");
+            }
+            let before = tree.estimated_bytes();
+            if mode == 0 {
+                tree.remove(removed);
+            } else {
+                assert_eq!(
+                    tree.reconcile_children(root, vec!["Beta".into()]),
+                    Some(true)
+                );
+                tree.assign_rows();
+            }
+            assert!(tree.is_live(kept));
+            assert_eq!(tree.items[root].child, Some(kept));
+            assert_eq!(tree.count(), 2);
+            assert!(tree.estimated_bytes() + 4096 < before);
+            for i in [removed, removed + 1, removed + 2] {
+                assert!(!tree.is_live(i));
+                assert_eq!(tree.items[i].name.capacity(), 0);
+                assert!(tree.items[i].child.is_none() && tree.items[i].next.is_none());
+            }
+            assert_eq!(
+                tree.to_lines(),
+                vec![(true, 0, "C:\\".into()), (true, 1, "Beta".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn batch1141_compact_retired_tree_preserves_live_paths_and_expansion() {
+        let mut lines = vec![(true, 0, "C:\\".to_owned())];
+        lines.extend((0..1024).map(|i| (i % 2 == 0, 1, format!("folder-{i:04}"))));
+        let mut tree = Tree::from_lines(&lines).unwrap();
+        let names: Vec<_> = (512..1024).map(|i| format!("folder-{i:04}")).collect();
+        assert_eq!(
+            tree.reconcile_children(tree.root.unwrap(), names),
+            Some(true)
+        );
+        tree.assign_rows();
+        let before = tree.estimated_bytes();
+        let expected = tree.to_lines();
+        tree.compact_retired();
+        assert_eq!(tree.to_lines(), expected);
+        assert_eq!(tree.items.len(), 513);
+        assert!(tree.estimated_bytes() < before);
+    }
+
+    #[test]
+    fn batch1001_bulk_restore_preserves_order_and_rejects_bad_records() {
+        let mut lines = vec![(true, 0, "C:\\".to_owned())];
+        for i in (0..4096).rev() {
+            lines.push((i % 2 == 0, 1, format!("folder-{i:05}")));
+            if i % 8 == 0 {
+                lines.push((true, 2, format!("child-{i:05}")));
+            }
+        }
+        let tree = Tree::from_lines(&lines).unwrap();
+        let names: Vec<_> = tree
+            .children(tree.root.unwrap())
+            .map(|i| tree.items[i].name.as_str())
+            .collect();
+        assert_eq!(names.len(), 4096);
+        assert!(names.windows(2).all(|p| p[0] < p[1]));
+        let saved = tree.to_lines();
+        assert_eq!(Tree::from_lines(&saved).unwrap().to_lines(), saved);
+        assert_eq!(
+            tree.find_path("C:\\folder-00008\\child-00008")
+                .map(|i| tree.items[i].name.as_str()),
+            Some("child-00008")
+        );
+        assert!(tree.find_path("D:\\folder-00008").is_none());
+        assert!(Tree::from_lines(&[(true, 0, "C:\\".into()), (true, 2, "bad".into())]).is_none());
+        assert!(Tree::from_lines(&[(true, 0, "C:\\".into()), (true, 0, "D:\\".into())]).is_none());
+    }
+
+    #[test]
+    fn batch1055_cache_identity_corruption_and_bounded_storage() {
+        let root = std::env::temp_dir().join(format!(
+            "ndr-tree-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("cache/folder_tree");
+        let drive = root.join("drive");
+        fs::create_dir_all(&drive).unwrap();
+        let options = ScanOptions::default();
+        let file = cache_file(&cache, &drive, Some(1), &options);
+        assert_eq!(file.parent(), Some(cache.as_path()));
+        assert_ne!(file, cache_file(&cache, &drive, Some(2), &options));
+        assert_ne!(
+            file,
+            cache_file(
+                &cache,
+                &drive,
+                Some(1),
+                &ScanOptions {
+                    show_hidden: true,
+                    ..options.clone()
+                }
+            )
+        );
+        assert_ne!(
+            file,
+            cache_file(
+                &cache,
+                &drive,
+                Some(1),
+                &ScanOptions {
+                    max_level: Some(2),
+                    ..options.clone()
+                }
+            )
+        );
+        assert_ne!(
+            file,
+            cache_file(&cache, &root.join("other"), Some(1), &options)
+        );
+        let tree = sample();
+        save_file(&tree, &file).unwrap();
+        assert_eq!(load_file(&file).unwrap().to_lines(), tree.to_lines());
+        assert!(!drive.join("treeinfo.xcd").exists());
+        let original = fs::read(&file).unwrap();
+        let bad = cache.join("corrupt.xcd");
+        fs::write(&bad, [1, 2, 3]).unwrap();
+        assert!(load_file(&bad).is_none());
+        let bytes: Vec<_> = "1 0C:\\\r\n1 1..\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        fs::write(&bad, bytes).unwrap();
+        assert!(load_file(&bad).is_none());
+        let unknown = cache.join("preserve.txt");
+        fs::write(&unknown, b"untouched").unwrap();
+        for serial in 10..22 {
+            let f = cache_file(&cache, &drive, Some(serial), &options);
+            save_file(&tree, &f).unwrap();
+        }
+        prune_cache(&cache, &file);
+        let count = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("tree-v2-"))
+            .count();
+        assert!(count <= 8);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read(&unknown).unwrap(), b"untouched");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch1066_warm_path_refresh_keeps_subtrees_and_observes_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "ndr-tree-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for d in ["a/keep/deep", "a/remove", "b/untouched/child"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let options = ScanOptions::default();
+        let mut tree = build(&root, &options, &AtomicBool::new(false), &mut |_| {});
+        let target = root.join("a");
+        let keep = tree
+            .find_path(&root.join("a/keep/deep").to_string_lossy())
+            .unwrap();
+        let other = tree
+            .find_path(&root.join("b/untouched/child").to_string_lossy())
+            .unwrap();
+        fs::remove_dir(root.join("a/remove")).unwrap();
+        fs::create_dir(root.join("a/added")).unwrap();
+        assert!(tree.refresh_path(&root, &target, &options, &AtomicBool::new(false)));
+        assert!(
+            tree.find_path(&root.join("a/added").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            tree.find_path(&root.join("a/remove").to_string_lossy())
+                .is_none()
+        );
+        assert_eq!(
+            tree.find_path(&root.join("a/keep/deep").to_string_lossy()),
+            Some(keep)
+        );
+        assert_eq!(
+            tree.find_path(&root.join("b/untouched/child").to_string_lossy()),
+            Some(other)
+        );
+        let snapshot = tree.to_lines();
+        let a = tree.find_path(&target.to_string_lossy()).unwrap();
+        assert!(
+            tree.refresh_children(a, &root.join("missing"), &options)
+                .is_none()
+        );
+        assert_eq!(tree.to_lines(), snapshot);
+        assert!(!tree.refresh_path(&root, &target, &options, &AtomicBool::new(true)));
+        assert_eq!(tree.to_lines(), snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "explicit wide-tree performance benchmark"]
+    fn batch1025_wide_tree_restore_benchmark() {
+        let rows = 4096usize;
+        let mut lines = vec![(true, 0, "C:\\".into())];
+        lines.extend((0..rows).map(|i| (true, 1, format!("folder-{i:05}"))));
+        let mut old_times = vec![];
+        let mut new_times = vec![];
+        for _ in 0..3 {
+            let at = std::time::Instant::now();
+            let mut old = Tree::with_root("C:\\");
+            let r = old.root.unwrap();
+            for l in &lines[1..] {
+                old.add_child(r, &l.2);
+            }
+            old.assign_rows();
+            old_times.push(at.elapsed().as_secs_f64() * 1000.);
+            let at = std::time::Instant::now();
+            let new = Tree::from_lines(&lines).unwrap();
+            new_times.push(at.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(old.to_lines(), new.to_lines());
+        }
+        let mut large = vec![(true, 0, "C:\\".into())];
+        large.extend((0..100000).map(|i| (true, 1, format!("folder-{i:06}"))));
+        let at = std::time::Instant::now();
+        let tree = Tree::from_lines(&large).unwrap();
+        println!(
+            "B1025 rows={rows} old_ms={old_times:?} new_ms={new_times:?} rows100k_ms={:.3} resident_bytes={}",
+            at.elapsed().as_secs_f64() * 1000.,
+            tree.estimated_bytes()
+        );
+        assert_eq!(tree.count(), 100001);
+    }
+
+    #[test]
+    fn full_expansion_and_reusable_paths_preserve_tree_geometry() {
+        for root in [
+            "C:\\",
+            "D:",
+            "\\\\server\\share",
+            "\\\\?\\C:\\long",
+            "relative",
+            "\u{d55c}\u{ae00}",
+        ] {
+            let mut t = Tree::from_owned_lines(vec![
+                (true, 0, root.into()),
+                (false, 1, "Alpha".into()),
+                (false, 2, "\u{03a3}\u{d55c}".into()),
+                (false, 1, "Beta".into()),
+                (false, 2, "leaf".into()),
+                (false, 1, "Retired".into()),
+            ])
+            .unwrap();
+            let dead = t.children(t.root.unwrap()).last().unwrap();
+            t.remove(dead);
+            let mut reference = t.clone();
+            let r = reference.root.unwrap();
+            reference.set_expanded(r, true, true);
+            assert!(t.expand_all());
+            assert_eq!(t.items, reference.items);
+            assert_eq!(t.row_starts, reference.row_starts);
+            assert_eq!(t.max_level, reference.max_level);
+            assert_eq!(t.last, reference.last);
+            assert!(!t.expand_all());
+            assert!(!t.is_live(dead));
+            assert!(!t.items[dead].expanded);
+            let mut buffer = PathBuf::new();
+            let mut ancestors = Vec::new();
+            let mut at = t.root;
+            while let Some(i) = at {
+                let mut parts = vec![];
+                let mut n = i;
+                while let Some(parent) = t.items[n].parent {
+                    parts.push(&t.items[n].name);
+                    n = parent;
+                }
+                let mut root = t.items[n].name.clone();
+                if !root.is_empty()
+                    && (root.contains(':') || root.starts_with(['/', '\\']))
+                    && !root.ends_with('\\')
+                {
+                    root.push('\\');
+                }
+                let mut expected = PathBuf::from(root);
+                for part in parts.into_iter().rev() {
+                    expected.push(part);
+                }
+                t.write_full_path(i, &mut buffer, &mut ancestors);
+                assert_eq!(buffer.as_os_str(), expected.as_os_str());
+                assert_eq!(t.full_path(i), expected.to_string_lossy());
+                at = t.next_any(i);
+            }
+            let a = t.children(t.root.unwrap()).next().unwrap();
+            let b = t.items[a].next.unwrap();
+            t.set_expanded(a, false, true);
+            assert!(!t.items[a].expanded && t.items[b].expanded);
+            assert!(t.expand_all());
         }
     }
 
     #[test]
     fn lines_round_trip_and_siblings_are_sorted() {
-        assert_eq!(parse_line("1 2Program Files"), Some((true, 2, "Program Files".into())));
+        assert_eq!(
+            parse_line("1 2Program Files"),
+            Some((true, 2, "Program Files".into()))
+        );
         assert_eq!(parse_line("012x"), Some((false, 12, "x".into())));
         assert_eq!(parse_line("x 1a"), None);
         assert_eq!(format_line(true, 3, "a b"), "1 3a b\r\n");
         let tree = sample();
         let root = tree.root.unwrap();
-        assert_eq!(names(&tree, tree.children(root)), ["a", "b", "c"], "lstrcmpiW order");
+        assert_eq!(
+            names(&tree, tree.children(root)),
+            ["a", "b", "c"],
+            "lstrcmpiW order"
+        );
         let lines = tree.to_lines();
-        assert_eq!(lines.iter().map(|l| l.2.as_str()).collect::<Vec<_>>(), ["C:\\", "a", "b", "b1", "b2", "c", "c1"]);
+        assert_eq!(
+            lines.iter().map(|l| l.2.as_str()).collect::<Vec<_>>(),
+            ["C:\\", "a", "b", "b1", "b2", "c", "c1"]
+        );
         let again = Tree::from_lines(&lines).unwrap();
         assert_eq!(again.to_lines(), lines);
     }
@@ -1405,7 +2309,13 @@ mod tests {
         //     b  b1    (row 1)
         //        b2    (row 2)
         //     c        (row 3, collapsed: c1 is not visible)
-        assert_eq!([0, 0, 1, 1, 2, 3].to_vec(), ["C:\\", "a", "b", "b1", "b2", "c"].iter().map(|n| tree.items[id(n)].row).collect::<Vec<_>>());
+        assert_eq!(
+            [0, 0, 1, 1, 2, 3].to_vec(),
+            ["C:\\", "a", "b", "b1", "b2", "c"]
+                .iter()
+                .map(|n| tree.items[id(n)].row)
+                .collect::<Vec<_>>()
+        );
         assert!(!tree.is_visible(id("c1")));
         assert_eq!(tree.last, Some(id("c")));
         assert_eq!(tree.row_starts, [id("C:\\"), id("b"), id("b2"), id("c")]);
@@ -1416,63 +2326,159 @@ mod tests {
         assert_eq!(tree.find_path("c:\\B\\b1"), Some(id("b1")));
         assert_eq!(tree.find_path("C:\\"), tree.root);
         assert_eq!(tree.quick_search(id("a"), "C", false, false), Some(id("c")));
-        assert_eq!(tree.quick_search(id("c"), "c1", false, true), Some(id("c1")), "collapsed items with +0x34c");
+        assert_eq!(
+            tree.quick_search(id("c"), "c1", false, true),
+            Some(id("c1")),
+            "collapsed items with +0x34c"
+        );
         assert_eq!(path_level("C:\\"), 0);
         assert_eq!(path_level("C:\\Windows"), 1);
         assert_eq!(path_level("C:\\Windows\\System32\\"), 2);
     }
 
     #[test]
-    fn prefix_search_slices_match_original_preorder_and_unicode(){
-        let tree=Tree::from_owned_lines(vec![(true,0,"D:\\".into()),(false,1,"alpha".into()),(false,2,"Alpha-child".into()),(false,1,"Beta".into()),(false,1,"\u{212a}elvin".into()),(false,1,"\u{d55c}\u{ae00}".into()),(false,1,"zeta".into())]).unwrap();
-        for from in 0..tree.items.len(){for prefix in ["a","ALPHA","beta","kel","\u{212a}","\u{d55c}","zeta","unmatched",""]{for include in [true,false]{
-            let expected=tree.quick_search(from,prefix,include,true);
-            let mut cursor=PrefixSearch::new(&tree,from,prefix,include);let mut actual=None;
-            for _ in 0..tree.items.len()+2{match cursor.advance(&tree,1,std::time::Duration::ZERO){
-                PrefixResult::Pending=>{},PrefixResult::Found(i)=>{actual=Some(i);break;},PrefixResult::Missing=>break,
-            }}
-            assert_eq!(actual,expected,"{from}: {prefix} {include}");
-        }}}
+    fn prefix_search_slices_match_original_preorder_and_unicode() {
+        let tree = Tree::from_owned_lines(vec![
+            (true, 0, "D:\\".into()),
+            (false, 1, "alpha".into()),
+            (false, 2, "Alpha-child".into()),
+            (false, 1, "Beta".into()),
+            (false, 1, "\u{212a}elvin".into()),
+            (false, 1, "\u{d55c}\u{ae00}".into()),
+            (false, 1, "zeta".into()),
+        ])
+        .unwrap();
+        for from in 0..tree.items.len() {
+            for prefix in [
+                "a",
+                "ALPHA",
+                "beta",
+                "kel",
+                "\u{212a}",
+                "\u{d55c}",
+                "zeta",
+                "unmatched",
+                "",
+            ] {
+                for include in [true, false] {
+                    let expected = tree.quick_search(from, prefix, include, true);
+                    let mut cursor = PrefixSearch::new(&tree, from, prefix, include);
+                    let mut actual = None;
+                    for _ in 0..tree.items.len() + 2 {
+                        match cursor.advance(&tree, 1, std::time::Duration::ZERO) {
+                            PrefixResult::Pending => {}
+                            PrefixResult::Found(i) => {
+                                actual = Some(i);
+                                break;
+                            }
+                            PrefixResult::Missing => break,
+                        }
+                    }
+                    assert_eq!(actual, expected, "{from}: {prefix} {include}");
+                }
+            }
+        }
     }
 
     #[test]
-    #[ignore="synthetic million-node quick-prefix latency comparison"]
-    fn batch45584_prefix_search_bounded_million_node_benchmark(){
-        use std::time::{Duration,Instant};
-        let mut lines=Vec::with_capacity(1_000_002);lines.push((true,0,"D:\\".to_owned()));
-        lines.extend((0..1_000_000).map(|i|(false,1,format!("folder-{i:07}"))));
-        lines.push((false,1,"zzz-target".to_owned()));let tree=Tree::from_owned_lines(lines).unwrap();let root=tree.root.unwrap();
-        for query in ["zzz-target","missing"]{
-            let start=Instant::now();let expected=tree.quick_search(root,query,true,true);let old=start.elapsed();
-            let mut cursor=PrefixSearch::new(&tree,root,query,true);let start=Instant::now();let mut slices=0;let mut max=Duration::ZERO;
-            let actual=loop{let began=Instant::now();let result=cursor.advance(&tree,4096,Duration::from_millis(3));max=max.max(began.elapsed());slices+=1;
-                match result{PrefixResult::Pending=>{},PrefixResult::Found(i)=>break Some(i),PrefixResult::Missing=>break None}
+    #[ignore = "synthetic million-node quick-prefix latency comparison"]
+    fn batch45584_prefix_search_bounded_million_node_benchmark() {
+        use std::time::{Duration, Instant};
+        let mut lines = Vec::with_capacity(1_000_002);
+        lines.push((true, 0, "D:\\".to_owned()));
+        lines.extend((0..1_000_000).map(|i| (false, 1, format!("folder-{i:07}"))));
+        lines.push((false, 1, "zzz-target".to_owned()));
+        let tree = Tree::from_owned_lines(lines).unwrap();
+        let root = tree.root.unwrap();
+        for query in ["zzz-target", "missing"] {
+            let start = Instant::now();
+            let expected = tree.quick_search(root, query, true, true);
+            let old = start.elapsed();
+            let mut cursor = PrefixSearch::new(&tree, root, query, true);
+            let start = Instant::now();
+            let mut slices = 0;
+            let mut max = Duration::ZERO;
+            let actual = loop {
+                let began = Instant::now();
+                let result = cursor.advance(&tree, 4096, Duration::from_millis(3));
+                max = max.max(began.elapsed());
+                slices += 1;
+                match result {
+                    PrefixResult::Pending => {}
+                    PrefixResult::Found(i) => break Some(i),
+                    PrefixResult::Missing => break None,
+                }
             };
-            assert_eq!(actual,expected);assert!(slices>200);assert!(slices<20000);
-            eprintln!("PREFIX_BENCH nodes={} query={} old_ms={:.3} sliced_total_ms={:.3} slices={} max_slice_ms={:.3}",tree.items.len(),query,old.as_secs_f64()*1000.,start.elapsed().as_secs_f64()*1000.,slices,max.as_secs_f64()*1000.);
+            assert_eq!(actual, expected);
+            assert!(slices > 200);
+            assert!(slices < 20000);
+            eprintln!(
+                "PREFIX_BENCH nodes={} query={} old_ms={:.3} sliced_total_ms={:.3} slices={} max_slice_ms={:.3}",
+                tree.items.len(),
+                query,
+                old.as_secs_f64() * 1000.,
+                start.elapsed().as_secs_f64() * 1000.,
+                slices,
+                max.as_secs_f64() * 1000.
+            );
         }
     }
 
     #[test]
     fn scanning_builds_the_tree_and_the_file_round_trips() {
-        let root = std::env::temp_dir().join(format!("ndr-tree-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "ndr-tree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         for dir in ["a/a1/a2/a3", "b", "B2"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         fs::write(root.join("a/file.txt"), b"x").unwrap();
         let mut seen = 0;
-        let lines = scan(&root, &ScanOptions::default(), &AtomicBool::new(false), &mut |_| seen += 1);
+        let lines = scan(
+            &root,
+            &ScanOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_| seen += 1,
+        );
         assert_eq!(seen, 6, "every folder entered");
         let level = path_level(&root.to_string_lossy());
         let base = level + 1;
-        let find = |name: &str| lines.iter().find(|l| l.2 == name).map(|l| (l.0, l.1)).unwrap();
-        assert_eq!([find("a"), find("a1"), find("a2"), find("a3")], [(true, base), (true, base + 1), (false, base + 2), (false, base + 3)], "expanded only within two levels of the scan");
+        let find = |name: &str| {
+            lines
+                .iter()
+                .find(|l| l.2 == name)
+                .map(|l| (l.0, l.1))
+                .unwrap()
+        };
+        assert_eq!(
+            [find("a"), find("a1"), find("a2"), find("a3")],
+            [
+                (true, base),
+                (true, base + 1),
+                (false, base + 2),
+                (false, base + 3)
+            ],
+            "expanded only within two levels of the scan"
+        );
         let tree = Tree::from_lines(&lines).unwrap();
         let file = root.join("tree.xcd");
         save_file(&tree, &file).unwrap();
         let loaded = load_file(&file).unwrap();
         assert_eq!(loaded.to_lines(), tree.to_lines());
-        let limited = scan(&root, &ScanOptions { max_level: Some(base + 1), ..Default::default() }, &AtomicBool::new(false), &mut |_| {});
+        let limited = scan(
+            &root,
+            &ScanOptions {
+                max_level: Some(base + 1),
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
         assert!(limited.iter().all(|l| l.1 <= base + 1), "{limited:?}");
         fs::remove_dir_all(root).unwrap();
     }

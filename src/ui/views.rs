@@ -4,8 +4,14 @@ use super::*;
 /// into the long-lived texture cache. Shell occasionally returns a usable
 /// handle but no visible pixels while its icon handlers are initializing.
 pub(super) fn valid_small_icon_pixels(width: usize, height: usize, rgba: &[u8]) -> bool {
-    width > 0 && height > 0 && width <= 256 && height <= 256
-        && width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4)) == Some(rgba.len())
+    width > 0
+        && height > 0
+        && width <= 256
+        && height <= 256
+        && width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            == Some(rgba.len())
         && rgba.chunks_exact(4).any(|pixel| pixel[3] != 0)
 }
 
@@ -31,13 +37,26 @@ impl ThumbnailKey {
     /// whose queued version has already been removed or replaced.
     pub(super) fn still_current(&self) -> bool {
         use std::os::windows::fs::MetadataExt;
-        if self.attributes & (0x10 | 0x400) != 0 || !ndr::listing_cache::supported_local_path(&self.path) { return true; }
-        std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file() && m.len() == self.size
-            && m.modified().ok() == self.modified && m.file_attributes() == self.attributes)
+        if self.attributes & (0x10 | 0x400) != 0
+            || !ndr::listing_cache::supported_local_path(&self.path)
+        {
+            return true;
+        }
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| {
+            m.is_file()
+                && m.len() == self.size
+                && m.modified().ok() == self.modified
+                && m.file_attributes() == self.attributes
+        })
     }
     pub(super) fn new(entry: &Entry, side: u32) -> Self {
-        Self { path: entry.path.clone(), side: side.clamp(16,256), size: entry.size,
-            modified: entry.modified, attributes: entry.attributes }
+        Self {
+            path: entry.path.clone(),
+            side: side.clamp(16, 256),
+            size: entry.size,
+            modified: entry.modified,
+            attributes: entry.attributes,
+        }
     }
 }
 /// Count all queued, decoding and completed-but-not-consumed jobs.
@@ -45,37 +64,48 @@ impl ThumbnailKey {
 /// worker/result drops it, so a fast scroll cannot accumulate images in
 /// the unbounded general event channel.
 pub(super) struct ThumbnailCredit(Arc<std::sync::atomic::AtomicUsize>);
-impl ThumbnailCredit{
-    fn reserve(count:&Arc<std::sync::atomic::AtomicUsize>)->Option<Self>{
-        let mut n=count.load(Ordering::Acquire);
-        loop{
-            if n>=THUMBNAIL_PENDING_LIMIT{return None;}
-            match count.compare_exchange_weak(n,n+1,Ordering::AcqRel,Ordering::Acquire){
-                Ok(_)=>break,Err(actual)=>n=actual,
+impl ThumbnailCredit {
+    fn reserve(count: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        let mut n = count.load(Ordering::Acquire);
+        loop {
+            if n >= THUMBNAIL_PENDING_LIMIT {
+                return None;
+            }
+            match count.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => n = actual,
             }
         }
         Some(Self(count.clone()))
     }
 }
-impl Drop for ThumbnailCredit{
-    fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}
+impl Drop for ThumbnailCredit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 #[cfg(test)]
 #[test]
-fn batch2640_thumbnail_credits_bound_canceled_and_unconsumed_results(){
-    let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut pending:Vec<_>=(0..THUMBNAIL_PENDING_LIMIT).map(|_|ThumbnailCredit::reserve(&count).unwrap()).collect();
-    for _ in 0..10000{assert!(ThumbnailCredit::reserve(&count).is_none());}
+fn batch2640_thumbnail_credits_bound_canceled_and_unconsumed_results() {
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut pending: Vec<_> = (0..THUMBNAIL_PENDING_LIMIT)
+        .map(|_| ThumbnailCredit::reserve(&count).unwrap())
+        .collect();
+    for _ in 0..10000 {
+        assert!(ThumbnailCredit::reserve(&count).is_none());
+    }
     // Moving ownership to a completion result must not free a slot.
-    let completion=pending.pop().unwrap();
-    assert_eq!(count.load(Ordering::Acquire),THUMBNAIL_PENDING_LIMIT);
-    drop(completion);pending.push(ThumbnailCredit::reserve(&count).unwrap());
-    drop(pending);assert_eq!(count.load(Ordering::Acquire),0);
+    let completion = pending.pop().unwrap();
+    assert_eq!(count.load(Ordering::Acquire), THUMBNAIL_PENDING_LIMIT);
+    drop(completion);
+    pending.push(ThumbnailCredit::reserve(&count).unwrap());
+    drop(pending);
+    assert_eq!(count.load(Ordering::Acquire), 0);
 }
-pub(super) struct ThumbnailRequest{
-    pub(super) key:ThumbnailKey,
-    pub(super) cancel:Arc<AtomicBool>,
-    pub(super) credit:ThumbnailCredit,
+pub(super) struct ThumbnailRequest {
+    pub(super) key: ThumbnailKey,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) credit: ThumbnailCredit,
 }
 pub(super) struct CachedThumbnail {
     texture: Option<egui::TextureHandle>,
@@ -85,7 +115,12 @@ pub(super) struct CachedThumbnail {
 }
 
 impl App {
-    pub(super) fn thumbnail_for(&mut self, _ctx: &egui::Context, entry: &Entry, side: u32) -> Option<egui::TextureHandle> {
+    pub(super) fn thumbnail_for(
+        &mut self,
+        _ctx: &egui::Context,
+        entry: &Entry,
+        side: u32,
+    ) -> Option<egui::TextureHandle> {
         let key = ThumbnailKey::new(entry, side);
         let now = Instant::now();
         if let Some(cached) = self.images.get_mut(&key) {
@@ -95,85 +130,181 @@ impl App {
             }
         }
         self.thumbnail_visible.insert(key.clone());
-        if self.image_requests.len()>=THUMBNAIL_PENDING_LIMIT||self.image_requests.contains_key(&key){return None}
-        let Some(credit)=ThumbnailCredit::reserve(&self.thumbnail_outstanding)else{return None};
+        if self.image_requests.len() >= THUMBNAIL_PENDING_LIMIT
+            || self.image_requests.contains_key(&key)
+        {
+            return None;
+        }
+        let Some(credit) = ThumbnailCredit::reserve(&self.thumbnail_outstanding) else {
+            return None;
+        };
         if self.thumbnail_tx.is_none() {
-            let (tx,rx)=mpsc::sync_channel::<ThumbnailRequest>(THUMBNAIL_PENDING_LIMIT);
+            let (tx, rx) = mpsc::sync_channel::<ThumbnailRequest>(THUMBNAIL_PENDING_LIMIT);
             let result = self.async_tx.clone();
             thread::spawn(move || {
-                for ThumbnailRequest{key,cancel,credit} in rx {
-                    let image=if !cancel.load(Ordering::Relaxed)&&key.still_current(){
-                        let image=native::thumbnail_cancel(&key.path,key.side,&cancel);
-                        if !cancel.load(Ordering::Relaxed)&&key.still_current(){image}else{Err("Thumbnail request expired".into())}
-                    }else{Err("Thumbnail request expired".into())};
-                    if result.send(AsyncResult::Image{key,cancel,image,credit}).is_err(){break}
+                for ThumbnailRequest {
+                    key,
+                    cancel,
+                    credit,
+                } in rx
+                {
+                    let image = if !cancel.load(Ordering::Relaxed) && key.still_current() {
+                        let image = native::thumbnail_cancel(&key.path, key.side, &cancel);
+                        if !cancel.load(Ordering::Relaxed) && key.still_current() {
+                            image
+                        } else {
+                            Err("Thumbnail request expired".into())
+                        }
+                    } else {
+                        Err("Thumbnail request expired".into())
+                    };
+                    if result
+                        .send(AsyncResult::Image {
+                            key,
+                            cancel,
+                            image,
+                            credit,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             });
             self.thumbnail_tx = Some(tx);
         }
-        let cancel=Arc::new(AtomicBool::new(false));
-        match self.thumbnail_tx.as_ref().unwrap().try_send(ThumbnailRequest{key:key.clone(),cancel:cancel.clone(),credit}){
-            Ok(())=>{self.image_requests.insert(key,cancel);}
-            Err(mpsc::TrySendError::Full(_))=>{}, // never block a paint
-            Err(mpsc::TrySendError::Disconnected(_))=>{
-                self.thumbnail_tx=None;
-                for (_,token) in self.image_requests.drain(){token.store(true,Ordering::Relaxed);}
+        let cancel = Arc::new(AtomicBool::new(false));
+        match self
+            .thumbnail_tx
+            .as_ref()
+            .unwrap()
+            .try_send(ThumbnailRequest {
+                key: key.clone(),
+                cancel: cancel.clone(),
+                credit,
+            }) {
+            Ok(()) => {
+                self.image_requests.insert(key, cancel);
+            }
+            Err(mpsc::TrySendError::Full(_)) => {} // never block a paint
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.thumbnail_tx = None;
+                for (_, token) in self.image_requests.drain() {
+                    token.store(true, Ordering::Relaxed);
+                }
             }
         }
         None
     }
 
-    pub(super) fn retire_offscreen_thumbnails(&mut self){
-        self.image_requests.retain(|key,cancel|{
-            let keep=self.thumbnail_visible.contains(key);
-            if !keep{cancel.store(true,Ordering::Relaxed);}
+    pub(super) fn retire_offscreen_thumbnails(&mut self) {
+        self.image_requests.retain(|key, cancel| {
+            let keep = self.thumbnail_visible.contains(key);
+            if !keep {
+                cancel.store(true, Ordering::Relaxed);
+            }
             keep
         });
     }
-    pub(super) fn finish_thumbnail(&mut self,ctx:&egui::Context,key:ThumbnailKey,cancel:Arc<AtomicBool>,image:Result<(usize,usize,Vec<u8>),String>){
-        if cancel.load(Ordering::Relaxed)||!self.image_requests.get(&key).is_some_and(|token|Arc::ptr_eq(token,&cancel)){return}
+    pub(super) fn finish_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        key: ThumbnailKey,
+        cancel: Arc<AtomicBool>,
+        image: Result<(usize, usize, Vec<u8>), String>,
+    ) {
+        if cancel.load(Ordering::Relaxed)
+            || !self
+                .image_requests
+                .get(&key)
+                .is_some_and(|token| Arc::ptr_eq(token, &cancel))
+        {
+            return;
+        }
         self.image_requests.remove(&key);
-        let image = image.ok().filter(|(w,h,p)| *w > 0 && *h > 0 && *w <= 1024 && *h <= 1024
-            && w.checked_mul(*h).and_then(|n| n.checked_mul(4)) == Some(p.len()));
-        let bytes = image.as_ref().map_or(0, |(_,_,pixels)| pixels.len());
+        let image = image.ok().filter(|(w, h, p)| {
+            *w > 0
+                && *h > 0
+                && *w <= 1024
+                && *h <= 1024
+                && w.checked_mul(*h).and_then(|n| n.checked_mul(4)) == Some(p.len())
+        });
+        let bytes = image.as_ref().map_or(0, |(_, _, pixels)| pixels.len());
         // Once a new version is available, retire older versions of this
         // path at the same thumbnail size. Keep independent size variants.
-        if bytes!=0 {
-            let mut retired=0usize;
-            self.images.retain(|old,cached| {
-                let keep=old==&key || old.path!=key.path || old.side!=key.side;
-                if !keep { retired=retired.saturating_add(cached.bytes); }
+        if bytes != 0 {
+            let mut retired = 0usize;
+            self.images.retain(|old, cached| {
+                let keep = old == &key || old.path != key.path || old.side != key.side;
+                if !keep {
+                    retired = retired.saturating_add(cached.bytes);
+                }
                 keep
             });
-            self.image_bytes=self.image_bytes.saturating_sub(retired);
+            self.image_bytes = self.image_bytes.saturating_sub(retired);
         }
-        if let Some(old) = self.images.remove(&key) { self.image_bytes = self.image_bytes.saturating_sub(old.bytes); }
-        while self.images.len() >= THUMBNAIL_CACHE_LIMIT || self.image_bytes.saturating_add(bytes) > THUMBNAIL_BYTES_LIMIT {
-            let Some(oldest) = self.images.iter().min_by_key(|(_,v)| v.used).map(|(k,_)| k.clone()) else { break };
-            if let Some(old) = self.images.remove(&oldest) { self.image_bytes = self.image_bytes.saturating_sub(old.bytes); }
+        if let Some(old) = self.images.remove(&key) {
+            self.image_bytes = self.image_bytes.saturating_sub(old.bytes);
         }
-        let texture = image.map(|(w,h,p)| ctx.load_texture(key.path.to_string_lossy(),
-            egui::ColorImage::from_rgba_unmultiplied([w,h], &p), egui::TextureOptions::LINEAR));
+        while self.images.len() >= THUMBNAIL_CACHE_LIMIT
+            || self.image_bytes.saturating_add(bytes) > THUMBNAIL_BYTES_LIMIT
+        {
+            let Some(oldest) = self
+                .images
+                .iter()
+                .min_by_key(|(_, v)| v.used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = self.images.remove(&oldest) {
+                self.image_bytes = self.image_bytes.saturating_sub(old.bytes);
+            }
+        }
+        let texture = image.map(|(w, h, p)| {
+            ctx.load_texture(
+                key.path.to_string_lossy(),
+                egui::ColorImage::from_rgba_unmultiplied([w, h], &p),
+                egui::TextureOptions::LINEAR,
+            )
+        });
         let now = Instant::now();
         self.image_bytes += bytes;
-        self.images.insert(key, CachedThumbnail { texture, bytes, used: now, completed: now });
+        self.images.insert(
+            key,
+            CachedThumbnail {
+                texture,
+                bytes,
+                used: now,
+                completed: now,
+            },
+        );
         // A failed handler remains a placeholder; allow a bounded retry.
-        if bytes == 0 { ctx.request_repaint_after(THUMBNAIL_RETRY); }
+        if bytes == 0 {
+            ctx.request_repaint_after(THUMBNAIL_RETRY);
+        }
     }
 
     pub(super) fn trim_overlay_icons(&mut self, incoming: &Path) {
         // Replace one least-recently-used entry instead of discarding all
         // 512 textures and causing another burst of shell lookups.
-        if self.overlay_icons.contains_key(incoming) || self.overlay_icons.len() < 512 { return; }
-        let oldest = self.overlay_icons.keys().min_by_key(|k| self.overlay_last_used.get(*k).copied()).cloned();
+        if self.overlay_icons.contains_key(incoming) || self.overlay_icons.len() < 512 {
+            return;
+        }
+        let oldest = self
+            .overlay_icons
+            .keys()
+            .min_by_key(|k| self.overlay_last_used.get(*k).copied())
+            .cloned();
         if let Some(oldest) = oldest {
-            if let Some(Some(texture)) = self.overlay_icons.remove(&oldest) { self.release_overlay_texture(texture.id()); }
+            if let Some(Some(texture)) = self.overlay_icons.remove(&oldest) {
+                self.release_overlay_texture(texture.id());
+            }
             self.overlay_last_used.remove(&oldest);
             self.overlay_icon_failed_at.remove(&oldest);
         }
     }
 }
-
 
 /// Pane folder tree level width (VCL TCustomTreeView Indent default 19, matching the captured original).
 const TREE_INDENT: f32 = 19.0;
@@ -204,22 +335,43 @@ impl TileGeometry {
 
 /// Formats whose shell icon differs per file (executables and icon files whose DefaultIcon is "%1", shortcuts that use the target's icon, etc.).
 pub(super) fn has_own_icon(path: &Path) -> bool {
-    const OWN: [&str; 10] = ["exe", "lnk", "ico", "cur", "ani", "url", "scr", "cpl", "msc", "appref-ms"];
-    path.extension().is_some_and(|e| OWN.iter().any(|o| e.eq_ignore_ascii_case(o)))
+    const OWN: [&str; 10] = [
+        "exe",
+        "lnk",
+        "ico",
+        "cur",
+        "ani",
+        "url",
+        "scr",
+        "cpl",
+        "msc",
+        "appref-ms",
+    ];
+    path.extension()
+        .is_some_and(|e| OWN.iter().any(|o| e.eq_ignore_ascii_case(o)))
 }
 
 /// Original DrawThumbnailText(0x7e1998): split into lines by character, as many as fit in the width (GetTextExtentExPointW nFit) each (up to max_lines lines).
 /// If the remaining text does not fully fit on the last line, draw it at the first length that fits after appending "...", shrinking from the fitting character count − 1 downward.
-pub(super) fn thumbnail_lines(text: &str, width: f32, max_lines: usize, glyph: &mut dyn FnMut(char) -> f32) -> Vec<String> {
+pub(super) fn thumbnail_lines(
+    text: &str,
+    width: f32,
+    max_lines: usize,
+    glyph: &mut dyn FnMut(char) -> f32,
+) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
-    let extent = |slice: &[char], glyph: &mut dyn FnMut(char) -> f32| slice.iter().map(|&c| glyph(c)).sum::<f32>();
+    let extent = |slice: &[char], glyph: &mut dyn FnMut(char) -> f32| {
+        slice.iter().map(|&c| glyph(c)).sum::<f32>()
+    };
     let fit = |slice: &[char], glyph: &mut dyn FnMut(char) -> f32| {
         let mut total = 0.0;
-        slice.iter().take_while(|&&c| {
-            total += glyph(c);
-            total <= width
-        })
-        .count()
+        slice
+            .iter()
+            .take_while(|&&c| {
+                total += glyph(c);
+                total <= width
+            })
+            .count()
     };
     let mut lines = Vec::new();
     let mut offset = 0;
@@ -235,8 +387,12 @@ pub(super) fn thumbnail_lines(text: &str, width: f32, max_lines: usize, glyph: &
             offset += n;
         } else {
             let shortened = (1..n).rev().find_map(|keep| {
-                let candidate: String = rest[..keep].iter().chain("...".chars().collect::<Vec<_>>().iter()).collect();
-                (extent(&candidate.chars().collect::<Vec<_>>(), glyph) <= width).then_some(candidate)
+                let candidate: String = rest[..keep]
+                    .iter()
+                    .chain("...".chars().collect::<Vec<_>>().iter())
+                    .collect();
+                (extent(&candidate.chars().collect::<Vec<_>>(), glyph) <= width)
+                    .then_some(candidate)
             });
             // Fix: if there was no room to append "...", the whole last line was dropped. In that case only the fitting characters are shown.
             lines.push(shortened.unwrap_or_else(|| rest[..n].iter().collect()));
@@ -247,24 +403,38 @@ pub(super) fn thumbnail_lines(text: &str, width: f32, max_lines: usize, glyph: &
 }
 
 /// Original GetThumbnailTextHeight(0x7e1858): needed line count (up to max_lines) × (line height + spacing), plus 8 for a drive item (kind 4).
-pub(super) fn thumbnail_text_height(text: &str, width: f32, max_lines: usize, spacing: f32, line_height: f32, drive: bool, glyph: &mut dyn FnMut(char) -> f32) -> f32 {
+pub(super) fn thumbnail_text_height(
+    text: &str,
+    width: f32,
+    max_lines: usize,
+    spacing: f32,
+    line_height: f32,
+    drive: bool,
+    glyph: &mut dyn FnMut(char) -> f32,
+) -> f32 {
     // Only count the first visible lines. Do not allocate or decode a
     // potentially very long suffix that cannot affect the tile height.
-    let mut chars=text.chars().peekable();
-    let mut lines=0usize;
+    let mut chars = text.chars().peekable();
+    let mut lines = 0usize;
     loop {
-        lines+=1;
-        let mut total=0.0;
-        let mut n=0;
-        while let Some(&c)=chars.peek() {
-            total+=glyph(c);
-            if total<=width { chars.next(); n+=1; }
-            else {
-                if n==0 { chars.next(); }
+        lines += 1;
+        let mut total = 0.0;
+        let mut n = 0;
+        while let Some(&c) = chars.peek() {
+            total += glyph(c);
+            if total <= width {
+                chars.next();
+                n += 1;
+            } else {
+                if n == 0 {
+                    chars.next();
+                }
                 break;
             }
         }
-        if chars.peek().is_none() || lines>=max_lines.max(1) { break; }
+        if chars.peek().is_none() || lines >= max_lines.max(1) {
+            break;
+        }
     }
     lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
 }
@@ -275,7 +445,12 @@ impl App {
     /// font have identical widths regardless of pointer movement or scrolling.
     /// Cache this expensive measurement for both views, but invalidate it
     /// after sorting/refreshing and when the actual configured font changes.
-    pub(super) fn widest_pane_filename(&self, ui: &egui::Ui, index: usize, font: &egui::FontId) -> f32 {
+    pub(super) fn widest_pane_filename(
+        &self,
+        ui: &egui::Ui,
+        index: usize,
+        font: &egui::FontId,
+    ) -> f32 {
         let pane = &self.panes[index];
         let key = (
             pane.thumb_content_revision,
@@ -284,14 +459,21 @@ impl App {
             self.list_font_style,
         );
         let cache_id = egui::Id::new(("ndr-widest-pane-filename", index));
-        if let Some((_, width)) = ui.data(|data| {
-            data.get_temp::<((u64, egui::FontId, String, u8), f32)>(cache_id)
-        }).filter(|(cached, _)| cached == &key) {
+        if let Some((_, width)) = ui
+            .data(|data| data.get_temp::<((u64, egui::FontId, String, u8), f32)>(cache_id))
+            .filter(|(cached, _)| cached == &key)
+        {
             return width;
         }
         let width = ui.fonts_mut(|fonts| {
-            pane.entries.iter()
-                .map(|entry| fonts.layout_no_wrap(entry.name.clone(), font.clone(), Color32::WHITE).size().x)
+            pane.entries
+                .iter()
+                .map(|entry| {
+                    fonts
+                        .layout_no_wrap(entry.name.clone(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                })
                 .fold(0.0f32, f32::max)
         });
         ui.data_mut(|data| data.insert_temp(cache_id, (key, width)));
@@ -304,15 +486,23 @@ impl App {
         if has_own_icon(path) {
             return true;
         }
-        let Some(extension) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) else { return false };
+        let Some(extension) = path.extension().map(|e| e.to_string_lossy().to_lowercase()) else {
+            return false;
+        };
         let now = Instant::now();
         if let Some(&cached) = self.per_file_icon_types.get(&extension) {
-            if let Some(used) = self.per_file_icon_used.get_mut(&extension) { *used = now; }
+            if let Some(used) = self.per_file_icon_used.get_mut(&extension) {
+                *used = now;
+            }
             return cached;
         }
         if self.per_file_icon_types.len() >= 256 {
-            if let Some(old) = self.per_file_icon_types.keys()
-                .min_by_key(|key| self.per_file_icon_used.get(*key).copied()).cloned() {
+            if let Some(old) = self
+                .per_file_icon_types
+                .keys()
+                .min_by_key(|key| self.per_file_icon_used.get(*key).copied())
+                .cloned()
+            {
                 self.per_file_icon_types.remove(&old);
                 self.per_file_icon_used.remove(&old);
             }
@@ -323,15 +513,22 @@ impl App {
         value
     }
 
-    pub(super) fn file_icon(&mut self, ctx: &egui::Context, index: usize, row: usize) -> Option<egui::TextureHandle> {
-        if !self.settings.flag("ShowIcons", true) { return None; }
+    pub(super) fn file_icon(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        row: usize,
+    ) -> Option<egui::TextureHandle> {
+        if !self.settings.flag("ShowIcons", true) {
+            return None;
+        }
         let entry = self.panes[index].entries.get(row)?;
         // The authenticated vault exposes real WinFsp paths, but shell icon
         // resolution can be expensive. Use the same per-extension icon cache
         // as other panes without hitting the encrypted disk on every row.
         if self.panes[index].vault.is_some() {
-            let name=entry.name.clone();
-            let directory=entry.is_dir;
+            let name = entry.name.clone();
+            let directory = entry.is_dir;
             return self.path_icon(ctx, Path::new(&name), directory);
         }
         // Original ".." item: DrawListItem (0x7d8f58) first draws GetIconIndex(name, attributes) (relative name = SHGFI_USEFILEATTRIBUTES, the folder icon),
@@ -340,10 +537,14 @@ impl App {
         // that drive's icon. Archive and FTP panes (relative paths) keep the folder icon. Previously the folder icon was used everywhere.
         if entry.is_parent() {
             let path = entry.path.clone();
-            let local = self.panes[index].archive.is_none() && self.panes[index].remote.is_none() && path.is_absolute();
+            let local = self.panes[index].archive.is_none()
+                && self.panes[index].remote.is_none()
+                && path.is_absolute();
             let real_path = self.settings.flag("UseOverlayIcons", true) || path.parent().is_none();
             if self.settings.flag("ShowIcons", true) && local && real_path {
-                if let Some(t) = self.overlay_last_used.get_mut(&path) { *t = Instant::now(); }
+                if let Some(t) = self.overlay_last_used.get_mut(&path) {
+                    *t = Instant::now();
+                }
                 match self.overlay_icons.get(&path) {
                     Some(Some(texture)) => return Some(texture.clone()),
                     Some(None) | None => self.queue_overlay_icon_if_due(path, true),
@@ -357,42 +558,69 @@ impl App {
         // call Path::is_file() in the per-frame icon renderer: this is a
         // synchronous disk/network stat for every visible row and could stall
         // the UI while another worker is writing the same drive.
-        if entry.is_dir && !entry.drive
-            && self.panes[index].vault.is_none() && self.panes[index].archive.is_none()
+        if entry.is_dir
+            && !entry.drive
+            && self.panes[index].vault.is_none()
+            && self.panes[index].archive.is_none()
             && self.panes[index].remote.is_none()
-            && entry.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ndr")) {
+            && entry
+                .path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ndr"))
+        {
             return self.path_icon(ctx, Path::new("A"), true);
         }
-        let (path, directory, drive, attributes) = (entry.path.clone(), entry.is_dir, entry.drive, entry.attributes);
+        let (path, directory, drive, attributes) = (
+            entry.path.clone(),
+            entry.is_dir,
+            entry.drive,
+            entry.attributes,
+        );
         // Original DrawListItem (0x7d8f58): GetIconIndex of the bare name (extension icon) until the image thread (FUN_007dd51c) stores the item's shell
         // icon by actual path with its overlay index (SHGFI_SYSICONINDEX | SHGFI_ICON | SHGFI_OVERLAYINDEX) for every local item, drives included.
         // Original default value [Operation] overlay=1.
         let overlays = self.settings.flag("UseOverlayIcons", true);
-        let local = self.panes[index].archive.is_none() && self.panes[index].remote.is_none() && path.is_absolute();
+        let local = self.panes[index].archive.is_none()
+            && self.panes[index].remote.is_none()
+            && path.is_absolute();
         // With overlays off, formats with the same icon per extension stay on the extension cache, and only formats whose icon differs per file
         // (fixed list + HKCR DefaultIcon "%1"·shellex\IconHandler formats) are read by real path (without overlay); the result looks the same.
         let own_icon = !directory && local && !overlays && self.per_file_icon_type(&path);
         // A folder is read by real path only when the shell reads desktop.ini (read-only or system attribute, custom folder icon or special folder).
         const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
         const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
-        let own_folder_icon = directory && local && !overlays && !drive && attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM) != 0;
+        let own_folder_icon = directory
+            && local
+            && !overlays
+            && !drive
+            && attributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM) != 0;
         let real_path = drive || (overlays && local) || own_icon || own_folder_icon;
         if self.settings.flag("ShowIcons", true) && real_path {
-            if let Some(t) = self.overlay_last_used.get_mut(&path) { *t = Instant::now(); }
+            if let Some(t) = self.overlay_last_used.get_mut(&path) {
+                *t = Instant::now();
+            }
             match self.overlay_icons.get(&path) {
                 Some(Some(texture)) => return Some(texture.clone()),
-                Some(None) | None => self.queue_overlay_icon_if_due(path.clone(), overlays || drive),
+                Some(None) | None => {
+                    self.queue_overlay_icon_if_due(path.clone(), overlays || drive)
+                }
             }
         }
         self.path_icon(ctx, &path, directory)
     }
 
     /// Drive root shell icon (original FUN_00483108: SHGetFileInfo(root, SHGFI_ICON | SHGFI_SMALLICON)). Before it arrives, the folder icon.
-    pub(super) fn drive_icon(&mut self, ctx: &egui::Context, root: &Path) -> Option<egui::TextureHandle> {
+    pub(super) fn drive_icon(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+    ) -> Option<egui::TextureHandle> {
         if !self.settings.flag("ShowIcons", true) {
             return None;
         }
-        if let Some(t) = self.overlay_last_used.get_mut(root) { *t = Instant::now(); }
+        if let Some(t) = self.overlay_last_used.get_mut(root) {
+            *t = Instant::now();
+        }
         match self.overlay_icons.get(root) {
             Some(Some(texture)) => return Some(texture.clone()),
             Some(None) | None => self.queue_overlay_icon_if_due(root.to_path_buf(), false),
@@ -409,7 +637,11 @@ impl App {
     /// Do not permanently cache failed shell icon lookups, but also do not
     /// hammer Explorer on every frame when it is temporarily unavailable.
     fn queue_overlay_icon_if_due(&mut self, path: PathBuf, overlay: bool) {
-        if self.overlay_icon_failed_at.get(&path).is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL) {
+        if self
+            .overlay_icon_failed_at
+            .get(&path)
+            .is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL)
+        {
             return;
         }
         self.queue_overlay_icon(path, overlay);
@@ -417,12 +649,18 @@ impl App {
 
     /// Icon job: 0 = the file's shell icon, 1 = overlay icon, 2 = shell key (desktop or virtual folders in the pane's folder tree).
     fn queue_icon_job(&mut self, path: PathBuf, mode: u8) {
-        if self.overlay_pending.len() >= OVERLAY_PENDING_LIMIT || !self.overlay_pending.insert(path.clone()) {
+        if self.overlay_pending.len() >= OVERLAY_PENDING_LIMIT
+            || !self.overlay_pending.insert(path.clone())
+        {
             return;
         }
         if self.overlay_tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, u8)>();
-            let (with_overlay, plain, results) = (self.system.overlay_icon, self.system.path_icon, self.async_tx.clone());
+            let (with_overlay, plain, results) = (
+                self.system.overlay_icon,
+                self.system.path_icon,
+                self.async_tx.clone(),
+            );
             thread::spawn(move || {
                 native::com_sta_init();
                 for (path, mode) in rx {
@@ -431,14 +669,21 @@ impl App {
                         2 => native::shell_key_icon(&path),
                         _ => plain(&path),
                     };
-                    if results.send(AsyncResult::OverlayIcon { path, image }).is_err() {
+                    if results
+                        .send(AsyncResult::OverlayIcon { path, image })
+                        .is_err()
+                    {
                         break;
                     }
                 }
             });
             self.overlay_tx = Some(tx);
         }
-        if self.overlay_tx.as_ref().is_none_or(|tx| tx.send((path, mode)).is_err()) {
+        if self
+            .overlay_tx
+            .as_ref()
+            .is_none_or(|tx| tx.send((path, mode)).is_err())
+        {
             self.overlay_tx = None;
             self.overlay_pending.clear();
         }
@@ -447,12 +692,22 @@ impl App {
     /// Icon of a pane folder-tree item (TNXShellTreeView: that item's icon from the shell image list). Before it is read, the folder icon.
     /// The running original shows these icons with both the list's showicon=0 and [Tree] tshowicon=0 (that key is the F10 window's), so the
     /// list's ShowIcons does not apply. Fixed: previously the tree lost its icons with the list icons turned off.
-    pub(super) fn shell_node_icon(&mut self, ctx: &egui::Context, node: &ndr::shell_tree::ShellNode) -> Option<egui::TextureHandle> {
-        if let Some(t) = self.overlay_last_used.get_mut(&node.key) { *t = Instant::now(); }
+    pub(super) fn shell_node_icon(
+        &mut self,
+        ctx: &egui::Context,
+        node: &ndr::shell_tree::ShellNode,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.overlay_last_used.get_mut(&node.key) {
+            *t = Instant::now();
+        }
         match self.overlay_icons.get(&node.key) {
             Some(Some(texture)) => Some(texture.clone()),
             Some(None) => {
-                if !self.overlay_icon_failed_at.get(&node.key).is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL) {
+                if !self
+                    .overlay_icon_failed_at
+                    .get(&node.key)
+                    .is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL)
+                {
                     self.queue_icon_job(node.key.clone(), 2);
                 }
                 self.any_path_icon(ctx, &node.key, true)
@@ -465,7 +720,12 @@ impl App {
     }
 
     /// Small shell icon for a single path (extension cache). Also used as the drag image.
-    pub(super) fn path_icon(&mut self, ctx: &egui::Context, path: &Path, directory: bool) -> Option<egui::TextureHandle> {
+    pub(super) fn path_icon(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        directory: bool,
+    ) -> Option<egui::TextureHandle> {
         if !self.settings.flag("ShowIcons", true) {
             return None;
         }
@@ -473,18 +733,31 @@ impl App {
     }
 
     /// `path_icon` without the list's ShowIcons setting (the pane folder tree always shows icons).
-    pub(super) fn any_path_icon(&mut self, ctx: &egui::Context, path: &Path, directory: bool) -> Option<egui::TextureHandle> {
+    pub(super) fn any_path_icon(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        directory: bool,
+    ) -> Option<egui::TextureHandle> {
         let key = if directory {
             "<DIR>".to_owned()
         } else {
-            path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
+            path.extension()
+                .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+                .unwrap_or_default()
         };
         if let Some(cached) = self.file_icons.get(&key) {
-            if let Some(used) = self.file_icon_used.get_mut(&key) { *used = Instant::now(); }
+            if let Some(used) = self.file_icon_used.get_mut(&key) {
+                *used = Instant::now();
+            }
             if cached.is_some() {
                 return cached.clone();
             }
-            if self.file_icon_failed_at.get(&key).is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL) {
+            if self
+                .file_icon_failed_at
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL)
+            {
                 return None;
             }
         }
@@ -502,7 +775,9 @@ impl App {
             image = native::shell_stock_folder_icon()
                 .filter(|(width, height, rgba)| valid_small_icon_pixels(*width, *height, rgba));
         }
-        let texture = image.map(|(width, height, rgba)| self.shared_small_icon(ctx, format!("ndr-file-icon{key}"), width, height, rgba));
+        let texture = image.map(|(width, height, rgba)| {
+            self.shared_small_icon(ctx, format!("ndr-file-icon{key}"), width, height, rgba)
+        });
         if texture.is_some() {
             self.file_icon_failed_at.remove(&key);
         } else {
@@ -512,9 +787,16 @@ impl App {
         if self.file_icons.len() >= 256 && !self.file_icons.contains_key(&key) {
             // Reopening a folder with many distinct types should retain
             // its recently used icons, not randomly discard hot entries.
-            if let Some(old) = self.file_icons.keys().filter(|k| k.as_str() != "<DIR>")
-                .min_by_key(|k| self.file_icon_used.get(*k).copied()).cloned() {
-                if let Some(Some(t)) = self.file_icons.remove(&old) { self.release_overlay_texture(t.id()); }
+            if let Some(old) = self
+                .file_icons
+                .keys()
+                .filter(|k| k.as_str() != "<DIR>")
+                .min_by_key(|k| self.file_icon_used.get(*k).copied())
+                .cloned()
+            {
+                if let Some(Some(t)) = self.file_icons.remove(&old) {
+                    self.release_overlay_texture(t.id());
+                }
                 self.file_icon_failed_at.remove(&old);
                 self.file_icon_used.remove(&old);
             }
@@ -527,13 +809,33 @@ impl App {
     /// Upload the shell icon image, and also build the original dimmed icon (ImageList_DrawEx ILD_BLEND50, rgbFg white = blend the color halfway with white, keeping alpha).
     /// Exact-pixel interning for small shell icons. Paths still own their
     /// independent cache entries; a ghost texture lives until its last owner.
-    pub(super) fn shared_overlay_texture(&mut self, ctx: &egui::Context, path: &Path, width: usize, height: usize, rgba: Vec<u8>) -> egui::TextureHandle {
-        self.shared_small_icon(ctx, format!("ndr-overlay|{}", path.display()),width,height,rgba)
+    pub(super) fn shared_overlay_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    ) -> egui::TextureHandle {
+        self.shared_small_icon(
+            ctx,
+            format!("ndr-overlay|{}", path.display()),
+            width,
+            height,
+            rgba,
+        )
     }
 
     /// Extension and per-path shell results can be identical. Intern both
     /// without copying pixels into the reverse ownership index.
-    fn shared_small_icon(&mut self,ctx:&egui::Context,name:String,width:usize,height:usize,rgba:Vec<u8>)->egui::TextureHandle {
+    fn shared_small_icon(
+        &mut self,
+        ctx: &egui::Context,
+        name: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    ) -> egui::TextureHandle {
         if width > 64 || height > 64 {
             return self.icon_texture(ctx, name, width, height, &rgba);
         }
@@ -543,17 +845,19 @@ impl App {
             return texture.clone();
         }
         let texture = self.icon_texture(ctx, name, width, height, &key.2);
-        self.icon_pool_by_id.insert(texture.id(),key.clone());
+        self.icon_pool_by_id.insert(texture.id(), key.clone());
         self.overlay_texture_pool.insert(key, (texture.clone(), 1));
         texture
     }
 
     pub(super) fn release_overlay_texture(&mut self, id: egui::TextureId) {
         // O(1) reverse lookup. Keep the dimmed icon until the last owner.
-        if let Some(key)=self.icon_pool_by_id.get(&id) {
-            if let Some((_, refs))=self.overlay_texture_pool.get_mut(key) {
-                *refs=refs.saturating_sub(1);
-                if *refs != 0 { return; }
+        if let Some(key) = self.icon_pool_by_id.get(&id) {
+            if let Some((_, refs)) = self.overlay_texture_pool.get_mut(key) {
+                *refs = refs.saturating_sub(1);
+                if *refs != 0 {
+                    return;
+                }
             }
             self.overlay_texture_pool.remove(key);
             self.icon_pool_by_id.remove(&id);
@@ -561,17 +865,47 @@ impl App {
         self.ghost_icons.remove(&id);
     }
 
-    pub(super) fn icon_texture(&mut self, ctx: &egui::Context, name: String, width: usize, height: usize, rgba: &[u8]) -> egui::TextureHandle {
-        let texture = ctx.load_texture(name.clone(), egui::ColorImage::from_rgba_unmultiplied([width, height], rgba), egui::TextureOptions::LINEAR);
-        let ghost: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [((p[0] as u16 + 255) / 2) as u8, ((p[1] as u16 + 255) / 2) as u8, ((p[2] as u16 + 255) / 2) as u8, p[3]]).collect();
-        let ghost = ctx.load_texture(format!("{name}|ghost"), egui::ColorImage::from_rgba_unmultiplied([width, height], &ghost), egui::TextureOptions::LINEAR);
+    pub(super) fn icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        name: String,
+        width: usize,
+        height: usize,
+        rgba: &[u8],
+    ) -> egui::TextureHandle {
+        let texture = ctx.load_texture(
+            name.clone(),
+            egui::ColorImage::from_rgba_unmultiplied([width, height], rgba),
+            egui::TextureOptions::LINEAR,
+        );
+        let ghost: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|p| {
+                [
+                    ((p[0] as u16 + 255) / 2) as u8,
+                    ((p[1] as u16 + 255) / 2) as u8,
+                    ((p[2] as u16 + 255) / 2) as u8,
+                    p[3],
+                ]
+            })
+            .collect();
+        let ghost = ctx.load_texture(
+            format!("{name}|ghost"),
+            egui::ColorImage::from_rgba_unmultiplied([width, height], &ghost),
+            egui::TextureOptions::LINEAR,
+        );
         self.ghost_icons.insert(texture.id(), ghost);
         texture
     }
 
     /// Original DrawListItem(0x7d8f58)·DrawThumbnailItem: cut items (+100), hidden attribute (2), and names starting with "." in an SFTP listing (+0x78)
     /// draw the icon dimmed (skin theme). If a dimmed image exists, return it.
-    pub(super) fn row_icon_for_skin(&self, index: usize, row: usize, icon: Option<egui::TextureHandle>) -> Option<egui::TextureHandle> {
+    pub(super) fn row_icon_for_skin(
+        &self,
+        index: usize,
+        row: usize,
+        icon: Option<egui::TextureHandle>,
+    ) -> Option<egui::TextureHandle> {
         let icon = icon?;
         if self.row_ghosted(index, row) {
             if let Some(ghost) = self.ghost_icons.get(&icon.id()) {
@@ -583,9 +917,13 @@ impl App {
 
     pub(super) fn row_ghosted(&self, index: usize, row: usize) -> bool {
         let pane = &self.panes[index];
-        let Some(entry) = pane.entries.get(row) else { return false };
+        let Some(entry) = pane.entries.get(row) else {
+            return false;
+        };
         let sftp = pane.remote.as_ref().is_some_and(|r| r.is_sftp());
-        pane.cut_marks.contains(&entry.path) || entry.attributes & 2 != 0 || (sftp && entry.name.starts_with('.'))
+        pane.cut_marks.contains(&entry.path)
+            || entry.attributes & 2 != 0
+            || (sftp && entry.name.starts_with('.'))
     }
 
     /// Original GetListHeaderWidth: header width before the name column (display column 12 + icon 16 + 2, or 14 when icons are hidden).
@@ -598,21 +936,54 @@ impl App {
     /// Fix (user request: keep the icon and text from touching the guide lines): previously it was drawn from the egui button inner padding (4 pixels), so it stuck to the column line and pane border.
     /// style = original ListFont style (underline/strikethrough are applied via list_text).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn name_cell(ui: &mut egui::Ui, size: egui::Vec2, icon: Option<&egui::TextureHandle>, icons: bool, text: &str, color: Color32, style: u8) -> egui::Response {
+    pub(super) fn name_cell(
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        icon: Option<&egui::TextureHandle>,
+        icons: bool,
+        text: &str,
+        color: Color32,
+        style: u8,
+    ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         if ui.is_rect_visible(rect) {
             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
             if let Some(texture) = icon {
                 let top = rect.top() + ((rect.height() - 16.0) / 2.0).floor();
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                painter.image(texture.id(), egui::Rect::from_min_size(egui::pos2(rect.left() + 12.0, top), egui::vec2(16.0, 16.0)), uv, Color32::WHITE);
+                painter.image(
+                    texture.id(),
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + 12.0, top),
+                        egui::vec2(16.0, 16.0),
+                    ),
+                    uv,
+                    Color32::WHITE,
+                );
             }
             let left = rect.left() + Self::list_header_width(icons) + 5.0;
             let mut job = egui::text::LayoutJob::default();
-            super::list_text(text, style).color(color).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
-            job.wrap = egui::text::TextWrapping { max_width: (rect.right() - 5.0 - left).max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            super::list_text(text, style).color(color).append_to(
+                &mut job,
+                ui.style(),
+                egui::FontSelection::Default,
+                egui::Align::Center,
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: (rect.right() - 5.0 - left).max(0.0),
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
             let galley = ui.fonts_mut(|f| f.layout_job(job));
-            painter.galley(egui::pos2(left, rect.top() + ((rect.height() - galley.size().y) / 2.0).floor()), galley, color);
+            painter.galley(
+                egui::pos2(
+                    left,
+                    rect.top() + ((rect.height() - galley.size().y) / 2.0).floor(),
+                ),
+                galley,
+                color,
+            );
         }
         response
     }
@@ -649,10 +1020,25 @@ impl App {
         let avail = ui.available_width() - bar_reserve;
         // Original UpdateDisplayThumbnails(0x7e1ba0): column width = thumbnail size (+0x3b0, ini thumbsize) + 12 determines the column count,
         // and the leftover width is divided among the columns to widen them. Cell height = size + 12 + text height. The C# version also draws the image at ThumbnailSize.
-        let thumb = self.settings.values.get("ThumbnailSize").and_then(|v| v.as_i64()).unwrap_or(120).clamp(32, 512) as f32;
+        let thumb = self
+            .settings
+            .values
+            .get("ThumbnailSize")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(120)
+            .clamp(32, 512) as f32;
         let tile_width = if thumbnails { thumb + 12.0 } else { 230.0 };
         // C# ResolveColumnCount: for the name list, if Left/RightColumnCount (1~19) use that count; if 0 (auto), divide by the widest name + 14 (+ icon 16) width.
-        let configured = self.settings.values.get(if index == 0 { "LeftColumnCount" } else { "RightColumnCount" }).and_then(|v| v.as_i64()).unwrap_or(0);
+        let configured = self
+            .settings
+            .values
+            .get(if index == 0 {
+                "LeftColumnCount"
+            } else {
+                "RightColumnCount"
+            })
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         let columns = if thumbnails {
             (avail / tile_width).floor().max(1.0) as usize
         } else if (1..=19).contains(&configured) {
@@ -660,15 +1046,35 @@ impl App {
         } else {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let widest = self.widest_pane_filename(ui, index, &font);
-            let item = widest + 14.0 + if self.settings.flag("ShowIcons", true) { 16.0 } else { 0.0 };
+            let item = widest
+                + 14.0
+                + if self.settings.flag("ShowIcons", true) {
+                    16.0
+                } else {
+                    0.0
+                };
             ((ui.available_width().max(1.0) / item.max(1.0)) as usize).clamp(1, 19)
         };
-        let gap = if thumbnails { 0.0 } else { ui.spacing().item_spacing.x };
-        let tile_width = ((avail - gap * columns.saturating_sub(1) as f32) / columns as f32).floor().max(if thumbnails { tile_width.min(avail) } else { 40.0 });
+        let gap = if thumbnails {
+            0.0
+        } else {
+            ui.spacing().item_spacing.x
+        };
+        let tile_width = ((avail - gap * columns.saturating_sub(1) as f32) / columns as f32)
+            .floor()
+            .max(if thumbnails {
+                tile_width.min(avail)
+            } else {
+                40.0
+            });
         let entry_count = self.panes[index].entries.len();
         let rows = entry_count.div_ceil(columns);
         // Original UpdateDisplayThumbnails: row height = the largest GetThumbnailTextHeight in that row (width = thumbnail size, line spacing 2, up to 4 lines) + size + 12.
-        let spacing_y = if thumbnails { 0.0 } else { ui.spacing().item_spacing.y };
+        let spacing_y = if thumbnails {
+            0.0
+        } else {
+            ui.spacing().item_spacing.y
+        };
         let gdi_line = self.list_text_height();
         let font = egui::TextStyle::Body.resolve(ui.style());
         let line_height = gdi_line.unwrap_or_else(|| ui.fonts_mut(|fonts| fonts.row_height(&font)));
@@ -679,10 +1085,20 @@ impl App {
             use std::hash::{Hash, Hasher};
             let pane = &self.panes[index];
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (pane.thumb_content_revision, entry_count, columns, rows, thumbnails,
-                thumb.to_bits(), line_height.to_bits(), font.size.to_bits(),
-                spacing_y.to_bits(), format!("{:?}", font.family),
-                pane.drive_infos.len()).hash(&mut hasher);
+            (
+                pane.thumb_content_revision,
+                entry_count,
+                columns,
+                rows,
+                thumbnails,
+                thumb.to_bits(),
+                line_height.to_bits(),
+                font.size.to_bits(),
+                spacing_y.to_bits(),
+                format!("{:?}", font.family),
+                pane.drive_infos.len(),
+            )
+                .hash(&mut hasher);
             hasher.finish()
         };
         let geometry = match &self.panes[index].thumb_heights {
@@ -695,23 +1111,47 @@ impl App {
                     let heights: Vec<f32> = ui.fonts_mut(|fonts| {
                         // Glyph widths are invariant within this font/layout
                         // pass. Bound the memo even for diverse Unicode names.
-                        let mut widths=HashMap::<char,f32>::new();
-                        let mut glyph=|c| {
-                            if let Some(&w)=widths.get(&c) { return w; }
-                            let w=fonts.glyph_width(&font,c);
-                            if widths.len()<4096 { widths.insert(c,w); }
+                        let mut widths = HashMap::<char, f32>::new();
+                        let mut glyph = |c| {
+                            if let Some(&w) = widths.get(&c) {
+                                return w;
+                            }
+                            let w = fonts.glyph_width(&font, c);
+                            if widths.len() < 4096 {
+                                widths.insert(c, w);
+                            }
                             w
                         };
                         (0..rows)
                             .map(|r| {
-                                let tallest = pane.entries[r * columns..((r + 1) * columns).min(entry_count)]
+                                let tallest = pane.entries
+                                    [r * columns..((r + 1) * columns).min(entry_count)]
                                     .iter()
                                     .map(|entry| {
-                                        let caption=if entry.drive {
-                                            pane.drive_infos.get(&entry.path).map(|(label,_,_)|std::borrow::Cow::Owned(format!("{label} ({}:)",entry.name.trim_end_matches(['\\',':']))))
-                                                .unwrap_or(std::borrow::Cow::Borrowed(entry.name.as_str()))
-                                        } else { std::borrow::Cow::Borrowed(entry.name.as_str()) };
-                                        thumbnail_text_height(&caption,thumb,4,2.0,line_height,entry.drive,&mut glyph)
+                                        let caption = if entry.drive {
+                                            pane.drive_infos
+                                                .get(&entry.path)
+                                                .map(|(label, _, _)| {
+                                                    std::borrow::Cow::Owned(format!(
+                                                        "{label} ({}:)",
+                                                        entry.name.trim_end_matches(['\\', ':'])
+                                                    ))
+                                                })
+                                                .unwrap_or(std::borrow::Cow::Borrowed(
+                                                    entry.name.as_str(),
+                                                ))
+                                        } else {
+                                            std::borrow::Cow::Borrowed(entry.name.as_str())
+                                        };
+                                        thumbnail_text_height(
+                                            &caption,
+                                            thumb,
+                                            4,
+                                            2.0,
+                                            line_height,
+                                            entry.drive,
+                                            &mut glyph,
+                                        )
                                     })
                                     .fold(0.0f32, f32::max);
                                 thumb + 12.0 + tallest
@@ -730,18 +1170,40 @@ impl App {
         let heights = &geometry.heights;
         let tops = &geometry.tops;
         let content_height = geometry.content_height;
-        let line_at = |offset: f32| tops.partition_point(|&t| t <= offset + 0.5).saturating_sub(1);
+        let line_at = |offset: f32| {
+            tops.partition_point(|&t| t <= offset + 0.5)
+                .saturating_sub(1)
+        };
         // Original UpdateScrollBar: the preview (style 3) uses one line per step regardless of the page setting.
-        let (by_page, wheel_lines) = if thumbnails { (false, 1) } else { (self.scroll_by_page(index), (self.system.wheel_lines)()) };
-        let current = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::Id::new(("tiles", index)))).map_or(0.0, |s| s.offset.y);
+        let (by_page, wheel_lines) = if thumbnails {
+            (false, 1)
+        } else {
+            (self.scroll_by_page(index), (self.system.wheel_lines)())
+        };
+        let current = egui::scroll_area::State::load(
+            ui.ctx(),
+            ui.make_persistent_id(egui::Id::new(("tiles", index))),
+        )
+        .map_or(0.0, |s| s.offset.y);
         let here = line_at(current);
         let stride = heights.get(here).map_or(26.0, |h| *h) + spacing_y;
-        let wheel = Self::wheel_scroll(ui, egui::Id::new(("tiles", index)), height, stride, by_page, wheel_lines);
+        let wheel = Self::wheel_scroll(
+            ui,
+            egui::Id::new(("tiles", index)),
+            height,
+            stride,
+            by_page,
+            wheel_lines,
+        );
         // Original DoTargetScroll: while dragging, scroll one line (one page in page mode) at the top or bottom edge.
         let dy = std::mem::take(&mut self.panes[index].drag_scroll.0);
         self.panes[index].drag_scroll.1 = 0;
         let wheel = if dy != 0 {
-            let step = if by_page { Self::wheel_step(true, height, stride, 1) } else { stride };
+            let step = if by_page {
+                Self::wheel_step(true, height, stride, 1)
+            } else {
+                stride
+            };
             Some((current + dy as f32 * step).max(0.0))
         } else {
             wheel
@@ -789,24 +1251,46 @@ impl App {
         }
         offset = offset.min((content_height - height).max(0.0)).max(0.0);
         let first = tops.partition_point(|&t| t < offset - 0.01);
-        let fully = (first..rows).take_while(|&r| tops[r] + heights[r] <= offset + height + 0.01).count();
-        self.panes[index].page = super::list_keys::ListPage { style: super::list_keys::ListStyle::Thumbnails, rows: fully.max(1), columns, top: first * columns, last: 0 };
-        self.panes[index].thumb_rows = thumbnails.then(|| (Arc::clone(tops), Arc::clone(heights), offset, height, columns));
+        let fully = (first..rows)
+            .take_while(|&r| tops[r] + heights[r] <= offset + height + 0.01)
+            .count();
+        self.panes[index].page = super::list_keys::ListPage {
+            style: super::list_keys::ListStyle::Thumbnails,
+            rows: fully.max(1),
+            columns,
+            top: first * columns,
+            last: 0,
+        };
+        self.panes[index].thumb_rows = thumbnails.then(|| {
+            (
+                Arc::clone(tops),
+                Arc::clone(heights),
+                offset,
+                height,
+                columns,
+            )
+        });
         if (offset - current).abs() > 0.5 {
             area = area.vertical_scroll_offset(offset);
         }
-        let output = area
-            .show_viewport(ui, |ui, viewport| {
-                let origin = ui.max_rect().min;
-                let width = ui.max_rect().width() - bar_reserve;
-                ui.set_height(content_height);
-                for tile_row in line_at(viewport.min.y)..rows {
-                    if tops[tile_row] > viewport.max.y {
-                        break;
-                    }
-                    let row_height = heights[tile_row];
-                    let rect = egui::Rect::from_min_size(origin + egui::vec2(0.0, tops[tile_row]), egui::vec2(width, row_height));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| {
+        let output = area.show_viewport(ui, |ui, viewport| {
+            let origin = ui.max_rect().min;
+            let width = ui.max_rect().width() - bar_reserve;
+            ui.set_height(content_height);
+            for tile_row in line_at(viewport.min.y)..rows {
+                if tops[tile_row] > viewport.max.y {
+                    break;
+                }
+                let row_height = heights[tile_row];
+                let rect = egui::Rect::from_min_size(
+                    origin + egui::vec2(0.0, tops[tile_row]),
+                    egui::vec2(width, row_height),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Min)),
+                    |ui| {
                         // Original UpdateDisplayThumbnails(0x7e1ba0): cell width = list width / column count, no gap between cells (or between rows).
                         if thumbnails {
                             ui.spacing_mut().item_spacing.x = 0.0;
@@ -822,7 +1306,9 @@ impl App {
                                 && self.panes[index].remote.is_none()
                             {
                                 self.thumbnail_for(ui.ctx(), &entry, thumb as u32)
-                            } else { None };
+                            } else {
+                                None
+                            };
                             let selected = self.panes[index].selected.contains(&row)
                                 || (self.active == index && self.panes[index].cursor == row);
                             let icon = self.file_icon(ui.ctx(), index, row);
@@ -833,21 +1319,31 @@ impl App {
                             } else if icon.is_some() {
                                 icon.clone()
                             } else {
-                                let fallback = self.any_path_icon(ui.ctx(), &entry.path, entry.is_dir);
+                                let fallback =
+                                    self.any_path_icon(ui.ctx(), &entry.path, entry.is_dir);
                                 self.row_icon_for_skin(index, row, fallback)
                             };
                             // Original DrawThumbnailItem: for a dimmed item (cut·hidden·SFTP "." name), the preview image uses alpha 0x55.
                             let ghosted = self.row_ghosted(index, row);
                             // Original DrawThumbnailItem(0x7da1c4) kind 4: instead of the name, "%s (%s:)" (volume name, drive letter), with a free-space bar below the text.
-                            let drive_info = if thumbnails && entry.drive { self.panes[index].drive_infos.get(&entry.path).cloned() } else { None };
+                            let drive_info = if thumbnails && entry.drive {
+                                self.panes[index].drive_infos.get(&entry.path).cloned()
+                            } else {
+                                None
+                            };
                             let caption = match &drive_info {
-                                Some((label, _, _)) => format!("{label} ({}:)", entry.name.trim_end_matches(['\\', ':'])),
+                                Some((label, _, _)) => format!(
+                                    "{label} ({}:)",
+                                    entry.name.trim_end_matches(['\\', ':'])
+                                ),
                                 None => entry.name.clone(),
                             };
                             // Skin theme: for the cursor and marked cells, the original bar (DrawFocus style 3) is laid under the image and text (reserve the slot first, then fill once the cell size is known).
                             let cursor_row = self.panes[index].cursor == row;
                             let marked = self.panes[index].selected.contains(&row);
-                            let focus_slot = original.filter(|_| cursor_row || marked).map(|_| ui.painter().add(egui::Shape::Noop));
+                            let focus_slot = original
+                                .filter(|_| cursor_row || marked)
+                                .map(|_| ui.painter().add(egui::Shape::Noop));
                             let response = egui::Frame::new()
                                 .fill(if selected && original.is_none() {
                                     ui.visuals().selection.bg_fill
@@ -864,43 +1360,103 @@ impl App {
                                                 // Stack the image, text lines (original each line height + 2), and drive bar with no gap (row height is computed above).
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 // The cell uses the full row height (even cell background and clickable area).
-                                                ui.set_min_size(egui::vec2(tile_width - 10.0, row_height - 10.0));
+                                                ui.set_min_size(egui::vec2(
+                                                    tile_width - 10.0,
+                                                    row_height - 10.0,
+                                                ));
                                             }
                                             if thumbnails {
                                                 // Original: for a dimmed item, the image uses alpha 0x55 (AlphaBlend SourceConstantAlpha), and the icon uses ILD_BLEND50 (dimmed icon image). Skin theme only.
-                                                let tint = if ghosted { Color32::from_white_alpha(0x55) } else { Color32::WHITE };
-                                                if let Some(texture) = thumbnail_image.as_ref()
-                                                {
-                                                    ui.add(egui::Image::new((
-                                                        texture.id(),
-                                                        egui::vec2(thumb, thumb),
-                                                    )).tint(tint));
+                                                let tint = if ghosted {
+                                                    Color32::from_white_alpha(0x55)
+                                                } else {
+                                                    Color32::WHITE
+                                                };
+                                                if let Some(texture) = thumbnail_image.as_ref() {
+                                                    ui.add(
+                                                        egui::Image::new((
+                                                            texture.id(),
+                                                            egui::vec2(thumb, thumb),
+                                                        ))
+                                                        .tint(tint),
+                                                    );
                                                 } else if let Some(icon) = &thumb_icon {
                                                     // Original DrawThumbnailItem (0x7da1c4): until the item has a thumbnail (+0x54 == -1) it draws the shell
                                                     // image list icon (GetIconIndex, size 2) centered in the image square, whatever the list's icon setting.
                                                     // Fixed: NDR wrote "[DIR]"/"[FILE]" there when list icons were off.
-                                                    ui.add_sized([thumb, thumb], egui::Image::new((icon.id(), egui::vec2(32.0, 32.0))));
+                                                    ui.add_sized(
+                                                        [thumb, thumb],
+                                                        egui::Image::new((
+                                                            icon.id(),
+                                                            egui::vec2(32.0, 32.0),
+                                                        )),
+                                                    );
                                                 } else {
                                                     ui.add_space(thumb);
                                                 }
                                             }
                                             // The skin theme uses NXFORE like the original (regardless of kind); otherwise the C# version's color.
-                                            let name_color = original_fore.unwrap_or_else(|| if entry.is_dir { Color32::from_rgb(228, 188, 85) } else { ui.visuals().text_color() });
-                                            let name = super::list_text(&caption, list_style).color(name_color);
+                                            let name_color = original_fore.unwrap_or_else(|| {
+                                                if entry.is_dir {
+                                                    Color32::from_rgb(228, 188, 85)
+                                                } else {
+                                                    ui.visuals().text_color()
+                                                }
+                                            });
+                                            let name = super::list_text(&caption, list_style)
+                                                .color(name_color);
                                             match (&icon, thumbnails) {
                                                 (Some(icon), false) => {
                                                     ui.horizontal(|ui| {
-                                                        ui.image((icon.id(), egui::vec2(16.0, 16.0)));
+                                                        ui.image((
+                                                            icon.id(),
+                                                            egui::vec2(16.0, 16.0),
+                                                        ));
                                                         ui.add(egui::Label::new(name).truncate());
                                                     });
                                                 }
                                                 (_, true) => {
                                                     // Original DrawThumbnailText: width = thumbnail size, up to 4 lines, each line centered, line spacing 2.
-                                                    let font = egui::TextStyle::Body.resolve(ui.style());
-                                                    let (line_height, lines) = ui.fonts_mut(|fonts| (gdi_line.unwrap_or_else(|| fonts.row_height(&font)), thumbnail_lines(&caption, thumb, 4, &mut |c| fonts.glyph_width(&font, c))));
-                                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(thumb, lines.len() as f32 * (line_height + 2.0)), egui::Sense::hover());
+                                                    let font =
+                                                        egui::TextStyle::Body.resolve(ui.style());
+                                                    let (line_height, lines) =
+                                                        ui.fonts_mut(|fonts| {
+                                                            (
+                                                                gdi_line.unwrap_or_else(|| {
+                                                                    fonts.row_height(&font)
+                                                                }),
+                                                                thumbnail_lines(
+                                                                    &caption,
+                                                                    thumb,
+                                                                    4,
+                                                                    &mut |c| {
+                                                                        fonts.glyph_width(&font, c)
+                                                                    },
+                                                                ),
+                                                            )
+                                                        });
+                                                    let (rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(
+                                                            thumb,
+                                                            lines.len() as f32
+                                                                * (line_height + 2.0),
+                                                        ),
+                                                        egui::Sense::hover(),
+                                                    );
                                                     for (i, line) in lines.iter().enumerate() {
-                                                        ui.painter().text(egui::pos2(rect.center().x, rect.top() + 2.0 + i as f32 * (line_height + 2.0)), egui::Align2::CENTER_TOP, line, font.clone(), name_color);
+                                                        ui.painter().text(
+                                                            egui::pos2(
+                                                                rect.center().x,
+                                                                rect.top()
+                                                                    + 2.0
+                                                                    + i as f32
+                                                                        * (line_height + 2.0),
+                                                            ),
+                                                            egui::Align2::CENTER_TOP,
+                                                            line,
+                                                            font.clone(),
+                                                            name_color,
+                                                        );
                                                     }
                                                 }
                                                 _ => {
@@ -909,17 +1465,47 @@ impl App {
                                             }
                                             // Original: for a fixed disk (kind 3) whose total size is known, a bar of width thumbnail size − 16 and height 4.
                                             // The total is FUN_007d7e6c(NXFORE, NXBACK, 0.3), and the used portion is (NXFORE, NXBACK, 0.5).
-                                            if let Some((_, 2 | 3 | 4, Some((free, total)))) = drive_info.as_ref().map(|(l, k, s)| (l, *k, *s)) {
+                                            if let Some((_, 2..=4, Some((free, total)))) =
+                                                drive_info.as_ref().map(|(l, k, s)| (l, *k, *s))
+                                            {
                                                 if total > 0 {
-                                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(thumb - 16.0, 8.0), egui::Sense::hover());
-                                                    let bar = egui::Rect::from_min_size(egui::pos2(rect.left(), rect.top() + 2.0), egui::vec2(thumb - 16.0, 4.0));
-                                                    let (fore, back) = match (original, original_fore) {
-                                                        (Some(o), Some(fore)) => (fore, o.back),
-                                                        _ => (ui.visuals().text_color(), ui.visuals().extreme_bg_color),
-                                                    };
-                                                    ui.painter().rect_filled(bar, 0.0, super::list_view::blend(fore, back, 0.3));
-                                                    let used = (total.saturating_sub(free) as u128 * 100 / total as u128) as f32;
-                                                    ui.painter().rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(((thumb - 16.0) * used / 100.0).floor(), 4.0)), 0.0, super::list_view::blend(fore, back, 0.5));
+                                                    let (rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(thumb - 16.0, 8.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let bar = egui::Rect::from_min_size(
+                                                        egui::pos2(rect.left(), rect.top() + 2.0),
+                                                        egui::vec2(thumb - 16.0, 4.0),
+                                                    );
+                                                    let (fore, back) =
+                                                        match (original, original_fore) {
+                                                            (Some(o), Some(fore)) => (fore, o.back),
+                                                            _ => (
+                                                                ui.visuals().text_color(),
+                                                                ui.visuals().extreme_bg_color,
+                                                            ),
+                                                        };
+                                                    ui.painter().rect_filled(
+                                                        bar,
+                                                        0.0,
+                                                        super::list_view::blend(fore, back, 0.3),
+                                                    );
+                                                    let used = (total.saturating_sub(free) as u128
+                                                        * 100
+                                                        / total as u128)
+                                                        as f32;
+                                                    ui.painter().rect_filled(
+                                                        egui::Rect::from_min_size(
+                                                            bar.min,
+                                                            egui::vec2(
+                                                                ((thumb - 16.0) * used / 100.0)
+                                                                    .floor(),
+                                                                4.0,
+                                                            ),
+                                                        ),
+                                                        0.0,
+                                                        super::list_view::blend(fore, back, 0.5),
+                                                    );
                                                 }
                                             }
                                         },
@@ -931,12 +1517,35 @@ impl App {
                             if thumbnails && original.is_some() && cursor_row && !entry.drive {
                                 let font = egui::TextStyle::Body.resolve(ui.style());
                                 let (shortened, galleys) = ui.fonts_mut(|fonts| {
-                                    let shortened = thumbnail_lines(&caption, thumb, 4, &mut |c| fonts.glyph_width(&font, c)).concat() != caption;
+                                    let shortened = thumbnail_lines(&caption, thumb, 4, &mut |c| {
+                                        fonts.glyph_width(&font, c)
+                                    })
+                                    .concat()
+                                        != caption;
                                     let galleys: Vec<_> = if shortened {
-                                        super::panes::word_break_lines(&entry.name, thumb, &mut |s| fonts.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x)
-                                            .into_iter()
-                                            .map(|line| fonts.layout_no_wrap(line, font.clone(), Color32::PLACEHOLDER))
-                                            .collect()
+                                        super::panes::word_break_lines(
+                                            &entry.name,
+                                            thumb,
+                                            &mut |s| {
+                                                fonts
+                                                    .layout_no_wrap(
+                                                        s.to_owned(),
+                                                        font.clone(),
+                                                        Color32::PLACEHOLDER,
+                                                    )
+                                                    .size()
+                                                    .x
+                                            },
+                                        )
+                                        .into_iter()
+                                        .map(|line| {
+                                            fonts.layout_no_wrap(
+                                                line,
+                                                font.clone(),
+                                                Color32::PLACEHOLDER,
+                                            )
+                                        })
+                                        .collect()
                                     } else {
                                         Vec::new()
                                     };
@@ -945,35 +1554,74 @@ impl App {
                                 if shortened {
                                     // NDR cell: outer margin 5, image thumb, text first line is 2 below it.
                                     let text_top = response.rect.top() + 5.0 + thumb + 2.0;
-                                    *self.thumb_tip.borrow_mut() = Some((index, row, response.rect, text_top, thumb, galleys));
+                                    *self.thumb_tip.borrow_mut() =
+                                        Some((index, row, response.rect, text_top, thumb, galleys));
                                 }
                             }
                             if let (Some(slot), Some(o)) = (focus_slot, original) {
                                 // The bar height is measured from that item's text height (GetThumbnailTextHeight).
                                 let font = egui::TextStyle::Body.resolve(ui.style());
                                 let text_height = ui.fonts_mut(|fonts| {
-                                    let line_height = gdi_line.unwrap_or_else(|| fonts.row_height(&font));
-                                    thumbnail_text_height(&caption, thumb, 4, 2.0, line_height, entry.drive, &mut |c| fonts.glyph_width(&font, c))
+                                    let line_height =
+                                        gdi_line.unwrap_or_else(|| fonts.row_height(&font));
+                                    thumbnail_text_height(
+                                        &caption,
+                                        thumb,
+                                        4,
+                                        2.0,
+                                        line_height,
+                                        entry.drive,
+                                        &mut |c| fonts.glyph_width(&font, c),
+                                    )
                                 });
-                                let (top, bottom, line) = o.thumbnail_focus(cursor_row,marked,list_focused);
-                                let bar = super::skin_pane::thumbnail_focus_rect(response.rect, thumb, text_height);
-                                ui.painter().set(slot, egui::Shape::Vec(super::skin_pane::rounded_gradient_shapes(bar, 4.0, top, bottom, line)));
+                                let (top, bottom, line) =
+                                    o.thumbnail_focus(cursor_row, marked, list_focused);
+                                let bar = super::skin_pane::thumbnail_focus_rect(
+                                    response.rect,
+                                    thumb,
+                                    text_height,
+                                );
+                                ui.painter().set(
+                                    slot,
+                                    egui::Shape::Vec(super::skin_pane::rounded_gradient_shapes(
+                                        bar, 4.0, top, bottom, line,
+                                    )),
+                                );
                             }
                             // Original MouseDown (style 3): the skin theme handles the cursor, Shift, and Ctrl on press (no display column or drag-select).
-                            if original_click && super::panes::original_thumbnail_press(&mut self.panes[index], row, response.rect, ui) {
+                            if original_click
+                                && super::panes::original_thumbnail_press(
+                                    &mut self.panes[index],
+                                    row,
+                                    response.rect,
+                                    ui,
+                                )
+                            {
                                 activate = true;
                             }
                             if response.secondary_clicked() {
                                 activate = true;
                                 let pane = &mut self.panes[index];
-                                super::panes::row_pressed(pane, row, egui::Modifiers::NONE, true, original_click);
+                                super::panes::row_pressed(
+                                    pane,
+                                    row,
+                                    egui::Modifiers::NONE,
+                                    true,
+                                    original_click,
+                                );
                             }
                             if response.clicked() {
                                 activate = true;
                                 if !original_click {
                                     let modifiers = ui.input(|i| i.modifiers);
                                     let pane = &mut self.panes[index];
-                                    super::panes::row_pressed(pane, row, modifiers, false, original_click);
+                                    super::panes::row_pressed(
+                                        pane,
+                                        row,
+                                        modifiers,
+                                        false,
+                                        original_click,
+                                    );
                                 }
                             }
                             if super::panes::windows_double_clicked(&response) {
@@ -986,9 +1634,10 @@ impl App {
                                 super::skin_pane::request_pane_menu(ui.ctx(), index);
                             }
                         }
-                    });
-                }
-            });
+                    },
+                );
+            }
+        });
         if let (Some(bar_width), Some(skin)) = (skin_bar, &skin) {
             let needs = output.content_size.y > output.inner_rect.height() + 0.5;
             if ui.data(|d| d.get_temp::<bool>(bar_flag)) != Some(needs) {
@@ -998,8 +1647,21 @@ impl App {
             if needs {
                 // Original UpdateScrollBar (style 3): one line per button press.
                 let inner = output.inner_rect;
-                let bar = egui::Rect::from_min_max(egui::pos2(inner.right() - bar_width, inner.top()), inner.max);
-                if let Some(next) = self.skin_vertical_scrollbar(ui, &ctx, skin, bar_flag.with("bar"), bar, output.state.offset.y, output.content_size.y, inner.height(), stride) {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(inner.right() - bar_width, inner.top()),
+                    inner.max,
+                );
+                if let Some(next) = self.skin_vertical_scrollbar(
+                    ui,
+                    &ctx,
+                    skin,
+                    bar_flag.with("bar"),
+                    bar,
+                    output.state.offset.y,
+                    output.content_size.y,
+                    inner.height(),
+                    stride,
+                ) {
                     let mut state = output.state;
                     state.offset.y = next;
                     state.store(ui.ctx(), output.id);
@@ -1016,30 +1678,49 @@ impl App {
     /// cached rows contain both the painter's and keyboard's expansion flags.
     /// Compare the actual open set so every expansion path (including drag
     /// hover and keyboard) invalidates the cache without a separate counter.
-    pub(super) fn cached_pane_tree_rows(&mut self, index: usize) -> Arc<[(ndr::shell_tree::ShellNode, usize, bool, bool)]> {
+    pub(super) fn cached_pane_tree_rows(
+        &mut self,
+        index: usize,
+    ) -> Arc<[(ndr::shell_tree::ShellNode, usize, bool, bool)]> {
         use ndr::shell_tree::{ShellNode, Special, key_identity};
         let pane = &self.panes[index];
-        if pane.tree_rows_key.as_ref().is_some_and(|(revision, hidden, open)| {
-            *revision == self.tree_cache_revision && *hidden == pane.show_hidden && *open == pane.tree_open
-        }) {
+        if pane
+            .tree_rows_key
+            .as_ref()
+            .is_some_and(|(revision, hidden, open)| {
+                *revision == self.tree_cache_revision
+                    && *hidden == pane.show_hidden
+                    && *open == pane.tree_open
+            })
+        {
             return Arc::clone(&pane.tree_rows);
         }
         if self.shell_desktop.is_none() {
             self.shell_desktop = Some(ndr::shell_tree::desktop().unwrap_or(ShellNode {
-                key: PathBuf::new(), name: self.catalog("RES.FUNC_GOTODESKTOP", "바탕 화면", "Desktop"),
-                path: None, has_children: true, special: Special::None, ghosted: false,
+                key: PathBuf::new(),
+                name: self.catalog("RES.FUNC_GOTODESKTOP", "바탕 화면", "Desktop"),
+                path: None,
+                has_children: true,
+                special: Special::None,
+                ghosted: false,
             }));
         }
         let pane = &self.panes[index];
-        let expanded: HashSet<String> = pane.tree_open.iter().map(|key| key_identity(key)).collect();
+        let expanded: HashSet<String> =
+            pane.tree_open.iter().map(|key| key_identity(key)).collect();
         let hidden = pane.show_hidden;
         let mut rows = Vec::with_capacity(pane.tree_rows.len());
         let mut positions = HashMap::with_capacity(pane.tree_rows.len());
         let mut missing = Vec::new();
         fn walk(
-            app: &App, hidden: bool, node: &ShellNode, depth: usize,
-            expanded: &HashSet<String>, rows: &mut Vec<(ShellNode, usize, bool, bool)>,
-            positions: &mut HashMap<String, usize>, missing: &mut Vec<PathBuf>,
+            app: &App,
+            hidden: bool,
+            node: &ShellNode,
+            depth: usize,
+            expanded: &HashSet<String>,
+            rows: &mut Vec<(ShellNode, usize, bool, bool)>,
+            positions: &mut HashMap<String, usize>,
+            missing: &mut Vec<PathBuf>,
         ) {
             let identity = key_identity(&node.key);
             let open = expanded.contains(&identity);
@@ -1052,14 +1733,32 @@ impl App {
             }
             if let Some(children) = children {
                 for child in children {
-                    walk(app, hidden, child, depth + 1, expanded, rows, positions, missing);
+                    walk(
+                        app,
+                        hidden,
+                        child,
+                        depth + 1,
+                        expanded,
+                        rows,
+                        positions,
+                        missing,
+                    );
                 }
             } else {
                 missing.push(node.key.clone());
             }
         }
         if let Some(root) = self.shell_desktop.as_ref() {
-            walk(self, hidden, root, 0, &expanded, &mut rows, &mut positions, &mut missing);
+            walk(
+                self,
+                hidden,
+                root,
+                0,
+                &expanded,
+                &mut rows,
+                &mut positions,
+                &mut missing,
+            );
         }
         let rows: Arc<[_]> = rows.into();
         let pane = &mut self.panes[index];
@@ -1075,26 +1774,40 @@ impl App {
 
     /// When selected (FUN_0048e320), Control Panel opens control.exe, the Recycle Bin opens via the shell (FUN_00432fe4), virtual folders open via the shell, and a folder navigates that pane.
     pub(super) fn pane_tree_ui(&mut self, ui: &mut egui::Ui, index: usize, rect: egui::Rect) {
-        if self.panes[index].remote.is_some() { return self.remote_tree_ui(ui,index,rect); }
+        if self.panes[index].remote.is_some() {
+            return self.remote_tree_ui(ui, index, rect);
+        }
         use ndr::shell_tree::{ShellNode, same_key};
         // FUN_0048e1ac: background = list Color (NXBACK), text = GetBasic(1) (NXFORE).
         // Selected row: VCL TCustomTreeView drawing sets the selected item's (CDIS_SELECTED) brush to clHighlight, and FUN_006c9388(tree, 0) =
         // HideSelection off (TVS_SHOWSELALWAYS), so this holds even without focus. OnCustomDrawItem FUN_0048e104 sets the selected item's text color: if the tree background
         // (Color, +0x7c) is black (0), white (focused 0xFEFEFE, otherwise 0xFFFFFF); otherwise the tree font color (NXFORE).
         // Fix: previously it drew NXFORE text on an NXSELECT background (the original uses the system highlight color).
-        let (background, text) = (self.basic_list_color("NXBACK"), self.basic_list_color("NXFORE"));
+        let (background, text) = (
+            self.basic_list_color("NXBACK"),
+            self.basic_list_color("NXFORE"),
+        );
         let tree_focused = self.tree_focus == Some(index);
-        let (selection_box, selected_text) = tree_selection_colors(background, text, native::system_color(13), tree_focused);
+        let (selection_box, selected_text) =
+            tree_selection_colors(background, text, native::system_color(13), tree_focused);
         ui.painter().rect_filled(rect, 0.0, background);
         let path = self.panes[index].path.clone();
-        let local = self.panes[index].archive.is_none() && self.panes[index].remote.is_none() && !super::panes::is_drives(&path);
+        let local = self.panes[index].archive.is_none()
+            && self.panes[index].remote.is_none()
+            && !super::panes::is_drives(&path);
         // SetPath: when the location changes, expand from the desktop down to that folder (My Computer → drives → …) and scroll so that row is visible.
         // Original SetPathFromID (0x7ee894, reached from SetPath 0x7ee768 via the Desktop's ParseDisplayName): skipped while already updating or when the selected folder is that folder; otherwise expands
         // every ancestor node that exists (FolderExists), selects the target (or the deepest ancestor found) and makes it visible.
         if local && self.panes[index].tree_synced.as_ref() != Some(&path) {
-            if !self.panes[index].tree_row_positions.contains_key(&ndr::shell_tree::key_identity(&path)) {
-                let mut expanded: HashSet<String> = self.panes[index].tree_open.iter()
-                    .map(|key| ndr::shell_tree::key_identity(key)).collect();
+            if !self.panes[index]
+                .tree_row_positions
+                .contains_key(&ndr::shell_tree::key_identity(&path))
+            {
+                let mut expanded: HashSet<String> = self.panes[index]
+                    .tree_open
+                    .iter()
+                    .map(|key| ndr::shell_tree::key_identity(key))
+                    .collect();
                 for key in ndr::shell_tree::ancestors(&path) {
                     if expanded.insert(ndr::shell_tree::key_identity(&key)) {
                         self.panes[index].tree_open.insert(key);
@@ -1107,11 +1820,19 @@ impl App {
         }
         let old_rows = Arc::clone(&self.panes[index].tree_rows);
         let rows = self.cached_pane_tree_rows(index);
-        let font = egui::FontId::new(self.tree_font_size, egui::FontFamily::Name(super::TREE_FONT_FAMILY.into()));
+        let font = egui::FontId::new(
+            self.tree_font_size,
+            egui::FontFamily::Name(super::TREE_FONT_FAMILY.into()),
+        );
         let row_height = (ui.fonts_mut(|f| f.row_height(&font)).ceil() + 2.0).max(18.0);
         // The tree's own area stops 1 px before the right edge, where FUN_0048e2e0 draws the lframetree line (width - 1); the scroll bar ends next to it.
         let inner_rect = rect.with_max_x(rect.right() - 1.0);
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("ndr-pane-tree", index)).max_rect(inner_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("ndr-pane-tree", index))
+                .max_rect(inner_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
         child.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
         // show_rows includes the parent spacing in its virtualized stride.
         child.spacing_mut().item_spacing.y = 0.0;
@@ -1124,54 +1845,116 @@ impl App {
         let mut drop_rows: Vec<(usize, egui::Rect, PathBuf)> = Vec::new();
         let mut tree_rows_for_drop: Vec<(usize, egui::Rect, PathBuf, PathBuf, bool)> = Vec::new();
         // While the subfolders are still being read there is no selected row, so defer scrolling until that row appears.
-        let selected_key = self.panes[index].tree_selected.clone().or_else(|| local.then(|| path.clone()));
-        let selected_line = selected_key.as_ref().and_then(|key| self.panes[index].tree_row_positions.get(&ndr::shell_tree::key_identity(key)).copied());
-        let mut area = egui::ScrollArea::both().id_salt(("ndr-pane-tree-scroll", index)).auto_shrink([false, false]).max_height(rect.height());
+        let selected_key = self.panes[index]
+            .tree_selected
+            .clone()
+            .or_else(|| local.then(|| path.clone()));
+        let selected_line = selected_key.as_ref().and_then(|key| {
+            self.panes[index]
+                .tree_row_positions
+                .get(&ndr::shell_tree::key_identity(key))
+                .copied()
+        });
+        let mut area = egui::ScrollArea::both()
+            .id_salt(("ndr-pane-tree-scroll", index))
+            .auto_shrink([false, false])
+            .max_height(rect.height());
         let scroll_id = child.make_persistent_id(egui::Id::new(("ndr-pane-tree-scroll", index)));
-        let previous = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(egui::Vec2::ZERO, |s| s.offset);
+        let previous = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+            .map_or(egui::Vec2::ZERO, |s| s.offset);
         let pane = &mut self.panes[index];
         let mut offset = previous;
         let viewport = if pane.tree_viewport == egui::Vec2::ZERO {
             (inner_rect.size() - egui::Vec2::splat(17.0)).max(egui::Vec2::splat(1.0))
-        } else { pane.tree_viewport.min(inner_rect.size()).max(egui::Vec2::splat(1.0)) };
+        } else {
+            pane.tree_viewport
+                .min(inner_rect.size())
+                .max(egui::Vec2::splat(1.0))
+        };
         // Keep the top node and fractional offset when shell results change
         // the flattened row positions above the viewport.
-        if pane.tree_row_height > 0.0 && (!Arc::ptr_eq(&old_rows, &rows) || pane.tree_row_height != row_height) {
-            offset.y = tree_anchored_offset(&old_rows, &pane.tree_row_positions, previous.y, pane.tree_row_height, row_height);
+        if pane.tree_row_height > 0.0
+            && (!Arc::ptr_eq(&old_rows, &rows) || pane.tree_row_height != row_height)
+        {
+            offset.y = tree_anchored_offset(
+                &old_rows,
+                &pane.tree_row_positions,
+                previous.y,
+                pane.tree_row_height,
+                row_height,
+            );
         }
         if pane.tree_drag_scroll != 0 {
-            offset.y = (offset.y + std::mem::take(&mut pane.tree_drag_scroll) as f32 * row_height).max(0.0);
+            offset.y = (offset.y + std::mem::take(&mut pane.tree_drag_scroll) as f32 * row_height)
+                .max(0.0);
         } else if pane.tree_scroll_to {
             if let Some(line) = selected_line {
-                offset.y = tree_reveal_axis(offset.y, viewport.y, line as f32 * row_height, row_height);
+                offset.y =
+                    tree_reveal_axis(offset.y, viewport.y, line as f32 * row_height, row_height);
                 let left = ((rows[line].1 as f32 - 1.0) * TREE_INDENT + 21.0).max(0.0);
                 offset.x = tree_reveal_axis(offset.x, viewport.x, left, 42.0_f32.min(viewport.x));
                 pane.tree_scroll_to = false;
             }
         }
-        if offset.x != previous.x { area = area.horizontal_scroll_offset(offset.x); }
-        if offset.y != previous.y { area = area.vertical_scroll_offset(offset.y); }
+        if offset.x != previous.x {
+            area = area.horizontal_scroll_offset(offset.x);
+        }
+        if offset.y != previous.y {
+            area = area.vertical_scroll_offset(offset.y);
+        }
         // Avoid horizontal extent jumping as long labels leave the
         // virtualized viewport. For huge trees learn widths incrementally.
         let font_key = self.tree_font_name.as_deref().unwrap_or_default();
         let width_key = format!("{font_key}|{}|{}", font.size, child.pixels_per_point());
-        let mut content_width = pane.tree_width.as_ref().filter(|(key, _)| key == &width_key).map_or(0.0, |(_, width)| *width);
-        if pane.tree_width.as_ref().is_none_or(|(key, _)| key != &width_key) && rows.len() <= 2048 {
-            content_width = child.fonts_mut(|fonts| rows.iter().map(|(node, depth, ..)| {
-                let galley = fonts.layout_no_wrap(node.name.clone(), font.clone(), Color32::PLACEHOLDER);
-                (*depth as f32 - 1.0) * TREE_INDENT + 48.0 + galley.size().x
-            }).fold(0.0_f32, f32::max));
+        let mut content_width = pane
+            .tree_width
+            .as_ref()
+            .filter(|(key, _)| key == &width_key)
+            .map_or(0.0, |(_, width)| *width);
+        if pane
+            .tree_width
+            .as_ref()
+            .is_none_or(|(key, _)| key != &width_key)
+            && rows.len() <= 2048
+        {
+            content_width = child.fonts_mut(|fonts| {
+                rows.iter()
+                    .map(|(node, depth, ..)| {
+                        let galley = fonts.layout_no_wrap(
+                            node.name.clone(),
+                            font.clone(),
+                            Color32::PLACEHOLDER,
+                        );
+                        (*depth as f32 - 1.0) * TREE_INDENT + 48.0 + galley.size().x
+                    })
+                    .fold(0.0_f32, f32::max)
+            });
         }
         // Original TNXShellTreeView is a Windows TreeView with system scroll bars. Captured on Windows 11: a 17 px 0xF0F0F0 track with a 1 px white
         // edge toward the items and a 2 px 0x858585 thumb line 8 px in (7 px from the outer edge), horizontal bar alike. egui solid bars give the
         // thumb and the reserved width; the track is painted behind them below. Previously the tree used egui's floating bars (hidden until hovered).
         let (track, thumb, edge) = tree_scroll_colors(background);
-        let glyphs = [tree_glyph_color(background, false), tree_glyph_color(background, true)];
+        let glyphs = [
+            tree_glyph_color(background, false),
+            tree_glyph_color(background, true),
+        ];
         {
             let style = child.style_mut();
-            style.spacing.scroll = egui::style::ScrollStyle { floating: false, bar_width: 2.0, bar_inner_margin: 8.0, bar_outer_margin: 7.0, handle_min_length: 17.0, foreground_color: false, ..egui::style::ScrollStyle::solid() };
+            style.spacing.scroll = egui::style::ScrollStyle {
+                floating: false,
+                bar_width: 2.0,
+                bar_inner_margin: 8.0,
+                bar_outer_margin: 7.0,
+                handle_min_length: 17.0,
+                foreground_color: false,
+                ..egui::style::ScrollStyle::solid()
+            };
             style.visuals.extreme_bg_color = track;
-            for state in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active] {
+            for state in [
+                &mut style.visuals.widgets.inactive,
+                &mut style.visuals.widgets.hovered,
+                &mut style.visuals.widgets.active,
+            ] {
                 state.bg_fill = thumb;
                 state.corner_radius = egui::CornerRadius::same(1);
             }
@@ -1268,19 +2051,54 @@ impl App {
         });
         {
             let inner = scrolled.inner_rect;
-            let (vertical, horizontal) = (scrolled.content_size.y > inner.height() + 0.5, scrolled.content_size.x > inner.width() + 0.5);
+            let (vertical, horizontal) = (
+                scrolled.content_size.y > inner.height() + 0.5,
+                scrolled.content_size.x > inner.width() + 0.5,
+            );
             let bar = 17.0;
             let mut shapes = Vec::new();
             if vertical {
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + bar, inner.bottom())), 0.0, track));
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + 1.0, inner.bottom())), 0.0, edge));
+                shapes.push(egui::Shape::rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.right(), inner.top()),
+                        egui::pos2(inner.right() + bar, inner.bottom()),
+                    ),
+                    0.0,
+                    track,
+                ));
+                shapes.push(egui::Shape::rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.right(), inner.top()),
+                        egui::pos2(inner.right() + 1.0, inner.bottom()),
+                    ),
+                    0.0,
+                    edge,
+                ));
             }
             if horizontal {
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + bar)), 0.0, track));
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + 1.0)), 0.0, edge));
+                shapes.push(egui::Shape::rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.left(), inner.bottom()),
+                        egui::pos2(inner.right(), inner.bottom() + bar),
+                    ),
+                    0.0,
+                    track,
+                ));
+                shapes.push(egui::Shape::rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(inner.left(), inner.bottom()),
+                        egui::pos2(inner.right(), inner.bottom() + 1.0),
+                    ),
+                    0.0,
+                    edge,
+                ));
             }
             if vertical && horizontal {
-                shapes.push(egui::Shape::rect_filled(egui::Rect::from_min_size(inner.right_bottom(), egui::vec2(bar, bar)), 0.0, track));
+                shapes.push(egui::Shape::rect_filled(
+                    egui::Rect::from_min_size(inner.right_bottom(), egui::vec2(bar, bar)),
+                    0.0,
+                    track,
+                ));
             }
             child.painter().set(track_slot, egui::Shape::Vec(shapes));
         }
@@ -1289,7 +2107,11 @@ impl App {
         // Original FUN_0048e2e0 (tree panel drawing): a vertical line in the skin color (DAT_008d44c0 + 0x1c, conf.ini [List] lframetree) at the right edge (width − 1).
         if let Some(skin) = self.current_skin() {
             let color = super::skin_pane::skin_color(&skin, "lframetree", Color32::from_gray(0x3C));
-            ui.painter().vline(rect.right() - 0.5, rect.y_range(), egui::Stroke::new(1.0_f32, color));
+            ui.painter().vline(
+                rect.right() - 0.5,
+                rect.y_range(),
+                egui::Stroke::new(1.0_f32, color),
+            );
         }
         if let Some(path) = shell_menu {
             self.active = index;
@@ -1302,7 +2124,8 @@ impl App {
         {
             let pane = &mut self.panes[index];
             pane.tree_rect = Some(rect);
-            pane.tree_first = ((scrolled.state.offset.y / row_height).floor() as usize).min(rows.len().saturating_sub(1));
+            pane.tree_first = ((scrolled.state.offset.y / row_height).floor() as usize)
+                .min(rows.len().saturating_sub(1));
             pane.tree_viewport = scrolled.inner_rect.size();
             pane.tree_offset = scrolled.state.offset;
             pane.tree_row_height = row_height;
@@ -1350,10 +2173,18 @@ impl App {
             return;
         }
         let rows = &self.panes[index].tree_rows;
-        let Some(at) = rows.iter().position(|(node, ..)| same_key(&node.key, key)) else { return };
+        let Some(at) = rows.iter().position(|(node, ..)| same_key(&node.key, key)) else {
+            return;
+        };
         let depth = rows[at].1;
-        let selected = self.panes[index].tree_selected.clone().unwrap_or_else(|| self.panes[index].path.clone());
-        let inside = rows[at + 1..].iter().take_while(|(_, d, ..)| *d > depth).any(|(node, ..)| same_key(&node.key, &selected));
+        let selected = self.panes[index]
+            .tree_selected
+            .clone()
+            .unwrap_or_else(|| self.panes[index].path.clone());
+        let inside = rows[at + 1..]
+            .iter()
+            .take_while(|(_, d, ..)| *d > depth)
+            .any(|(node, ..)| same_key(&node.key, &selected));
         if inside {
             let node = rows[at].0.clone();
             self.tree_select(index, &node, ctx);
@@ -1363,13 +2194,24 @@ impl App {
     /// Original FUN_0048e320 (tree OnChange, TCustomTreeView +0x358): when the selected item changes, Control Panel (CSIDL_CONTROLS) opens control.exe,
     /// the Recycle Bin (CSIDL_BITBUCKET) opens via the shell (FUN_00432fe4), virtual folders open via the shell, and a folder navigates that pane to it.
     /// Original FUN_0048e530 (tree OnEnter): that pane becomes the active pane.
-    fn tree_select(&mut self, index: usize, node: &ndr::shell_tree::ShellNode, ctx: &egui::Context) {
+    fn tree_select(
+        &mut self,
+        index: usize,
+        node: &ndr::shell_tree::ShellNode,
+        ctx: &egui::Context,
+    ) {
         use ndr::shell_tree::{Special, same_key};
         self.active = index;
-        if matches!(node.special,Special::None) && !ndr::shell_tree::is_virtual(&node.key)
-            &&self.committed_local_pane(index){
-            if let Some(folder)=node.path.clone().filter(|p|!same_key(p,&self.panes[index].path)){
-                self.navigate(index,folder,true);
+        if matches!(node.special, Special::None)
+            && !ndr::shell_tree::is_virtual(&node.key)
+            && self.committed_local_pane(index)
+        {
+            if let Some(folder) = node
+                .path
+                .clone()
+                .filter(|p| !same_key(p, &self.panes[index].path))
+            {
+                self.navigate(index, folder, true);
                 return;
             }
         }
@@ -1384,9 +2226,16 @@ impl App {
                 }
             }
             Special::None => {
-                if let Some(folder) = node.path.clone().filter(|p| !same_key(p, &self.panes[index].path)) {
+                if let Some(folder) = node
+                    .path
+                    .clone()
+                    .filter(|p| !same_key(p, &self.panes[index].path))
+                {
                     self.navigate(index, folder.clone(), true);
-                    if self.panes[index].archive.is_none() && self.panes[index].remote.is_none() && same_key(&self.panes[index].path, &folder) {
+                    if self.panes[index].archive.is_none()
+                        && self.panes[index].remote.is_none()
+                        && same_key(&self.panes[index].path, &folder)
+                    {
                         self.panes[index].tree_synced = Some(self.panes[index].path.clone());
                     } else {
                         self.panes[index].tree_selected = None;
@@ -1402,8 +2251,16 @@ impl App {
     pub(super) fn tree_edit_due(&mut self, index: usize, now: Instant) -> Option<Duration> {
         use ndr::shell_tree::same_key;
         let (key, at) = self.panes[index].tree_label_click.clone()?;
-        let selected = self.panes[index].tree_selected.clone().unwrap_or_else(|| self.panes[index].path.clone());
-        let node = self.panes[index].tree_rows.iter().map(|(node, ..)| node).find(|node| same_key(&node.key, &key)).cloned();
+        let selected = self.panes[index]
+            .tree_selected
+            .clone()
+            .unwrap_or_else(|| self.panes[index].path.clone());
+        let node = self.panes[index]
+            .tree_rows
+            .iter()
+            .map(|(node, ..)| node)
+            .find(|node| same_key(&node.key, &key))
+            .cloned();
         let Some(node) = node.filter(|n| same_key(&n.key, &selected) && tree_renamable(n)) else {
             self.panes[index].tree_label_click = None;
             return None;
@@ -1425,9 +2282,16 @@ impl App {
     /// and a pane viewing that folder (or inside it) moves to the new path, while a pane viewing the parent is refreshed. An empty or identical name does nothing.
     pub(super) fn tree_rename_commit(&mut self, index: usize) {
         use ndr::shell_tree::same_key;
-        let Some((folder, text)) = self.panes[index].tree_edit.take() else { return };
-        let old = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(parent) = folder.parent().map(Path::to_path_buf) else { return };
+        let Some((folder, text)) = self.panes[index].tree_edit.take() else {
+            return;
+        };
+        let old = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(parent) = folder.parent().map(Path::to_path_buf) else {
+            return;
+        };
         if text.is_empty() || text == old {
             return;
         }
@@ -1440,14 +2304,20 @@ impl App {
             let text = path.to_string_lossy();
             let base = folder.to_string_lossy();
             let cut = base.len();
-            if text.len() < cut || !text.is_char_boundary(cut) || !ndr::names::equals_ignore_case(&text[..cut], &base) {
+            if text.len() < cut
+                || !text.is_char_boundary(cut)
+                || !ndr::names::equals_ignore_case(&text[..cut], &base)
+            {
                 return None;
             }
             let rest = &text[cut..];
-            (rest.is_empty() || rest.starts_with('\\')).then(|| PathBuf::from(format!("{}{rest}", target.to_string_lossy())))
+            (rest.is_empty() || rest.starts_with('\\'))
+                .then(|| PathBuf::from(format!("{}{rest}", target.to_string_lossy())))
         };
-        self.tree_cache.retain(|(key, _), _| !same_key(key, &parent) && moved(key).is_none());
-        self.tree_requests.retain(|(key, _), _| !same_key(key, &parent) && moved(key).is_none());
+        self.tree_cache
+            .retain(|(key, _), _| !same_key(key, &parent) && moved(key).is_none());
+        self.tree_requests
+            .retain(|(key, _), _| !same_key(key, &parent) && moved(key).is_none());
         self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
         for i in 0..self.panes.len() {
             let open: Vec<PathBuf> = self.panes[i].tree_open.iter().cloned().collect();
@@ -1478,7 +2348,9 @@ impl App {
         if self.tree_focus != Some(index) || !self.pane_tree_shown(index) {
             return false;
         }
-        if self.panes[index].remote.is_some() { return self.remote_tree_keys(ctx,index); }
+        if self.panes[index].remote.is_some() {
+            return self.remote_tree_keys(ctx, index);
+        }
         // A single arrow press should not clone the whole expanded folder
         // tree (including every ShellNode and PathBuf). Only the selected
         // node/key is cloned when a navigation action actually needs it.
@@ -1486,15 +2358,30 @@ impl App {
         if rows.is_empty() {
             return false;
         }
-        let selected = self.panes[index].tree_selected.as_deref()
+        let selected = self.panes[index]
+            .tree_selected
+            .as_deref()
             .unwrap_or(self.panes[index].path.as_path());
-        let current = rows.iter().position(|(node, ..)| same_key(&node.key, &selected));
+        let current = rows
+            .iter()
+            .position(|(node, ..)| same_key(&node.key, selected));
         let (key, typed) = ctx.input(|i| {
             let key = i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } if !modifiers.ctrl && !modifiers.alt => Some(*key),
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.ctrl && !modifiers.alt => Some(*key),
                 _ => None,
             });
-            let typed = i.events.iter().find_map(|e| if let egui::Event::Text(t) = e { t.chars().next() } else { None });
+            let typed = i.events.iter().find_map(|e| {
+                if let egui::Event::Text(t) = e {
+                    t.chars().next()
+                } else {
+                    None
+                }
+            });
             (key, typed.filter(|_| !i.modifiers.ctrl && !i.modifiers.alt))
         });
         let last = rows.len() - 1;
@@ -1523,7 +2410,9 @@ impl App {
                     self.tree_toggle(index, &key, ctx);
                     return true;
                 }
-                rows.get(at + 1).filter(|(_, d, ..)| *d == depth + 1).map(|_| at + 1)
+                rows.get(at + 1)
+                    .filter(|(_, d, ..)| *d == depth + 1)
+                    .map(|_| at + 1)
             }
             Some(egui::Key::Plus | egui::Key::Minus) => {
                 let (node, _, expandable, open) = &rows[at];
@@ -1535,9 +2424,13 @@ impl App {
             }
             Some(_) | None => {
                 // Letter: from the item after the current one (wrapping to the start at the end), find an item starting with that letter (TTreeView single-character incremental search).
-                let Some(c) = typed.filter(|c| !c.is_control() && *c != ' ') else { return false };
+                let Some(c) = typed.filter(|c| !c.is_control() && *c != ' ') else {
+                    return false;
+                };
                 let lower: String = c.to_lowercase().collect();
-                let hit = (1..=rows.len()).map(|step| (at + step) % rows.len()).find(|&i| rows[i].0.name.to_lowercase().starts_with(&lower));
+                let hit = (1..=rows.len())
+                    .map(|step| (at + step) % rows.len())
+                    .find(|&i| rows[i].0.name.to_lowercase().starts_with(&lower));
                 match hit {
                     Some(i) => Some(i),
                     None => return true,
@@ -1568,18 +2461,33 @@ impl App {
         let tx = self.async_tx.clone();
         thread::spawn(move || {
             let directories = ndr::shell_tree::children_checked(&path, show_hidden);
-            let _ = tx.send(AsyncResult::Tree { path, hidden: show_hidden, request, directories });
+            let _ = tx.send(AsyncResult::Tree {
+                path,
+                hidden: show_hidden,
+                request,
+                directories,
+            });
         });
     }
 
-    pub(super) fn apply_tree_children(&mut self, path: PathBuf, hidden: bool, request: u64, directories: impl Into<Option<Vec<ndr::shell_tree::ShellNode>>>) {
+    pub(super) fn apply_tree_children(
+        &mut self,
+        path: PathBuf,
+        hidden: bool,
+        request: u64,
+        directories: impl Into<Option<Vec<ndr::shell_tree::ShellNode>>>,
+    ) {
         let key = (path, hidden);
-        if self.tree_requests.get(&key) != Some(&request) { return; }
+        if self.tree_requests.get(&key) != Some(&request) {
+            return;
+        }
         self.tree_requests.remove(&key);
         // Keep visible data on a disconnected or failed provider. Only a
         // successful empty enumeration can remove a branch's old children.
-        let Some(directories)=directories.into()else{return;};
-        self.tree_cache_fetched.insert(key.clone(),Instant::now());
+        let Some(directories) = directories.into() else {
+            return;
+        };
+        self.tree_cache_fetched.insert(key.clone(), Instant::now());
         if self.tree_cache.get(&key) != Some(&directories) {
             self.tree_cache.insert(key, directories);
             self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
@@ -1588,61 +2496,139 @@ impl App {
 
     /// Keep active/visible shell branches, but bound disposable closed
     /// observations. No changes to the Windows Shell namespace semantics.
-    pub(super) fn prune_closed_tree_cache(&mut self){
+    pub(super) fn prune_closed_tree_cache(&mut self) {
         ndr::folder_index::shared().schedule_prune(Instant::now());
         use ndr::shell_tree::key_identity;
-        self.tree_cache_fetched.retain(|key,_|self.tree_cache.contains_key(key));
-        if self.tree_cache.is_empty(){return}
-        let mut protected=HashSet::new();
-        for (i,pane) in self.panes.iter().enumerate(){
-            if !self.settings.flag(if i==0{"ShowLeftFolderTree"}else{"ShowRightFolderTree"},false){continue}
-            protected.extend(pane.tree_open.iter().map(|p|(key_identity(p),pane.show_hidden)));
-            let first=pane.tree_first.min(pane.tree_rows.len());
-            let end=first.saturating_add(pane.tree_page).saturating_add(2).min(pane.tree_rows.len());
-            protected.extend(pane.tree_rows[first..end].iter().map(|(node,..)|(key_identity(&node.key),pane.show_hidden)));
-            protected.insert((key_identity(&pane.path),pane.show_hidden));
+        self.tree_cache_fetched
+            .retain(|key, _| self.tree_cache.contains_key(key));
+        if self.tree_cache.is_empty() {
+            return;
         }
-        let weight=|nodes:&Vec<ndr::shell_tree::ShellNode>|nodes.iter().fold(nodes.capacity()*std::mem::size_of::<ndr::shell_tree::ShellNode>(),|n,node|{
-            n.saturating_add(node.name.capacity()).saturating_add(node.key.capacity()).saturating_add(node.path.as_ref().map_or(0,PathBuf::capacity))
-        });
-        let mut total=0usize;let mut retired=Vec::new();
-        let now=Instant::now();
-        for (key,nodes) in &self.tree_cache{
-            let bytes=weight(nodes);total=total.saturating_add(bytes);
-            if self.tree_requests.contains_key(key)||protected.contains(&(key_identity(&key.0),key.1)){continue}
-            retired.push((self.tree_cache_fetched.get(key).copied().unwrap_or(now),bytes,key.clone()));
+        let mut protected = HashSet::new();
+        for (i, pane) in self.panes.iter().enumerate() {
+            if !self.settings.flag(
+                if i == 0 {
+                    "ShowLeftFolderTree"
+                } else {
+                    "ShowRightFolderTree"
+                },
+                false,
+            ) {
+                continue;
+            }
+            protected.extend(
+                pane.tree_open
+                    .iter()
+                    .map(|p| (key_identity(p), pane.show_hidden)),
+            );
+            let first = pane.tree_first.min(pane.tree_rows.len());
+            let end = first
+                .saturating_add(pane.tree_page)
+                .saturating_add(2)
+                .min(pane.tree_rows.len());
+            protected.extend(
+                pane.tree_rows[first..end]
+                    .iter()
+                    .map(|(node, ..)| (key_identity(&node.key), pane.show_hidden)),
+            );
+            protected.insert((key_identity(&pane.path), pane.show_hidden));
         }
-        retired.sort_by_key(|(at,..)|*at);
-        let mut changed=false;
-        for (at,bytes,key) in retired{
-            if total<=16*1024*1024&&self.tree_cache.len()<=512&&now.saturating_duration_since(at)<Duration::from_secs(60){break}
-            if self.tree_cache.remove(&key).is_some(){total=total.saturating_sub(bytes);changed=true;}
+        let weight = |nodes: &Vec<ndr::shell_tree::ShellNode>| {
+            nodes.iter().fold(
+                nodes.capacity() * std::mem::size_of::<ndr::shell_tree::ShellNode>(),
+                |n, node| {
+                    n.saturating_add(node.name.capacity())
+                        .saturating_add(node.key.capacity())
+                        .saturating_add(node.path.as_ref().map_or(0, PathBuf::capacity))
+                },
+            )
+        };
+        let mut total = 0usize;
+        let mut retired = Vec::new();
+        let now = Instant::now();
+        for (key, nodes) in &self.tree_cache {
+            let bytes = weight(nodes);
+            total = total.saturating_add(bytes);
+            if self.tree_requests.contains_key(key)
+                || protected.contains(&(key_identity(&key.0), key.1))
+            {
+                continue;
+            }
+            retired.push((
+                self.tree_cache_fetched.get(key).copied().unwrap_or(now),
+                bytes,
+                key.clone(),
+            ));
+        }
+        retired.sort_by_key(|(at, ..)| *at);
+        let mut changed = false;
+        for (at, bytes, key) in retired {
+            if total <= 16 * 1024 * 1024
+                && self.tree_cache.len() <= 512
+                && now.saturating_duration_since(at) < Duration::from_secs(60)
+            {
+                break;
+            }
+            if self.tree_cache.remove(&key).is_some() {
+                total = total.saturating_sub(bytes);
+                changed = true;
+            }
             self.tree_cache_fetched.remove(&key);
         }
-        if changed{self.tree_cache_revision=self.tree_cache_revision.wrapping_add(1);}
+        if changed {
+            self.tree_cache_revision = self.tree_cache_revision.wrapping_add(1);
+        }
     }
 
     pub(super) fn refresh_tree_children(&mut self, path: &Path) {
         ndr::folder_index::shared().invalidate(path);
         use ndr::shell_tree::same_key;
-        let mut affected: HashSet<_> = self.tree_cache.keys().chain(self.tree_requests.keys())
-            .filter(|(key, _)| same_key(key, path)).cloned().collect();
+        let mut affected: HashSet<_> = self
+            .tree_cache
+            .keys()
+            .chain(self.tree_requests.keys())
+            .filter(|(key, _)| same_key(key, path))
+            .cloned()
+            .collect();
         // A selected leaf can acquire its first child during a file
         // operation. Refresh its shell hint even if never expanded.
         let identity = ndr::shell_tree::key_identity(path);
         let mut displayed = HashSet::new();
         for (index, pane) in self.panes.iter().enumerate() {
-            if !self.settings.flag(if index == 0 {"ShowLeftFolderTree"} else {"ShowRightFolderTree"}, false) { continue; }
-            if let Some((node, ..)) = pane.tree_row_positions.get(&identity).and_then(|&row| pane.tree_rows.get(row)) {
+            if !self.settings.flag(
+                if index == 0 {
+                    "ShowLeftFolderTree"
+                } else {
+                    "ShowRightFolderTree"
+                },
+                false,
+            ) {
+                continue;
+            }
+            if let Some((node, ..)) = pane
+                .tree_row_positions
+                .get(&identity)
+                .and_then(|&row| pane.tree_rows.get(row))
+            {
                 let key = (node.key.clone(), pane.show_hidden);
                 displayed.insert(key.clone());
                 affected.insert(key);
             }
         }
         for key in affected {
-            let visible = displayed.contains(&key) || self.panes.iter().enumerate().any(|(index, pane)|
-                pane.show_hidden == key.1 && self.settings.flag(if index == 0 {"ShowLeftFolderTree"} else {"ShowRightFolderTree"}, false)
-                && pane.tree_open.iter().any(|open| same_key(open, &key.0)));
+            let visible = displayed.contains(&key)
+                || self.panes.iter().enumerate().any(|(index, pane)| {
+                    pane.show_hidden == key.1
+                        && self.settings.flag(
+                            if index == 0 {
+                                "ShowLeftFolderTree"
+                            } else {
+                                "ShowRightFolderTree"
+                            },
+                            false,
+                        )
+                        && pane.tree_open.iter().any(|open| same_key(open, &key.0))
+                });
             // Superseded replies cannot overwrite the refreshed tree.
             self.tree_requests.remove(&key);
             if visible {
@@ -1656,7 +2642,12 @@ impl App {
 
 /// Items in the pane folder tree whose name can be edited: filesystem folders that have a parent (excluding drive roots and virtual folders).
 pub(super) fn tree_renamable(node: &ndr::shell_tree::ShellNode) -> bool {
-    node.special == ndr::shell_tree::Special::None && !ndr::shell_tree::is_virtual(&node.key) && node.path.as_ref().is_some_and(|p| p.parent().is_some() && p.file_name().is_some())
+    node.special == ndr::shell_tree::Special::None
+        && !ndr::shell_tree::is_virtual(&node.key)
+        && node
+            .path
+            .as_ref()
+            .is_some_and(|p| p.parent().is_some() && p.file_name().is_some())
 }
 
 /// Pane folder-tree selected row, as the running original draws it (themed TTreeView on the list background): with the keyboard focus in the
@@ -1664,11 +2655,33 @@ pub(super) fn tree_renamable(node: &ndr::shell_tree::ShellNode) -> bool {
 /// border; without the focus no box at all. Text: OnCustomDrawItem FUN_0048e104 sets white on a black background (0xFEFEFE focused,
 /// 0xFFFFFF otherwise), else the tree font color. Returns (Some((fill, border)) when a box is drawn, text color).
 /// Fixed: previously a solid highlight bar was drawn whether or not the tree had the focus.
-pub(super) fn tree_selection_colors(background: Color32, fore: Color32, highlight: (u8, u8, u8), focused: bool) -> (Option<(Color32, Color32)>, Color32) {
+pub(super) fn tree_selection_colors(
+    background: Color32,
+    fore: Color32,
+    highlight: (u8, u8, u8),
+    focused: bool,
+) -> (Option<(Color32, Color32)>, Color32) {
     let (r, g, b) = highlight;
     let blend = |c: u8, bg: u8| ((c as f32 * 0.24) + (bg as f32 * 0.76)).round() as u8;
-    let text = if background == Color32::BLACK { if focused { Color32::from_gray(0xFE) } else { Color32::WHITE } } else { fore };
-    let boxed = focused.then(|| (Color32::from_rgb(blend(r, background.r()), blend(g, background.g()), blend(b, background.b())), Color32::from_rgb(r, g, b)));
+    let text = if background == Color32::BLACK {
+        if focused {
+            Color32::from_gray(0xFE)
+        } else {
+            Color32::WHITE
+        }
+    } else {
+        fore
+    };
+    let boxed = focused.then(|| {
+        (
+            Color32::from_rgb(
+                blend(r, background.r()),
+                blend(g, background.g()),
+                blend(b, background.b()),
+            ),
+            Color32::from_rgb(r, g, b),
+        )
+    });
     (boxed, text)
 }
 
@@ -1676,40 +2689,74 @@ pub(super) fn tree_selection_colors(background: Color32, fore: Color32, highligh
 fn tree_contrast_ink(background: Color32) -> Color32 {
     let linear = |v: u8| {
         let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
     };
-    let luminance = 0.2126 * linear(background.r()) + 0.7152 * linear(background.g()) + 0.0722 * linear(background.b());
-    if luminance > 0.179 { Color32::BLACK } else { Color32::WHITE }
+    let luminance = 0.2126 * linear(background.r())
+        + 0.7152 * linear(background.g())
+        + 0.0722 * linear(background.b());
+    if luminance > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 fn tree_mix(background: Color32, ink: Color32, alpha: f32) -> Color32 {
-    let mix = |bg: u8, fg: u8| (f32::from(bg) * (1.0 - alpha) + f32::from(fg) * alpha).round() as u8;
-    Color32::from_rgb(mix(background.r(), ink.r()), mix(background.g(), ink.g()), mix(background.b(), ink.b()))
+    let mix =
+        |bg: u8, fg: u8| (f32::from(bg) * (1.0 - alpha) + f32::from(fg) * alpha).round() as u8;
+    Color32::from_rgb(
+        mix(background.r(), ink.r()),
+        mix(background.g(), ink.g()),
+        mix(background.b(), ink.b()),
+    )
 }
 
 pub(super) fn tree_scroll_colors(background: Color32) -> (Color32, Color32, Color32) {
     let ink = tree_contrast_ink(background);
     // Preserve the original thin solid scrollbar geometry, but no
     // hard-coded white track/edge in dark or customized palettes.
-    (tree_mix(background, ink, 0.07), tree_mix(background, ink, 0.56), tree_mix(background, ink, 0.18))
+    (
+        tree_mix(background, ink, 0.07),
+        tree_mix(background, ink, 0.56),
+        tree_mix(background, ink, 0.18),
+    )
 }
 
 pub(super) fn tree_glyph_color(background: Color32, open: bool) -> Color32 {
-    tree_mix(background, tree_contrast_ink(background), if open { 0.94 } else { 0.86 })
+    tree_mix(
+        background,
+        tree_contrast_ink(background),
+        if open { 0.94 } else { 0.86 },
+    )
 }
 
 /// Minimal pixel adjustment to reveal the requested span. An already
 /// visible row stays exactly where it is, including fractional offsets.
 pub(super) fn tree_reveal_axis(offset: f32, viewport: f32, start: f32, length: f32) -> f32 {
     let length = length.min(viewport);
-    if start < offset { start.max(0.0) }
-    else if start + length > offset + viewport { (start + length - viewport).max(0.0) }
-    else { offset }
+    if start < offset {
+        start.max(0.0)
+    } else if start + length > offset + viewport {
+        (start + length - viewport).max(0.0)
+    } else {
+        offset
+    }
 }
 
-pub(super) fn tree_anchored_offset(old: &[(ndr::shell_tree::ShellNode, usize, bool, bool)],
-    positions: &HashMap<String, usize>, offset: f32, old_stride: f32, new_stride: f32) -> f32 {
-    if old.is_empty() || old_stride <= 0.0 { return offset; }
+pub(super) fn tree_anchored_offset(
+    old: &[(ndr::shell_tree::ShellNode, usize, bool, bool)],
+    positions: &HashMap<String, usize>,
+    offset: f32,
+    old_stride: f32,
+    new_stride: f32,
+) -> f32 {
+    if old.is_empty() || old_stride <= 0.0 {
+        return offset;
+    }
     let first = ((offset / old_stride).floor() as usize).min(old.len() - 1);
     let fraction = (offset / old_stride - first as f32).clamp(0.0, 1.0);
     if let Some(&new) = positions.get(&ndr::shell_tree::key_identity(&old[first].0.key)) {
@@ -1734,7 +2781,6 @@ pub(super) fn tree_anchored_offset(old: &[(ndr::shell_tree::ShellNode, usize, bo
     0.0
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1743,11 +2789,26 @@ mod tests {
     fn pane_tree_selection_follows_the_captured_original() {
         let highlight = (0, 0x78, 0xD4);
         // Focused on black: fill 001C33 (24 %) and a 0078D4 border, text 0xFEFEFE (pixels measured in the running original).
-        assert_eq!(tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, true), (Some((Color32::from_rgb(0, 0x1D, 0x33), Color32::from_rgb(0, 0x78, 0xD4))), Color32::from_gray(0xFE)));
+        assert_eq!(
+            tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, true),
+            (
+                Some((
+                    Color32::from_rgb(0, 0x1D, 0x33),
+                    Color32::from_rgb(0, 0x78, 0xD4)
+                )),
+                Color32::from_gray(0xFE)
+            )
+        );
         // Not focused: no box, white text.
-        assert_eq!(tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, false), (None, Color32::WHITE));
+        assert_eq!(
+            tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, false),
+            (None, Color32::WHITE)
+        );
         // Other backgrounds keep the tree font color.
-        assert_eq!(tree_selection_colors(Color32::WHITE, Color32::from_rgb(1, 2, 3), highlight, false).1, Color32::from_rgb(1, 2, 3));
+        assert_eq!(
+            tree_selection_colors(Color32::WHITE, Color32::from_rgb(1, 2, 3), highlight, false).1,
+            Color32::from_rgb(1, 2, 3)
+        );
         // The old black-on-black open arrow is intentionally superseded.
         assert!(tree_glyph_color(Color32::BLACK, false).r() >= 200);
         assert!(tree_glyph_color(Color32::BLACK, true).r() >= 230);
@@ -1756,19 +2817,34 @@ mod tests {
     #[test]
     fn batch906_tree_scroll_and_both_chevrons_follow_actual_background() {
         let luminance = |c: Color32| {
-            let linear = |v: u8| { let v = f32::from(v) / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            let linear = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
             0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
         };
-        for bg in (0..=255).map(Color32::from_gray).chain([Color32::from_rgb(22,27,34), Color32::from_rgb(240,244,245), Color32::from_rgb(20,80,120)]) {
+        for bg in (0..=255).map(Color32::from_gray).chain([
+            Color32::from_rgb(22, 27, 34),
+            Color32::from_rgb(240, 244, 245),
+            Color32::from_rgb(20, 80, 120),
+        ]) {
             let (track, thumb, edge) = tree_scroll_colors(bg);
-            assert_ne!(track, thumb); assert_ne!(track, edge);
+            assert_ne!(track, thumb);
+            assert_ne!(track, edge);
             if bg.r() < 60 && bg.g() < 60 && bg.b() < 60 {
                 assert!(track.r() < 80 && track.g() < 80 && track.b() < 80);
             }
             for open in [false, true] {
                 let a = luminance(bg);
                 let b = luminance(tree_glyph_color(bg, open));
-                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0, "{bg:?} {open}");
+                assert!(
+                    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0,
+                    "{bg:?} {open}"
+                );
             }
         }
     }
@@ -1790,35 +2866,70 @@ mod tests {
     #[test]
     fn thumbnail_caption_follows_drawthumbnailtext() {
         // Width 35: 3 characters per line. If it all fits within 4 lines, keep it as is.
-        assert_eq!(thumbnail_lines("abcdefghij", 35.0, 4, &mut glyph), ["abc", "def", "ghi", "j"]);
+        assert_eq!(
+            thumbnail_lines("abcdefghij", 35.0, 4, &mut glyph),
+            ["abc", "def", "ghi", "j"]
+        );
         // If the remaining text overflows the fourth line, append "..." (6px here), shrinking from the fitting character count − 1.
-        assert_eq!(thumbnail_lines("abcdefghijklmnop", 35.0, 4, &mut glyph), ["abc", "def", "ghi", "jk..."]);
+        assert_eq!(
+            thumbnail_lines("abcdefghijklmnop", 35.0, 4, &mut glyph),
+            ["abc", "def", "ghi", "jk..."]
+        );
         assert_eq!(thumbnail_lines("ab", 35.0, 4, &mut glyph), ["ab"]);
         assert!(thumbnail_lines("", 35.0, 4, &mut glyph).is_empty());
     }
 
-    fn legacy_thumbnail_height(text:&str,width:f32,max_lines:usize,spacing:f32,line_height:f32,drive:bool,glyph:&mut dyn FnMut(char)->f32)->f32 {
-        let chars:Vec<char>=text.chars().collect();
-        let(mut lines,mut offset)=(0usize,0usize);
+    fn legacy_thumbnail_height(
+        text: &str,
+        width: f32,
+        max_lines: usize,
+        spacing: f32,
+        line_height: f32,
+        drive: bool,
+        glyph: &mut dyn FnMut(char) -> f32,
+    ) -> f32 {
+        let chars: Vec<char> = text.chars().collect();
+        let (mut lines, mut offset) = (0usize, 0usize);
         loop {
-            lines+=1;
-            let mut total=0.0;
-            let n=chars[offset.min(chars.len())..].iter().take_while(|&&c|{total+=glyph(c);total<=width}).count().max(1);
-            if chars.len()<=offset+n||lines>=max_lines.max(1){break}
-            offset+=n;
+            lines += 1;
+            let mut total = 0.0;
+            let n = chars[offset.min(chars.len())..]
+                .iter()
+                .take_while(|&&c| {
+                    total += glyph(c);
+                    total <= width
+                })
+                .count()
+                .max(1);
+            if chars.len() <= offset + n || lines >= max_lines.max(1) {
+                break;
+            }
+            offset += n;
         }
-        lines as f32*(line_height+spacing)+if drive{8.0}else{0.0}
+        lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
     }
 
     #[test]
     fn thumbnail_height_streaming_matches_legacy_all_widths() {
-        let long="very-long-file-name".repeat(500);
-        for text in ["","a","abcdef","a.b c d","\u{ac00}\u{b098}\u{b2e4}\u{1f680}.png","e\u{301}.txt",long.as_str()] {
-            for width in [0.0,1.0,7.0,12.5,50.0,120.0,512.0] {
+        let long = "very-long-file-name".repeat(500);
+        for text in [
+            "",
+            "a",
+            "abcdef",
+            "a.b c d",
+            "\u{ac00}\u{b098}\u{b2e4}\u{1f680}.png",
+            "e\u{301}.txt",
+            long.as_str(),
+        ] {
+            for width in [0.0, 1.0, 7.0, 12.5, 50.0, 120.0, 512.0] {
                 for lines in 0..=5 {
-                    for drive in [false,true] {
-                        assert_eq!(thumbnail_text_height(text,width,lines,2.0,14.0,drive,&mut glyph),
-                            legacy_thumbnail_height(text,width,lines,2.0,14.0,drive,&mut glyph));
+                    for drive in [false, true] {
+                        assert_eq!(
+                            thumbnail_text_height(text, width, lines, 2.0, 14.0, drive, &mut glyph),
+                            legacy_thumbnail_height(
+                                text, width, lines, 2.0, 14.0, drive, &mut glyph
+                            )
+                        );
                     }
                 }
             }
@@ -1826,41 +2937,82 @@ mod tests {
     }
 
     #[test]
-    #[ignore="explicit thumbnail layout microbenchmark"]
+    #[ignore = "explicit thumbnail layout microbenchmark"]
     fn batch560_thumbnail_layout_benchmark() {
-        let names:Vec<_>=(0..40_000).map(|i|format!("file-{i:06}-{}{}.png","\u{ac00}\u{b098}".repeat(i%8),"example".repeat(i%5))).collect();
-        let mut old=Vec::new();let mut new=Vec::new();
+        let names: Vec<_> = (0..40_000)
+            .map(|i| {
+                format!(
+                    "file-{i:06}-{}{}.png",
+                    "\u{ac00}\u{b098}".repeat(i % 8),
+                    "example".repeat(i % 5)
+                )
+            })
+            .collect();
+        let mut old = Vec::new();
+        let mut new = Vec::new();
         for round in 0..5 {
-            for optimized in [round%2==0,round%2!=0] {
-                let started=Instant::now();
-                let mut sum=0.0;
+            for optimized in [round % 2 == 0, round % 2 != 0] {
+                let started = Instant::now();
+                let mut sum = 0.0;
                 for name in &names {
-                    sum+=if optimized{thumbnail_text_height(name,120.0,4,2.0,14.0,false,&mut glyph)}
-                    else{legacy_thumbnail_height(name,120.0,4,2.0,14.0,false,&mut glyph)};
+                    sum += if optimized {
+                        thumbnail_text_height(name, 120.0, 4, 2.0, 14.0, false, &mut glyph)
+                    } else {
+                        legacy_thumbnail_height(name, 120.0, 4, 2.0, 14.0, false, &mut glyph)
+                    };
                 }
                 std::hint::black_box(sum);
-                if optimized{new.push(started.elapsed().as_secs_f64()*1000.0)}else{old.push(started.elapsed().as_secs_f64()*1000.0)}
+                if optimized {
+                    new.push(started.elapsed().as_secs_f64() * 1000.0)
+                } else {
+                    old.push(started.elapsed().as_secs_f64() * 1000.0)
+                }
             }
         }
-        old.sort_by(f64::total_cmp);new.sort_by(f64::total_cmp);
-        eprintln!("BATCH560_THUMB 40k legacy_ms={:.3} streaming_ms={:.3}",old[2],new[2]);
+        old.sort_by(f64::total_cmp);
+        new.sort_by(f64::total_cmp);
+        eprintln!(
+            "BATCH560_THUMB 40k legacy_ms={:.3} streaming_ms={:.3}",
+            old[2], new[2]
+        );
     }
 
     #[test]
     fn thumbnail_height_follows_getthumbnailtextheight() {
         // Line count × (line height + 2), up to 4 lines, plus 8 for a drive item.
-        assert_eq!(thumbnail_text_height("ab", 35.0, 4, 2.0, 15.0, false, &mut glyph), 17.0);
-        assert_eq!(thumbnail_text_height("abcdefg", 35.0, 4, 2.0, 15.0, false, &mut glyph), 51.0);
-        assert_eq!(thumbnail_text_height("abcdefghijklmnop", 35.0, 4, 2.0, 15.0, false, &mut glyph), 68.0);
-        assert_eq!(thumbnail_text_height("ab", 35.0, 4, 2.0, 15.0, true, &mut glyph), 25.0);
+        assert_eq!(
+            thumbnail_text_height("ab", 35.0, 4, 2.0, 15.0, false, &mut glyph),
+            17.0
+        );
+        assert_eq!(
+            thumbnail_text_height("abcdefg", 35.0, 4, 2.0, 15.0, false, &mut glyph),
+            51.0
+        );
+        assert_eq!(
+            thumbnail_text_height("abcdefghijklmnop", 35.0, 4, 2.0, 15.0, false, &mut glyph),
+            68.0
+        );
+        assert_eq!(
+            thumbnail_text_height("ab", 35.0, 4, 2.0, 15.0, true, &mut glyph),
+            25.0
+        );
     }
 
     #[test]
     fn captions_narrower_than_one_glyph_still_end() {
         // The cell (8px) is narrower than a glyph (10px): previously the height calculation never terminated and the name appeared as blank lines.
-        assert_eq!(thumbnail_text_height("abcdefg", 8.0, 4, 2.0, 15.0, false, &mut glyph), 68.0);
-        assert_eq!(thumbnail_lines("abcdefg", 8.0, 4, &mut glyph), ["a", "b", "c", "d"]);
+        assert_eq!(
+            thumbnail_text_height("abcdefg", 8.0, 4, 2.0, 15.0, false, &mut glyph),
+            68.0
+        );
+        assert_eq!(
+            thumbnail_lines("abcdefg", 8.0, 4, &mut glyph),
+            ["a", "b", "c", "d"]
+        );
         // If there is no room to append "..." on the fourth line, only the fitting characters remain (previously that line was dropped).
-        assert_eq!(thumbnail_lines("abcdefghij", 12.0, 4, &mut glyph), ["a", "b", "c", "d"]);
+        assert_eq!(
+            thumbnail_lines("abcdefghij", 12.0, 4, &mut glyph),
+            ["a", "b", "c", "d"]
+        );
     }
 }

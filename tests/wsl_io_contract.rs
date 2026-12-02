@@ -3,33 +3,112 @@
 #[cfg(windows)]
 #[test]
 #[ignore = "requires NDR_WSL_IO_FIXTURE, an NDR-owned Ubuntu WSL test directory"]
-fn wsl_cross_boundary_file_contract(){
-    use ndr::fsops::{self,Operation,Event};
-    use std::{fs,path::{Path,PathBuf},sync::{Arc,atomic::AtomicBool,mpsc},time::{Instant,SystemTime,UNIX_EPOCH}};
-    let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
-    assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
-    assert!(root.file_name().unwrap().to_string_lossy().starts_with("ndr-wsl-io-qa-"));
-    assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
-    let id=format!("ndr-cross-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-    let windows=std::env::temp_dir().join(&id);let linux=root.join(&id);
-    fs::create_dir(&windows).unwrap();fs::create_dir(&linux).unwrap();
-    let mib=std::env::var("NDR_WSL_QA_TRANSFER_MIB").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(1).clamp(1,128);
-    let data=(0..mib*1_048_576u32).map(|x|(x.wrapping_mul(17)%251) as u8).collect::<Vec<_>>();
-    for (label,source_dir,target_dir,moving) in [("wsl-to-windows-copy",&linux,&windows,false),("windows-to-wsl-copy",&windows,&linux,false),("wsl-to-windows-move",&linux,&windows,true),("windows-to-wsl-move",&windows,&linux,true)]{
-        let source=source_dir.join(format!("{label}.bin"));let target=target_dir.join(source.file_name().unwrap());
-        assert!(!source.exists()&&!target.exists());fs::write(&source,&data).unwrap();
-        let (tx,rx)=mpsc::channel();let start=Instant::now();fsops::run(Operation::Copy{sources:vec![source.clone()],destination:target_dir.clone(),move_files:moving},tx,Arc::new(AtomicBool::new(false)));let events=rx.try_iter().collect::<Vec<_>>();
-        assert!(events.iter().any(|e|matches!(e,Event::Totals{files:Some(1),bytes:Some(n)} if *n==data.len() as u64)),"missing flat WSL progress total: {events:?}");
-        let failed=events.iter().any(|e|matches!(e,Event::Fatal(_)|Event::Error{..}|Event::Failure{..}));
-        assert_eq!(fs::read(&target).unwrap(),data,"destination bytes {label}: {events:?}");
-        if moving&&failed{
+fn wsl_cross_boundary_file_contract() {
+    use ndr::fsops::{self, Event, Operation};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+    );
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ndr-wsl-io-qa-")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+        "ndr-wsl-io-owned-qa"
+    );
+    let id = format!(
+        "ndr-cross-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let windows = std::env::temp_dir().join(&id);
+    let linux = root.join(&id);
+    fs::create_dir(&windows).unwrap();
+    fs::create_dir(&linux).unwrap();
+    let mib = std::env::var("NDR_WSL_QA_TRANSFER_MIB")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 128);
+    let data = (0..mib * 1_048_576u32)
+        .map(|x| (x.wrapping_mul(17) % 251) as u8)
+        .collect::<Vec<_>>();
+    for (label, source_dir, target_dir, moving) in [
+        ("wsl-to-windows-copy", &linux, &windows, false),
+        ("windows-to-wsl-copy", &windows, &linux, false),
+        ("wsl-to-windows-move", &linux, &windows, true),
+        ("windows-to-wsl-move", &windows, &linux, true),
+    ] {
+        let source = source_dir.join(format!("{label}.bin"));
+        let target = target_dir.join(source.file_name().unwrap());
+        assert!(!source.exists() && !target.exists());
+        fs::write(&source, &data).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        fsops::run(
+            Operation::Copy {
+                sources: vec![source.clone()],
+                destination: target_dir.clone(),
+                move_files: moving,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let events = rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            events.iter().any(
+                |e| matches!(e,Event::Totals{files:Some(1),bytes:Some(n)} if *n==data.len() as u64)
+            ),
+            "missing flat WSL progress total: {events:?}"
+        );
+        let failed = events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Fatal(_) | Event::Error { .. } | Event::Failure { .. }
+            )
+        });
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            data,
+            "destination bytes {label}: {events:?}"
+        );
+        if moving && failed {
             // A filesystem that does not implement delete-by-handle must
             // keep the source. Never weaken this invariant for speed.
-            assert_eq!(fs::read(&source).unwrap(),data,"unsafe failed move {label}: {events:?}");
-        }else if moving{assert!(!source.exists(),"move did not remove source: {events:?}");}
-        else{assert!(!failed,"copy failed: {events:?}");assert_eq!(fs::read(&source).unwrap(),data);}
-        println!("CROSS {label} ms={:.3} success={} source_present={} bytes={}",start.elapsed().as_secs_f64()*1000.0,!failed,source.exists(),data.len());
-        if failed{println!("CROSS_DETAIL {events:?}");}
+            assert_eq!(
+                fs::read(&source).unwrap(),
+                data,
+                "unsafe failed move {label}: {events:?}"
+            );
+        } else if moving {
+            assert!(!source.exists(), "move did not remove source: {events:?}");
+        } else {
+            assert!(!failed, "copy failed: {events:?}");
+            assert_eq!(fs::read(&source).unwrap(), data);
+        }
+        println!(
+            "CROSS {label} ms={:.3} success={} source_present={} bytes={}",
+            start.elapsed().as_secs_f64() * 1000.0,
+            !failed,
+            source.exists(),
+            data.len()
+        );
+        if failed {
+            println!("CROSS_DETAIL {events:?}");
+        }
     }
     // Keep Linux evidence for the handoff; remove only our generated Windows fixture.
     fs::remove_dir_all(windows).unwrap();
@@ -40,40 +119,129 @@ fn wsl_cross_boundary_file_contract(){
 #[cfg(windows)]
 #[test]
 #[ignore = "requires NDR_WSL_IO_FIXTURE and Ubuntu Python 3"]
-fn wsl_hardlink_copy_contract(){
-    use ndr::fsops::{self,Operation,Event};
-    use std::{fs,path::{Path,PathBuf},process::Command,sync::{Arc,atomic::AtomicBool,mpsc},time::{SystemTime,UNIX_EPOCH}};
-    let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
-    assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
-    let name=root.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with("ndr-wsl-io-qa-")&&name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'));
-    assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
-    let id=format!("hardlink-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-    let base=root.join(&id);let linux=format!("/tmp/{name}");
-    let python=|script:&str|{
-        let result=Command::new("wsl.exe").args(["--distribution","Ubuntu","--exec","/usr/bin/python3","-I","-S","-c",script,&linux,&id]).output().unwrap();
-        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+fn wsl_hardlink_copy_contract() {
+    use ndr::fsops::{self, Event, Operation};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{SystemTime, UNIX_EPOCH},
     };
-    python(r#"import pathlib,os,sys
+    let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+    );
+    let name = root.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.starts_with("ndr-wsl-io-qa-")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+        "ndr-wsl-io-owned-qa"
+    );
+    let id = format!(
+        "hardlink-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let base = root.join(&id);
+    let linux = format!("/tmp/{name}");
+    let python = |script: &str| {
+        let result = Command::new("wsl.exe")
+            .args([
+                "--distribution",
+                "Ubuntu",
+                "--exec",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                script,
+                &linux,
+                &id,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    python(
+        r#"import pathlib,os,sys
 r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
 p=r/sys.argv[2];p.mkdir();s=p/'src';s.mkdir();(p/'dest').mkdir();(s/'nested').mkdir()
 f=s/'Case';f.write_bytes(bytes(range(256))*4096);os.chmod(f,0o640);os.utime(f,ns=(1710000000000000000,1710000000000000000))
-os.link(f,s/'case');os.link(f,s/'nested'/'alias');(s/'independent').write_bytes(b'other')"#);
-    let (tx,rx)=mpsc::channel();fsops::run(Operation::Copy{sources:vec![base.join("src")],destination:base.join("dest"),move_files:false},tx,Arc::new(AtomicBool::new(false)));
-    let events=rx.try_iter().collect::<Vec<_>>();
-    let totals=events.iter().position(|e|matches!(e,Event::Totals{files:Some(4),bytes:Some(3145733)})).expect("native WSL copy preflight total");
-    assert!(events[..totals].iter().all(|e|!matches!(e,Event::Progress{bytes,files,..} if *bytes>0||*files>0)));
-    assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:4,bytes:3145733})),"{events:?}");
-    assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})),"{events:?}");
-    python(r#"import pathlib,os,sys,stat
+os.link(f,s/'case');os.link(f,s/'nested'/'alias');(s/'independent').write_bytes(b'other')"#,
+    );
+    let (tx, rx) = mpsc::channel();
+    fsops::run(
+        Operation::Copy {
+            sources: vec![base.join("src")],
+            destination: base.join("dest"),
+            move_files: false,
+        },
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let events = rx.try_iter().collect::<Vec<_>>();
+    let totals = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Event::Totals {
+                    files: Some(4),
+                    bytes: Some(3145733)
+                }
+            )
+        })
+        .expect("native WSL copy preflight total");
+    assert!(
+        events[..totals]
+            .iter()
+            .all(|e| !matches!(e,Event::Progress{bytes,files,..} if *bytes>0||*files>0))
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Finished {
+                cancelled: false,
+                files: 4,
+                bytes: 3145733
+            })
+        ),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. }
+        )),
+        "{events:?}"
+    );
+    python(
+        r#"import pathlib,os,sys,stat
 r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
 p=r/sys.argv[2];a=p/'src';b=p/'dest'/'src'
 for rel in ('Case','case','nested/alias','independent'):
  x=a/rel;y=b/rel;mx=x.stat();my=y.stat();assert x.read_bytes()==y.read_bytes() and stat.S_IMODE(mx.st_mode)==stat.S_IMODE(my.st_mode) and mx.st_mtime_ns==my.st_mtime_ns
 x=(a/'Case').stat();y=(b/'Case').stat();assert x.st_ino!=y.st_ino and y.st_nlink==3
 assert (b/'case').stat().st_ino==y.st_ino and (b/'nested'/'alias').stat().st_ino==y.st_ino
-assert not any(p.name.startswith('.ndr-wsl-copy-') for p in (p/'dest').iterdir())"#);
-    println!("WSL_HARDLINK 3 names, shared destination inode, distinct source inode, 4 files and 3145733 logical bytes");
+assert not any(p.name.startswith('.ndr-wsl-copy-') for p in (p/'dest').iterdir())"#,
+    );
+    println!(
+        "WSL_HARDLINK 3 names, shared destination inode, distinct source inode, 4 files and 3145733 logical bytes"
+    );
 }
 
 /// A large protection list must match exact Linux path components, retain
@@ -81,51 +249,147 @@ assert not any(p.name.startswith('.ndr-wsl-copy-') for p in (p/'dest').iterdir()
 #[cfg(windows)]
 #[test]
 #[ignore = "requires NDR_WSL_IO_FIXTURE and Ubuntu Python 3"]
-fn wsl_many_protected_paths_contract(){
-    use ndr::fsops::{self,Operation,Event};
-    use std::{fs,path::{Path,PathBuf},process::Command,sync::{Arc,atomic::AtomicBool,mpsc},time::{Instant,SystemTime,UNIX_EPOCH}};
-    let root=PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
-    assert_eq!(root.parent(),Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp")));
-    let name=root.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with("ndr-wsl-io-qa-")&&name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'));
-    assert_eq!(fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),"ndr-wsl-io-owned-qa");
-    let id=format!("protected-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-    let base=root.join(&id);let linux=format!("/tmp/{name}");
-    let python=|script:&str|{
-        let result=Command::new("wsl.exe").args(["--distribution","Ubuntu","--exec","/usr/bin/python3","-I","-S","-c",script,&linux,&id]).output().unwrap();
-        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+fn wsl_many_protected_paths_contract() {
+    use ndr::fsops::{self, Event, Operation};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{Instant, SystemTime, UNIX_EPOCH},
     };
-    python(r#"import pathlib,os,sys
+    let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+    );
+    let name = root.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.starts_with("ndr-wsl-io-qa-")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+        "ndr-wsl-io-owned-qa"
+    );
+    let id = format!(
+        "protected-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let base = root.join(&id);
+    let linux = format!("/tmp/{name}");
+    let python = |script: &str| {
+        let result = Command::new("wsl.exe")
+            .args([
+                "--distribution",
+                "Ubuntu",
+                "--exec",
+                "/usr/bin/python3",
+                "-I",
+                "-S",
+                "-c",
+                script,
+                &linux,
+                &id,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    python(
+        r#"import pathlib,os,sys
 r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
 p=r/sys.argv[2];p.mkdir();s=p/'tree';s.mkdir();(p/'outside').write_bytes(b'untouched')
 for i in range(1000):
  (s/('keep-%04d'%i)).write_bytes(b'keep');(s/('gone-%04d'%i)).write_bytes(b'gone')
 for name in ('Case','case','folder','folder2'):
  d=s/name;d.mkdir();(d/'payload').write_bytes(name.encode())
-os.symlink(p/'outside',s/'link')"#);
-    let tree=base.join("tree");
-    let cancel=AtomicBool::new(false);
-    let (_,total)=fsops::inspect_protected_delete_items(&[tree.clone()],&cancel).unwrap();
-    assert_eq!(total,Some(2010),"reuse complete protected-item scan for deletion progress");
-    let (_,total)=fsops::inspect_protected_delete_items(&[tree.clone(),base.join("outside")],&cancel).unwrap();
-    assert_eq!(total,None,"multiple roots must not publish an incomplete total");
-    let (_,total)=fsops::inspect_protected_delete_items(&[base.join("missing-owned-path")],&cancel).unwrap();
-    assert_eq!(total,None,"an incomplete scan must stay indeterminate");
-    assert!(fsops::inspect_protected_delete_items(&[tree.clone()],&AtomicBool::new(true)).is_none());
-    let mut skipped=(0..1000).map(|i|tree.join(format!("keep-{i:04}"))).collect::<Vec<_>>();
-    skipped.extend([tree.join("folder/payload"),tree.join("folder"),tree.join("Case"),tree.join("Case"),base.join("outside")]);
-    let (tx,rx)=mpsc::channel();let start=Instant::now();
-    fsops::run(Operation::DeleteSkipping{sources:vec![tree],skipped},tx,Arc::new(AtomicBool::new(false)));
-    let events=rx.try_iter().collect::<Vec<_>>();
-    assert!(!events.iter().any(|e|matches!(e,Event::Error{..}|Event::Fatal(_)|Event::Failure{..})),"{events:?}");
-    assert!(matches!(events.last(),Some(Event::Finished{cancelled:false,files:1005,..})),"{events:?}");
-    println!("WSL_PROTECTED_DELETE ms={:.3} removed=1005",start.elapsed().as_secs_f64()*1000.0);
-    python(r#"import pathlib,sys,shutil
+os.symlink(p/'outside',s/'link')"#,
+    );
+    let tree = base.join("tree");
+    let cancel = AtomicBool::new(false);
+    let (_, total) =
+        fsops::inspect_protected_delete_items(std::slice::from_ref(&tree), &cancel).unwrap();
+    assert_eq!(
+        total,
+        Some(2010),
+        "reuse complete protected-item scan for deletion progress"
+    );
+    let (_, total) =
+        fsops::inspect_protected_delete_items(&[tree.clone(), base.join("outside")], &cancel)
+            .unwrap();
+    assert_eq!(
+        total, None,
+        "multiple roots must not publish an incomplete total"
+    );
+    let (_, total) =
+        fsops::inspect_protected_delete_items(&[base.join("missing-owned-path")], &cancel).unwrap();
+    assert_eq!(total, None, "an incomplete scan must stay indeterminate");
+    assert!(
+        fsops::inspect_protected_delete_items(std::slice::from_ref(&tree), &AtomicBool::new(true))
+            .is_none()
+    );
+    let mut skipped = (0..1000)
+        .map(|i| tree.join(format!("keep-{i:04}")))
+        .collect::<Vec<_>>();
+    skipped.extend([
+        tree.join("folder/payload"),
+        tree.join("folder"),
+        tree.join("Case"),
+        tree.join("Case"),
+        base.join("outside"),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let start = Instant::now();
+    fsops::run(
+        Operation::DeleteSkipping {
+            sources: vec![tree],
+            skipped,
+        },
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let events = rx.try_iter().collect::<Vec<_>>();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Finished {
+                cancelled: false,
+                files: 1005,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+    println!(
+        "WSL_PROTECTED_DELETE ms={:.3} removed=1005",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    python(
+        r#"import pathlib,sys,shutil
 r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
 p=r/sys.argv[2];s=p/'tree';expected={'keep-%04d'%i for i in range(1000)}|{'Case','Case/payload','folder','folder/payload'}
 assert {str(x.relative_to(s)) for x in s.rglob('*')}==expected
 assert all((s/('keep-%04d'%i)).read_bytes()==b'keep' for i in range(1000))
 assert (s/'Case/payload').read_bytes()==b'Case' and (s/'folder/payload').read_bytes()==b'folder'
 assert (p/'outside').read_bytes()==b'untouched'
-shutil.rmtree(p)"#);
+shutil.rmtree(p)"#,
+    );
 }

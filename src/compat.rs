@@ -33,13 +33,15 @@ pub(crate) fn decode(bytes: &[u8], utf16_default: bool) -> String {
             .into_owned(),
     }
 }
-fn parse_resource(text: &str, only:Option<&HashSet<String>>) -> HashMap<String, String> {
+fn parse_resource(text: &str, only: Option<&HashSet<String>>) -> HashMap<String, String> {
     let mut section = "Root";
-    let section_needed=|name:&str|only.is_none_or(|keys|{
-        let prefix=format!("{}.",name.to_lowercase());
-        keys.iter().any(|key|key.starts_with(&prefix))
-    });
-    let mut include_section=section_needed(section);
+    let section_needed = |name: &str| {
+        only.is_none_or(|keys| {
+            let prefix = format!("{}.", name.to_lowercase());
+            keys.iter().any(|key| key.starts_with(&prefix))
+        })
+    };
+    let mut include_section = section_needed(section);
     let mut values = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -48,16 +50,18 @@ fn parse_resource(text: &str, only:Option<&HashSet<String>>) -> HashMap<String, 
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             section = &trimmed[1..trimmed.len() - 1];
-            include_section=section_needed(section);
+            include_section = section_needed(section);
             continue;
         }
-        if !include_section{continue;}
+        if !include_section {
+            continue;
+        }
         if let Some((key, value)) = line.split_once('=')
             && !key.trim().is_empty()
         {
-            let key=format!("{section}.{}",key.trim()).to_lowercase();
-            if only.is_none_or(|keys|keys.contains(&key)){
-                values.insert(key,value.replace("\\n", "\n").replace("\\r", ""));
+            let key = format!("{section}.{}", key.trim()).to_lowercase();
+            if only.is_none_or(|keys| keys.contains(&key)) {
+                values.insert(key, value.replace("\\n", "\n").replace("\\r", ""));
             }
         }
     }
@@ -88,7 +92,13 @@ pub fn begin_locale_lookup_audit() {
 
 #[cfg(any(debug_assertions, feature = "layout-audit"))]
 pub fn end_locale_lookup_audit() -> Vec<(String, String, String, String)> {
-    LOCALE_LOOKUPS.with(|log| log.borrow_mut().take().unwrap_or_default().into_iter().collect())
+    LOCALE_LOOKUPS.with(|log| {
+        log.borrow_mut()
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    })
 }
 
 impl Language {
@@ -96,36 +106,55 @@ impl Language {
     fn audit_lookup(&self, key: &str, source: &str, value: Option<&str>) {
         LOCALE_LOOKUPS.with(|log| {
             if let Some(log) = log.borrow_mut().as_mut() {
-                log.insert((self.code.clone(), key.to_ascii_lowercase(), source.to_owned(), value.unwrap_or_default().to_owned()));
+                log.insert((
+                    self.code.clone(),
+                    key.to_ascii_lowercase(),
+                    source.to_owned(),
+                    value.unwrap_or_default().to_owned(),
+                ));
             }
         });
     }
     /// Load a catalog and its English fallback. An unknown locale uses Korean.
     pub fn load(directory: &Path, code: &str) -> Self {
-        Self::load_impl(directory, code, true,None)
+        Self::load_impl(directory, code, true, None)
     }
 
     /// An early-start catalog does not need the legacy phrase reverse index.
     pub fn load_labels(directory: &Path, code: &str) -> Self {
-        Self::load_impl(directory, code, false,None)
+        Self::load_impl(directory, code, false, None)
     }
 
     /// Early paint only uses two explicit startup captions. Avoid keeping
     /// thousands of unrelated strings on the UI thread before handoff.
-    pub fn load_startup_labels(directory:&Path,code:&str)->Self{
-        let keys=["NDR.UI_STARTUP_LOADING","NDR.UI_STARTUP_FAILED"].into_iter()
-            .flat_map(Self::keys).collect::<HashSet<_>>();
-        Self::load_impl(directory,code,false,Some(&keys))
+    pub fn load_startup_labels(directory: &Path, code: &str) -> Self {
+        let keys = ["NDR.UI_STARTUP_LOADING", "NDR.UI_STARTUP_FAILED"]
+            .into_iter()
+            .flat_map(Self::keys)
+            .collect::<HashSet<_>>();
+        Self::load_impl(directory, code, false, Some(&keys))
     }
-    fn load_impl(directory: &Path, code: &str, phrase_index: bool,only:Option<&HashSet<String>>) -> Self {
+    fn load_impl(
+        directory: &Path,
+        code: &str,
+        phrase_index: bool,
+        only: Option<&HashSet<String>>,
+    ) -> Self {
         let read = |code: &str| {
-            Arc::new(fs::read(directory.join(format!("{code}.lang")))
-                .ok()
-                .map(|b| parse_resource(&decode(&b, false),only))
-                .unwrap_or_default())
+            Arc::new(
+                fs::read(directory.join(format!("{code}.lang")))
+                    .ok()
+                    .map(|b| parse_resource(&decode(&b, false), only))
+                    .unwrap_or_default(),
+            )
         };
-        let (code, stem) = resolve_catalog(directory, code).unwrap_or_else(|| ("ko".into(), "ko".into()));
-        let korean = if code == "ko" || phrase_index { read("ko") } else { Arc::default() };
+        let (code, stem) =
+            resolve_catalog(directory, code).unwrap_or_else(|| ("ko".into(), "ko".into()));
+        let korean = if code == "ko" || phrase_index {
+            read("ko")
+        } else {
+            Arc::default()
+        };
         let english = read("en");
         let mut keys_by_text = HashMap::new();
         for strings in [&korean, &english].into_iter().filter(|_| phrase_index) {
@@ -142,19 +171,34 @@ impl Language {
                 }
             }
         }
-        let values = if code == "ko" { korean } else if code == "en" { english.clone() } else { read(&stem) };
+        let values = if code == "ko" {
+            korean
+        } else if code == "en" {
+            english.clone()
+        } else {
+            read(&stem)
+        };
         let literal_pairs = if phrase_index {
-            values.iter()
+            values
+                .iter()
                 .filter_map(|(key, value)| {
                     let suffix = key.strip_prefix("ndr.ui_pair_")?;
-                    Some((u64::from_str_radix(suffix, 16).ok()?, clean_language_text(value)))
+                    Some((
+                        u64::from_str_radix(suffix, 16).ok()?,
+                        clean_language_text(value),
+                    ))
                 })
                 .collect()
         } else {
             HashMap::new()
         };
-        Self { code, values, fallback: english, keys_by_text:Arc::new(keys_by_text), literal_pairs:Arc::new(literal_pairs) }
-
+        Self {
+            code,
+            values,
+            fallback: english,
+            keys_by_text: Arc::new(keys_by_text),
+            literal_pairs: Arc::new(literal_pairs),
+        }
     }
     /// Fetch an explicit catalog key with language-appropriate built-in text
     /// when neither the selected nor its English catalog contains it.
@@ -162,7 +206,8 @@ impl Language {
         // Korean has its own authoritative source fallback. The English
         // catalog must not override it just because the Korean key is absent.
         if self.code == "ko" && !korean.is_empty() {
-            self.primary_raw(key).filter(|text| !text.trim().is_empty())
+            self.primary_raw(key)
+                .filter(|text| !text.trim().is_empty())
                 .map_or_else(|| korean.to_owned(), clean_language_text)
         } else {
             self.text(key, english)
@@ -174,7 +219,9 @@ impl Language {
     pub fn text(&self, key: &str, fallback: &str) -> String {
         let raw = self.raw(key);
         #[cfg(any(debug_assertions, feature = "layout-audit"))]
-        if raw.is_none() { self.audit_lookup(key, "literal-fallback", Some(fallback)); }
+        if raw.is_none() {
+            self.audit_lookup(key, "literal-fallback", Some(fallback));
+        }
         clean_language_text(raw.as_deref().unwrap_or(fallback))
     }
     /// An equivalent already translated catalog entry can be reused only
@@ -190,16 +237,31 @@ impl Language {
     /// The selected catalog's own string, never the fallback catalog.
     pub fn primary_raw(&self, key: &str) -> Option<&str> {
         let keys = Self::keys(key);
-        let value = keys.iter().find_map(|candidate| self.values.get(candidate).map(String::as_str))
-            .or_else(|| Self::alias(&keys[0]).and_then(|alias| self.values.get(alias).map(String::as_str)));
+        let value = keys
+            .iter()
+            .find_map(|candidate| self.values.get(candidate).map(String::as_str))
+            .or_else(|| {
+                Self::alias(&keys[0]).and_then(|alias| self.values.get(alias).map(String::as_str))
+            });
         #[cfg(any(debug_assertions, feature = "layout-audit"))]
-        self.audit_lookup(key, if value.is_some() { "primary" } else { "primary-missing" }, value);
+        self.audit_lookup(
+            key,
+            if value.is_some() {
+                "primary"
+            } else {
+                "primary-missing"
+            },
+            value,
+        );
         value
     }
 
     fn keys(key: &str) -> Vec<String> {
         let lower = key.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("root.").or_else(|| lower.strip_prefix("res.")) {
+        if let Some(rest) = lower
+            .strip_prefix("root.")
+            .or_else(|| lower.strip_prefix("res."))
+        {
             vec![format!("res.{rest}"), format!("root.{rest}")]
         } else if lower.starts_with("menu.") || lower.starts_with("toolbutton.") {
             vec![lower.clone(), format!("formmain.{lower}")]
@@ -217,23 +279,41 @@ impl Language {
             return Some(local.into());
         }
         let keys = Self::keys(key);
-        let value = keys.iter().find_map(|candidate| self.fallback.get(candidate))
+        let value = keys
+            .iter()
+            .find_map(|candidate| self.fallback.get(candidate))
             .or_else(|| Self::alias(&keys[0]).and_then(|alias| self.fallback.get(alias)))
             .cloned();
         #[cfg(any(debug_assertions, feature = "layout-audit"))]
-        self.audit_lookup(key, if value.is_some() { "english-fallback" } else { "missing" }, value.as_deref());
+        self.audit_lookup(
+            key,
+            if value.is_some() {
+                "english-fallback"
+            } else {
+                "missing"
+            },
+            value.as_deref(),
+        );
         value
     }
     /// NDR literal-pair overrides are keyed by source, not by a translated
     /// sentence. They have priority over cross-referenced legacy catalog keys.
     pub fn literal_pair(&self, korean: &str, english: &str) -> Option<&str> {
-        let hash = korean.bytes().chain([0]).chain(english.bytes()).fold(
-            0xcbf29ce484222325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3),
-        );
+        let hash = korean
+            .bytes()
+            .chain([0])
+            .chain(english.bytes())
+            .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
         let value = self.literal_pairs.get(&hash).map(String::as_str);
         #[cfg(any(debug_assertions, feature = "layout-audit"))]
         if let Some(text) = value {
-            self.audit_lookup(&format!("ndr.ui_pair_{hash:016x}"), "primary-pair", Some(text));
+            self.audit_lookup(
+                &format!("ndr.ui_pair_{hash:016x}"),
+                "primary-pair",
+                Some(text),
+            );
         }
         value
     }
@@ -261,15 +341,25 @@ impl Language {
             // with an unrelated English fallback from that key.
             let primary = self.primary_raw(key).filter(|text| !text.trim().is_empty());
             #[cfg(any(debug_assertions, feature = "layout-audit"))]
-            if primary.is_none() { self.audit_lookup(key, "pair-fallback", Some(fallback)); }
+            if primary.is_none() {
+                self.audit_lookup(key, "pair-fallback", Some(fallback));
+            }
             primary.map_or_else(|| fallback.to_owned(), clean_language_text)
         } else {
             #[cfg(any(debug_assertions, feature = "layout-audit"))]
             {
-                let hash = korean.bytes().chain([0]).chain(english.bytes()).fold(
-                    0xcbf29ce484222325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3),
+                let hash = korean
+                    .bytes()
+                    .chain([0])
+                    .chain(english.bytes())
+                    .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+                    });
+                self.audit_lookup(
+                    &format!("ndr.ui_pair_{hash:016x}"),
+                    "pair-fallback",
+                    Some(fallback),
                 );
-                self.audit_lookup(&format!("ndr.ui_pair_{hash:016x}"), "pair-fallback", Some(fallback));
             }
             fallback.into()
         }
@@ -283,22 +373,55 @@ fn clean_language_text(value: &str) -> String {
 }
 /// The packaged NDR locale IDs and localized display names.
 pub const BUILTIN_LANGUAGES: &[(&str, &str)] = &[
-    ("af", "Afrikaans"), ("bg", "Български"), ("ca", "Català"), ("cs", "Čeština"),
-    ("da", "Dansk"), ("de", "Deutsch"), ("el", "Ελληνικά"), ("en", "English"),
-    ("es", "Español"), ("et", "Eesti"), ("eu", "Euskara"), ("fi", "Suomi"),
-    ("fil", "Filipino"), ("fr", "Français"), ("hr", "Hrvatski"), ("hu", "Magyar"),
-    ("id", "Bahasa Indonesia"), ("is", "Íslenska"), ("it", "Italiano"), ("ja", "日本語"),
-    ("ko", "한국어"), ("lt", "Lietuvių"), ("lv", "Latviešu"), ("ms", "Bahasa Melayu"),
-    ("nb", "Norsk bokmål"), ("nl", "Nederlands"), ("pl", "Polski"),
-    ("pt-BR", "Português (Brasil)"), ("pt-PT", "Português (Portugal)"), ("ro", "Română"),
-    ("ru", "Русский"), ("sk", "Slovenčina"), ("sl", "Slovenščina"), ("sr-Latn", "Srpski (latinica)"),
-    ("sv", "Svenska"), ("tr", "Türkçe"), ("uk", "Українська"), ("vi", "Tiếng Việt"),
-    ("zh-CN", "简体中文"), ("zh-TW", "繁體中文"),
+    ("af", "Afrikaans"),
+    ("bg", "Български"),
+    ("ca", "Català"),
+    ("cs", "Čeština"),
+    ("da", "Dansk"),
+    ("de", "Deutsch"),
+    ("el", "Ελληνικά"),
+    ("en", "English"),
+    ("es", "Español"),
+    ("et", "Eesti"),
+    ("eu", "Euskara"),
+    ("fi", "Suomi"),
+    ("fil", "Filipino"),
+    ("fr", "Français"),
+    ("hr", "Hrvatski"),
+    ("hu", "Magyar"),
+    ("id", "Bahasa Indonesia"),
+    ("is", "Íslenska"),
+    ("it", "Italiano"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("lt", "Lietuvių"),
+    ("lv", "Latviešu"),
+    ("ms", "Bahasa Melayu"),
+    ("nb", "Norsk bokmål"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("pt-BR", "Português (Brasil)"),
+    ("pt-PT", "Português (Portugal)"),
+    ("ro", "Română"),
+    ("ru", "Русский"),
+    ("sk", "Slovenčina"),
+    ("sl", "Slovenščina"),
+    ("sr-Latn", "Srpski (latinica)"),
+    ("sv", "Svenska"),
+    ("tr", "Türkçe"),
+    ("uk", "Українська"),
+    ("vi", "Tiếng Việt"),
+    ("zh-CN", "简体中文"),
+    ("zh-TW", "繁體中文"),
 ];
 
 fn normalized_locale(locale: &str) -> Option<String> {
     let locale = locale.trim().replace('_', "-").to_ascii_lowercase();
-    if locale.len() > 64 || locale.split('-').any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric())) {
+    if locale.len() > 64
+        || locale
+            .split('-')
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
         return None;
     }
     Some(locale)
@@ -311,7 +434,11 @@ fn resolve_catalog(directory: &Path, requested: &str) -> Option<(String, String)
     let alternatives: Vec<&str> = match primary {
         "zh" => {
             let variant: Vec<_> = parts.collect();
-            if variant.contains(&"hant") || variant.iter().any(|&part| matches!(part, "tw" | "hk" | "mo")) {
+            if variant.contains(&"hant")
+                || variant
+                    .iter()
+                    .any(|&part| matches!(part, "tw" | "hk" | "mo"))
+            {
                 vec!["zh-TW", "zh-CN"]
             } else {
                 vec!["zh-CN", "zh-TW"]
@@ -326,8 +453,11 @@ fn resolve_catalog(directory: &Path, requested: &str) -> Option<(String, String)
         _ => vec![primary],
     };
     let from_disk = |stem: String| {
-        let code = BUILTIN_LANGUAGES.iter()
-            .find(|(known, _)| normalized_locale(&stem).is_some_and(|stem| known.eq_ignore_ascii_case(&stem)))
+        let code = BUILTIN_LANGUAGES
+            .iter()
+            .find(|(known, _)| {
+                normalized_locale(&stem).is_some_and(|stem| known.eq_ignore_ascii_case(&stem))
+            })
             .map_or_else(|| stem.clone(), |(code, _)| (*code).into());
         (code, stem)
     };
@@ -336,15 +466,17 @@ fn resolve_catalog(directory: &Path, requested: &str) -> Option<(String, String)
     let choices = std::iter::once(locale.as_str()).chain(alternatives);
     let mut disk_codes: Option<Vec<String>> = None;
     for choice in choices {
-        let canonical = BUILTIN_LANGUAGES.iter()
+        let canonical = BUILTIN_LANGUAGES
+            .iter()
             .find(|(known, _)| known.eq_ignore_ascii_case(choice))
             .map_or(choice, |(known, _)| *known);
         if directory.join(format!("{canonical}.lang")).is_file() {
             return Some(from_disk(canonical.to_owned()));
         }
         let codes = disk_codes.get_or_insert_with(|| available_codes(directory));
-        if let Some(stem) = codes.iter()
-            .find(|code| normalized_locale(code).is_some_and(|code| code.eq_ignore_ascii_case(choice))) {
+        if let Some(stem) = codes.iter().find(|code| {
+            normalized_locale(code).is_some_and(|code| code.eq_ignore_ascii_case(choice))
+        }) {
             return Some(from_disk(stem.clone()));
         }
     }
@@ -789,7 +921,11 @@ pub fn import_ini(path: &Path) -> Result<Settings, String> {
         for (property, key) in [("SortMode", "sort"), ("FolderSortMode", "foldersort")] {
             // Original TNXFileSortType: 1 name ... 6 color; foldersort 0 (the default) follows the file sort (listing::effective_folder_sort).
             let folder = key == "foldersort";
-            let mode = match get(section, &format!("{key}{index}")).unwrap_or(if folder { "0" } else { "1" }) {
+            let mode = match get(section, &format!("{key}{index}")).unwrap_or(if folder {
+                "0"
+            } else {
+                "1"
+            }) {
                 "0" if folder => "Auto",
                 "2" => "Extension",
                 "3" => "Size",
@@ -813,7 +949,13 @@ pub fn import_ini(path: &Path) -> Result<Settings, String> {
     // (NDR default 14 px when missing). FolderTreeFontSize stays in points.
     // Original FUN_0046fb30 splits it with CommaText and uses it only with exactly 3 parts: name, StrToIntDef(size, 8), StrToIntDef(style, 0).
     for (property, section, key, default_size, pixels) in [
-        ("List", "Display", "listfont", crate::settings::DEFAULT_LIST_FONT_PIXELS, true),
+        (
+            "List",
+            "Display",
+            "listfont",
+            crate::settings::DEFAULT_LIST_FONT_PIXELS,
+            true,
+        ),
         ("FolderTree", "Tree", "treefont", 9., false),
     ] {
         let font = get(section, key).unwrap_or("");
@@ -831,7 +973,13 @@ pub fn import_ini(path: &Path) -> Result<Settings, String> {
             .next()
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|v| v.is_finite())
-            .map(|points| if pixels { crate::settings::font_points_to_pixels(points) } else { points })
+            .map(|points| {
+                if pixels {
+                    crate::settings::font_points_to_pixels(points)
+                } else {
+                    points
+                }
+            })
             .unwrap_or(default_size)
             .clamp(8., 32.);
         settings
@@ -886,7 +1034,11 @@ pub fn import_ini(path: &Path) -> Result<Settings, String> {
     settings.set_flag("ShowDeleteToolbarButton", true);
     // Original [Operation] completesound (setting +0xdc, completion sound 0x43d9fc) and playwav (+0xf0, 0x483c79 plays .wav inside the program)
     // are separate values. Both default to on (0x46f03a, 0x46f088).
-    let on = |key: &str| get("Operation", key).map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(true);
+    let on = |key: &str| {
+        get("Operation", key)
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true)
+    };
     settings.set_flag("PlayCompletionSound", on("completesound"));
     settings.set_flag("PlayWaveInProgram", on("playwav"));
     if let Some(mode) = get("Operation", "esckey")
@@ -1229,8 +1381,11 @@ pub fn decode_legacy_password(encoded: &str) -> String {
 /// separators written by the locale do not matter. Fixed: NDR accepted only "-" and ":" and dropped every entry written with "/" or ".".
 fn positional_date_time(text: &str) -> Option<chrono::NaiveDateTime> {
     let chars: Vec<char> = text.trim().chars().collect();
-    let number = |from: usize, to: usize| -> Option<u32> { chars.get(from..to)?.iter().collect::<String>().parse().ok() };
-    chrono::NaiveDate::from_ymd_opt(number(0, 4)? as i32, number(5, 7)?, number(8, 10)?)?.and_hms_opt(number(11, 13)?, number(14, 16)?, number(17, 19)?)
+    let number = |from: usize, to: usize| -> Option<u32> {
+        chars.get(from..to)?.iter().collect::<String>().parse().ok()
+    };
+    chrono::NaiveDate::from_ymd_opt(number(0, 4)? as i32, number(5, 7)?, number(8, 10)?)?
+        .and_hms_opt(number(11, 13)?, number(14, 16)?, number(17, 19)?)
 }
 
 /// Original destination history (dest file): FUN_0046e008 reads it (Unicode; "NEXUSFILEDEST.VER1", then tab-separated path, count, date,
@@ -1426,7 +1581,10 @@ fn apply_rename_rule(value: &str, rule: &RenameRule, item_index: usize) -> Resul
                 let found = if rule.position == "First" {
                     regex.find(value)
                 } else {
-                    value.char_indices().rev().find_map(|(at, _)| regex.find_at(value, at).filter(|m| m.start() == at))
+                    value
+                        .char_indices()
+                        .rev()
+                        .find_map(|(at, _)| regex.find_at(value, at).filter(|m| m.start() == at))
                 };
                 Ok(if let Some(m) = found {
                     format!(
@@ -1643,10 +1801,12 @@ fn move_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
         windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), destination.as_ptr())
     } == 0
     {
-        let error=std::io::Error::last_os_error();
-        return Err(format!("MoveFileW source={:?}, target={:?}: {error}",
-            String::from_utf16_lossy(&source[..source.len()-1]),
-            String::from_utf16_lossy(&destination[..destination.len()-1])));
+        let error = std::io::Error::last_os_error();
+        return Err(format!(
+            "MoveFileW source={:?}, target={:?}: {error}",
+            String::from_utf16_lossy(&source[..source.len() - 1]),
+            String::from_utf16_lossy(&destination[..destination.len() - 1])
+        ));
     }
     Ok(())
 }
@@ -1681,7 +1841,8 @@ fn apply_renames_inner(
     let mut targets = HashSet::new();
     for (path, name) in paths.iter().zip(names) {
         validate_name(name)?;
-        let source_parent = path.parent()
+        let source_parent = path
+            .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let parent = match fs::canonicalize(source_parent) {
@@ -1698,16 +1859,22 @@ fn apply_renames_inner(
                     use std::os::windows::fs::MetadataExt;
                     let safe_virtual_parent = error.raw_os_error() == Some(1005)
                         && source_parent.is_absolute()
-                        && fs::symlink_metadata(source_parent).is_ok_and(|m|
-                            m.is_dir() && m.file_attributes() & 0x400 == 0);
+                        && fs::symlink_metadata(source_parent)
+                            .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0);
                     if !safe_virtual_parent {
-                        return Err(format!("Canonicalizing parent of {} failed: {error}", path.display()));
+                        return Err(format!(
+                            "Canonicalizing parent of {} failed: {error}",
+                            path.display()
+                        ));
                     }
                     source_parent.to_owned()
                 }
                 #[cfg(not(windows))]
                 {
-                    return Err(format!("Canonicalizing parent of {} failed: {error}", path.display()));
+                    return Err(format!(
+                        "Canonicalizing parent of {} failed: {error}",
+                        path.display()
+                    ));
                 }
             }
         };
@@ -1749,8 +1916,11 @@ fn apply_renames_inner(
     // Keep the metadata snapshot, commit and rollback isolated from
     // other NDR comment writers, including writers through an alias path.
     // Do not acquire the lock again inside the transaction.
-    let _description_write = if descriptions.is_empty() { None }
-        else { Some(description_write_guard()?) };
+    let _description_write = if descriptions.is_empty() {
+        None
+    } else {
+        Some(description_write_guard()?)
+    };
     let mut backups = BTreeMap::new();
     for parent in descriptions.keys() {
         let path = parent.join("descript.dat");
@@ -1836,7 +2006,9 @@ fn apply_renames_inner(
 // External applications and separate NDR processes are not covered.
 fn description_write_guard() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    WRITE.lock().map_err(|_| "Description write lock poisoned".to_owned())
+    WRITE
+        .lock()
+        .map_err(|_| "Description write lock poisoned".to_owned())
 }
 
 pub fn is_description_file(name: &str) -> bool {
@@ -1998,7 +2170,9 @@ fn rename_descriptions_locked(
 /// Original FUN_0040f020 (after a delete): drops the deleted names from that folder's descript.dat and saves it (attributes 0x20, then
 /// 0x22) or deletes it when empty.
 pub fn remove_descriptions(directory: &Path, names: &[String]) -> Result<(), String> {
-    if names.is_empty() { return Ok(()); }
+    if names.is_empty() {
+        return Ok(());
+    }
     let _write = description_write_guard()?;
     let mut entries = description_data(directory)?;
     let count = entries.len();
@@ -2015,22 +2189,36 @@ pub fn remove_descriptions(directory: &Path, names: &[String]) -> Result<(), Str
 /// of deletion. Separate processes can still race the filesystem itself.
 #[cfg(windows)]
 pub(crate) fn remove_deleted_descriptions(
-    directory: &Path, identity: (u32, u64, u64), names: &[String],
+    directory: &Path,
+    identity: (u32, u64, u64),
+    names: &[String],
 ) -> Result<(), String> {
-    remove_deleted_descriptions_impl(directory,Some(identity),names)
+    remove_deleted_descriptions_impl(directory, Some(identity), names)
 }
 #[cfg(windows)]
-pub(crate) fn remove_deleted_descriptions_immediate(directory:&Path,names:&[String])->Result<(),String>{
-    remove_deleted_descriptions_impl(directory,None,names)
+pub(crate) fn remove_deleted_descriptions_immediate(
+    directory: &Path,
+    names: &[String],
+) -> Result<(), String> {
+    remove_deleted_descriptions_impl(directory, None, names)
 }
 #[cfg(windows)]
-fn remove_deleted_descriptions_impl(directory:&Path,identity:Option<(u32,u64,u64)>,names:&[String])->Result<(),String>{
-    if names.is_empty() { return Ok(()); }
+fn remove_deleted_descriptions_impl(
+    directory: &Path,
+    identity: Option<(u32, u64, u64)>,
+    names: &[String],
+) -> Result<(), String> {
+    if names.is_empty() {
+        return Ok(());
+    }
     let _write = description_write_guard()?;
     let check_directory = || -> Result<(), String> {
         crate::fsops::ensure_plain_path(directory)?;
-        if identity.is_some()&&crate::native::folder_size_identity(directory)!=identity {
-            return Err(format!("Description directory changed: {}", directory.display()));
+        if identity.is_some() && crate::native::folder_size_identity(directory) != identity {
+            return Err(format!(
+                "Description directory changed: {}",
+                directory.display()
+            ));
         }
         Ok(())
     };
@@ -2041,31 +2229,44 @@ fn remove_deleted_descriptions_impl(directory:&Path,identity:Option<(u32,u64,u64
     crate::fsops::ensure_plain_path(directory)?;
     let metadata_path = directory.join("descript.dat");
     match fs::symlink_metadata(&metadata_path) {
-        Ok(m) if crate::fsops::is_reparse(&m) || !m.is_file() =>
-            return Err(format!("Description file is not an ordinary file: {}", metadata_path.display())),
-        Ok(_) => {},
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if crate::fsops::is_reparse(&m) || !m.is_file() => {
+            return Err(format!(
+                "Description file is not an ordinary file: {}",
+                metadata_path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.to_string()),
     }
     check_directory()?;
     let mut entries = description_data(directory)?;
-    let present: HashSet<_> = entries.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+    let present: HashSet<_> = entries
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
     let mut missing = HashSet::with_capacity(names.len());
     for name in names {
         let key = name.to_ascii_lowercase();
-        if !present.contains(&key) || missing.contains(&key) { continue; }
+        if !present.contains(&key) || missing.contains(&key) {
+            continue;
+        }
         // The queue contains only basename components, never arbitrary
         // paths. Keep case-insensitive DAT semantics from remove_descriptions.
         if Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name.as_str()) {
             return Err("Invalid deleted description name".into());
         }
         match fs::symlink_metadata(directory.join(name)) {
-            Ok(_) => {}, // restored or recreated since the successful delete
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => { missing.insert(key); },
+            Ok(_) => {} // restored or recreated since the successful delete
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.insert(key);
+            }
             Err(e) => return Err(format!("{}: {e}", directory.join(name).display())),
         }
     }
-    if missing.is_empty() { return Ok(()); }
+    if missing.is_empty() {
+        return Ok(());
+    }
     let count = entries.len();
     entries.retain(|(name, _)| !missing.contains(&name.to_ascii_lowercase()));
     if entries.len() != count {
@@ -2412,7 +2613,7 @@ fn shortcut_value(line: &str) -> &str {
 pub struct ShortcutMap {
     pub lines: Vec<String>,
     pub menu_shortcuts: BTreeMap<String, u16>,
-    menu_winners:BTreeMap<u16,&'static str>,
+    menu_winners: BTreeMap<u16, &'static str>,
 }
 impl ShortcutMap {
     /// Set one command binding while preserving unrelated lines and duplicate internal bindings.
@@ -2469,7 +2670,10 @@ impl ShortcutMap {
             .map(|&(action, chord)| {
                 let text = shortcut_to_text(chord);
                 // Keep the existing exported profile spelling for these menu actions.
-                if matches!(action, "miShred" | "miPasteAsShortcut" | "miFindNext" | "miEmptyRecycleBin") {
+                if matches!(
+                    action,
+                    "miShred" | "miPasteAsShortcut" | "miFindNext" | "miEmptyRecycleBin"
+                ) {
                     let key = text.strip_prefix("Ctrl+Shift+").unwrap_or(&text);
                     format!("{action}=Shift+Ctrl+{key}")
                 } else {
@@ -2477,10 +2681,12 @@ impl ShortcutMap {
                 }
             })
             .collect();
-        let mut vault_explicit=false;
+        let mut vault_explicit = false;
         if let Some(text) = text {
             let supplied = shortcut_lines(text);
-            vault_explicit=supplied.iter().any(|line|shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault"));
+            vault_explicit = supplied
+                .iter()
+                .any(|line| shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault"));
             if supplied
                 .first()
                 .is_some_and(|line| line == "NEXUSFILESHORTCUT1.0")
@@ -2499,15 +2705,28 @@ impl ShortcutMap {
         }
         // A complete imported legacy shortcut file can still mention
         // removed commands; discard them before editor/export/resolve.
-        lines.retain(|line|!["miToTemp","miEmptyTemp"].iter().any(|name|shortcut_name(line).eq_ignore_ascii_case(name)));
+        lines.retain(|line| {
+            !["miToTemp", "miEmptyTemp"]
+                .iter()
+                .any(|name| shortcut_name(line).eq_ignore_ascii_case(name))
+        });
         // Migrate older profiles without silently taking Ctrl+K from an
         // existing custom command. Explicit user removal is preserved.
-        if !vault_explicit{
-            let occupied=lines.iter().any(|line|!shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault")&&text_to_shortcut(shortcut_value(line))==0x404b);
-            let binding=if occupied{""}else{"Ctrl+K"};
-            let line=format!("miNDRCreateVault={binding}");
-            if let Some(slot)=lines.iter_mut().find(|line|shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault")){*slot=line;}
-            else{lines.push(line);}
+        if !vault_explicit {
+            let occupied = lines.iter().any(|line| {
+                !shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault")
+                    && text_to_shortcut(shortcut_value(line)) == 0x404b
+            });
+            let binding = if occupied { "" } else { "Ctrl+K" };
+            let line = format!("miNDRCreateVault={binding}");
+            if let Some(slot) = lines
+                .iter_mut()
+                .find(|line| shortcut_name(line).eq_ignore_ascii_case("miNDRCreateVault"))
+            {
+                *slot = line;
+            } else {
+                lines.push(line);
+            }
         }
         let mut menu_shortcuts: BTreeMap<_, _> = MENU_SHORTCUTS
             .iter()
@@ -2523,26 +2742,36 @@ impl ShortcutMap {
         }
         // Resolve menu precedence once, not for every painted menu row or
         // keyboard event. Internal commands keep their legacy text matching.
-        let mut menu_winners=BTreeMap::new();
-        for &(name,_) in MENU_SHORTCUTS{
-            if let Some(&code)=menu_shortcuts.get(name).filter(|code|**code!=0){
+        let mut menu_winners = BTreeMap::new();
+        for &(name, _) in MENU_SHORTCUTS {
+            if let Some(&code) = menu_shortcuts.get(name).filter(|code| **code != 0) {
                 menu_winners.entry(code).or_insert(name);
             }
         }
-        Self{lines,menu_shortcuts,menu_winners}
+        Self {
+            lines,
+            menu_shortcuts,
+            menu_winners,
+        }
     }
     /// Text of the binding that actually resolves to this menu action.
     /// Imported duplicate chords must not advertise a shadowed command.
-    pub fn effective_menu_text(&self,name:&str)->String{
-        self.menu_shortcuts.get(name).copied().filter(|code|self.menu_winners.get(code).copied()==Some(name))
-            .map(shortcut_to_text).unwrap_or_default()
+    pub fn effective_menu_text(&self, name: &str) -> String {
+        self.menu_shortcuts
+            .get(name)
+            .copied()
+            .filter(|code| self.menu_winners.get(code).copied() == Some(name))
+            .map(shortcut_to_text)
+            .unwrap_or_default()
     }
     /// Returns an original miMenuName or internal command name. Menu order takes precedence.
     pub fn resolve(&self, shortcut: u16) -> Option<String> {
         if shortcut == 0 {
             return None;
         }
-        if let Some(name)=self.menu_winners.get(&shortcut){return Some((*name).into());}
+        if let Some(name) = self.menu_winners.get(&shortcut) {
+            return Some((*name).into());
+        }
         let text = shortcut_to_text(shortcut);
         let line = self
             .lines
@@ -2561,26 +2790,47 @@ impl ShortcutMap {
 mod tests {
     use super::*;
     #[test]
-    fn batch7561_vault_binding_migrates_without_stealing_custom_keys(){
-        let mut map=ShortcutMap::parse(None);
-        assert_eq!(map.effective_menu_text("miNDRCreateVault"),"Ctrl+K");
-        assert_eq!(map.resolve(text_to_shortcut("Ctrl+K")).as_deref(),Some("miNDRCreateVault"));
-        map.set_binding("miNDRCreateVault","Ctrl+Shift+K").unwrap();
-        assert_eq!(map.effective_menu_text("miNDRCreateVault"),"Ctrl+Shift+K");
-        assert_ne!(map.resolve(text_to_shortcut("Ctrl+K")).as_deref(),Some("miNDRCreateVault"));
-        let mut imported=ShortcutMap::parse(Some("NEXUSFILESHORTCUT1.0\r\nmiOpen=Ctrl+K\r\n"));
-        assert_eq!(imported.resolve(text_to_shortcut("Ctrl+K")).as_deref(),Some("miOpen"));
+    fn batch7561_vault_binding_migrates_without_stealing_custom_keys() {
+        let mut map = ShortcutMap::parse(None);
+        assert_eq!(map.effective_menu_text("miNDRCreateVault"), "Ctrl+K");
+        assert_eq!(
+            map.resolve(text_to_shortcut("Ctrl+K")).as_deref(),
+            Some("miNDRCreateVault")
+        );
+        map.set_binding("miNDRCreateVault", "Ctrl+Shift+K").unwrap();
+        assert_eq!(map.effective_menu_text("miNDRCreateVault"), "Ctrl+Shift+K");
+        assert_ne!(
+            map.resolve(text_to_shortcut("Ctrl+K")).as_deref(),
+            Some("miNDRCreateVault")
+        );
+        let mut imported = ShortcutMap::parse(Some("NEXUSFILESHORTCUT1.0\r\nmiOpen=Ctrl+K\r\n"));
+        assert_eq!(
+            imported.resolve(text_to_shortcut("Ctrl+K")).as_deref(),
+            Some("miOpen")
+        );
         assert!(imported.effective_menu_text("miNDRCreateVault").is_empty());
-        imported.set_binding("miNDRCreateVault","Ctrl+K").unwrap();
-        assert!(imported.effective_menu_text("miNDRCreateVault").is_empty(),"duplicate chord is shadowed");
-        imported.set_binding("miNDRCreateVault","").unwrap();
-        assert!(ShortcutMap::parse(Some(&imported.to_text())).effective_menu_text("miNDRCreateVault").is_empty());
+        imported.set_binding("miNDRCreateVault", "Ctrl+K").unwrap();
+        assert!(
+            imported.effective_menu_text("miNDRCreateVault").is_empty(),
+            "duplicate chord is shadowed"
+        );
+        imported.set_binding("miNDRCreateVault", "").unwrap();
+        assert!(
+            ShortcutMap::parse(Some(&imported.to_text()))
+                .effective_menu_text("miNDRCreateVault")
+                .is_empty()
+        );
     }
     /// Writes the settings imported from the original default/nexusfile.ini to the NDR_DEFAULT_INI_DUMP file (for default comparisons; run by hand only).
     #[test]
     #[ignore]
     fn dump_original_default_ini() {
-        let (Some(ini), Some(out)) = (std::env::var_os("NDR_DEFAULT_INI"), std::env::var_os("NDR_DEFAULT_INI_DUMP")) else { return };
+        let (Some(ini), Some(out)) = (
+            std::env::var_os("NDR_DEFAULT_INI"),
+            std::env::var_os("NDR_DEFAULT_INI_DUMP"),
+        ) else {
+            return;
+        };
         let settings = import_ini(Path::new(&ini)).unwrap();
         fs::write(out, serde_json::to_string_pretty(&settings.values).unwrap()).unwrap();
     }
@@ -2607,23 +2857,29 @@ mod tests {
         );
     }
     #[test]
-    fn batch1321_catalog_clones_share_storage_and_startup_labels_match_all_locales(){
-        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages");
-        for code in available_codes(&root){
-            let full=Language::load(&root,&code);
-            let clone=full.clone();
-            assert!(Arc::ptr_eq(&full.values,&clone.values));
-            assert!(Arc::ptr_eq(&full.fallback,&clone.fallback));
-            assert!(Arc::ptr_eq(&full.keys_by_text,&clone.keys_by_text));
-            assert!(Arc::ptr_eq(&full.literal_pairs,&clone.literal_pairs));
-            if full.code=="en"{assert!(Arc::ptr_eq(&full.values,&full.fallback));}
-            let labels=Language::load_startup_labels(&root,&code);
-            assert_eq!(full.code,labels.code);
-            for key in ["NDR.UI_STARTUP_LOADING","NDR.UI_STARTUP_FAILED"]{
-                assert_eq!(full.primary_raw(key),labels.primary_raw(key),"{code} {key}");
-                assert_eq!(full.raw(key),labels.raw(key),"{code} {key}");
+    fn batch1321_catalog_clones_share_storage_and_startup_labels_match_all_locales() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages");
+        for code in available_codes(&root) {
+            let full = Language::load(&root, &code);
+            let clone = full.clone();
+            assert!(Arc::ptr_eq(&full.values, &clone.values));
+            assert!(Arc::ptr_eq(&full.fallback, &clone.fallback));
+            assert!(Arc::ptr_eq(&full.keys_by_text, &clone.keys_by_text));
+            assert!(Arc::ptr_eq(&full.literal_pairs, &clone.literal_pairs));
+            if full.code == "en" {
+                assert!(Arc::ptr_eq(&full.values, &full.fallback));
             }
-            assert!(labels.values.len()<=2&&labels.fallback.len()<=2);
+            let labels = Language::load_startup_labels(&root, &code);
+            assert_eq!(full.code, labels.code);
+            for key in ["NDR.UI_STARTUP_LOADING", "NDR.UI_STARTUP_FAILED"] {
+                assert_eq!(
+                    full.primary_raw(key),
+                    labels.primary_raw(key),
+                    "{code} {key}"
+                );
+                assert_eq!(full.raw(key), labels.raw(key), "{code} {key}");
+            }
+            assert!(labels.values.len() <= 2 && labels.fallback.len() <= 2);
         }
     }
     #[test]
@@ -2646,10 +2902,20 @@ mod tests {
     fn missing_base_key_uses_korean_literal_before_english_catalog() {
         let root = sandbox("korean-missing-key");
         fs::write(root.join("ko.lang"), "[RES]\nRENAME=이름 바꾸기\n").unwrap();
-        fs::write(root.join("en.lang"), "[NDR]\nSAMPLE=English fallback\n[RES]\nMISSING=English name\n").unwrap();
+        fs::write(
+            root.join("en.lang"),
+            "[NDR]\nSAMPLE=English fallback\n[RES]\nMISSING=English name\n",
+        )
+        .unwrap();
         let korean = Language::load(&root, "ko");
-        assert_eq!(korean.localized("NDR.SAMPLE", "한국어 기본 문구", "English literal"), "한국어 기본 문구");
-        assert_eq!(korean.translate_pair("한국어 이름", "English name"), "한국어 이름");
+        assert_eq!(
+            korean.localized("NDR.SAMPLE", "한국어 기본 문구", "English literal"),
+            "한국어 기본 문구"
+        );
+        assert_eq!(
+            korean.translate_pair("한국어 이름", "English name"),
+            "한국어 이름"
+        );
         assert_eq!(korean.text("NDR.SAMPLE", "Default"), "English fallback");
         fs::remove_dir_all(root).unwrap();
     }
@@ -2688,14 +2954,24 @@ mod tests {
         );
     }
     #[test]
-    fn legacy_archive_program_preferences_are_inert_but_text_apps_import(){
-        let root=sandbox("retired-archive-programs");let file=root.join("nexusfile.ini");
+    fn legacy_archive_program_preferences_are_inert_but_text_apps_import() {
+        let root = sandbox("retired-archive-programs");
+        let file = root.join("nexusfile.ini");
         fs::write(&file,"[Operation]\nuseextarc=1\n[ExtProg]\nrarprog=untrusted-rar.exe\narjprog=untrusted-arj.exe\naceprog=untrusted-ace.exe\nalzprog=untrusted-alz.exe\ntextviewer=viewer.exe\ntexteditor=editor.exe\n").unwrap();
-        let settings=import_ini(&file).unwrap();
-        for key in ["UseExternalArchivePrograms","ExternalPrograms","ExternalArchiveArgumentTemplates","ExternalArchiveExtractArgumentTemplates"]{
-            assert!(!settings.values.contains_key(key),"obsolete preference was imported: {key}");
+        let settings = import_ini(&file).unwrap();
+        for key in [
+            "UseExternalArchivePrograms",
+            "ExternalPrograms",
+            "ExternalArchiveArgumentTemplates",
+            "ExternalArchiveExtractArgumentTemplates",
+        ] {
+            assert!(
+                !settings.values.contains_key(key),
+                "obsolete preference was imported: {key}"
+            );
         }
-        assert_eq!(settings.text("TextViewerPath",""),"viewer.exe");assert_eq!(settings.text("TextEditorPath",""),"editor.exe");
+        assert_eq!(settings.text("TextViewerPath", ""), "viewer.exe");
+        assert_eq!(settings.text("TextEditorPath", ""), "editor.exe");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -2705,9 +2981,26 @@ mod tests {
         fs::write(&file, "[Window]\ndualview=0\nlastfocus=1\nskin=black\n[View1]\nlastpath1=C:\\한글\nshowhidden1=1\nsort1=3\n[Operation]\nuseion=0\n[Display]\nlistfont=\"Tahoma\",10,3\n[Tree]\ntreefont=Gulim,9\n[Future]\nunknown=keep\n").unwrap();
         let settings = import_ini(&file).unwrap();
         // Original "\"name\",size,style" (FUN_0044cd58 wsprintfW): style = TFontStyles byte. Size in points -> ListFontSize pixels (10 x 96 / 72 = 13).
-        assert_eq!((settings.text("ListFont", ""), settings.values["ListFontSize"].as_f64(), settings.values["ListFontStyle"].as_i64()), ("Tahoma".to_owned(), Some(13.0), Some(3)));
-        assert_eq!(settings.values["FolderTreeFontSize"].as_f64(), Some(9.0), "the folder tree size stays in points");
-        assert_eq!((settings.text("FolderTreeFont", ""), settings.values["FolderTreeFontStyle"].as_i64()), ("Gulim".to_owned(), Some(0)));
+        assert_eq!(
+            (
+                settings.text("ListFont", ""),
+                settings.values["ListFontSize"].as_f64(),
+                settings.values["ListFontStyle"].as_i64()
+            ),
+            ("Tahoma".to_owned(), Some(13.0), Some(3))
+        );
+        assert_eq!(
+            settings.values["FolderTreeFontSize"].as_f64(),
+            Some(9.0),
+            "the folder tree size stays in points"
+        );
+        assert_eq!(
+            (
+                settings.text("FolderTreeFont", ""),
+                settings.values["FolderTreeFontStyle"].as_i64()
+            ),
+            ("Gulim".to_owned(), Some(0))
+        );
         assert!(!settings.flag("DualPaneMode", true));
         assert!(settings.flag("StartWithRightPaneActive", false));
         assert_eq!(settings.text("LeftPath", ""), "C:\\한글");
@@ -2867,7 +3160,10 @@ mod tests {
         ));
         assert_eq!(map.menu_shortcuts["miOpen"], 0x73);
         assert_eq!(map.lines.len(), 5);
-        assert_eq!(map.lines.last().map(String::as_str),Some("miNDRCreateVault=Ctrl+K"));
+        assert_eq!(
+            map.lines.last().map(String::as_str),
+            Some("miNDRCreateVault=Ctrl+K")
+        );
         assert_eq!(map.resolve(0x202e).as_deref(), Some("Delete"));
         assert_eq!(text_to_shortcut("Ctrl+PageUp"), 0x4021);
         assert_eq!(shortcut_to_text(0x4021), "Ctrl+PageUp");
@@ -2876,13 +3172,38 @@ mod tests {
     /// word after " ()[]_.".
     #[test]
     fn rename_rules_follow_the_original_appliers() {
-        let rule = |action: &str| RenameRule { action: action.into(), ..Default::default() };
-        let number = RenameRule { start: -3, digits: 5, position: "Suffix".into(), ..rule("Number") };
-        assert_eq!(rename_with_rules("a.txt", &[number], 0, false).unwrap(), "a-0003.txt");
-        let last = RenameRule { find: "AA".into(), replace: "x".into(), position: "Last".into(), ..rule("Replace") };
-        assert_eq!(rename_with_rules("aaa.txt", &[last], 0, false).unwrap(), "ax.txt");
-        let words = RenameRule { case_mode: "WordFirst".into(), ..rule("Case") };
-        assert_eq!(rename_with_rules("my_file(two)[X].ab cd.TXT", &[words], 0, false).unwrap(), "My_File(Two)[X].Ab Cd.TXT");
+        let rule = |action: &str| RenameRule {
+            action: action.into(),
+            ..Default::default()
+        };
+        let number = RenameRule {
+            start: -3,
+            digits: 5,
+            position: "Suffix".into(),
+            ..rule("Number")
+        };
+        assert_eq!(
+            rename_with_rules("a.txt", &[number], 0, false).unwrap(),
+            "a-0003.txt"
+        );
+        let last = RenameRule {
+            find: "AA".into(),
+            replace: "x".into(),
+            position: "Last".into(),
+            ..rule("Replace")
+        };
+        assert_eq!(
+            rename_with_rules("aaa.txt", &[last], 0, false).unwrap(),
+            "ax.txt"
+        );
+        let words = RenameRule {
+            case_mode: "WordFirst".into(),
+            ..rule("Case")
+        };
+        assert_eq!(
+            rename_with_rules("my_file(two)[X].ab cd.TXT", &[words], 0, false).unwrap(),
+            "My_File(Two)[X].Ab Cd.TXT"
+        );
     }
     #[test]
     fn original_rename_pipeline_supports_target_order_and_delete_modes() {
@@ -2976,10 +3297,23 @@ mod tests {
         assert_eq!(entries[0]["Path"], r"C:\new");
         assert!(entries[0]["LastUsedUtc"].as_str().unwrap().ends_with('Z'));
         // Original FUN_0046ddf0 reads the date by position, so other locale separators work too.
-        let recent = (chrono::Local::now() - chrono::Duration::days(1)).format("%Y/%m/%d %H.%M.%S").to_string();
-        let entries = import_destination_history(&format!("NEXUSFILEDEST.VER1\r\nD:\\slash\t2\t{recent}\r\n"));
-        assert_eq!(entries.iter().map(|e| e["Path"].as_str().unwrap_or("")).collect::<Vec<_>>(), [r"D:\slash"]);
-        assert!(positional_date_time("2026.10.31 22:05:09").is_some() && positional_date_time("2026-10-3").is_none());
+        let recent = (chrono::Local::now() - chrono::Duration::days(1))
+            .format("%Y/%m/%d %H.%M.%S")
+            .to_string();
+        let entries = import_destination_history(&format!(
+            "NEXUSFILEDEST.VER1\r\nD:\\slash\t2\t{recent}\r\n"
+        ));
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e["Path"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            [r"D:\slash"]
+        );
+        assert!(
+            positional_date_time("2026.10.31 22:05:09").is_some()
+                && positional_date_time("2026-10-3").is_none()
+        );
     }
     #[cfg(windows)]
     #[test]
@@ -2988,34 +3322,39 @@ mod tests {
         let dir = root.join("folder");
         fs::create_dir(&dir).unwrap();
         let identity = crate::native::folder_size_identity(&dir).unwrap();
-        for name in ["gone.txt","again.txt","keep.txt"] {
-            fs::write(dir.join(name),b"old").unwrap();
-            set_description(&dir,name,"old note",false).unwrap();
+        for name in ["gone.txt", "again.txt", "keep.txt"] {
+            fs::write(dir.join(name), b"old").unwrap();
+            set_description(&dir, name, "old note", false).unwrap();
         }
         fs::remove_file(dir.join("gone.txt")).unwrap();
         fs::remove_file(dir.join("again.txt")).unwrap();
-        fs::write(dir.join("again.txt"),b"new file").unwrap();
-        set_description(&dir,"again.txt","new note",false).unwrap();
-        remove_deleted_descriptions(&dir,identity,&["gone.txt".into(),"again.txt".into()]).unwrap();
-        let actual=read_descriptions(&dir,false).unwrap();
+        fs::write(dir.join("again.txt"), b"new file").unwrap();
+        set_description(&dir, "again.txt", "new note", false).unwrap();
+        remove_deleted_descriptions(&dir, identity, &["gone.txt".into(), "again.txt".into()])
+            .unwrap();
+        let actual = read_descriptions(&dir, false).unwrap();
         assert!(!actual.contains_key("gone.txt"));
-        assert_eq!(actual.get("again.txt").map(String::as_str),Some("new note"));
-        assert_eq!(actual.get("keep.txt").map(String::as_str),Some("old note"));
-        assert_eq!(fs::read(dir.join("again.txt")).unwrap(),b"new file");
+        assert_eq!(
+            actual.get("again.txt").map(String::as_str),
+            Some("new note")
+        );
+        assert_eq!(actual.get("keep.txt").map(String::as_str), Some("old note"));
+        assert_eq!(fs::read(dir.join("again.txt")).unwrap(), b"new file");
         // A directory with no comment file needs no metadata write, even
         // if the cached identity has become invalid on a remote provider.
-        let no_comments=root.join("no-comments");fs::create_dir(&no_comments).unwrap();
-        remove_deleted_descriptions(&no_comments,(0,0,0),&["gone.txt".into()]).unwrap();
+        let no_comments = root.join("no-comments");
+        fs::create_dir(&no_comments).unwrap();
+        remove_deleted_descriptions(&no_comments, (0, 0, 0), &["gone.txt".into()]).unwrap();
         assert!(!no_comments.join("descript.dat").exists());
-        let previous=root.join("previous");
-        fs::rename(&dir,&previous).unwrap();
+        let previous = root.join("previous");
+        fs::rename(&dir, &previous).unwrap();
         fs::create_dir(&dir).unwrap();
-        set_description(&dir,"gone.txt","replacement note",false).unwrap();
-        let old_bytes=fs::read(previous.join("descript.dat")).unwrap();
-        let new_bytes=fs::read(dir.join("descript.dat")).unwrap();
-        assert!(remove_deleted_descriptions(&dir,identity,&["gone.txt".into()]).is_err());
-        assert_eq!(fs::read(dir.join("descript.dat")).unwrap(),new_bytes);
-        assert_eq!(fs::read(previous.join("descript.dat")).unwrap(),old_bytes);
+        set_description(&dir, "gone.txt", "replacement note", false).unwrap();
+        let old_bytes = fs::read(previous.join("descript.dat")).unwrap();
+        let new_bytes = fs::read(dir.join("descript.dat")).unwrap();
+        assert!(remove_deleted_descriptions(&dir, identity, &["gone.txt".into()]).is_err());
+        assert_eq!(fs::read(dir.join("descript.dat")).unwrap(), new_bytes);
+        assert_eq!(fs::read(previous.join("descript.dat")).unwrap(), old_bytes);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3038,7 +3377,8 @@ mod tests {
                         let name = format!("worker-{worker}-{i}.txt");
                         set_description(root, &name, "new note", false).unwrap();
                         if worker < 3 {
-                            remove_descriptions(root, &[format!("remove-{}.txt", worker * 4 + i)]).unwrap();
+                            remove_descriptions(root, &[format!("remove-{}.txt", worker * 4 + i)])
+                                .unwrap();
                         }
                     }
                 });
@@ -3046,10 +3386,18 @@ mod tests {
         });
         let actual = read_descriptions(&root, false).unwrap();
         assert_eq!(actual.len(), 25);
-        assert_eq!(actual.get("keep.txt").map(String::as_str), Some("unrelated"));
+        assert_eq!(
+            actual.get("keep.txt").map(String::as_str),
+            Some("unrelated")
+        );
         for worker in 0..6 {
             for i in 0..4 {
-                assert_eq!(actual.get(&format!("worker-{worker}-{i}.txt")).map(String::as_str), Some("new note"));
+                assert_eq!(
+                    actual
+                        .get(&format!("worker-{worker}-{i}.txt"))
+                        .map(String::as_str),
+                    Some("new note")
+                );
             }
         }
         assert!(!actual.keys().any(|key| key.starts_with("remove-")));
@@ -3066,27 +3414,57 @@ mod tests {
         set_description(&root, "copy.txt", "copy note", false).unwrap();
         let barrier = Arc::new(Barrier::new(4));
         std::thread::scope(|scope| {
-            let b=barrier.clone(); let r=&root;
-            scope.spawn(move||{b.wait();apply_renames(&[r.join("rename.txt")], &["renamed.txt".into()]).unwrap();});
-            let b=barrier.clone(); let r=&root;
-            scope.spawn(move||{b.wait();assert!(apply_description_transfers(&[DescriptionTransfer{
-                source_directory:r.clone(),source_name:"copy.txt".into(),
-                destination_directory:r.clone(),destination_name:"copied.txt".into(),
-                description:Some("copy note".into()),move_entry:false
-            }]).is_empty());});
-            let b=barrier.clone(); let r=&root;
-            scope.spawn(move||{b.wait();migrate_legacy_descriptions(r,&["legacy.txt".into()],true).unwrap();});
-            let b=barrier.clone(); let r=&root;
-            scope.spawn(move||{b.wait();set_description(r,"unrelated.txt","keep",true).unwrap();});
+            let b = barrier.clone();
+            let r = &root;
+            scope.spawn(move || {
+                b.wait();
+                apply_renames(&[r.join("rename.txt")], &["renamed.txt".into()]).unwrap();
+            });
+            let b = barrier.clone();
+            let r = &root;
+            scope.spawn(move || {
+                b.wait();
+                assert!(
+                    apply_description_transfers(&[DescriptionTransfer {
+                        source_directory: r.clone(),
+                        source_name: "copy.txt".into(),
+                        destination_directory: r.clone(),
+                        destination_name: "copied.txt".into(),
+                        description: Some("copy note".into()),
+                        move_entry: false
+                    }])
+                    .is_empty()
+                );
+            });
+            let b = barrier.clone();
+            let r = &root;
+            scope.spawn(move || {
+                b.wait();
+                migrate_legacy_descriptions(r, &["legacy.txt".into()], true).unwrap();
+            });
+            let b = barrier.clone();
+            let r = &root;
+            scope.spawn(move || {
+                b.wait();
+                set_description(r, "unrelated.txt", "keep", true).unwrap();
+            });
         });
-        let actual=read_descriptions(&root,false).unwrap();
-        for (name,note) in [("renamed.txt","rename note"),("copy.txt","copy note"),
-            ("copied.txt","copy note"),("legacy.txt","old note"),("unrelated.txt","keep")] {
-            assert_eq!(actual.get(name).map(String::as_str),Some(note),"{name}");
+        let actual = read_descriptions(&root, false).unwrap();
+        for (name, note) in [
+            ("renamed.txt", "rename note"),
+            ("copy.txt", "copy note"),
+            ("copied.txt", "copy note"),
+            ("legacy.txt", "old note"),
+            ("unrelated.txt", "keep"),
+        ] {
+            assert_eq!(actual.get(name).map(String::as_str), Some(note), "{name}");
         }
-        assert_eq!(actual.len(),5);
-        assert_eq!(fs::read(root.join("renamed.txt")).unwrap(),b"source");
-        assert_eq!(fs::read(root.join("descript.ion")).unwrap(),b"legacy.txt old note\r\n");
+        assert_eq!(actual.len(), 5);
+        assert_eq!(fs::read(root.join("renamed.txt")).unwrap(), b"source");
+        assert_eq!(
+            fs::read(root.join("descript.ion")).unwrap(),
+            b"legacy.txt old note\r\n"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3161,7 +3539,9 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miAdvRename", SHIFT | ALT | b'R' as u16),
         ("miChangeAttributes", CTRL | b'Z' as u16),
         ("miCalculateSelectedFolderSize", CTRL | SHIFT | b'R' as u16),
-        ("miCRC",0),("miMD5",0),("miSHA1",0),
+        ("miCRC", 0),
+        ("miMD5", 0),
+        ("miSHA1", 0),
         ("miProperties", 0x78),
         ("miDescription", ALT | 0x0d),
         ("miCreateEmptyFile", CTRL | b'N' as u16),
@@ -3502,7 +3882,7 @@ const MENU_SHORTCUTS: &[(&str, u16)] = &[
     ("N13", 0x0000),
     ("miAbout", 0x0000),
     ("miTest", 0x0000),
-    ("miNDRCreateVault",0x0000),
+    ("miNDRCreateVault", 0x0000),
 ];
 const INTERNAL_COMMANDS: &[&str] = &[
     "None",

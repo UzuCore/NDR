@@ -38,13 +38,20 @@ pub(super) fn filter_drop_paths(candidates: &[PathBuf], target: &Path) -> Vec<Pa
     let mut result: Vec<PathBuf> = Vec::new();
     for path in candidates {
         let path = full(path);
-        if path.parent().is_some_and(|parent| parent.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy())) {
+        if path.parent().is_some_and(|parent| {
+            parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target.to_string_lossy())
+        }) {
             continue;
         }
         if path.is_dir() && fsops::same_or_inside(&target, &path) {
             continue;
         }
-        if !result.iter().any(|r| r.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) {
+        if !result.iter().any(|r| {
+            r.to_string_lossy()
+                .eq_ignore_ascii_case(&path.to_string_lossy())
+        }) {
             result.push(path);
         }
     }
@@ -55,7 +62,13 @@ impl App {
     /// Starts dragging items (left or right button). Archive and remote panes cannot drag. If the dragged item is not selected, only that item.
     /// Skin theme (original FUN_004856d8, FUN_00485bbc): with marks, all marked items are dragged regardless of the pressed item; without marks, the pressed (cursor) item
     /// is dragged. ".." (parent folder) and drive items are never dragged (not put in the original data object).
-    pub(super) fn begin_file_drag(&mut self, index: usize, row: usize, secondary: bool, modifiers: egui::Modifiers) {
+    pub(super) fn begin_file_drag(
+        &mut self,
+        index: usize,
+        row: usize,
+        secondary: bool,
+        modifiers: egui::Modifiers,
+    ) {
         if self.file_drag.is_some() {
             return;
         }
@@ -77,22 +90,46 @@ impl App {
         let mut paths: Vec<PathBuf> = Vec::new();
         if let Some(vault) = pane.vault.as_ref() {
             #[cfg(feature = "winfsp-vault")]
-            if let Some(tree) = self.vault_trees.iter().find(|mount|
-                mount.vault_path == vault.file && !mount.is_revoked()) {
-                let relative = vault.database.relative_folder_path(vault.folder()).unwrap_or_default();
-                for entry in rows.iter().filter_map(|row| pane.entries.get(*row))
-                    .filter(|entry| !entry.is_parent() && !entry.drive) {
+            if let Some(tree) = self
+                .vault_trees
+                .iter()
+                .find(|mount| mount.vault_path == vault.file && !mount.is_revoked())
+            {
+                let relative = vault
+                    .database
+                    .relative_folder_path(vault.folder())
+                    .unwrap_or_default();
+                for entry in rows
+                    .iter()
+                    .filter_map(|row| pane.entries.get(*row))
+                    .filter(|entry| !entry.is_parent() && !entry.drive)
+                {
                     let source = tree.mount_root.join(&relative).join(&entry.name);
-                    if source.exists() && !paths.contains(&source) { paths.push(source); }
+                    if source.exists() && !paths.contains(&source) {
+                        paths.push(source);
+                    }
                 }
             }
-            if paths.is_empty() { return; } // no plaintext staging
-            self.file_drag = Some(FileDrag { paths, secondary, source: index, allowed });
+            if paths.is_empty() {
+                return;
+            } // no plaintext staging
+            self.file_drag = Some(FileDrag {
+                paths,
+                secondary,
+                source: index,
+                allowed,
+            });
             return;
         }
         // Neither C# BeginFileDragTracking nor the original includes ".." (IsParent).
         let mut unique = HashSet::with_capacity(rows.len());
-        for path in rows.iter().filter_map(|r| pane.entries.get(*r)).filter(|e| !e.drive && !e.is_parent()).map(|e| e.path.clone()).filter(|p| p.exists()) {
+        for path in rows
+            .iter()
+            .filter_map(|r| pane.entries.get(*r))
+            .filter(|e| !e.drive && !e.is_parent())
+            .map(|e| e.path.clone())
+            .filter(|p| p.exists())
+        {
             let full = std::path::absolute(&path).unwrap_or(path);
             if unique.insert(full.to_string_lossy().to_ascii_lowercase()) {
                 paths.push(full);
@@ -102,41 +139,81 @@ impl App {
             self.pending_drag_marks = None;
             // Once the original DoDragDrop starts, the list's range drag (press with Shift then move) ends there.
             self.panes[index].range_drag = None;
-            self.file_drag = Some(FileDrag { paths, secondary, source: index, allowed });
+            self.file_drag = Some(FileDrag {
+                paths,
+                secondary,
+                source: index,
+                allowed,
+            });
         }
     }
 
     /// Drop target: the pane at that position, the folder row under it (except dragged items themselves), otherwise the pane folder.
-    pub(super) fn drop_target(&self, position: Option<egui::Pos2>, dragged: &[PathBuf]) -> Option<(usize, PathBuf)> {
+    pub(super) fn drop_target(
+        &self,
+        position: Option<egui::Pos2>,
+        dragged: &[PathBuf],
+    ) -> Option<(usize, PathBuf)> {
         let position = position?;
         let pane = (0..2).find(|i| self.pane_rects[*i].contains(position))?;
-        let folder = self.folder_rows.iter().find(|(p, rect, path)|
-            *p == pane && rect.contains(position) && !dragged.contains(path))
+        let folder = self
+            .folder_rows
+            .iter()
+            .find(|(p, rect, path)| {
+                *p == pane && rect.contains(position) && !dragged.contains(path)
+            })
             .map(|(_, _, path)| path.clone());
         if let Some(state) = self.panes[pane].vault.as_ref() {
             // Virtual container/folder entry paths, never the physical
             // container file; vault_import_drop resolves these to item IDs.
             return Some((pane, folder.unwrap_or_else(|| state.virtual_path())));
         }
-        Some((pane, folder.unwrap_or_else(|| self.panes[pane].path.clone())))
+        Some((
+            pane,
+            folder.unwrap_or_else(|| self.panes[pane].path.clone()),
+        ))
     }
 
     /// Edge scrolling of the original list drop target: the drop effect (0x488700) adds the scroll flag (0x80000000) when the pointer is in the top 15 px (y <= 14) or the bottom 15 px (y > height - 15),
     /// and TNXDropTarget.DragOver (0x7b21a0) meanwhile starts a 100 ms timer (+0x74). On every tick
     /// DoTargetScroll (0x7b1e04) sends one WM_VSCROLL (up/down) or WM_HSCROLL (left/right) step when inside the 20 px margin (+0x6c).
     /// The scrolled step goes to `Pane.drag_scroll` and the list moves on the next frame. True when it scrolled.
-    pub(super) fn drag_edge_scroll(&mut self, position: Option<egui::Pos2>, now: Instant, ctx: &egui::Context) -> bool {
+    pub(super) fn drag_edge_scroll(
+        &mut self,
+        position: Option<egui::Pos2>,
+        now: Instant,
+        ctx: &egui::Context,
+    ) -> bool {
         // Pane folder tree (the original tree drop effect 0x48e790 adds the scroll flag in the same 15 px band). The tree scrolls vertically only.
         // Slot number: the tree uses pane index + 100.
-        let tree_hit = position.and_then(|p| (0..self.panes.len()).find_map(|i| self.panes[i].tree_rect.filter(|r| r.contains(p) && self.pane_rects[i].contains(p)).map(|r| (i, r, p))));
-        let hit = tree_hit
-            .map(|(i, r, p)| (i + 100, r, p))
-            .or_else(|| position.and_then(|p| (0..self.panes.len()).find_map(|i| self.panes[i].list_rect.filter(|r| r.contains(p)).map(|r| (i, r, p)))));
+        let tree_hit = position.and_then(|p| {
+            (0..self.panes.len()).find_map(|i| {
+                self.panes[i]
+                    .tree_rect
+                    .filter(|r| r.contains(p) && self.pane_rects[i].contains(p))
+                    .map(|r| (i, r, p))
+            })
+        });
+        let hit = tree_hit.map(|(i, r, p)| (i + 100, r, p)).or_else(|| {
+            position.and_then(|p| {
+                (0..self.panes.len()).find_map(|i| {
+                    self.panes[i]
+                        .list_rect
+                        .filter(|r| r.contains(p))
+                        .map(|r| (i, r, p))
+                })
+            })
+        });
         let Some((pane, rect, p)) = hit else {
             self.drag_scroll_tick = None;
             return false;
         };
-        let (x, y, w, h) = (p.x - rect.left(), p.y - rect.top(), rect.width(), rect.height());
+        let (x, y, w, h) = (
+            p.x - rect.left(),
+            p.y - rect.top(),
+            rect.width(),
+            rect.height(),
+        );
         let flagged = !(y > 14.0 && y <= h - 15.0);
         if !flagged {
             self.drag_scroll_tick = None;
@@ -154,8 +231,20 @@ impl App {
             ctx.request_repaint_after(next - now);
             return false;
         }
-        let dy = if y < 20.0 { -1 } else if y > h - 20.0 { 1 } else { 0 };
-        let dx = if x < 20.0 { -1 } else if x > w - 20.0 { 1 } else { 0 };
+        let dy = if y < 20.0 {
+            -1
+        } else if y > h - 20.0 {
+            1
+        } else {
+            0
+        };
+        let dx = if x < 20.0 {
+            -1
+        } else if x > w - 20.0 {
+            1
+        } else {
+            0
+        };
         self.drag_scroll_tick = Some((pane, now + DRAG_SCROLL_INTERVAL));
         ctx.request_repaint_after(DRAG_SCROLL_INTERVAL);
         if dy == 0 && dx == 0 {
@@ -173,18 +262,30 @@ impl App {
     }
 
     /// Pane folder tree row at that position (pane, folder, shell key, expandable). GetNodeAt of the original tree OnDragOver FUN_0048eb0c.
-    pub(super) fn tree_drop_at(&self, position: Option<egui::Pos2>) -> Option<(usize, PathBuf, PathBuf, bool)> {
+    pub(super) fn tree_drop_at(
+        &self,
+        position: Option<egui::Pos2>,
+    ) -> Option<(usize, PathBuf, PathBuf, bool)> {
         let position = position?;
         self.tree_drop_rows
             .iter()
-            .find(|(pane, rect, ..)| self.pane_rects[*pane].contains(position) && rect.contains(position))
-            .map(|(pane, _, folder, key, expandable)| (*pane, folder.clone(), key.clone(), *expandable))
+            .find(|(pane, rect, ..)| {
+                self.pane_rects[*pane].contains(position) && rect.contains(position)
+            })
+            .map(|(pane, _, folder, key, expandable)| {
+                (*pane, folder.clone(), key.clone(), *expandable)
+            })
     }
 
     /// Original tree OnDragOver (FUN_0048eb0c): marks the node under the pointer as the drop target (DropTarget) and, for a node with subfolders, starts the timer
     /// (+0x2f4, 1200 ms). When it fires FUN_0048edf0 expands that node. Leaving the node clears the mark and stops the timer (OnLeave
     /// FUN_0048ec90, no node). True when it expanded.
-    pub(super) fn tree_drag_hover(&mut self, position: Option<egui::Pos2>, now: Instant, ctx: &egui::Context) -> bool {
+    pub(super) fn tree_drag_hover(
+        &mut self,
+        position: Option<egui::Pos2>,
+        now: Instant,
+        ctx: &egui::Context,
+    ) -> bool {
         let Some((pane, _, key, expandable)) = self.tree_drop_at(position) else {
             self.tree_drop_hover = None;
             return false;
@@ -210,17 +311,32 @@ impl App {
 
     /// Original tree OnDrop (FUN_0048ecd0): a right-button drag opens pmDrop, otherwise FUN_00488b64(effect, node folder, 1 = skip confirmation, 0).
     /// So dropping on the tree never asks "confirm drag and drop" (only dropping on the list asks).
-    pub(super) fn tree_drop(&mut self, pane: usize, candidates: Vec<PathBuf>, destination: PathBuf, modifiers: egui::Modifiers, allowed: u8) {
+    pub(super) fn tree_drop(
+        &mut self,
+        pane: usize,
+        candidates: Vec<PathBuf>,
+        destination: PathBuf,
+        modifiers: egui::Modifiers,
+        allowed: u8,
+    ) {
         if self.panes[pane].vault.is_some() {
             let current = self.panes[pane].vault.as_ref().unwrap().virtual_path();
-            return self.vault_import_drop(pane, candidates, &current,
-                modifiers.shift && !modifiers.ctrl);
+            return self.vault_import_drop(
+                pane,
+                candidates,
+                &current,
+                modifiers.shift && !modifiers.ctrl,
+            );
         }
         self.tree_drop_hover = None;
         if !destination.is_dir() || candidates.is_empty() {
             return;
         }
-        let Some(effect) = self.original_drop_effect(pane, &candidates, &destination, modifiers, allowed) else { return };
+        let Some(effect) =
+            self.original_drop_effect(pane, &candidates, &destination, modifiers, allowed)
+        else {
+            return;
+        };
         self.active = pane;
         if effect == DropEffect::Link {
             return self.apply_drop(effect, candidates, destination);
@@ -233,9 +349,24 @@ impl App {
 
     /// At the end of every frame: while dragging, a count next to the pointer; on drop, drop on that pane (on a folder row, that folder). Also files dropped from Explorer or a shell drag.
     pub(super) fn drag_drop_frame(&mut self, ctx: &egui::Context) {
-        let button = if self.file_drag.as_ref().is_some_and(|d| d.secondary) { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+        let button = if self.file_drag.as_ref().is_some_and(|d| d.secondary) {
+            egui::PointerButton::Secondary
+        } else {
+            egui::PointerButton::Primary
+        };
         let (pointer, released, modifiers, dropped, inner, escape) = ctx.input(|i| {
-            (i.pointer.latest_pos(), i.pointer.button_released(button), i.modifiers, i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), i.viewport().inner_rect, i.key_pressed(egui::Key::Escape))
+            (
+                i.pointer.latest_pos(),
+                i.pointer.button_released(button),
+                i.modifiers,
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect::<Vec<_>>(),
+                i.viewport().inner_rect,
+                i.key_pressed(egui::Key::Escape),
+            )
         });
         if !dropped.is_empty() {
             // During a shell drag the egui pointer does not move: convert the screen mouse position to window coordinates and take Ctrl/Shift as they are now (C# e.KeyStates).
@@ -243,14 +374,28 @@ impl App {
                 (pointer, modifiers)
             } else {
                 let ppp = ctx.pixels_per_point();
-                let position = native::cursor_position().zip(inner).map(|((x, y), inner)| egui::pos2(x as f32 / ppp - inner.min.x, y as f32 / ppp - inner.min.y)).or(pointer);
+                let position = native::cursor_position()
+                    .zip(inner)
+                    .map(|((x, y), inner)| {
+                        egui::pos2(x as f32 / ppp - inner.min.x, y as f32 / ppp - inner.min.y)
+                    })
+                    .or(pointer);
                 let (ctrl, shift) = native::drop_modifiers();
-                (position, egui::Modifiers { ctrl, shift, ..Default::default() })
+                (
+                    position,
+                    egui::Modifiers {
+                        ctrl,
+                        shift,
+                        ..Default::default()
+                    },
+                )
             };
             if let Some((tree_pane, folder, ..)) = self.tree_drop_at(position) {
                 return self.tree_drop(tree_pane, dropped, folder, modifiers, 7);
             }
-            let (pane, destination) = self.drop_target(position, &[]).unwrap_or_else(|| (self.active, self.panes[self.active].path.clone()));
+            let (pane, destination) = self
+                .drop_target(position, &[])
+                .unwrap_or_else(|| (self.active, self.panes[self.active].path.clone()));
             self.handle_drop(pane, dropped, destination, modifiers);
             return;
         }
@@ -272,8 +417,14 @@ impl App {
         let Some(drag) = &self.file_drag else { return };
         // Dragging out of the window hands over to a shell drag (C# DoDragDrop). The drop target (Explorer etc.) does the copy, move or shortcut.
         // Dropping back on this window, the dropped-file handling above finds the target from the mouse position.
-        let native_pointer = self.allow_drag_out.then(|| native::file_drag_pointer(self.hwnd, drag.secondary)).flatten();
-        let outside = native_pointer.map_or_else(|| pointer.is_some_and(|p| !ctx.content_rect().contains(p)), |(outside, _)| outside);
+        let native_pointer = self
+            .allow_drag_out
+            .then(|| native::file_drag_pointer(self.hwnd, drag.secondary))
+            .flatten();
+        let outside = native_pointer.map_or_else(
+            || pointer.is_some_and(|p| !ctx.content_rect().contains(p)),
+            |(outside, _)| outside,
+        );
         if escape || (!released && native_pointer.is_some_and(|(_, held)| !held)) {
             self.file_drag = None;
             self.tree_drop_hover = None;
@@ -313,7 +464,11 @@ impl App {
         }
         if !released {
             // Original DoDragDrop pointer: the target's effect (copy, move, shortcut), or the no-drop shape. A right-button drag opens the drop menu, so it uses the normal drag shape.
-            let effect = self.drop_target(pointer, &drag.paths).and_then(|(pane, folder)| self.original_drop_effect(pane, &drag.paths, &folder, modifiers, drag.allowed));
+            let effect = self
+                .drop_target(pointer, &drag.paths)
+                .and_then(|(pane, folder)| {
+                    self.original_drop_effect(pane, &drag.paths, &folder, modifiers, drag.allowed)
+                });
             ctx.set_cursor_icon(match (drag.secondary, effect) {
                 (true, _) => egui::CursorIcon::Default,
                 (false, Some(DropEffect::Copy)) => egui::CursorIcon::Copy,
@@ -326,17 +481,41 @@ impl App {
             // Fixed: previously the target folder had no mark.
             if let Some(position) = pointer {
                 let on_tree = self.tree_drop_at(pointer).is_some();
-                let target = if on_tree { None } else { self.folder_rows.iter().find(|(pane, rect, path)| self.pane_rects[*pane].contains(position) && rect.contains(position) && !drag.paths.contains(path)).cloned() };
+                let target = if on_tree {
+                    None
+                } else {
+                    self.folder_rows
+                        .iter()
+                        .find(|(pane, rect, path)| {
+                            self.pane_rects[*pane].contains(position)
+                                && rect.contains(position)
+                                && !drag.paths.contains(path)
+                        })
+                        .cloned()
+                };
                 if let Some((pane, rect, path)) = target {
                     let row = self.panes[pane].entries.iter().position(|e| e.path == path);
                     let cursor_bar = row == Some(self.panes[pane].cursor) && self.active == pane;
                     let color = if cursor_bar {
                         self.basic_list_color("NXBACK")
                     } else {
-                        row.and_then(|r| self.panes[pane].view.colors.get(r).copied().flatten()).map_or(self.basic_list_color("NXFOLDER"), |(r, g, b)| Color32::from_rgb(r, g, b))
+                        row.and_then(|r| self.panes[pane].view.colors.get(r).copied().flatten())
+                            .map_or(self.basic_list_color("NXFOLDER"), |(r, g, b)| {
+                                Color32::from_rgb(r, g, b)
+                            })
                     };
-                    let frame = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - 1.0));
-                    ctx.layer_painter(egui::LayerId::background()).with_clip_rect(self.pane_rects[pane]).rect_stroke(frame, 0.0, egui::Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
+                    let frame = egui::Rect::from_min_max(
+                        rect.min,
+                        egui::pos2(rect.max.x, rect.max.y - 1.0),
+                    );
+                    ctx.layer_painter(egui::LayerId::background())
+                        .with_clip_rect(self.pane_rects[pane])
+                        .rect_stroke(
+                            frame,
+                            0.0,
+                            egui::Stroke::new(1.0_f32, color),
+                            egui::StrokeKind::Inside,
+                        );
                 }
             }
             if let Some(position) = pointer {
@@ -344,33 +523,80 @@ impl App {
                 // a 0xC0C0C0 line, then up to 15 dragged item names (PathFindFileNameW) with small shell icons. Row height = text height + 2 (at least 18), width = longest text + 22.
                 let count = drag.paths.len();
                 let shown: Vec<PathBuf> = drag.paths.iter().take(15).cloned().collect();
-                let icons: Vec<Option<egui::TextureHandle>> = shown.iter().map(|p| self.path_icon(ctx, p, p.is_dir())).collect();
-                let header = ndr::markup::substitute(&self.language_pack.text("RES.DRAGFILES_INFO", "Dragging %d object(s)"), &[&count.to_string()]);
-                let names: Vec<String> = shown.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())).collect();
-                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("ndr-drag")));
+                let icons: Vec<Option<egui::TextureHandle>> = shown
+                    .iter()
+                    .map(|p| self.path_icon(ctx, p, p.is_dir()))
+                    .collect();
+                let header = ndr::markup::substitute(
+                    &self
+                        .language_pack
+                        .text("RES.DRAGFILES_INFO", "Dragging %d object(s)"),
+                    &[&count.to_string()],
+                );
+                let names: Vec<String> = shown
+                    .iter()
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string())
+                    })
+                    .collect();
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::new("ndr-drag"),
+                ));
                 let text = Color32::from_rgb(0xF0, 0xF0, 0xF0);
-                let header = painter.layout_no_wrap(header, egui::FontId::proportional(12.5), Color32::WHITE);
-                let names: Vec<_> = names.into_iter().map(|name| painter.layout_no_wrap(name, egui::FontId::proportional(12.0), text)).collect();
+                let header = painter.layout_no_wrap(
+                    header,
+                    egui::FontId::proportional(12.5),
+                    Color32::WHITE,
+                );
+                let names: Vec<_> = names
+                    .into_iter()
+                    .map(|name| {
+                        painter.layout_no_wrap(name, egui::FontId::proportional(12.0), text)
+                    })
+                    .collect();
                 let row = (header.size().y + 2.0).max(18.0);
-                let widest = names.iter().map(|g| g.size().x).fold(header.size().x, f32::max);
+                let widest = names
+                    .iter()
+                    .map(|g| g.size().x)
+                    .fold(header.size().x, f32::max);
                 let size = egui::vec2(widest + 22.0, (names.len() + 1) as f32 * row + 4.0);
                 let rect = egui::Rect::from_min_size(position + egui::vec2(14.0, 14.0), size);
                 painter.rect_filled(rect, 0.0, Color32::BLACK);
                 painter.rect_filled(rect.shrink(1.0), 0.0, Color32::from_rgb(0x3C, 0x3C, 0x3C));
                 painter.galley(rect.min + egui::vec2(4.0, 2.0), header, Color32::WHITE);
-                painter.line_segment([rect.min + egui::vec2(4.0, row), rect.min + egui::vec2(size.x - 4.0, row)], egui::Stroke::new(1.0_f32, Color32::from_rgb(0xC0, 0xC0, 0xC0)));
+                painter.line_segment(
+                    [
+                        rect.min + egui::vec2(4.0, row),
+                        rect.min + egui::vec2(size.x - 4.0, row),
+                    ],
+                    egui::Stroke::new(1.0_f32, Color32::from_rgb(0xC0, 0xC0, 0xC0)),
+                );
                 for (index, name) in names.into_iter().enumerate() {
                     let top = rect.min + egui::vec2(2.0, (index + 1) as f32 * row + 3.0);
                     if let Some(Some(icon)) = icons.get(index) {
-                        painter.image(icon.id(), egui::Rect::from_min_size(top, egui::vec2(16.0, 16.0)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        painter.image(
+                            icon.id(),
+                            egui::Rect::from_min_size(top, egui::vec2(16.0, 16.0)),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     }
-                    painter.galley(rect.min + egui::vec2(20.0, (index + 1) as f32 * row + 3.0), name, text);
+                    painter.galley(
+                        rect.min + egui::vec2(20.0, (index + 1) as f32 * row + 3.0),
+                        name,
+                        text,
+                    );
                 }
             }
             return;
         }
         let drag = self.file_drag.take().expect("checked above");
-        let Some((pane, destination)) = self.drop_target(pointer, &drag.paths) else { return };
+        let Some((pane, destination)) = self.drop_target(pointer, &drag.paths) else {
+            return;
+        };
         // The original saves the dragging pane's marks as the last selection and clears them after the drop (when DoDragDrop ends with copy, move or shortcut).
         // NDR does it when items actually move from the confirmation box or drop menu (apply_drop) (fixed: the original also clears on "No" and cancel).
         self.pending_drag_marks = Some((drag.source, drag.paths.clone()));
@@ -378,7 +604,10 @@ impl App {
             self.tree_drop_hover = None;
             return self.show_drop_menu(pane, drag.paths, destination, pointer.unwrap_or_default());
         }
-        if let Some((tree_pane, folder, ..)) = self.tree_drop_at(pointer).filter(|(_, folder, ..)| !drag.paths.contains(folder)) {
+        if let Some((tree_pane, folder, ..)) = self
+            .tree_drop_at(pointer)
+            .filter(|(_, folder, ..)| !drag.paths.contains(folder))
+        {
             return self.tree_drop(tree_pane, drag.paths, folder, modifiers, drag.allowed);
         }
         // On empty space of the same pane only a shortcut can be chosen, like C# (items whose parent is the destination are not moved).
@@ -389,10 +618,20 @@ impl App {
     /// The values it reads are recorded at drag start by FUN_00488520: +0x2f8 = right-button drag (effect left to the shell), +0x2fc =
     /// the first item's folder, +0x2f9 = some item lies in another folder (`mixed` here). The pane tree uses the same rules (drag start
     /// 0x48e93c, drag over 0x48e790).
-    pub(super) fn original_drop_effect(&self, pane: usize, candidates: &[PathBuf], destination: &Path, modifiers: egui::Modifiers, allowed: u8) -> Option<DropEffect> {
+    pub(super) fn original_drop_effect(
+        &self,
+        pane: usize,
+        candidates: &[PathBuf],
+        destination: &Path,
+        modifiers: egui::Modifiers,
+        allowed: u8,
+    ) -> Option<DropEffect> {
         if self.panes[pane].archive.is_some() {
             // User request (the original cannot drop on non-local panes): a modifiable archive adds local items by copy (Shift = move). No shortcuts.
-            if self.editable_archive(pane).is_none() || candidates.is_empty() || candidates.iter().any(|p| !p.is_absolute()) {
+            if self.editable_archive(pane).is_none()
+                || candidates.is_empty()
+                || candidates.iter().any(|p| !p.is_absolute())
+            {
                 return None;
             }
             let (copy, moving) = (allowed & 1 != 0, allowed & 2 != 0);
@@ -406,7 +645,13 @@ impl App {
                 None
             };
         }
-        let key = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        let key = |p: &Path| {
+            std::path::absolute(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .to_lowercase()
+        };
         let parents: Vec<Option<String>> = candidates.iter().map(|p| p.parent().map(key)).collect();
         let first = parents.first()?;
         let mixed = parents.iter().any(|p| p != first);
@@ -416,9 +661,14 @@ impl App {
         if self.panes[pane].archive.is_some() || self.panes[pane].remote.is_some() {
             return None;
         }
-        let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+        let root = |p: &Path| {
+            p.components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        };
         let (copy, moving, link) = (allowed & 1 != 0, allowed & 2 != 0, allowed & 4 != 0);
-        let same_root = !mixed && candidates.first().and_then(|p| root(p)) == root(&self.panes[pane].path);
+        let same_root =
+            !mixed && candidates.first().and_then(|p| root(p)) == root(&self.panes[pane].path);
         if modifiers.shift && modifiers.ctrl && link {
             Some(DropEffect::Link)
         } else if modifiers.shift && moving {
@@ -439,7 +689,13 @@ impl App {
     }
 
     /// C# HandleDropAsync.
-    pub(super) fn handle_drop(&mut self, pane: usize, candidates: Vec<PathBuf>, destination: PathBuf, modifiers: egui::Modifiers) {
+    pub(super) fn handle_drop(
+        &mut self,
+        pane: usize,
+        candidates: Vec<PathBuf>,
+        destination: PathBuf,
+        modifiers: egui::Modifiers,
+    ) {
         self.handle_drop_with(pane, candidates, destination, modifiers, 7);
     }
 
@@ -448,8 +704,19 @@ impl App {
     /// - Ctrl+Shift = shortcut, Shift = move, Ctrl = copy (within the effects allowed when the drag started).
     /// - Without keys: move when they come from one folder whose root equals the root of the target pane folder, otherwise copy (in the order copy, move, shortcut among the allowed).
     /// - Copy and move ask DROPCOPY_CONFIRM / DROPMOVE_CONFIRM whenever "confirm drag and drop" is on, regardless of keys. Shortcuts never ask.
-    fn original_drop(&mut self, pane: usize, candidates: Vec<PathBuf>, destination: PathBuf, modifiers: egui::Modifiers, allowed: u8) {
-        let Some(effect) = self.original_drop_effect(pane, &candidates, &destination, modifiers, allowed) else { return };
+    fn original_drop(
+        &mut self,
+        pane: usize,
+        candidates: Vec<PathBuf>,
+        destination: PathBuf,
+        modifiers: egui::Modifiers,
+        allowed: u8,
+    ) {
+        let Some(effect) =
+            self.original_drop_effect(pane, &candidates, &destination, modifiers, allowed)
+        else {
+            return;
+        };
         self.active = pane;
         if effect == DropEffect::Link {
             return self.apply_drop(effect, candidates, destination);
@@ -462,44 +729,91 @@ impl App {
         if !self.settings.flag("ConfirmDragDrop", true) {
             return self.apply_drop(effect, paths, destination);
         }
-        let (key, fallback) = if effect == DropEffect::Move { ("RES.DROPMOVE_CONFIRM", "You want to move %d obejct(s)?") } else { ("RES.DROPCOPY_CONFIRM", "You want to copy %d object(s)?") };
-        let text = self.language_pack.text(key, fallback).replace("%d", &paths.len().to_string());
+        let (key, fallback) = if effect == DropEffect::Move {
+            ("RES.DROPMOVE_CONFIRM", "You want to move %d obejct(s)?")
+        } else {
+            ("RES.DROPCOPY_CONFIRM", "You want to copy %d object(s)?")
+        };
+        let text = self
+            .language_pack
+            .text(key, fallback)
+            .replace("%d", &paths.len().to_string());
         let title = self.language_pack.text("RES.DRAGDROP", "Drag and Drop");
-        self.message_box(&title, "", &text, ndr::msgbox::MB_YESNO | ndr::msgbox::MB_ICONQUESTION, move |app, answer, _| {
-            if answer == ndr::msgbox::IDYES {
-                app.apply_drop(effect, paths, destination);
-            }
-        });
+        self.message_box(
+            &title,
+            "",
+            &text,
+            ndr::msgbox::MB_YESNO | ndr::msgbox::MB_ICONQUESTION,
+            move |app, answer, _| {
+                if answer == ndr::msgbox::IDYES {
+                    app.apply_drop(effect, paths, destination);
+                }
+            },
+        );
     }
 
     /// handle_drop plus the effects allowed when the drag started (allowed). The skin theme uses original_drop, the C# theme C# HandleDropAsync.
-    pub(super) fn handle_drop_with(&mut self, pane: usize, candidates: Vec<PathBuf>, destination: PathBuf, modifiers: egui::Modifiers, allowed: u8) {
+    pub(super) fn handle_drop_with(
+        &mut self,
+        pane: usize,
+        candidates: Vec<PathBuf>,
+        destination: PathBuf,
+        modifiers: egui::Modifiers,
+        allowed: u8,
+    ) {
         if self.panes[pane].vault.is_some() {
-            let local = candidates.into_iter().filter(|p| p.is_absolute() && p.exists()).collect();
+            let local = candidates
+                .into_iter()
+                .filter(|p| p.is_absolute() && p.exists())
+                .collect();
             // Plain drag = copy, Shift+drag = move. The source is not removed
             // until the encrypted copy has been committed successfully.
             self.active = pane;
-            return self.vault_import_drop(pane, local, &destination,
-                modifiers.shift && !modifiers.ctrl);
+            return self.vault_import_drop(
+                pane,
+                local,
+                &destination,
+                modifiers.shift && !modifiers.ctrl,
+            );
         }
         if self.panes[pane].archive.is_some() {
             // User request (not in the original): dropping local files or folders on an archive pane adds them to its current folder (or the archive folder row under the pointer).
-            let local: Vec<PathBuf> = candidates.into_iter().filter(|p| p.is_absolute() && p.exists()).collect();
-            let Some(effect) = self.original_drop_effect(pane, &local, &destination, modifiers, allowed) else { return };
+            let local: Vec<PathBuf> = candidates
+                .into_iter()
+                .filter(|p| p.is_absolute() && p.exists())
+                .collect();
+            let Some(effect) =
+                self.original_drop_effect(pane, &local, &destination, modifiers, allowed)
+            else {
+                return;
+            };
             self.active = pane;
             let moving = effect == DropEffect::Move;
             let prefix = self.archive_drop_prefix(pane, &destination);
             if !self.settings.flag("ConfirmDragDrop", true) {
                 return self.archive_add_into_at(pane, prefix, local, moving);
             }
-            let (key, fallback) = if moving { ("RES.DROPMOVE_CONFIRM", "You want to move %d obejct(s)?") } else { ("RES.DROPCOPY_CONFIRM", "You want to copy %d object(s)?") };
-            let text = self.language_pack.text(key, fallback).replace("%d", &local.len().to_string());
+            let (key, fallback) = if moving {
+                ("RES.DROPMOVE_CONFIRM", "You want to move %d obejct(s)?")
+            } else {
+                ("RES.DROPCOPY_CONFIRM", "You want to copy %d object(s)?")
+            };
+            let text = self
+                .language_pack
+                .text(key, fallback)
+                .replace("%d", &local.len().to_string());
             let title = self.language_pack.text("RES.DRAGDROP", "Drag and Drop");
-            return self.message_box(&title, "", &text, ndr::msgbox::MB_YESNO | ndr::msgbox::MB_ICONQUESTION, move |app, answer, _| {
-                if answer == ndr::msgbox::IDYES {
-                    app.archive_add_into_at(pane, prefix, local, moving);
-                }
-            });
+            return self.message_box(
+                &title,
+                "",
+                &text,
+                ndr::msgbox::MB_YESNO | ndr::msgbox::MB_ICONQUESTION,
+                move |app, answer, _| {
+                    if answer == ndr::msgbox::IDYES {
+                        app.archive_add_into_at(pane, prefix, local, moving);
+                    }
+                },
+            );
         }
         if !destination.is_dir() || candidates.is_empty() {
             return;
@@ -508,11 +822,21 @@ impl App {
     }
 
     /// Original right-button drag (FUN_00488a.. `[+0x2f8] == 1`): opens pmDrop (miDropCopy, miDropMove, miDropShortcut, N2 "-", miDropCancel) at the drop point.
-    pub(super) fn show_drop_menu(&mut self, pane: usize, paths: Vec<PathBuf>, destination: PathBuf, position: egui::Pos2) {
-        use super::favorites_dialog::{access_key, PopupAction, PopupItem, PopupMenu};
+    pub(super) fn show_drop_menu(
+        &mut self,
+        pane: usize,
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        position: egui::Pos2,
+    ) {
+        use super::favorites_dialog::{PopupAction, PopupItem, PopupMenu, access_key};
         // User request: on a modifiable archive pane only copy and move are enabled and shortcut is gray (shortcuts cannot be created inside an archive).
         let in_archive = self.panes[pane].archive.is_some();
-        if in_archive && (self.editable_archive(pane).is_none() || paths.is_empty() || paths.iter().any(|p| !p.is_absolute())) {
+        if in_archive
+            && (self.editable_archive(pane).is_none()
+                || paths.is_empty()
+                || paths.iter().any(|p| !p.is_absolute()))
+        {
             return;
         }
         if !in_archive && (!destination.is_dir() || paths.is_empty()) {
@@ -521,9 +845,24 @@ impl App {
         let ko = self.language == "ko";
         let mut items = Vec::new();
         for (key, ko_text, en_text, effect) in [
-            ("miDropCopy", "여기에 복사(&C)", "&Copy Here", Some(DropEffect::Copy)),
-            ("miDropMove", "여기에 이동(&M)", "&Move Here", Some(DropEffect::Move)),
-            ("miDropShortcut", "여기에 단축아이콘 만들기(&S)", "Create &Shortcut Here", Some(DropEffect::Link)),
+            (
+                "miDropCopy",
+                "여기에 복사(&C)",
+                "&Copy Here",
+                Some(DropEffect::Copy),
+            ),
+            (
+                "miDropMove",
+                "여기에 이동(&M)",
+                "&Move Here",
+                Some(DropEffect::Move),
+            ),
+            (
+                "miDropShortcut",
+                "여기에 단축아이콘 만들기(&S)",
+                "Create &Shortcut Here",
+                Some(DropEffect::Link),
+            ),
             ("-", "", "", None),
             ("miDropCancel", "취소(&E)", "Canc&el", None),
         ] {
@@ -531,21 +870,47 @@ impl App {
                 items.push(PopupItem::Separator);
                 continue;
             }
-            let caption = self.language_pack.raw(&format!("Menu.{key}")).unwrap_or_else(|| (if ko { ko_text } else { en_text }).to_owned());
+            let caption = self
+                .language_pack
+                .raw(&format!("Menu.{key}"))
+                .unwrap_or_else(|| (if ko { ko_text } else { en_text }).to_owned());
             let (label, access) = access_key(&caption);
             let enabled = !(in_archive && effect == Some(DropEffect::Link));
             let action = match effect {
-                Some(effect) if enabled => PopupAction::Drop { pane, effect, paths: paths.clone(), destination: destination.clone() },
+                Some(effect) if enabled => PopupAction::Drop {
+                    pane,
+                    effect,
+                    paths: paths.clone(),
+                    destination: destination.clone(),
+                },
                 _ => PopupAction::Close,
             };
-            items.push(PopupItem::Entry { label, access, gesture: String::new(), enabled, checked: false, action });
+            items.push(PopupItem::Entry {
+                label,
+                access,
+                gesture: String::new(),
+                enabled,
+                checked: false,
+                action,
+            });
         }
-        self.popup = Some(PopupMenu { items, position: Some(position), highlight: None, opened: true });
+        self.popup = Some(PopupMenu {
+            items,
+            position: Some(position),
+            highlight: None,
+            opened: true,
+        });
     }
 
     /// Original DropMenuClick (0x43025c): Tag 1..3 -> effect 1/2/4 via FUN_00488b64(..., skip confirmation = 1). So ConfirmDragDrop is not asked.
     /// When nothing would move (same folder), only shortcuts are created (C# FilterDropPaths).
-    pub(super) fn drop_from_menu(&mut self, pane: usize, effect: DropEffect, candidates: Vec<PathBuf>, destination: PathBuf) {
+    pub(super) fn drop_from_menu(
+        &mut self,
+        pane: usize,
+        effect: DropEffect,
+        candidates: Vec<PathBuf>,
+        destination: PathBuf,
+    ) {
         if self.panes[pane].archive.is_some() {
             if effect == DropEffect::Link || candidates.is_empty() {
                 return;
@@ -575,14 +940,23 @@ impl App {
 
     /// Original FUN_004856d8: after the drop, if the dragging list has marks (GetSelCount > 0), CopySelection (last selection) + ClearSelection. Skin theme.
     fn take_drag_marks(&mut self, source: usize) {
-        if self.panes.get(source).is_some_and(|p| !p.selected.is_empty()) {
+        if self
+            .panes
+            .get(source)
+            .is_some_and(|p| !p.selected.is_empty())
+        {
             self.original_take_pane_marks(source);
         }
     }
 
     fn apply_drop(&mut self, effect: DropEffect, paths: Vec<PathBuf>, destination: PathBuf) {
         if let Some((source, dragged)) = self.pending_drag_marks.take() {
-            let from_drag = paths.iter().all(|p| dragged.iter().any(|d| d.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())));
+            let from_drag = paths.iter().all(|p| {
+                dragged.iter().any(|d| {
+                    d.to_string_lossy()
+                        .eq_ignore_ascii_case(&p.to_string_lossy())
+                })
+            });
             if from_drag {
                 self.take_drag_marks(source);
             }
@@ -598,7 +972,12 @@ impl App {
                 self.refresh(0);
                 self.refresh(1);
             }
-            DropEffect::Copy | DropEffect::Move => self.local_transfer(paths, destination, effect == DropEffect::Move, TransferKind::Drag),
+            DropEffect::Copy | DropEffect::Move => self.local_transfer(
+                paths,
+                destination,
+                effect == DropEffect::Move,
+                TransferKind::Drag,
+            ),
         }
     }
 }
@@ -614,9 +993,15 @@ mod tests {
         std::fs::create_dir_all(root.join("b")).unwrap();
         let candidates = vec![root.join("a"), root.join("b").join("x.txt"), root.join("a")];
         // When the destination is inside a, a is left out, and items whose parent is the destination are left out too.
-        assert_eq!(filter_drop_paths(&candidates, &root.join("a").join("inner")), vec![root.join("b").join("x.txt")]);
+        assert_eq!(
+            filter_drop_paths(&candidates, &root.join("a").join("inner")),
+            vec![root.join("b").join("x.txt")]
+        );
         assert!(filter_drop_paths(&[root.join("b").join("x.txt")], &root.join("b")).is_empty());
-        assert_eq!(filter_drop_paths(&candidates, &root.join("b")), vec![root.join("a")]);
+        assert_eq!(
+            filter_drop_paths(&candidates, &root.join("b")),
+            vec![root.join("a")]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

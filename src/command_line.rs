@@ -47,7 +47,10 @@ pub fn parse(command: &str) -> ParsedCommand {
     unsafe { windows_sys::Win32::UI::Shell::PathRemoveArgsW(buffer.as_mut_ptr()) };
     let file_name = from_wide(&buffer);
     let lower = file_name.to_ascii_lowercase();
-    let kind = if lower.starts_with("ftp://") || lower.starts_with("ftps://") || lower.starts_with("sftp://") {
+    let kind = if lower.starts_with("ftp://")
+        || lower.starts_with("ftps://")
+        || lower.starts_with("sftp://")
+    {
         CommandKind::Ftp
     } else if file_name.starts_with("http://") {
         CommandKind::Http
@@ -56,7 +59,11 @@ pub fn parse(command: &str) -> ParsedCommand {
     } else {
         CommandKind::Local
     };
-    ParsedCommand { file_name, arguments, kind }
+    ParsedCommand {
+        file_name,
+        arguments,
+        kind,
+    }
 }
 
 /// TryResolveDirectory: the whole argument (quotes not stripped) as a full path relative to the working folder, only when it is an existing folder.
@@ -72,7 +79,16 @@ pub fn resolve_directory(argument: &str, working_directory: &Path) -> Option<std
 fn same_text(a: &str, b: &str) -> bool {
     let (x, y): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
     // SAFETY: explicit lengths; no terminators needed.
-    unsafe { windows_sys::Win32::Globalization::CompareStringW(0x400, 1, x.as_ptr(), x.len() as i32, y.as_ptr(), y.len() as i32) == 2 }
+    unsafe {
+        windows_sys::Win32::Globalization::CompareStringW(
+            0x400,
+            1,
+            x.as_ptr(),
+            x.len() as i32,
+            y.as_ptr(),
+            y.len() as i32,
+        ) == 2
+    }
 }
 
 /// RememberLocalCommand: unless equal to the top line (lstrcmpiW), removes existing lines of the same length and text (case-insensitive) and puts it on top.
@@ -80,7 +96,10 @@ fn same_text(a: &str, b: &str) -> bool {
 pub fn remember_local_command(history: &mut Vec<String>, command: &str, apply_local_limit: bool) {
     if !command.is_empty() && (history.is_empty() || lstrcmpi(&history[0], command) != 0) {
         let length = command.encode_utf16().count();
-        if let Some(existing) = history.iter().position(|item| item.encode_utf16().count() == length && same_text(item, command)) {
+        if let Some(existing) = history
+            .iter()
+            .position(|item| item.encode_utf16().count() == length && same_text(item, command))
+        {
             history.remove(existing);
         }
         history.insert(0, command.to_owned());
@@ -107,7 +126,11 @@ pub fn executable_exists(path: &str, working_directory: Option<&Path>) -> bool {
 }
 
 /// FindCandidates: only for local commands, the "name=path" lines with the same name (lstrcmpiW) and an existing path (in order).
-pub fn find_candidates(rows: &[String], command: &str, working_directory: Option<&Path>) -> Vec<String> {
+pub fn find_candidates(
+    rows: &[String],
+    command: &str,
+    working_directory: Option<&Path>,
+) -> Vec<String> {
     let parsed = parse(command);
     if parsed.kind != CommandKind::Local {
         return vec![];
@@ -115,14 +138,18 @@ pub fn find_candidates(rows: &[String], command: &str, working_directory: Option
     rows.iter()
         .filter_map(|row| {
             let (name, path) = row.split_once('=')?;
-            (lstrcmpi(name, &parsed.file_name) == 0 && executable_exists(path, working_directory)).then(|| path.to_owned())
+            (lstrcmpi(name, &parsed.file_name) == 0 && executable_exists(path, working_directory))
+                .then(|| path.to_owned())
         })
         .collect()
 }
 
 /// PruneMissing: removes lines without '=' or with a missing path.
 pub fn prune_missing(rows: &mut Vec<String>, working_directory: Option<&Path>) {
-    rows.retain(|row| row.split_once('=').is_some_and(|(_, path)| executable_exists(path, working_directory)));
+    rows.retain(|row| {
+        row.split_once('=')
+            .is_some_and(|(_, path)| executable_exists(path, working_directory))
+    });
 }
 
 /// RememberOpenedExecutable: .exe/.lnk only. An existing same path (lstrcmpiW) moves to the top, otherwise "name without extension=path" is appended.
@@ -134,13 +161,18 @@ pub fn remember_opened_executable(rows: &mut Vec<String>, path: &str) {
     let (extension, file_name) = unsafe {
         let ext = windows_sys::Win32::UI::Shell::PathFindExtensionW(buffer.as_ptr());
         let name = windows_sys::Win32::UI::Shell::PathFindFileNameW(buffer.as_ptr());
-        let at = |p: *const u16| from_wide(&buffer[(p.offset_from(buffer.as_ptr()).max(0) as usize).min(buffer.len())..]);
+        let at = |p: *const u16| {
+            from_wide(&buffer[(p.offset_from(buffer.as_ptr()).max(0) as usize).min(buffer.len())..])
+        };
         (at(ext), at(name))
     };
     if lstrcmpi(&extension, ".exe") != 0 && lstrcmpi(&extension, ".lnk") != 0 {
         return;
     }
-    if let Some(index) = rows.iter().position(|row| row.split_once('=').is_some_and(|(_, known)| lstrcmpi(known, path) == 0)) {
+    if let Some(index) = rows.iter().position(|row| {
+        row.split_once('=')
+            .is_some_and(|(_, known)| lstrcmpi(known, path) == 0)
+    }) {
         let existing = rows.remove(index);
         rows.insert(0, existing);
         return;
@@ -160,14 +192,30 @@ pub fn expand_open_template(template: &str, paths: &[String]) -> String {
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let token = ["{files}", "{file}", "{name}", "{dir}"].into_iter().find(|t| tail.len() >= t.len() && tail[..t.len()].eq_ignore_ascii_case(t));
+        let token = ["{files}", "{file}", "{name}", "{dir}"]
+            .into_iter()
+            .find(|t| tail.len() >= t.len() && tail[..t.len()].eq_ignore_ascii_case(t));
         match token {
             Some(t) => {
                 let value = match t {
-                    "{files}" => paths.iter().map(|p| quote_argument(p)).collect::<Vec<_>>().join(" "),
+                    "{files}" => paths
+                        .iter()
+                        .map(|p| quote_argument(p))
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     "{file}" => quote_argument(first),
-                    "{name}" => quote_argument(&first_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
-                    _ => quote_argument(&first_path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()),
+                    "{name}" => quote_argument(
+                        &first_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ),
+                    _ => quote_argument(
+                        &first_path
+                            .parent()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ),
                 };
                 out.push_str(&value);
                 rest = &tail[t.len()..];
@@ -208,21 +256,37 @@ pub fn quote_argument(value: &str) -> String {
 /// NexusFileMacroService.ExpandSetting: environment variables, then $(PROGRAMDIR) and $(PROGRAMDRIVE) (case-insensitive). Unknown $(name) stays.
 pub fn expand_setting(value: &str) -> String {
     let expanded = crate::native::expand_environment(value);
-    let program = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
     let directory = program.to_string_lossy().trim_end_matches('\\').to_owned();
-    let drive = program.components().next().map(|c| {
-        let mut root = c.as_os_str().to_string_lossy().into_owned();
-        if !root.ends_with('\\') {
-            root.push('\\');
-        }
-        root
-    }).unwrap_or_default();
+    let drive = program
+        .components()
+        .next()
+        .map(|c| {
+            let mut root = c.as_os_str().to_string_lossy().into_owned();
+            if !root.ends_with('\\') {
+                root.push('\\');
+            }
+            root
+        })
+        .unwrap_or_default();
     let mut out = String::new();
     let mut rest = expanded.as_str();
     while let Some(start) = rest.find("$(") {
         out.push_str(&rest[..start]);
         let tail = &rest[start + 2..];
-        let name_length = tail.char_indices().take_while(|(i, c)| if *i == 0 { c.is_ascii_alphabetic() } else { c.is_ascii_alphanumeric() || *c == '_' }).count();
+        let name_length = tail
+            .char_indices()
+            .take_while(|(i, c)| {
+                if *i == 0 {
+                    c.is_ascii_alphabetic()
+                } else {
+                    c.is_ascii_alphanumeric() || *c == '_'
+                }
+            })
+            .count();
         if name_length > 0 && tail[name_length..].starts_with(')') {
             let name = &tail[..name_length];
             if name.eq_ignore_ascii_case("PROGRAMDIR") {
@@ -248,8 +312,19 @@ mod tests {
 
     #[test]
     fn commands_follow_nexusfilecommandservice() {
-        assert_eq!(parse("notepad.exe a.txt b"), ParsedCommand { file_name: "notepad.exe".into(), arguments: "a.txt b".into(), kind: CommandKind::Local });
-        assert_eq!(parse("\"C:\\Program Files\\x.exe\" -v").file_name, "\"C:\\Program Files\\x.exe\"", "PathRemoveArgsW keeps the quotes");
+        assert_eq!(
+            parse("notepad.exe a.txt b"),
+            ParsedCommand {
+                file_name: "notepad.exe".into(),
+                arguments: "a.txt b".into(),
+                kind: CommandKind::Local
+            }
+        );
+        assert_eq!(
+            parse("\"C:\\Program Files\\x.exe\" -v").file_name,
+            "\"C:\\Program Files\\x.exe\"",
+            "PathRemoveArgsW keeps the quotes"
+        );
         assert_eq!(parse("CD ..").kind, CommandKind::ChangeDirectory);
         assert_eq!(parse("ftp://host/dir").kind, CommandKind::Ftp);
         assert_eq!(parse("FTP://host").kind, CommandKind::Ftp);
@@ -258,12 +333,24 @@ mod tests {
         assert_eq!(parse("http://example.invalid").kind, CommandKind::Http);
         let mut history = vec!["dir".to_owned(), "Notepad".to_owned()];
         remember_local_command(&mut history, "notepad", true);
-        assert_eq!(history, ["notepad", "dir"], "the same command (ignoring case) moves to the top");
+        assert_eq!(
+            history,
+            ["notepad", "dir"],
+            "the same command (ignoring case) moves to the top"
+        );
         remember_local_command(&mut history, "NOTEPAD", true);
-        assert_eq!(history, ["notepad", "dir"], "equal to the top: nothing changes");
+        assert_eq!(
+            history,
+            ["notepad", "dir"],
+            "equal to the top: nothing changes"
+        );
         let mut long: Vec<String> = (0..21).map(|i| format!("c{i}")).collect();
         remember_local_command(&mut long, "new", true);
-        assert_eq!((long.len(), long[0].as_str(), long.last().unwrap().as_str()), (21, "new", "c19"), "only one oldest row goes");
+        assert_eq!(
+            (long.len(), long[0].as_str(), long.last().unwrap().as_str()),
+            (21, "new", "c19"),
+            "only one oldest row goes"
+        );
         let root = std::env::temp_dir().join(format!("ndr-cmd-{}", std::process::id()));
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("tool.exe"), b"").unwrap();
@@ -276,12 +363,22 @@ mod tests {
         assert_eq!(rows, [format!("tool={exe}")], "only .exe/.lnk");
         rows.push("other=C:\\missing\\other.exe".into());
         remember_opened_executable(&mut rows, &exe.to_uppercase());
-        assert_eq!(rows[0], format!("tool={exe}"), "a known path is promoted, not added");
+        assert_eq!(
+            rows[0],
+            format!("tool={exe}"),
+            "a known path is promoted, not added"
+        );
         assert_eq!(find_candidates(&rows, "TOOL -x", None), [exe.clone()]);
         assert!(find_candidates(&rows, "cd tool", None).is_empty());
         prune_missing(&mut rows, None);
         assert_eq!(rows.len(), 1);
-        assert_eq!(expand_open_template("{FILE} {files} {name} {dir} {x}", &["C:\\a b\\c.txt".into(), "d.txt".into()]), "\"C:\\a b\\c.txt\" \"C:\\a b\\c.txt\" \"d.txt\" \"c.txt\" \"C:\\a b\" {x}");
+        assert_eq!(
+            expand_open_template(
+                "{FILE} {files} {name} {dir} {x}",
+                &["C:\\a b\\c.txt".into(), "d.txt".into()]
+            ),
+            "\"C:\\a b\\c.txt\" \"C:\\a b\\c.txt\" \"d.txt\" \"c.txt\" \"C:\\a b\" {x}"
+        );
         assert_eq!(quote_argument("a\\\"b\\"), "\"a\\\\\\\"b\\\\\"");
         assert!(!expand_setting("$(PROGRAMDIR)\\x").contains("$("));
         assert_eq!(expand_setting("$(OTHER)"), "$(OTHER)");

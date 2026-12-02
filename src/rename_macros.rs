@@ -21,13 +21,30 @@ impl PartialEq for RenameRule {
 
 fn decode(bytes: &[u8]) -> Result<String, String> {
     let utf16 = |rest: &[u8], big: bool| -> Result<String, String> {
-        let units: Vec<u16> = rest.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if big {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
         String::from_utf16(&units).map_err(|e| e.to_string())
     };
     let utf32 = |rest: &[u8], big: bool| -> Result<String, String> {
-        rest.chunks_exact(4)
+        rest.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
-                let value = if big { u32::from_be_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) };
+                let value = if big {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                };
                 char::from_u32(value).ok_or_else(|| "Invalid UTF-32 text".to_string())
             })
             .collect()
@@ -52,7 +69,11 @@ fn parse_int(value: &str) -> Option<i64> {
 }
 
 fn parse_target(value: &str) -> String {
-    if value.eq_ignore_ascii_case("ext") { "Extension".into() } else { "Name".into() }
+    if value.eq_ignore_ascii_case("ext") {
+        "Extension".into()
+    } else {
+        "Name".into()
+    }
 }
 
 /// Original rule readers (each splits the line with FUN_0040da68 and needs an exact field count and keyword): ins FUN_0046a028,
@@ -114,9 +135,19 @@ pub fn parse_rule(row: &str) -> Option<RenameRule> {
                 rule.find = text.strip_suffix('"').unwrap_or(text).into();
             }
             rule.delete_to_delimiter = fields[2].into();
-            rule.delete_to_mode = if fields[2].is_empty() { "Count" } else { "Delimiter" }.into();
+            rule.delete_to_mode = if fields[2].is_empty() {
+                "Count"
+            } else {
+                "Delimiter"
+            }
+            .into();
             rule.count = number(fields[3]);
-            rule.delete_direction = if fields[4].eq_ignore_ascii_case("forward") { "LeftToRight" } else { "RightToLeft" }.into();
+            rule.delete_direction = if fields[4].eq_ignore_ascii_case("forward") {
+                "LeftToRight"
+            } else {
+                "RightToLeft"
+            }
+            .into();
             rule.target = parse_target(fields[5]);
         }
         ("cas", 3) => {
@@ -150,7 +181,11 @@ pub fn parse_rule(row: &str) -> Option<RenameRule> {
 
 /// SerializeRule.
 pub fn serialize_rule(rule: &RenameRule) -> String {
-    let target = if rule.target.eq_ignore_ascii_case("Extension") { "ext" } else { "name" };
+    let target = if rule.target.eq_ignore_ascii_case("Extension") {
+        "ext"
+    } else {
+        "name"
+    };
     let position = match rule.position.as_str() {
         "Prefix" => "first".to_owned(),
         "Suffix" => "last".to_owned(),
@@ -167,17 +202,31 @@ pub fn serialize_rule(rule: &RenameRule) -> String {
                 "Delimiter" => format!("\"{}\"", rule.find),
                 _ => rule.index.to_string(),
             };
-            let to = if rule.delete_to_mode == "Delimiter" { rule.delete_to_delimiter.as_str() } else { "" };
-            let direction = if rule.delete_direction == "LeftToRight" { "forward" } else { "backward" };
+            let to = if rule.delete_to_mode == "Delimiter" {
+                rule.delete_to_delimiter.as_str()
+            } else {
+                ""
+            };
+            let direction = if rule.delete_direction == "LeftToRight" {
+                "forward"
+            } else {
+                "backward"
+            };
             format!("del;{from};{to};{};{direction};{target}", rule.count)
         }
-        "Case" => format!("cas;{};{target}", match rule.case_mode.as_str() {
-            "Lower" => "lower",
-            "WordFirst" => "upperword",
-            "FirstLetter" => "upperfirst",
-            _ => "upper",
-        }),
-        "Number" => format!("num;{};{};{};{position};{target}", rule.start, rule.step, rule.digits),
+        "Case" => format!(
+            "cas;{};{target}",
+            match rule.case_mode.as_str() {
+                "Lower" => "lower",
+                "WordFirst" => "upperword",
+                "FirstLetter" => "upperfirst",
+                _ => "upper",
+            }
+        ),
+        "Number" => format!(
+            "num;{};{};{};{position};{target}",
+            rule.start, rule.step, rule.digits
+        ),
         _ => format!("ext;{}", rule.text),
     }
 }
@@ -185,7 +234,12 @@ pub fn serialize_rule(rule: &RenameRule) -> String {
 /// CanSave: Err with the value when the name has line breaks or control characters, an action is unknown, or a value has ';' or line breaks.
 pub fn can_save(macros: &[RenameMacro]) -> Result<(), String> {
     for item in macros {
-        if item.name.chars().any(char::is_control) || item.legacy_rows.iter().any(|row| row.contains(['\r', '\n'])) {
+        if item.name.chars().any(char::is_control)
+            || item
+                .legacy_rows
+                .iter()
+                .any(|row| row.contains(['\r', '\n']))
+        {
             return Err(item.name.clone());
         }
         for rule in &item.rules {
@@ -209,13 +263,24 @@ pub fn read(path: &Path) -> Result<Vec<RenameMacro>, String> {
     let text = decode(&fs::read(path).map_err(|e| e.to_string())?)?;
     let mut macros: Vec<RenameMacro> = Vec::new();
     let mut current: Option<usize> = None;
-    for line in text.split("\r\n").flat_map(|l| l.split('\n')).flat_map(|l| l.split('\r')) {
+    for line in text
+        .split("\r\n")
+        .flat_map(|l| l.split('\n'))
+        .flat_map(|l| l.split('\r'))
+    {
         if line.starts_with('[') {
-            let name = if line.len() >= 2 && line.ends_with(']') { &line[1..line.len() - 1] } else { "" };
+            let name = if line.len() >= 2 && line.ends_with(']') {
+                &line[1..line.len() - 1]
+            } else {
+                ""
+            };
             current = if name.trim().is_empty() {
                 None
             } else {
-                macros.push(RenameMacro { name: name.into(), ..Default::default() });
+                macros.push(RenameMacro {
+                    name: name.into(),
+                    ..Default::default()
+                });
                 Some(macros.len() - 1)
             };
             continue;
@@ -241,19 +306,30 @@ pub fn save(path: &Path, macros: &[RenameMacro]) -> Result<(), String> {
         lines.extend(item.rules.iter().map(serialize_rule));
         lines.extend(item.legacy_rows.iter().cloned());
     }
-    let text = if lines.is_empty() { String::new() } else { format!("{}\r\n", lines.join("\r\n")) };
-    let bytes = ansi_bytes(&text).unwrap_or_else(|| [&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat());
+    let text = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\r\n", lines.join("\r\n"))
+    };
+    let bytes =
+        ansi_bytes(&text).unwrap_or_else(|| [&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat());
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     }
     let temporary = path.with_extension("save.tmp");
-    let result = fs::write(&temporary, bytes).and_then(|_| fs::rename(&temporary, path)).map_err(|e| e.to_string());
+    let result = fs::write(&temporary, bytes)
+        .and_then(|_| fs::rename(&temporary, path))
+        .map_err(|e| e.to_string());
     let _ = fs::remove_file(&temporary);
     result
 }
 
 /// Load: advrename.save of the profile, otherwise the one next to the executable (copied to the profile when possible), otherwise the settings copy (written to a file when possible).
-pub fn load(profile: &Path, beside_executable: &Path, configured: Vec<RenameMacro>) -> Result<Vec<RenameMacro>, String> {
+pub fn load(
+    profile: &Path,
+    beside_executable: &Path,
+    configured: Vec<RenameMacro>,
+) -> Result<Vec<RenameMacro>, String> {
     let user = profile.join(FILE_NAME);
     if user.is_file() {
         return read(&user);
@@ -283,20 +359,47 @@ mod tests {
         let ins = parse_rule("ins;x;abc;name").expect("a bad position reads as 0");
         assert_eq!((ins.position.as_str(), ins.index), ("Position", 0));
         let rep = parse_rule("rep;a;b;3;ext").expect("rep");
-        assert_eq!((rep.position.as_str(), rep.target.as_str()), ("All", "Extension"));
+        assert_eq!(
+            (rep.position.as_str(), rep.target.as_str()),
+            ("All", "Extension")
+        );
         assert_eq!(parse_rule("rep;a;b;LAST;name").unwrap().position, "Last");
         let del = parse_rule("del;\"ab;;x;forward;name").expect("a bad count reads as 0");
-        assert_eq!((del.delete_from_mode.as_str(), del.find.as_str(), del.count), ("Delimiter", "ab", 0));
-        assert_eq!(parse_rule("del;<LAST>;;2;backward;name").unwrap().delete_from_mode, "FromEnd");
+        assert_eq!(
+            (del.delete_from_mode.as_str(), del.find.as_str(), del.count),
+            ("Delimiter", "ab", 0)
+        );
+        assert_eq!(
+            parse_rule("del;<LAST>;;2;backward;name")
+                .unwrap()
+                .delete_from_mode,
+            "FromEnd"
+        );
         let num = parse_rule("num;s;1;3;last;name").expect("num");
-        assert_eq!((num.start, num.step, num.digits, num.position.as_str()), (0, 1, 3, "Suffix"));
-        assert!(parse_rule("INS;x;first;name").is_none(), "the keyword is compared exactly");
-        assert!(parse_rule("ins;x;first").is_none(), "the field count must match");
+        assert_eq!(
+            (num.start, num.step, num.digits, num.position.as_str()),
+            (0, 1, 3, "Suffix")
+        );
+        assert!(
+            parse_rule("INS;x;first;name").is_none(),
+            "the keyword is compared exactly"
+        );
+        assert!(
+            parse_rule("ins;x;first").is_none(),
+            "the field count must match"
+        );
     }
 
     #[test]
     fn advrename_save_round_trip() {
-        let root = std::env::temp_dir().join(format!("ndr-macros-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "ndr-macros-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir_all(&root).unwrap();
         let text = "[사진 정리]\r\nins;IMG_;first;name\r\nrep;a;b;all;name\r\ndel;\"(\";);0;forward;name\r\ncas;upperword;name\r\nnum;1;2;3;last;name\r\next;jpg\r\nweird row\r\n\r\n[]\r\nins;x;first;name\r\n";
         let path = root.join(FILE_NAME);
@@ -305,11 +408,37 @@ mod tests {
         assert_eq!(macros.len(), 1, "an empty section name starts no macro");
         let rules = &macros[0].rules;
         assert_eq!(rules.len(), 6);
-        assert_eq!((rules[0].action.as_str(), rules[0].position.as_str(), rules[0].text.as_str()), ("Insert", "Prefix", "IMG_"));
-        assert_eq!((rules[1].position.as_str(), rules[1].find.as_str()), ("All", "a"));
-        assert_eq!((rules[2].delete_from_mode.as_str(), rules[2].find.as_str(), rules[2].delete_to_mode.as_str(), rules[2].delete_to_delimiter.as_str()), ("Delimiter", "(", "Delimiter", ")"));
+        assert_eq!(
+            (
+                rules[0].action.as_str(),
+                rules[0].position.as_str(),
+                rules[0].text.as_str()
+            ),
+            ("Insert", "Prefix", "IMG_")
+        );
+        assert_eq!(
+            (rules[1].position.as_str(), rules[1].find.as_str()),
+            ("All", "a")
+        );
+        assert_eq!(
+            (
+                rules[2].delete_from_mode.as_str(),
+                rules[2].find.as_str(),
+                rules[2].delete_to_mode.as_str(),
+                rules[2].delete_to_delimiter.as_str()
+            ),
+            ("Delimiter", "(", "Delimiter", ")")
+        );
         assert_eq!(rules[3].case_mode, "WordFirst");
-        assert_eq!((rules[4].start, rules[4].step, rules[4].digits, rules[4].position.as_str()), (1, 2, 3, "Suffix"));
+        assert_eq!(
+            (
+                rules[4].start,
+                rules[4].step,
+                rules[4].digits,
+                rules[4].position.as_str()
+            ),
+            (1, 2, 3, "Suffix")
+        );
         assert_eq!(macros[0].legacy_rows, ["weird row"]);
         save(&path, &macros).unwrap();
         assert_eq!(read(&path).unwrap(), macros, "round trip");
@@ -319,7 +448,10 @@ mod tests {
         let profile = root.join("profile");
         let loaded = load(&profile, &root, vec![]).unwrap();
         assert_eq!(loaded.len(), 1);
-        assert!(profile.join(FILE_NAME).is_file(), "imported beside the executable, copied to the profile");
+        assert!(
+            profile.join(FILE_NAME).is_file(),
+            "imported beside the executable, copied to the profile"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

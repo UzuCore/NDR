@@ -41,12 +41,14 @@ fn parse_device(text: &str) -> Result<DeviceId, String> {
     if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
         return Ok(DeviceId::Volume(b[0].to_ascii_uppercase()));
     }
-    if let Some(n) = text.strip_prefix("\\\\.\\PhysicalDrive") {
-        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n.len() < 4 {
-            let number = n.parse::<u32>().map_err(|e| e.to_string())?;
-            if number < 256 && number.to_string() == n {
-                return Ok(DeviceId::Physical(number));
-            }
+    if let Some(n) = text.strip_prefix("\\\\.\\PhysicalDrive")
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && n.len() < 4
+    {
+        let number = n.parse::<u32>().map_err(|e| e.to_string())?;
+        if number < 256 && number.to_string() == n {
+            return Ok(DeviceId::Physical(number));
         }
     }
     Err("Specify an exact removable root (E:\\) or \\\\.\\PhysicalDriveN (0..255)".into())
@@ -604,9 +606,8 @@ mod win {
             )?;
         }
         if matches!(validated.id, DeviceId::Physical(_)) {
-            ioctl(&validated.file, UPDATE, &mut []).map_err(|e| {
-                format!("Data written; disk properties refresh failed: {e}")
-            })?;
+            ioctl(&validated.file, UPDATE, &mut [])
+                .map_err(|e| format!("Data written; disk properties refresh failed: {e}"))?;
         }
         Ok(())
     }
@@ -822,9 +823,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "Verification differs at byte 2");
         assert_eq!(
-            PhysicalDisk { number: 7, bytes: 1 }.device(),
+            PhysicalDisk {
+                number: 7,
+                bytes: 1
+            }
+            .device(),
             "\\\\.\\PhysicalDrive7"
         );
-        assert!(parse_device(&PhysicalDisk { number: 7, bytes: 1 }.device()).is_ok());
+        assert!(
+            parse_device(
+                &PhysicalDisk {
+                    number: 7,
+                    bytes: 1
+                }
+                .device()
+            )
+            .is_ok()
+        );
     }
 }

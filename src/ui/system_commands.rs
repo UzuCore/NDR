@@ -28,14 +28,22 @@ impl ThemePalette {
     }
 
     pub fn egui_theme(&self) -> egui::Theme {
-        if self.dark() { egui::Theme::Dark } else { egui::Theme::Light }
+        if self.dark() {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        }
     }
 
     pub fn apply_window_caption(&self, ctx: &egui::Context, hwnd: isize) {
         if hwnd != 0 && !native::set_window_caption_colors(hwnd, self.app, self.text) {
             // Older Windows builds reject explicit DWM colors. Use the
             // toolkit's best-effort native light/dark theme, not a custom frame.
-            let theme = if self.dark() { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
+            let theme = if self.dark() {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            };
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(theme));
         }
     }
@@ -44,70 +52,110 @@ impl ThemePalette {
 /// egui base colors per skin (places the skin does not paint, such as dialogs). Unknown names are black.
 pub(super) fn theme_palette(theme: &str) -> ThemePalette {
     match ndr::styles::canonical_theme_name(theme) {
-        "Classic" => ThemePalette { app: [0xEB, 0xEB, 0xED], panel: [0xEF, 0xEF, 0xF0], raised: [0xFB, 0xFB, 0xFC], border: [0xAD, 0xAF, 0xB3], text: [0x20;3], muted: [0x50;3], accent: [0x24, 0x5F, 0xAD] },
-        "GitHub" => ThemePalette { app: [0x21, 0x26, 0x2D], panel: [0x16, 0x1B, 0x22], raised: [0x30, 0x36, 0x3D], border: [0x3D, 0x44, 0x4D], text: [0xE6, 0xED, 0xF3], muted: [0xA0, 0xAB, 0xB7], accent: [0x58, 0xA6, 0xFF] },
-        _ => ThemePalette { app: [0x2B, 0x2C, 0x2E], panel: [0x19, 0x1A, 0x1C], raised: [0x25, 0x26, 0x29], border: [0x49, 0x4A, 0x4D], text: [0xC5, 0xC6, 0xC8], muted: [0xA1, 0xA2, 0xA5], accent: [0x53, 0x8B, 0xE5] },
+        "Classic" => ThemePalette {
+            app: [0xEB, 0xEB, 0xED],
+            panel: [0xEF, 0xEF, 0xF0],
+            raised: [0xFB, 0xFB, 0xFC],
+            border: [0xAD, 0xAF, 0xB3],
+            text: [0x20; 3],
+            muted: [0x50; 3],
+            accent: [0x24, 0x5F, 0xAD],
+        },
+        "GitHub" => ThemePalette {
+            app: [0x21, 0x26, 0x2D],
+            panel: [0x16, 0x1B, 0x22],
+            raised: [0x30, 0x36, 0x3D],
+            border: [0x3D, 0x44, 0x4D],
+            text: [0xE6, 0xED, 0xF3],
+            muted: [0xA0, 0xAB, 0xB7],
+            accent: [0x58, 0xA6, 0xFF],
+        },
+        _ => ThemePalette {
+            app: [0x2B, 0x2C, 0x2E],
+            panel: [0x19, 0x1A, 0x1C],
+            raised: [0x25, 0x26, 0x29],
+            border: [0x49, 0x4A, 0x4D],
+            text: [0xC5, 0xC6, 0xC8],
+            muted: [0xA1, 0xA2, 0xA5],
+            accent: [0x53, 0x8B, 0xE5],
+        },
     }
 }
 
 /// Moves the C# ApplyTheme color table onto the egui base (skins and color tables are applied over it).
 pub(super) fn palette_visuals(palette: &ThemePalette) -> egui::Visuals {
     let c = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
-    let mut visuals = if palette.dark() { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut visuals = if palette.dark() {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     visuals.panel_fill = c(palette.panel);
     visuals.window_fill = c(palette.raised);
     visuals.extreme_bg_color = c(palette.panel);
     visuals.faint_bg_color = c(palette.raised);
     visuals.override_text_color = Some(c(palette.text));
     visuals.selection.bg_fill = c(palette.accent);
-    if !palette.dark(){
+    if !palette.dark() {
         // egui text edits and selectable labels use the global foreground.
         // A light selection keeps that foreground readable.
-        visuals.selection.bg_fill=Color32::from_rgb(0xCC,0xDF,0xF6);
-        visuals.selection.stroke.color=c(palette.accent);
+        visuals.selection.bg_fill = Color32::from_rgb(0xCC, 0xDF, 0xF6);
+        visuals.selection.stroke.color = c(palette.accent);
     }
-    visuals.hyperlink_color = if palette.dark(){c(palette.accent)}else{c(palette.text)};
+    visuals.hyperlink_color = if palette.dark() {
+        c(palette.accent)
+    } else {
+        c(palette.text)
+    };
     // Explicit borders for editable fields, check/radio controls, buttons,
     // combo boxes and grouped forms. The stock inactive stroke can be invisible
     // against our custom skin backgrounds. Keep labels and menu rows frameless.
-    let outline=super::skin_pane::readable_color(c(palette.border),c(palette.panel),3.0);
-    let input=if palette.dark(){c(palette.panel)}else{Color32::WHITE};
-    let text=c(palette.text);
-    let accent=super::skin_pane::readable_color(c(palette.accent),input,3.0);
+    let outline = super::skin_pane::readable_color(c(palette.border), c(palette.panel), 3.0);
+    let input = if palette.dark() {
+        c(palette.panel)
+    } else {
+        Color32::WHITE
+    };
+    let text = c(palette.text);
+    let accent = super::skin_pane::readable_color(c(palette.accent), input, 3.0);
     // The common widget palette also covers inline inputs and every existing
     // egui dialog. Keep the skin authoritative, rather than the OS theme.
-    visuals.text_edit_bg_color=Some(input);
-    visuals.handle_shape=egui::style::HandleShape::Circle;
-    visuals.widgets.noninteractive.bg_stroke=egui::Stroke::new(1.0_f32,outline);
+    visuals.text_edit_bg_color = Some(input);
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, outline);
     visuals.widgets.noninteractive.fg_stroke.color = c(palette.muted);
-    let button=c(palette.raised);
-    let hover=super::skin_pane::mix_color(accent,button,0.09);
-    let active=super::skin_pane::mix_color(accent,button,0.16);
-    for (state,fill,border,width) in [
-        (&mut visuals.widgets.inactive,button,outline,1.0_f32),
-        (&mut visuals.widgets.hovered,hover,accent,1.0_f32),
-        (&mut visuals.widgets.active,active,accent,1.5_f32),
-        (&mut visuals.widgets.open,active,accent,1.0_f32),
-    ]{
-        state.bg_fill=fill;state.weak_bg_fill=fill;
+    let button = c(palette.raised);
+    let hover = super::skin_pane::mix_color(accent, button, 0.09);
+    let active = super::skin_pane::mix_color(accent, button, 0.16);
+    for (state, fill, border, width) in [
+        (&mut visuals.widgets.inactive, button, outline, 1.0_f32),
+        (&mut visuals.widgets.hovered, hover, accent, 1.0_f32),
+        (&mut visuals.widgets.active, active, accent, 1.5_f32),
+        (&mut visuals.widgets.open, active, accent, 1.0_f32),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
         // The contrast must be measured against each state's actual fill,
         // not just the (darker) panel behind the button.
-        state.bg_stroke=egui::Stroke::new(width,super::skin_pane::readable_color(border,fill,3.0));
-        state.fg_stroke=egui::Stroke::new(1.5_f32,text);
-        state.corner_radius=egui::CornerRadius::same(4);
-        state.expansion=0.0;
+        state.bg_stroke =
+            egui::Stroke::new(width, super::skin_pane::readable_color(border, fill, 3.0));
+        state.fg_stroke = egui::Stroke::new(1.5_f32, text);
+        state.corner_radius = egui::CornerRadius::same(4);
+        state.expansion = 0.0;
     }
-    visuals.selection.stroke=egui::Stroke::new(1.5_f32,accent);
-    if palette.dark(){visuals.selection.bg_fill=super::skin_pane::mix_color(accent,input,0.30);}
+    visuals.selection.stroke = egui::Stroke::new(1.5_f32, accent);
+    if palette.dark() {
+        visuals.selection.bg_fill = super::skin_pane::mix_color(accent, input, 0.30);
+    }
     visuals.window_stroke.color = c(palette.border);
-    visuals.window_corner_radius=egui::CornerRadius::same(5);
+    visuals.window_corner_radius = egui::CornerRadius::same(5);
     visuals
 }
 
 /// Compact Fluent-inspired form metrics. Apply only inside forms and popup
 /// bodies: do not resize file lists, toolbars or existing panel chrome.
 pub(super) fn form_style(ui: &mut egui::Ui) {
-    super::form_widgets::apply_style(ui,false);
+    super::form_widgets::apply_style(ui, false);
 }
 
 /// Summary of exactly the same marked-items-or-cursor selection used by
@@ -128,7 +176,9 @@ pub(super) struct MenuTargets {
 }
 impl MenuTargets {
     fn from_pane(pane: &Pane, check_archives: bool) -> Self {
-        if pane.loading { return Self::default(); }
+        if pane.loading {
+            return Self::default();
+        }
         let valid = |e: &Entry| !e.drive && !e.is_parent();
         let focus = pane.entries.get(pane.cursor);
         let mut result = Self {
@@ -144,18 +194,29 @@ impl MenuTargets {
             ..Default::default()
         };
         let mut visit = |e: &Entry| {
-            if !valid(e) { return; }
+            if !valid(e) {
+                return;
+            }
             result.count += 1;
-            if e.is_dir { result.folders += 1; } else { result.files += 1; }
+            if e.is_dir {
+                result.folders += 1;
+            } else {
+                result.files += 1;
+            }
             if result.all_archives {
-                result.all_archives = !e.is_dir && ndr::archive::bundled_can_browse(Path::new(&e.name));
+                result.all_archives =
+                    !e.is_dir && ndr::archive::bundled_can_browse(Path::new(&e.name));
             }
         };
         if pane.selected.is_empty() {
-            if let Some(e) = focus { visit(e); }
+            if let Some(e) = focus {
+                visit(e);
+            }
         } else {
             for row in &pane.selected {
-                if let Some(e) = pane.entries.get(*row) { visit(e); }
+                if let Some(e) = pane.entries.get(*row) {
+                    visit(e);
+                }
             }
         }
         result.all_archives &= result.count > 0;
@@ -164,7 +225,9 @@ impl MenuTargets {
     fn single_file(self) -> bool {
         self.count == 1 && self.focus_is_target && self.focused_file
     }
-    fn all_files(self) -> bool { self.count > 0 && self.files == self.count }
+    fn all_files(self) -> bool {
+        self.count > 0 && self.files == self.count
+    }
 }
 
 /// The same snapshot drives top-level and context menu availability. No
@@ -198,9 +261,14 @@ impl MenuCapabilities {
         let has = t.count > 0;
         let single = t.single_file();
         let local = self.filesystem && !self.drives;
-        let mutable = self.ready && self.idle && !self.vault_busy
+        let mutable = self.ready
+            && self.idle
+            && !self.vault_busy
             && (local || self.vault || self.writable_archive || self.remote_ready);
-        let copy = self.ready && self.idle && !self.vault_busy && has
+        let copy = self.ready
+            && self.idle
+            && !self.vault_busy
+            && has
             && (local || self.vault || in_archive);
         match command {
             "open" => self.ready && t.focused && (!remote || self.remote_ready && t.focused_folder),
@@ -208,41 +276,56 @@ impl MenuCapabilities {
             // These existing handlers address the cursor, not a marked
             // entry elsewhere in the list. Do not offer an action that
             // would silently operate on the wrong file or a mixed selection.
-            "textView" | "textEdit" | "contextView" | "contextEdit" | "openWith" => self.ready && single && (local || in_archive),
+            "textView" | "textEdit" | "contextView" | "contextEdit" | "openWith" => {
+                self.ready && single && (local || in_archive)
+            }
             "@checksum" | "checksum" => self.ready && t.files > 0 && (local || in_archive),
-            "openWithParameters" => self.ready && (local || in_archive)
-                && t.count == 1 && t.focus_is_target,
+            "openWithParameters" => {
+                self.ready && (local || in_archive) && t.count == 1 && t.focus_is_target
+            }
             "split" => self.ready && self.idle && local && single,
             "join" | "merge" => self.ready && self.idle && local && t.all_files(),
             "calculateFolderSize" => self.ready && local && t.folders > 0,
             "copy" | "contextCopy" => copy,
             "cut" | "contextCut" => copy && (!in_archive || self.writable_archive),
-            "copyToFolder" | "contextCopyTo" => (copy && (!self.other_vault || self.vault))
-                || self.remote_ready && self.idle && has,
-            "moveToFolder" | "contextMoveTo" => copy && (!self.other_vault || self.vault)
-                && (!in_archive || self.writable_archive),
+            "copyToFolder" | "contextCopyTo" => {
+                (copy && (!self.other_vault || self.vault)) || self.remote_ready && self.idle && has
+            }
+            "moveToFolder" | "contextMoveTo" => {
+                copy && (!self.other_vault || self.vault) && (!in_archive || self.writable_archive)
+            }
             "copyToOther" => self.ready && has && self.transfer_other,
             "newFolder" => mutable,
             "newEmpty" => mutable && !remote,
             "newVault" => self.ready && self.idle && self.ordinary && !self.vault && !self.drives,
             "vaultCompact" => self.compact,
-            "deleteRecycle" | "deletePermanent" | "contextDelete" | "deleteToolbar" => mutable && has,
-            "rename" | "contextRename" => mutable && has || self.ready && self.drives && t.focused_drive,
+            "deleteRecycle" | "deletePermanent" | "contextDelete" | "deleteToolbar" => {
+                mutable && has
+            }
+            "rename" | "contextRename" => {
+                mutable && has || self.ready && self.drives && t.focused_drive
+            }
             "shred" => mutable && has && (!self.vault || local),
             "advancedRename" | "batchRename" => self.ready && self.idle && local && has,
-            "attributes" | "contextAttributes" => self.ready && has && !self.vault_busy && (local || self.remote_ready),
+            "attributes" | "contextAttributes" => {
+                self.ready && has && !self.vault_busy && (local || self.remote_ready)
+            }
             "description" | "contextDescription" => self.ready && local && has,
-            "properties" | "contextProperties" => self.ready
-                && (self.filesystem && (has || t.focused_drive) || remote && has),
+            "properties" | "contextProperties" => {
+                self.ready && (self.filesystem && (has || t.focused_drive) || remote && has)
+            }
             "shortcut" => self.ready && local && has,
             "explorerMenu" => self.ready && local && has,
             "pasteShortcut" => self.ready && self.idle && local && self.system_paste,
-            "copyFullPath" | "copyPathOnly" | "copyName" => self.ready
-                && (has || t.focused_drive) && (self.filesystem || in_archive || remote),
+            "copyFullPath" | "copyPathOnly" | "copyName" => {
+                self.ready && (has || t.focused_drive) && (self.filesystem || in_archive || remote)
+            }
             "clearDescriptions" => self.ready && local,
             "saveList" => self.ready && (local || in_archive) && t.listed,
             "select" => self.ready && t.focused_item,
-            "selectAll" | "invertSelection" | "advancedSelect" | "advancedDeselect" => self.ready && t.listed,
+            "selectAll" | "invertSelection" | "advancedSelect" | "advancedDeselect" => {
+                self.ready && t.listed
+            }
             "selectSameExt" => self.ready && t.focused_item,
             "selectSameName" => self.ready && t.focused_file,
             "compare" | "synchronize" => self.compare,
@@ -255,7 +338,9 @@ impl MenuCapabilities {
             "refresh" if remote => self.remote_ready,
             "ftpUpload" => self.upload,
             "ftpUploadFiles" | "ftpUploadFolder" => self.upload_target,
-            _ if command.starts_with("checksum:") => self.ready && t.files > 0 && (local || in_archive),
+            _ if command.starts_with("checksum:") => {
+                self.ready && t.files > 0 && (local || in_archive)
+            }
             _ => true,
         }
     }
@@ -309,11 +394,14 @@ impl ArchiveMenuState {
             return (true, false);
         }
         match command {
-            "extractCurrent" | "extractNewFolder" => (true,self.selected&&!self.in_archive),
-            "extractAuto" | "extractSelected" => (true,self.selected||self.current),
-            "archiveAdd" | "archiveMove" => (true,self.can_compress),
-            "compressEach" => (true,self.can_compress && self.capabilities.targets.count > 1),
-            "extractEach" => (true,self.selected && !self.in_archive),
+            "extractCurrent" | "extractNewFolder" => (true, self.selected && !self.in_archive),
+            "extractAuto" | "extractSelected" => (true, self.selected || self.current),
+            "archiveAdd" | "archiveMove" => (true, self.can_compress),
+            "compressEach" => (
+                true,
+                self.can_compress && self.capabilities.targets.count > 1,
+            ),
+            "extractEach" => (true, self.selected && !self.in_archive),
             "archiveInstall" => (self.selected, self.selected),
             "archiveProperties" => {
                 let available = self.selected || self.current;
@@ -326,7 +414,11 @@ impl ArchiveMenuState {
             "historyForward" => (true, self.history_forward),
             "findNext" => (true, self.find_next),
             "toggleExtensionInfoBar" => (true, self.file_info_bar),
-            _ => (true, self.capabilities.enabled(command,self.in_archive,self.ftp_active)),
+            _ => (
+                true,
+                self.capabilities
+                    .enabled(command, self.in_archive, self.ftp_active),
+            ),
         }
     }
 }
@@ -340,85 +432,174 @@ impl App {
 
     pub(super) fn menu_state_for(&self, i: usize) -> ArchiveMenuState {
         let pane = &self.panes[i];
-        let other = &self.panes[1-i];
-        let idle=!self.job.as_ref().is_some_and(|j|!j.finished)&&self.background_jobs.is_empty();
-        let ready=!pane.loading;
-        let vault_busy=self.vault_transfer.is_some();
+        let other = &self.panes[1 - i];
+        let idle =
+            !self.job.as_ref().is_some_and(|j| !j.finished) && self.background_jobs.is_empty();
+        let ready = !pane.loading;
+        let vault_busy = self.vault_transfer.is_some();
         let ftp_active = pane.remote.is_some();
         let ftp_any = self.panes.iter().any(|p| p.remote.is_some());
-        let in_archive=pane.archive.is_some();
-        let vault=pane.vault.is_some();
-        let ordinary=!ftp_active&&!in_archive;
-        let drives=super::panes::is_drives(&pane.path);
-        let filesystem=ordinary&&self.vault_has_filesystem(i);
+        let in_archive = pane.archive.is_some();
+        let vault = pane.vault.is_some();
+        let ordinary = !ftp_active && !in_archive;
+        let drives = super::panes::is_drives(&pane.path);
+        let filesystem = ordinary && self.vault_has_filesystem(i);
         // Summarize marks once; do not rescan the selection separately for
         // every menu row or for archive eligibility.
-        let targets=MenuTargets::from_pane(pane,filesystem&&!drives);
-        let can_compress=ready&&idle&&!vault_busy&&filesystem&&!drives&&targets.count>0;
-        let selected=can_compress&&targets.all_archives;
-        let current=idle&&ready&&!vault_busy&&pane.archive.as_ref().is_some_and(|l|ndr::archive::bundled_can_browse(&l.file));
+        let targets = MenuTargets::from_pane(pane, filesystem && !drives);
+        let can_compress =
+            ready && idle && !vault_busy && filesystem && !drives && targets.count > 0;
+        let selected = can_compress && targets.all_archives;
+        let current = idle
+            && ready
+            && !vault_busy
+            && pane
+                .archive
+                .as_ref()
+                .is_some_and(|l| ndr::archive::bundled_can_browse(&l.file));
         // Use the existing archive capability check (including split ZIP
         // rejection). No local/remote directory enumeration here.
-        let writable_archive=in_archive&&ready&&self.editable_archive(i).is_some();
-        let remote_connected_idle=pane.remote.as_ref().is_some_and(|r| !r.busy.load(Ordering::Relaxed));
-        let remote_ready=ready&&remote_connected_idle;
-        let other_local=other.archive.is_none()&&other.remote.is_none()&&other.vault.is_none()
-            &&!other.loading&&!super::panes::is_drives(&other.path);
-        let local_pair=ordinary&&other.archive.is_none()&&other.remote.is_none()
-            &&!drives&&!super::panes::is_drives(&other.path)&&self.vault_has_filesystem(i)&&self.vault_has_filesystem(1-i);
-        let upload=idle&&!vault_busy&&if ftp_active {
-            remote_ready&&self.dual&&other_local&&MenuTargets::from_pane(other,false).count>0
-        } else {
-            ordinary&&!vault&&!drives&&ready&&targets.count>0&&self.dual
-                &&other.remote.as_ref().is_some_and(|r|!r.busy.load(Ordering::Relaxed))
-                &&!other.loading
-        };
-        let system_paste=native::clipboard_has_files();
-        let ordinary_clip=self.clipboard.is_some()||self.archive_clipboard.is_some()||system_paste;
-        let virtual_clip=self.vault_clipboard.is_some();
-        let paste=ready&&idle&&!vault_busy&&if ftp_active {
-            remote_ready&&!virtual_clip&&ordinary_clip
-        } else if in_archive {
-            writable_archive&&!virtual_clip&&ordinary_clip
-        } else if drives {
-            false
-        } else {
-            ordinary_clip||virtual_clip
-        };
-        let restore = ready&&!self.last_selection[i].is_empty();
+        let writable_archive = in_archive && ready && self.editable_archive(i).is_some();
+        let remote_connected_idle = pane
+            .remote
+            .as_ref()
+            .is_some_and(|r| !r.busy.load(Ordering::Relaxed));
+        let remote_ready = ready && remote_connected_idle;
+        let other_local = other.archive.is_none()
+            && other.remote.is_none()
+            && other.vault.is_none()
+            && !other.loading
+            && !super::panes::is_drives(&other.path);
+        let local_pair = ordinary
+            && other.archive.is_none()
+            && other.remote.is_none()
+            && !drives
+            && !super::panes::is_drives(&other.path)
+            && self.vault_has_filesystem(i)
+            && self.vault_has_filesystem(1 - i);
+        let upload = idle
+            && !vault_busy
+            && if ftp_active {
+                remote_ready
+                    && self.dual
+                    && other_local
+                    && MenuTargets::from_pane(other, false).count > 0
+            } else {
+                ordinary
+                    && !vault
+                    && !drives
+                    && ready
+                    && targets.count > 0
+                    && self.dual
+                    && other
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| !r.busy.load(Ordering::Relaxed))
+                    && !other.loading
+            };
+        let system_paste = native::clipboard_has_files();
+        let ordinary_clip =
+            self.clipboard.is_some() || self.archive_clipboard.is_some() || system_paste;
+        let virtual_clip = self.vault_clipboard.is_some();
+        let paste = ready
+            && idle
+            && !vault_busy
+            && if ftp_active {
+                remote_ready && !virtual_clip && ordinary_clip
+            } else if in_archive {
+                writable_archive && !virtual_clip && ordinary_clip
+            } else if drives {
+                false
+            } else {
+                ordinary_clip || virtual_clip
+            };
+        let restore = ready && !self.last_selection[i].is_empty();
         let last_destination = !self.settings.text("LastDestination", "").trim().is_empty();
         let (history_back, history_forward) = (!pane.back.is_empty(), !pane.forward.is_empty());
-        let find_next = ready&&!self.last_find.is_empty();
+        let find_next = ready && !self.last_find.is_empty();
         let file_info_bar = self.settings.flag("ShowFileInfoBar", true);
-        let mut compact=vault&&ready&&idle&&!vault_busy;
-        #[cfg(feature="winfsp-vault")]
+        let mut compact = vault && ready && idle && !vault_busy;
+        #[cfg(feature = "winfsp-vault")]
         if compact {
-            if let Some(v)=pane.vault.as_ref() {
-                compact=!self.vault_mounts.iter().any(|m|m.vault_path==v.file)
-                    &&!self.vault_trees.iter().any(|m|m.vault_path==v.file&&m.has_open_files());
+            if let Some(v) = pane.vault.as_ref() {
+                compact = !self.vault_mounts.iter().any(|m| m.vault_path == v.file)
+                    && !self
+                        .vault_trees
+                        .iter()
+                        .any(|m| m.vault_path == v.file && m.has_open_files());
             }
         }
-        let capabilities=MenuCapabilities {
-            targets,ready,filesystem,ordinary,drives,vault,vault_busy,writable_archive,idle,
-            remote_ready,remote_connected_idle,other_vault:other.vault.is_some(),system_paste,
-            compare:ready&&!other.loading&&local_pair,
-            upload,upload_target:idle&&remote_ready&&!vault_busy,
-            transfer_other:idle&&!vault_busy&&self.dual&&if ftp_active {remote_ready&&other_local} else {true},
-            parent:ready&&(in_archive||vault||pane.remote.as_ref().is_some_and(|r|remote_ready&&r.path!="/")
-                ||(ordinary&&!drives&&pane.path.parent().is_some())),
-            tabs:self.settings.flag("UseTabs",true)||!pane.remote_tabs.is_empty(),
+        let capabilities = MenuCapabilities {
+            targets,
+            ready,
+            filesystem,
+            ordinary,
+            drives,
+            vault,
+            vault_busy,
+            writable_archive,
+            idle,
+            remote_ready,
+            remote_connected_idle,
+            other_vault: other.vault.is_some(),
+            system_paste,
+            compare: ready && !other.loading && local_pair,
+            upload,
+            upload_target: idle && remote_ready && !vault_busy,
+            transfer_other: idle
+                && !vault_busy
+                && self.dual
+                && if ftp_active {
+                    remote_ready && other_local
+                } else {
+                    true
+                },
+            parent: ready
+                && (in_archive
+                    || vault
+                    || pane
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| remote_ready && r.path != "/")
+                    || (ordinary && !drives && pane.path.parent().is_some())),
+            tabs: self.settings.flag("UseTabs", true) || !pane.remote_tabs.is_empty(),
             compact,
         };
-        ArchiveMenuState { selected, current, can_compress, paste, restore, last_destination, history_back, history_forward, find_next, file_info_bar, ftp_active, ftp_any, in_archive, original: false, capabilities }
+        ArchiveMenuState {
+            selected,
+            current,
+            can_compress,
+            paste,
+            restore,
+            last_destination,
+            history_back,
+            history_forward,
+            find_next,
+            file_info_bar,
+            ftp_active,
+            ftp_any,
+            in_archive,
+            original: false,
+            capabilities,
+        }
     }
 
     /// Check marks of the View menu (Checked of original pmViewPopup 0x436fb8, C# AddToggleMenuItem): None is an ordinary item.
     pub(super) fn menu_checked(&self, command: &str) -> Option<bool> {
-        let view = self.settings.text(if self.active == 0 { "LeftViewStyle" } else { "RightViewStyle" }, "Auto");
+        let view = self.settings.text(
+            if self.active == 0 {
+                "LeftViewStyle"
+            } else {
+                "RightViewStyle"
+            },
+            "Auto",
+        );
         Some(match command {
             "toggleHidden" => self.panes[self.active].show_hidden,
             "toggleDual" => self.dual,
-            "viewAuto" | "viewDetails" | "viewNames" | "viewThumbnails" => view.eq_ignore_ascii_case(&command[4..]),
+            "viewAuto" | "viewDetails" | "viewNames" | "viewThumbnails" => {
+                view.eq_ignore_ascii_case(&command[4..])
+            }
             "toggleVerticalBar" => self.settings.flag("ShowVerticalBar", true),
             "toggleToolBar" => self.settings.flag("ShowToolBar", true),
             "toggleResults" => self.show_results,
@@ -462,7 +643,11 @@ impl App {
             return;
         }
         if let Some(location) = self.panes[i].archive.clone() {
-            let keys = items.iter().filter(|e| !e.is_dir).map(|e| (e.name.clone(), e.path.to_string_lossy().into_owned())).collect();
+            let keys = items
+                .iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| (e.name.clone(), e.path.to_string_lossy().into_owned()))
+                .collect();
             return self.spawn_archive_open(i, location, keys, false);
         }
         let directory = self.command_directory(i);
@@ -470,7 +655,9 @@ impl App {
         for item in &items {
             let actual = if self.panes[i].vault.is_some() {
                 directory.join(&item.name)
-            } else { item.path.clone() };
+            } else {
+                item.path.clone()
+            };
             ndr::command_line::remember_opened_executable(&mut rows, &actual.to_string_lossy());
             let _ = (self.shell_runner)(&actual, "", &directory);
         }
@@ -480,12 +667,20 @@ impl App {
     /// Archive pane branch of C# OpenItemAsync: extracts the item into %TEMP%\NDR\...; if the result is a readable archive, goes inside it,
     /// otherwise opens it with the shell.
     pub(super) fn open_archive_entry(&mut self, pane: usize, entry: &Entry) {
-        let Some(location) = self.panes[pane].archive.clone() else { return };
+        let Some(location) = self.panes[pane].archive.clone() else {
+            return;
+        };
         let key = entry.path.to_string_lossy().into_owned();
         self.spawn_archive_open(pane, location, vec![(entry.name.clone(), key)], true);
     }
 
-    fn spawn_archive_open(&mut self, pane: usize, location: ArchiveLocation, keys: Vec<(String, String)>, navigate_archives: bool) {
+    fn spawn_archive_open(
+        &mut self,
+        pane: usize,
+        location: ArchiveLocation,
+        keys: Vec<(String, String)>,
+        navigate_archives: bool,
+    ) {
         if keys.is_empty() {
             return;
         }
@@ -499,11 +694,21 @@ impl App {
             let ask = tx.clone();
             let mut passwords = |archive: &Path| {
                 let (reply, answer) = mpsc::channel();
-                ask.send(AsyncResult::ArchivePassword { archive: archive.to_path_buf(), reply }).ok()?;
+                ask.send(AsyncResult::ArchivePassword {
+                    archive: archive.to_path_buf(),
+                    reply,
+                })
+                .ok()?;
                 answer.recv().ok().flatten()
             };
             for (name, key) in keys {
-                match ndr::archive::extract_entry_to_temp_with_passwords(&location.file, password.as_deref(), &key, &cancel, &mut passwords) {
+                match ndr::archive::extract_entry_to_temp_with_passwords(
+                    &location.file,
+                    password.as_deref(),
+                    &key,
+                    &cancel,
+                    &mut passwords,
+                ) {
                     Ok((path, used)) => {
                         password = used;
                         opened.push(path);
@@ -512,11 +717,26 @@ impl App {
                     Err(error) => failures.push(format!("{name}: {error}")),
                 }
             }
-            let _ = tx.send(AsyncResult::ArchiveEntriesOpened { pane, archive: location.file.clone(), password, opened, failures, navigate_archives });
+            let _ = tx.send(AsyncResult::ArchiveEntriesOpened {
+                pane,
+                archive: location.file.clone(),
+                password,
+                opened,
+                failures,
+                navigate_archives,
+            });
         });
     }
 
-    pub(super) fn archive_entries_opened(&mut self, pane: usize, archive: PathBuf, password: Option<String>, opened: Vec<PathBuf>, failures: Vec<String>, navigate_archives: bool) {
+    pub(super) fn archive_entries_opened(
+        &mut self,
+        pane: usize,
+        archive: PathBuf,
+        password: Option<String>,
+        opened: Vec<PathBuf>,
+        failures: Vec<String>,
+        navigate_archives: bool,
+    ) {
         // A password found by asking is kept in that pane's archive location (no asking again on the next open or extract).
         if let (Some(location), Some(password)) = (self.panes[pane].archive.as_mut(), password) {
             if location.file == archive {
@@ -534,7 +754,11 @@ impl App {
             }
             let archive = is_archive;
             if navigate_archives && archive {
-                self.panes[pane].archive = Some(ArchiveLocation { file: path, prefix: String::new(), password: String::new() });
+                self.panes[pane].archive = Some(ArchiveLocation {
+                    file: path,
+                    prefix: String::new(),
+                    password: String::new(),
+                });
                 self.refresh(pane);
                 continue;
             }
@@ -542,13 +766,25 @@ impl App {
             let _ = (self.shell_runner)(&path, "", &directory);
         }
         if !failures.is_empty() {
-            let mut details = failures.iter().take(10).cloned().collect::<Vec<_>>().join("\r\n");
+            let mut details = failures
+                .iter()
+                .take(10)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\r\n");
             if failures.len() > 10 {
                 let more = self.catalog("NDR.UI_OPEN_SELECTED_MORE", "…외 %d개.", "…and %d more.");
                 details.push_str("\r\n");
-                details.push_str(&ndr::markup::substitute(&more, &[&(failures.len() - 10).to_string()]));
+                details.push_str(&ndr::markup::substitute(
+                    &more,
+                    &[&(failures.len() - 10).to_string()],
+                ));
             }
-            let title = self.catalog("NDR.UI_OPEN_SELECTED_TITLE", "선택한 파일 열기", "Open selected files");
+            let title = self.catalog(
+                "NDR.UI_OPEN_SELECTED_TITLE",
+                "선택한 파일 열기",
+                "Open selected files",
+            );
             self.system_box(&title, &details, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
         }
     }
@@ -557,14 +793,22 @@ impl App {
     pub(super) fn shortcut_command(&mut self) {
         let i = self.active;
         if self.panes[i].archive.is_some() {
-            return self.warn_operation(&self.catalog("NDR.UI_PAIR_EF84C1F650A1D817", "압축 파일 안의 항목은 바로 가기로 만들 수 없습니다.", "Items inside an archive cannot be turned into shortcuts."));
+            return self.warn_operation(&self.catalog(
+                "NDR.UI_PAIR_EF84C1F650A1D817",
+                "압축 파일 안의 항목은 바로 가기로 만들 수 없습니다.",
+                "Items inside an archive cannot be turned into shortcuts.",
+            ));
         }
         let items = self.target_entries(i);
         if items.is_empty() {
             return;
         }
         let Some(folder) = (self.system.shortcut_folder)() else {
-            return self.warn_operation(&self.catalog("NDR.UI_PAIR_8E4D083EA93AAFB2", "바탕화면 폴더를 찾을 수 없습니다.", "The shortcut destination folder could not be found."));
+            return self.warn_operation(&self.catalog(
+                "NDR.UI_PAIR_8E4D083EA93AAFB2",
+                "바탕화면 폴더를 찾을 수 없습니다.",
+                "The shortcut destination folder could not be found.",
+            ));
         };
         let mut succeeded = 0usize;
         let mut failures = Vec::new();
@@ -576,19 +820,47 @@ impl App {
         }
         if !failures.is_empty() {
             self.warning_notice_operation(
-                self.catalog("NDR.OP_SHORTCUTS_PARTIAL", "바탕화면 바로가기 일부 실패", "Some desktop shortcuts failed"),
-                super::file_commands::operation_format(&self.language_pack, "NDR.OP_SHORTCUTS_PARTIAL_COUNTS", "{0} succeeded · {1} failed", &[&succeeded, &failures.len()]),
+                self.catalog(
+                    "NDR.OP_SHORTCUTS_PARTIAL",
+                    "바탕화면 바로가기 일부 실패",
+                    "Some desktop shortcuts failed",
+                ),
+                super::file_commands::operation_format(
+                    &self.language_pack,
+                    "NDR.OP_SHORTCUTS_PARTIAL_COUNTS",
+                    "{0} succeeded · {1} failed",
+                    &[&succeeded, &failures.len()],
+                ),
             );
-            let detail = failures.iter().take(8).cloned().collect::<Vec<_>>().join("\n");
-            let message = super::file_commands::operation_format(&self.language_pack, "NDR.OP_SHORTCUTS_PARTIAL_DETAILS", "Shortcuts: {0} succeeded, {1} failed\nDestination: {2}\n{3}", &[&succeeded, &failures.len(), &folder.display(), &detail]);
+            let detail = failures
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let message = super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_SHORTCUTS_PARTIAL_DETAILS",
+                "Shortcuts: {0} succeeded, {1} failed\nDestination: {2}\n{3}",
+                &[&succeeded, &failures.len(), &folder.display(), &detail],
+            );
             self.system_box("NDR", &message, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
             // On failure do not lose the marked selection: users may retry.
             return;
         }
         self.panes[i].selected.clear();
         self.completion_notice_operation(
-            self.catalog("NDR.OP_SHORTCUTS_DONE", "바탕화면 바로가기 생성 완료", "Desktop shortcuts created"),
-            super::file_commands::operation_format(&self.language_pack, "NDR.OP_SHORTCUTS_DONE_COUNT", "{0} shortcut(s) created", &[&succeeded]),
+            self.catalog(
+                "NDR.OP_SHORTCUTS_DONE",
+                "바탕화면 바로가기 생성 완료",
+                "Desktop shortcuts created",
+            ),
+            super::file_commands::operation_format(
+                &self.language_pack,
+                "NDR.OP_SHORTCUTS_DONE_COUNT",
+                "{0} shortcut(s) created",
+                &[&succeeded],
+            ),
         );
     }
 
@@ -614,12 +886,21 @@ impl App {
         }
         self.refresh(i);
         if failed > 0 {
-            self.warning_notice("바로가기 일부 생성 실패", "Some shortcuts could not be created",
-                format!("{created} succeeded · {failed} failed"));
+            self.warning_notice(
+                "바로가기 일부 생성 실패",
+                "Some shortcuts could not be created",
+                format!("{created} succeeded · {failed} failed"),
+            );
         } else if created > 0 {
-            self.completion_notice("바로가기 생성 완료", "Shortcuts created",
-                if self.language == "ko" { format!("{created}개 바로가기 생성") }
-                else { format!("{created} shortcut(s) created") });
+            self.completion_notice(
+                "바로가기 생성 완료",
+                "Shortcuts created",
+                if self.language == "ko" {
+                    format!("{created}개 바로가기 생성")
+                } else {
+                    format!("{created} shortcut(s) created")
+                },
+            );
         }
     }
 
@@ -633,7 +914,8 @@ impl App {
 
     /// Special folder paths for special_folder_command and the folder tree window (FUN_0040db88). Only existing folders.
     pub(super) fn special_folder_path(&mut self, id: &str) -> Option<PathBuf> {
-        self.special_folder_candidate(id).filter(|path|path.is_dir())
+        self.special_folder_candidate(id)
+            .filter(|path| path.is_dir())
     }
     pub(super) fn special_folder_candidate(&self, id: &str) -> Option<PathBuf> {
         let key = match id {
@@ -645,11 +927,20 @@ impl App {
             _ => "",
         };
         let configured = (!key.is_empty())
-            .then(|| self.settings.values.get("SpecialFolderPaths").and_then(|v| v.get(key)).and_then(|v| v.as_str()).map(str::to_owned))
+            .then(|| {
+                self.settings
+                    .values
+                    .get("SpecialFolderPaths")
+                    .and_then(|v| v.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
             .flatten();
         let path = match (configured, id) {
             (Some(value), _) => PathBuf::from(ndr::command_line::expand_setting(&value)),
-            (None, "downloads") => PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Downloads"),
+            (None, "downloads") => {
+                PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Downloads")
+            }
             (None, other) => native::special_folder(other).unwrap_or_default(),
         };
         (!path.as_os_str().is_empty()).then_some(path)
@@ -658,14 +949,18 @@ impl App {
     /// C# ShowProperties: the shell properties window of the first chosen item, otherwise of the current folder.
     pub(super) fn properties_command(&mut self) {
         let i = self.active;
-        if self.panes[i].remote.is_some() { return self.ftp_properties(i); }
+        if self.panes[i].remote.is_some() {
+            return self.ftp_properties(i);
+        }
         // Original miPropertiesClick (0x432208): when there is a cursor item and the location is not FTP or an archive. Without marks and with the cursor on a drive (kind 4),
         // that drive's properties; otherwise the multi-file properties window of all collected items (marks, otherwise the cursor) (skin theme).
         let pane = &self.panes[i];
         if pane.archive.is_some() {
             return;
         }
-        let Some(cursor) = pane.entries.get(pane.cursor).cloned() else { return };
+        let Some(cursor) = pane.entries.get(pane.cursor).cloned() else {
+            return;
+        };
         if pane.selected.is_empty() && cursor.drive {
             if let Err(error) = (self.system.run_verb)(&cursor.path, "properties") {
                 self.status = error;
@@ -686,8 +981,11 @@ impl App {
         self.settings.set_text("Theme", theme);
         self.dark = theme_palette(theme).dark();
         for index in 0..self.panes.len() {
-            if self.side_text(index,"SortMode","Name")=="Color"{self.sort_pane(index);}
-            else{self.compute_view(index);}
+            if self.side_text(index, "SortMode", "Name") == "Color" {
+                self.sort_pane(index);
+            } else {
+                self.compute_view(index);
+            }
         }
         self.preferences_dirty = true;
         self.save();
@@ -696,15 +994,19 @@ impl App {
     /// Original skin menu (FUN_0043e580): the folders under skin\ (without "." and "..") in order. Only theme names NDR knows (case-insensitive).
     pub(super) fn skin_names(&self) -> Vec<&'static str> {
         let skins = self.resources.join("Skins");
-        THEMES.into_iter().filter(|theme| {
-            ndr::styles::theme_skin_directory(theme).is_some_and(|folder| skins.join(folder).is_dir())
-        }).collect()
+        THEMES
+            .into_iter()
+            .filter(|theme| {
+                ndr::styles::theme_skin_directory(theme)
+                    .is_some_and(|folder| skins.join(folder).is_dir())
+            })
+            .collect()
     }
 
     /// Saves the language and applies it at once (end of C# SelectLanguageAsync, original language menu FUN_0044193c).
     pub(super) fn apply_language(&mut self, code: &str) {
         self.refresh_language(code);
-        self.settings.set_text("Language", &self.language.clone());
+        self.settings.set_text("Language", self.language.clone());
         self.save();
     }
 
@@ -712,10 +1014,13 @@ impl App {
     /// does not change. Rebuild them without navigating or dropping selection.
     pub(super) fn refresh_language(&mut self, code: &str) {
         let language = compat::Language::load(&self.resources.join("Languages"), code);
-        let font_changed = super::preferred_cjk_font(&self.language) != super::preferred_cjk_font(&language.code);
+        let font_changed =
+            super::preferred_cjk_font(&self.language) != super::preferred_cjk_font(&language.code);
         self.language = language.code.clone();
         self.language_pack = language;
-        if let Some(window)=self.shortcut_window.as_mut(){window.invalidate_catalog();}
+        if let Some(window) = self.shortcut_window.as_mut() {
+            window.invalidate_catalog();
+        }
         if font_changed {
             self.preferences_dirty = true;
             self.egui_ctx.request_repaint();
@@ -734,7 +1039,14 @@ impl App {
         if pane.remote.is_some() {
             return;
         }
-        let Some(entry) = pane.entries.get(pane.cursor).filter(|e| !e.is_dir && !e.drive).cloned() else { return };
+        let Some(entry) = pane
+            .entries
+            .get(pane.cursor)
+            .filter(|e| !e.is_dir && !e.drive)
+            .cloned()
+        else {
+            return;
+        };
         // Vault files have no plaintext on-disk path. Route both View and Edit
         // commands through the same WinFsp-backed external editor as a double-click.
         if self.panes[i].vault.is_some() {
@@ -747,8 +1059,14 @@ impl App {
                 let tx = self.async_tx.clone();
                 let key = entry.path.to_string_lossy().into_owned();
                 thread::spawn(move || {
-                    let password = (!location.password.is_empty()).then_some(location.password.as_str());
-                    let path = ndr::archive::extract_entry_to_temp(&location.file, password, &key, &AtomicBool::new(false));
+                    let password =
+                        (!location.password.is_empty()).then_some(location.password.as_str());
+                    let path = ndr::archive::extract_entry_to_temp(
+                        &location.file,
+                        password,
+                        &key,
+                        &AtomicBool::new(false),
+                    );
                     let _ = tx.send(AsyncResult::TextSource { path, edit });
                 });
             }
@@ -758,15 +1076,28 @@ impl App {
     pub(super) fn text_source_ready(&mut self, path: Result<PathBuf, String>, edit: bool) {
         let path = match path {
             Ok(path) => path,
-            Err(error) => return self.system_box("NDR", &error, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {}),
+            Err(error) => {
+                return self.system_box("NDR", &error, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
+            }
         };
-        let mut program = ndr::command_line::expand_setting(&self.settings.text(if edit { "TextEditorPath" } else { "TextViewerPath" }, ""));
+        let mut program = ndr::command_line::expand_setting(&self.settings.text(
+            if edit {
+                "TextEditorPath"
+            } else {
+                "TextViewerPath"
+            },
+            "",
+        ));
         // Original FUN_00430304: when the setting is empty, "\"path\"" goes to "notepad.exe".
         if program.trim().is_empty() {
             program = "notepad.exe".into();
         }
         let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        if let Err(error) = (self.shell_runner)(Path::new(&program), &native::quote_arg(&path.to_string_lossy()), &directory) {
+        if let Err(error) = (self.shell_runner)(
+            Path::new(&program),
+            &native::quote_arg(&path.to_string_lossy()),
+            &directory,
+        ) {
             self.status = error;
         }
     }
@@ -775,10 +1106,14 @@ impl App {
     pub(super) fn about_command(&mut self) {
         let build = ndr::update::build_label(ndr::update::current_build())
             .unwrap_or_else(|| self.catalog("NDR.UPD_LOCAL_BUILD", "로컬 빌드", "Local build"));
-        let prefix=format!("NDR {build}");
-        let suffix=format!(
+        let prefix = format!("NDR {build}");
+        let suffix = format!(
             "Windows 10/11 · 64-bit\n{}: {}",
-            self.catalog("NDR.UI_ABOUT_SETTINGS_LOCATION", "사용자 설정", "User settings"),
+            self.catalog(
+                "NDR.UI_ABOUT_SETTINGS_LOCATION",
+                "사용자 설정",
+                "User settings"
+            ),
             self.profile.display()
         );
         let caption = self.catalog("NDR.UI_ABOUT_TITLE", "NDR 정보", "About NDR");
@@ -798,33 +1133,97 @@ mod tests {
         assert_eq!(none.item("archiveInstall"), (false, false));
         assert_eq!(none.item("archiveProperties"), (false, false));
         assert_eq!(none.item("extractSelected"), (true, false));
-        assert_eq!(none.item("archiveAdd"),(true,false));
+        assert_eq!(none.item("archiveAdd"), (true, false));
         // original pmEditPopup / pmFolderPopup
         assert_eq!(none.item("paste"), (true, false));
         assert_eq!(none.item("restoreSelection"), (true, false));
         assert_eq!(none.item("goLastDestination"), (true, false));
-        let ready = ArchiveMenuState { paste: true, restore: true, last_destination: true, ..Default::default() };
-        assert_eq!((ready.item("paste"), ready.item("restoreSelection"), ready.item("goLastDestination")), ((true, true), (true, true), (true, true)));
+        let ready = ArchiveMenuState {
+            paste: true,
+            restore: true,
+            last_destination: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            (
+                ready.item("paste"),
+                ready.item("restoreSelection"),
+                ready.item("goLastDestination")
+            ),
+            ((true, true), (true, true), (true, true))
+        );
         // Original pmFolderPopup (0x437210) and pmEditPopup (0x43727c): back/forward are gray without history, find next is gray without find text.
-        assert_eq!((none.item("historyBack"), none.item("historyForward"), none.item("findNext")), ((true, false), (true, false), (true, false)));
-        let history = ArchiveMenuState { history_back: true, history_forward: true, find_next: true, ..Default::default() };
-        assert_eq!((history.item("historyBack"), history.item("historyForward"), history.item("findNext")), ((true, true), (true, true), (true, true)));
+        assert_eq!(
+            (
+                none.item("historyBack"),
+                none.item("historyForward"),
+                none.item("findNext")
+            ),
+            ((true, false), (true, false), (true, false))
+        );
+        let history = ArchiveMenuState {
+            history_back: true,
+            history_forward: true,
+            find_next: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            (
+                history.item("historyBack"),
+                history.item("historyForward"),
+                history.item("findNext")
+            ),
+            ((true, true), (true, true), (true, true))
+        );
         // Original miViewFileInfoBarClick (0x434bc4): when the file info bar is off, the extension info item is gray too.
         assert_eq!(none.item("toggleExtensionInfoBar"), (true, false));
-        assert_eq!(ArchiveMenuState { file_info_bar: true, ..Default::default() }.item("toggleExtensionInfoBar"), (true, true));
-        let inside = ArchiveMenuState { current: true, ..Default::default() };
+        assert_eq!(
+            ArchiveMenuState {
+                file_info_bar: true,
+                ..Default::default()
+            }
+            .item("toggleExtensionInfoBar"),
+            (true, true)
+        );
+        let inside = ArchiveMenuState {
+            current: true,
+            ..Default::default()
+        };
         assert_eq!(inside.item("archiveProperties"), (true, true));
         assert_eq!(inside.item("archiveInstall"), (false, false));
         assert_eq!(inside.item("extractAuto"), (true, true));
-        let picked = ArchiveMenuState { selected: true, ..Default::default() };
+        let picked = ArchiveMenuState {
+            selected: true,
+            ..Default::default()
+        };
         assert_eq!(picked.item("extractCurrent"), (true, true));
         assert_eq!(picked.item("archiveInstall"), (true, true));
         assert_eq!(picked.item("archiveProperties"), (true, true));
         // All skins now honor the same supported-archive selection.
-        let original = ArchiveMenuState { original: true, ..Default::default() };
-        assert_eq!((original.item("extractCurrent"), original.item("extractAuto")), ((true, false), (true, false)));
-        let original_inside = ArchiveMenuState { original: true, in_archive: true, current: true, ..Default::default() };
-        assert_eq!((original_inside.item("extractCurrent"), original_inside.item("extractAuto")), ((true, false), (true, true)));
+        let original = ArchiveMenuState {
+            original: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            (
+                original.item("extractCurrent"),
+                original.item("extractAuto")
+            ),
+            ((true, false), (true, false))
+        );
+        let original_inside = ArchiveMenuState {
+            original: true,
+            in_archive: true,
+            current: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            (
+                original_inside.item("extractCurrent"),
+                original_inside.item("extractAuto")
+            ),
+            ((true, false), (true, true))
+        );
     }
 
     #[test]
@@ -837,5 +1236,4 @@ mod tests {
         // Unknown names are black.
         assert_eq!(theme_palette("Dark"), theme_palette("Black"));
     }
-
 }
