@@ -186,7 +186,7 @@ impl Stamp {
         let parent_matches=if let Some(stamp)=observed.and_then(|all|all.get(path)){stamp.as_ref()==Some(&self.parent)}
         else{*metadata_checks=metadata_checks.saturating_add(1);MetadataStamp::read(path).as_ref()==Some(&self.parent)};
         if !parent_matches{return false;}
-        if journal_proven{return true;}
+        if journal_proven||self.children.is_empty(){return true;}
         let mut child=path.to_path_buf();
         for (name,attributes) in &self.children{
             if cancel.load(Ordering::Relaxed){return false;}
@@ -257,7 +257,12 @@ impl State {
     }
     pub fn record(&mut self,path:PathBuf,stamp:Option<Stamp>){
         self.forget(&path);
-        if let Some(stamp)=stamp{
+        if let Some(stamp)=stamp{self.record_new(path,stamp);}
+    }
+    // The disk loader has already rejected duplicate proof keys. Reuse
+    // the same retention budget without looking up and removing a key
+    // that cannot be present.
+    fn record_new(&mut self,path:PathBuf,stamp:Stamp){
             let bytes=stamp_bytes(&path,&stamp);
             // Missing proof forces revalidation on restart. Never retain an
             // older proof for a fresh observation that exceeded the budget.
@@ -265,7 +270,6 @@ impl State {
                 &&self.stamp_bytes.saturating_add(bytes)<=MAX_PROOF_BYTES{
                 self.stamp_bytes+=bytes;self.stamps.insert(path,stamp);
             }
-        }
     }
     fn forget(&mut self,path:&Path){
         if let Some((path,stamp))=self.stamps.remove_entry(path){self.stamp_bytes=self.stamp_bytes.saturating_sub(stamp_bytes(&path,&stamp));}
@@ -445,7 +449,7 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
     state.stamps.reserve(data.stamps.len());
     for (path,stamp) in data.stamps{
         if cancel.load(Ordering::Relaxed){return None;}
-        state.record(path,Some(stamp));
+        state.record_new(path,stamp);
     }
     if cancel.load(Ordering::Relaxed){return None;}
     Some(Restored{tree,partial,state})
@@ -570,7 +574,7 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     }else{
         (HashSet::new(),if scope.is_none(){folder_journal::snapshot(root,cancel).ok()}else{None})
     };
-    let mut stats=Revalidation{journal,..Default::default()};let mut failed=false;
+    let mut stats=Revalidation{journal,..Default::default()};
     // A fallback audit used to read a covered child's attributes once from
     // its parent and then read its full stamp again. Gather each current
     // covered-parent proof once instead. References borrow the bounded path
@@ -587,51 +591,11 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     // Reuse the same read-only parent observations for the child-attribute
     // audit. Bound parallel readers to confirmed non-seeking local media.
     let audited=if width>1{Some(audit_cached_stamps(&paths,state,&dirty,cancel,journal,observed.as_ref()?,width)?)}else{None};
-    let mut spelling_changed=false;
-    for (index,(i,old_path)) in paths.iter().enumerate(){
-        if cancel.load(Ordering::Relaxed){return None;}
-        let i=*i;
-        // IDs survive reconciliation. Repeated find_path calls would scan
-        // a wide sibling list once for every parent, producing O(N^2) work.
-        if !tree.is_live(i){state.forget(old_path);continue;}
-        // Adds/removes preserve all surviving paths. Only case-spelling
-        // changes of a retained item can invalidate a collected descendant
-        // path. Reconstruct after that event, not after every membership edit.
-        let path=if !spelling_changed{old_path.as_path()}else{
-            tree.write_full_path(i,&mut scratch,&mut ancestors);scratch.as_path()
-        };
-        let renamed=path!=old_path;
-        if renamed{state.forget(old_path);}
-        stats.checked+=1;
-        let unchanged=if renamed{false}else if let Some(audited)=audited.as_ref(){
-            let (same,checks)=audited[index];stats.metadata_checks+=checks;same
-        }else{
-            !dirty.contains(old_path)&&state.stamps.get(path).is_some_and(|s|s.unchanged(path,cancel,journal,&mut stats.metadata_checks,observed.as_ref()))
-        };
-        if unchanged{continue;}
-        stats.enumerated+=1;
-        progress(&path);
-        if let Some((names,stamp))=read_branch(path,options,cancel,true){
-            let before=tree.items.len();
-            let (changed,renamed)=tree.reconcile_children_with_renames(i,names)?;
-            spelling_changed|=renamed;
-            if changed{stats.changed+=1;}
-            state.record(path.to_owned(),stamp);
-            if let Some(known)=partial.as_mut(){for n in before..tree.items.len(){tree.items[n].expanded=false;}known.insert(i);}
-            else if tree.items.len()>before{
-                // New descendants have not been visited; retain exact
-                // coverage instead of declaring the old full tree complete.
-                let covered=(0..before).filter(|&n|tree.is_live(n)&&options.max_level.is_none_or(|d|d==0||tree.items[n].level<d)).collect();
-                *partial=Some(covered);
-            }
-        }else{
-            state.forget(&path);failed=true;stats.unreadable+=1;
-            // Preserve the last visible names, but revoke their verified
-            // coverage. An explicit search/expand must retry this branch.
-            let covered=partial.get_or_insert_with(||(0..tree.items.len()).filter(|&n|tree.is_live(n)&&options.max_level.is_none_or(|d|d==0||tree.items[n].level<d)).collect());
-            covered.remove(&i);
-        }
-    }
+    // Keep seek-sensitive local devices serial. Remote providers and
+    // confirmed fast local volumes can overlap independent enumerations.
+    let branch_width=if !local{4}else{width};
+    let failed=reconcile_covered_paths(tree,partial,state,&paths,options,cancel,progress,
+        &dirty,journal,observed.as_ref(),audited.as_deref(),branch_width,&mut stats)?;
     if cancel.load(Ordering::Relaxed){return None;}
     drop(audited);
     drop(observed);
@@ -639,6 +603,79 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     prune_retired_stamps(tree,state,scope,scope_path.as_deref(),cancel)?;
     if !failed&&scope.is_none(){state.cursor=next_cursor;}
     if stats.changed!=0{tree.assign_rows();}state.stats=stats;Some(stats)
+}
+
+/// Apply cached parents in preorder. Only independent paths may be in
+/// flight together; commit every parent before inspecting its descendants.
+/// An ancestor's deletion or case-only rename therefore cannot authorize a
+/// read or publish a result at an obsolete descendant path.
+fn reconcile_covered_paths(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,
+    paths:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),
+    dirty:&HashSet<PathBuf>,journal:bool,observed:Option<&CurrentStamps<'_>>,audited:Option<&[(bool,usize)]>,
+    width:usize,stats:&mut Revalidation)->Option<bool>{
+    let width=width.clamp(1,4);
+    with_branch_workers(options,cancel,true,width,|workers|{
+        let mut failed=false;let mut spelling_changed=false;let mut next=0;
+        let mut scratch=PathBuf::new();let mut ancestors=Vec::new();
+        let mut batch=Vec::with_capacity(width);
+        let mut pending:Vec<usize>=Vec::with_capacity(width);
+        while next<paths.len(){
+            batch.clear();pending.clear();
+            while next<paths.len()&&batch.len()<width{
+                if cancel.load(Ordering::Relaxed){return None;}
+                let (i,old_path)=&paths[next];
+                // These are the original tree's exact paths; even if a
+                // previously committed ancestor changed spelling, their
+                // prefix relation remains valid until that subtree ends.
+                if pending.iter().any(|&n|old_path.starts_with(&paths[n].1)){break;}
+                let index=next;next+=1;
+                let i=*i;
+                if !tree.is_live(i){state.forget(old_path);continue;}
+                let path=if !spelling_changed{old_path.as_path()}else{
+                    tree.write_full_path(i,&mut scratch,&mut ancestors);scratch.as_path()
+                };
+                let renamed=path!=old_path;
+                if renamed{state.forget(old_path);}
+                stats.checked+=1;
+                let unchanged=if renamed{false}else if let Some(audited)=audited{
+                    let (same,checks)=audited[index];stats.metadata_checks+=checks;same
+                }else{
+                    !dirty.contains(old_path)&&state.stamps.get(path).is_some_and(|s|
+                        s.unchanged(path,cancel,journal,&mut stats.metadata_checks,observed))
+                };
+                if unchanged{continue;}
+                stats.enumerated+=1;progress(path);
+                batch.push((i,path.to_owned()));pending.push(index);
+            }
+            if batch.is_empty(){continue;}
+            let results=read_batch(&batch,options,cancel,true,workers)?;
+            for ((i,path),result) in batch.drain(..).zip(results){
+                if cancel.load(Ordering::Relaxed){return None;}
+                // Independent pending parents have no ancestor in this
+                // batch; still verify the current model path before commit.
+                if !tree.is_live(i){return None;}
+                tree.write_full_path(i,&mut scratch,&mut ancestors);
+                if scratch!=path{return None;}
+                if let Some((names,stamp))=result{
+                    let before=tree.items.len();
+                    let (changed,renamed)=tree.reconcile_children_with_renames(i,names)?;
+                    spelling_changed|=renamed;
+                    if changed{stats.changed+=1;}
+                    state.record(path,stamp);
+                    if let Some(known)=partial.as_mut(){for n in before..tree.items.len(){tree.items[n].expanded=false;}known.insert(i);}
+                    else if tree.items.len()>before{
+                        *partial=Some((0..before).filter(|&n|tree.is_live(n)&&options.max_level.is_none_or(|d|d==0||tree.items[n].level<d)).collect());
+                    }
+                }else{
+                    state.forget(&path);failed=true;stats.unreadable+=1;
+                    // Do not turn a failed observation into verified coverage.
+                    let covered=partial.get_or_insert_with(||(0..tree.items.len()).filter(|&n|tree.is_live(n)&&options.max_level.is_none_or(|d|d==0||tree.items[n].level<d)).collect());
+                    covered.remove(&i);
+                }
+            }
+        }
+        Some(failed)
+    })
 }
 
 /// Manual F5 refresh of an existing model. Keep unknown branches lazy;
@@ -666,7 +703,7 @@ pub fn refresh(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut Sta
     let mut stats=reconcile_with_progress(tree,partial,state,root,options,cancel,progress,None)?;
     if was_complete&&partial.is_some(){
         let known=partial.as_mut().unwrap();
-        let width=if crate::listing_cache::supported_local_path(root){1}else{4};
+        let width=scan_width(root,true);
         extend_frontier_mode(tree,known,state,root,options,cancel,progress,true,width,Some(&mut stats))?;
         if (0..tree.items.len()).all(|i|!tree.is_live(i)||options.max_level.is_some_and(|d|d!=0&&tree.items[i].level>=d)||known.contains(&i)){*partial=None;}
     }
@@ -705,7 +742,7 @@ pub fn refresh_subtree(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:
     }
     let mut stats=reconcile_with_progress(tree,partial,state,root,options,cancel,progress,Some(start))?;
     if let Some(known)=partial.as_mut(){
-        let width=if crate::listing_cache::supported_local_path(scope){1}else{4};
+        let width=scan_width(scope,true);
         extend_frontier_mode(tree,known,state,&actual,&scoped,cancel,progress,true,width,Some(&mut stats))?;
         known.retain(|&i|tree.is_live(i));
         // Keep explicit coverage beyond the ordinary depth; it is not safe
@@ -779,7 +816,7 @@ fn build_fresh_mode(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:
 fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool)->Option<()>{
     // Remote metadata round trips dominate small branch reads. Keep every
     // before/after physical-path guard, but overlap independent frontier
-    // branches. Local disks retain their single-worker traversal.
+    // branches. Seek-sensitive local disks retain single-worker traversal.
     extend_frontier(tree,known,state,scope,options,cancel,progress,fresh,scan_width(scope,fresh))
 }
 fn scan_width(scope:&Path,fresh:bool)->usize{
@@ -868,11 +905,11 @@ fn with_branch_workers<T>(options:&ScanOptions,cancel:&AtomicBool,fresh:bool,wid
         if failed||cancel.load(Ordering::Relaxed){None}else{result}
     })
 }
-fn read_batch(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool,workers:&[BranchWorker])->Option<Vec<Option<Branch>>>{
+fn read_batch(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool,workers:&[BranchWorker])->Option<[Option<Branch>;4]>{
     if batch.is_empty()||batch.len()>4||cancel.load(Ordering::Relaxed){return None;}
     let helpers=(batch.len()-1).min(workers.len());
     for (worker,(_,path)) in workers.iter().zip(batch.iter().skip(1)).take(helpers){worker.tx.send(path.clone()).ok()?;}
-    let mut results:Vec<_>=(0..batch.len()).map(|_|None).collect();
+    let mut results:[Option<Branch>;4]=std::array::from_fn(|_|None);
     results[0]=read_branch(&batch[0].1,options,cancel,fresh);
     for n in helpers+1..batch.len(){results[n]=read_branch(&batch[n].1,options,cancel,fresh);}
     for (n,worker) in workers.iter().take(helpers).enumerate(){results[n+1]=worker.rx.recv().ok()?;}
@@ -880,7 +917,7 @@ fn read_batch(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,f
 }
 #[cfg(test)]
 fn read_frontier(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool)->Option<Vec<Option<Branch>>>{
-    with_branch_workers(options,cancel,fresh,batch.len(),|workers|read_batch(batch,options,cancel,fresh,workers))
+    with_branch_workers(options,cancel,fresh,batch.len(),|workers|Some(read_batch(batch,options,cancel,fresh,workers)?.into_iter().take(batch.len()).collect()))
 }
 
 pub fn prune(folder:&Path,keep:&Path){
@@ -1093,6 +1130,45 @@ mod tests{
         let file=fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path).unwrap();
         file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+    }
+
+    #[test]
+    fn independent_reconciliation_batches_preserve_preorder_rename_delete_and_scope(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        for branch in ["a","b","c","d","gone"]{
+            fs::create_dir_all(root.join(branch).join("child")).unwrap();
+        }
+        let (tree,state)=build_fresh(root,&options,&cancel,&mut |_|{}).unwrap();
+        // Case rename via an intermediate name also works on a
+        // case-insensitive volume. Retain the original node IDs.
+        fs::rename(root.join("a"),root.join("temp-rename")).unwrap();
+        fs::rename(root.join("temp-rename"),root.join("A")).unwrap();
+        fs::remove_dir_all(root.join("gone")).unwrap();
+        fs::create_dir_all(root.join("b/new/sub")).unwrap();
+        fs::create_dir_all(root.join("d/extra")).unwrap();
+        let mut paths=Vec::new();let mut at=tree.root;
+        while let Some(i)=at{paths.push((i,PathBuf::from(tree.full_path(i))));at=tree.next_any(i);}
+        let dirty:HashSet<_>=paths.iter().map(|(_,p)|p.clone()).collect();
+        let run=|width|{
+            let mut tree=tree.clone();let mut partial=None;let mut state=state.clone();let mut stats=Revalidation::default();
+            let mut reads=Vec::new();
+            let failed=reconcile_covered_paths(&mut tree,&mut partial,&mut state,&paths,&options,&cancel,
+                &mut |p|reads.push(p.to_owned()),&dirty,false,None,None,width,&mut stats).unwrap();
+            assert!(!failed);assert!(!reads.iter().any(|p|p.starts_with(root.join("gone"))));
+            assert!(reads.contains(&root.join("A").join("child")));
+            assert!(!reads.contains(&root.join("a").join("child")));
+            assert!(partial.is_some());
+            prune_retired_stamps(&tree,&mut state,None,None,&cancel).unwrap();
+            assert!(!state.stamps.keys().any(|p|p.starts_with(root.join("gone"))));
+            tree.assign_rows();
+            (tree.to_lines(),partial,stats.checked,stats.changed,stats.enumerated,reads)
+        };
+        assert_eq!(run(1),run(3));
+        cancel.store(true,Ordering::Relaxed);
+        let mut copy=tree.clone();let mut cached=state;let mut coverage=None;let mut stats=Revalidation::default();
+        assert!(reconcile_covered_paths(&mut copy,&mut coverage,&mut cached,&paths,&options,&cancel,
+            &mut |_|panic!("cancelled read"),&dirty,false,None,None,3,&mut stats).is_none());
+        assert_eq!(copy.to_lines(),tree.to_lines());
     }
 
     #[test]

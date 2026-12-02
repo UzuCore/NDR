@@ -665,6 +665,53 @@ fn ordered_metadata_with_ties(list:&[Entry],mode:&str,descending:bool,logical:bo
     true
 }
 
+/// Large mixed-size or mixed-time lists rarely need name keys for every
+/// entry. Sort compact numeric indices first; refine only small equal-key
+/// runs with the exact native tie-breaker. Dense ties retain the pooled
+/// comparator instead of repeatedly encoding names in a large tie group.
+fn sparse_metadata_sort(list:&mut [Entry],mode:&str,descending:bool,logical:bool,priority:bool)->bool{
+    if list.len()<4096||!matches!(mode,"Size"|"Modified"){return false;}
+    let Ok(count)=u32::try_from(list.len())else{return false;};
+    let primary=|i:u32,j:u32|{
+        let (a,b)=(&list[i as usize],&list[j as usize]);
+        let rank=if priority{priority_rank(a).cmp(&priority_rank(b))}else{Ordering::Equal};
+        rank.then_with(||{
+            let order=if mode=="Size"{a.size.cmp(&b.size)}else{a.modified.cmp(&b.modified)};
+            if descending{order.reverse()}else{order}
+        })
+    };
+    // Do not pay for an extra full numeric sort on a nearly uniform list.
+    // Sampling only selects an optimization; exact ties are checked below.
+    let mut sample:[u32;64]=std::array::from_fn(|i|(i as u64*u64::from(count-1)/63)as u32);
+    sample.sort_unstable_by(|&i,&j|primary(i,j));
+    if sample.windows(2).filter(|w|primary(w[0],w[1])==Ordering::Equal).count()>8{return false;}
+    let mut order:Vec<u32>=(0..count).collect();
+    order.sort_unstable_by(|&i,&j|primary(i,j).then_with(||i.cmp(&j)));
+    let ties=order.windows(2).filter(|w|primary(w[0],w[1])==Ordering::Equal).count();
+    if ties>list.len()/8{return false;}
+    let mut left=Vec::new();let mut right=Vec::new();let mut start=0;
+    while start<order.len(){
+        let mut end=start+1;
+        while end<order.len()&&primary(order[start],order[end])==Ordering::Equal{end+=1;}
+        if end-start>1{
+            order[start..end].sort_unstable_by(|&i,&j|{
+                let (a,b)=(&list[i as usize],&list[j as usize]);
+                let mut cmp=|a:&str,b:&str,natural:bool|{
+                    if a==b{return Ordering::Equal;}
+                    left.clear();right.clear();
+                    left.extend(a.encode_utf16().chain(Some(0)));right.extend(b.encode_utf16().chain(Some(0)));
+                    compare_wide(&left,&right,natural)
+                };
+                let names=cmp(sort_base(a),sort_base(b),logical).then_with(||cmp(sort_extension(a),sort_extension(b),false));
+                (if descending{names.reverse()}else{names}).then_with(||i.cmp(&j))
+            });
+        }
+        start=end;
+    }
+    apply_small_order(list,&mut order);
+    true
+}
+
 fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, color: &dyn Fn(&Entry) -> u32, priority: bool) {
     if list.len() < 2 {
         return;
@@ -680,7 +727,8 @@ fn sort_group(list: &mut [Entry], mode: &str, descending: bool, logical: bool, c
     }
     if list.len()>=4096&&(strictly_ordered_metadata(list,mode,descending,priority)
         ||ordered_metadata_with_ties(list,mode,descending,logical,priority)
-        ||mode=="Name"&&streamed_name_order(list,descending,logical,priority)){return;}
+        ||mode=="Name"&&streamed_name_order(list,descending,logical,priority)
+        ||sparse_metadata_sort(list,mode,descending,logical,priority)){return;}
     // UTF-8 byte length bounds the UTF-16 pool, including both
     // terminators. Most directories fit 32-bit word offsets even when
     // they contain millions of rows. Keep a full-width fallback instead
@@ -1493,6 +1541,51 @@ mod tests {
                 assert!(!ordered_metadata_with_ties(&actual,mode,descending,logical,priority));
             }}}
         }
+    }
+
+    #[test]
+    fn sparse_numeric_sort_preserves_native_ties_and_dense_fallback(){
+        let names=["a1.txt","a01.TXT","a1.txt","A2.zip","noext","folder","\u{ac00}.txt"];
+        let fixture:Vec<_>=(0..8192usize).map(|i|{
+            let value=if i%37==0{(i+1)*7919%8191}else{i*7919%8191};
+            let mut e=entry(names[i%names.len()],false,value as u64,[0,FILE_ATTRIBUTE_PINNED,FILE_ATTRIBUTE_RECALL_ON_OPEN][i%3]);
+            e.path=PathBuf::from(format!("unique-{i}"));
+            e.modified=Some(SystemTime::UNIX_EPOCH+Duration::from_secs(value as u64));
+            e
+        }).collect();
+        for mode in ["Size","Modified"]{for descending in [false,true]{for logical in [false,true]{for priority in [false,true]{
+            let mut expected=fixture.clone();let cap=expected.iter().map(|e|e.name.len()+2).sum();
+            sort_group_words::<u32>(&mut expected,mode,descending,logical,&|_|0,priority,cap);
+            let mut actual=fixture.clone();
+            assert!(sparse_metadata_sort(&mut actual,mode,descending,logical,priority));
+            assert_same_rows(&actual,&expected);
+        }}}}
+        let mut dense=fixture.clone();for row in &mut dense{row.size=1;row.modified=None;}
+        let expected=dense.clone();assert!(!sparse_metadata_sort(&mut dense,"Size",false,true,false));assert_same_rows(&dense,&expected);
+        // A diverse sample can miss dense ties. The exact post-sort
+        // guard must reject them without changing the original order.
+        for i in 0..64{let at=i*(dense.len()-1)/63;dense[at].size=(i+2)as u64;}
+        let expected=dense.clone();assert!(!sparse_metadata_sort(&mut dense,"Size",false,true,false));assert_same_rows(&dense,&expected);
+    }
+
+    #[test]
+    #[ignore="explicit controlled numeric sort comparison"]
+    fn benchmark_sparse_numeric_sort_100k(){
+        let originals:Vec<_>=(0..100_000usize).map(|i|{
+            let mut row=entry(&format!("\u{ac00}-file-{:07}.txt",i),false,((i*7919)%100_003)as u64,0);
+            row.modified=Some(SystemTime::UNIX_EPOCH+Duration::from_secs(row.size));row
+        }).collect();
+        let mut old=Vec::new();let mut new=Vec::new();
+        for round in 0..5{for optimized in [round%2==0,round%2!=0]{
+            let mut rows=originals.clone();let start=std::time::Instant::now();
+            if optimized{assert!(sparse_metadata_sort(&mut rows,"Size",false,true,true));}
+            else{let capacity=rows.iter().map(|e|e.name.len()+2).sum();sort_group_words::<u32>(&mut rows,"Size",false,true,&|_|0,true,capacity);}
+            let ms=start.elapsed().as_secs_f64()*1000.;
+            assert!(rows.windows(2).all(|w|w[0].size<=w[1].size));
+            if optimized{new.push(ms);}else{old.push(ms);}
+        }}
+        old.sort_by(f64::total_cmp);new.sort_by(f64::total_cmp);
+        eprintln!("NDR_SPARSE_SORT rows=100000 old_ms={:.3} new_ms={:.3}",old[2],new[2]);
     }
 
     #[test]
