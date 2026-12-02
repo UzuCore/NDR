@@ -6,9 +6,11 @@ use std::{collections::{HashMap,HashSet},fs,io::Read,path::{Path,PathBuf},sync::
 use std::os::windows::fs::MetadataExt;
 
 const VERSION:u32=3;
-const MAX_BYTES:usize=32*1024*1024;
-const MAX_NODES:usize=200_000;
-const MAX_PARENTS:usize=65_536;
+// Separate coverage capacity from expensive native identity proofs.
+const MAX_BYTES:usize=64*1024*1024;
+const MAX_NODES:usize=500_000;
+const MAX_PARENTS:usize=65_536; // proof/journal budget, not tree coverage
+const MAX_COVERED_PARENTS:usize=MAX_NODES;
 const MAX_STAMP_BYTES:usize=8*1024*1024;
 const MAX_PROOF_BYTES:usize=32*1024*1024;
 
@@ -310,18 +312,20 @@ pub fn save(tree:&Tree,partial:Option<&HashSet<usize>>,state:&State,options:&Sca
     if tree.is_empty()||tree.items.len()>MAX_NODES{return Err("folder coverage exceeds limit".into());}
     let root=PathBuf::from(&tree.items[tree.root.ok_or("missing root")?].name);
     let mut lines=Vec::with_capacity(tree.count());let mut known=Vec::new();let mut stamps=Vec::new();
-    let mut at=tree.root;
+    let mut at=tree.root;let mut path=PathBuf::new();let mut ancestors=Vec::new();
     while let Some(i)=at{
         let item=&tree.items[i];
         let covered=partial.map_or_else(||options.max_level.is_none_or(|d|d==0||item.level<d),|set|set.contains(&i));
         if covered{
             known.push(lines.len());
-            let path=PathBuf::from(tree.full_path(i));
-            if let Some(stamp)=state.stamps.get(&path){stamps.push((path,stamp.clone()));}
+            if !state.stamps.is_empty(){
+                tree.write_full_path(i,&mut path,&mut ancestors);
+                if let Some(stamp)=state.stamps.get(&path){stamps.push((path.clone(),stamp.clone()));}
+            }
         }
         lines.push((item.expanded,item.level,item.name.clone()));at=tree.next_any(i);
     }
-    if known.len()>MAX_PARENTS{return Err("folder coverage parent limit".into());}
+    if known.len()>MAX_COVERED_PARENTS{return Err("folder coverage parent limit".into());}
     let data=Disk{version:VERSION,serial:crate::native::volume_serial(&root),root,show_hidden:options.show_hidden,excluded:rules(options),max_level:options.max_level,
         root_identity:state.root_identity,cursor:state.cursor.clone(),lines,known,complete:partial.is_none(),stamps};
     let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
@@ -340,7 +344,7 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
     let data:Disk=serde_json::from_slice(&bytes).ok()?;
     if data.version!=VERSION||data.root!=root||data.serial!=crate::native::volume_serial(root)
         ||data.show_hidden!=options.show_hidden||data.excluded!=rules(options)||data.max_level!=options.max_level
-        ||data.lines.is_empty()||data.lines.len()>MAX_NODES||data.known.len()>MAX_PARENTS||data.stamps.len()>MAX_PARENTS{return None;}
+        ||data.lines.is_empty()||data.lines.len()>MAX_NODES||data.known.len()>MAX_COVERED_PARENTS||data.stamps.len()>MAX_PARENTS{return None;}
     let identity=root_identity(root);
     if data.root_identity.is_some()&&data.root_identity!=identity{return None;}
     if data.lines[0].1!=0||Path::new(&data.lines[0].2)!=root{return None;}
@@ -349,20 +353,20 @@ pub fn load(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool)->Op
     }
     if data.known.iter().any(|&i|i>=data.lines.len())||!data.known.windows(2).all(|w|w[0]<w[1]){return None;}
     let tree=Tree::from_owned_lines(data.lines)?;
-    for i in 0..tree.items.len(){
-        let mut names=HashSet::new();
-        if !tree.children(i).all(|c|names.insert(tree.items[c].name.to_lowercase())){return None;}
-    }
+    if !tree.unique_sorted_siblings(){return None;}
     let known:HashSet<_>=data.known.into_iter().collect();
     if data.complete{
         // The complete marker is meaningful only when every enumerable
         // parent has recorded coverage. A partial file cannot acquire full
         // coverage merely because its marker was damaged or edited.
-        let expected:HashSet<_>=(0..tree.items.len()).filter(|&i|tree.is_live(i)
-            &&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d)).collect();
-        if known!=expected{return None;}
+        let expected=(0..tree.items.len()).filter(|&i|tree.is_live(i)
+            &&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d));
+        let mut count=0;
+        for i in expected{count+=1;if !known.contains(&i){return None;}}
+        if known.len()!=count{return None;}
     }
-    let paths:HashSet<_>=known.iter().map(|&i|PathBuf::from(tree.full_path(i))).collect();
+    // No expensive full-path projection when no proof was retained.
+    let paths:HashSet<_>=if data.stamps.is_empty(){HashSet::new()}else{known.iter().map(|&i|PathBuf::from(tree.full_path(i))).collect()};
     let mut state=State{root_identity:identity,cursor:data.cursor,..Default::default()};
     let mut seen_stamps=HashSet::new();
     for (path,stamp) in data.stamps{
@@ -392,12 +396,12 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
         at=tree.next_any(i);
         if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
     }
-    if scope.is_none()&&paths.len()>MAX_PARENTS{return None;}
+    if scope.is_none()&&paths.len()>MAX_COVERED_PARENTS{return None;}
     // A branch-only refresh cannot consume the drive-wide journal cursor:
     // an unrelated dirty parent may still need that history on the next F5.
     // Fresh metadata proofs keep F6 local, including repeated small edits.
     let known:Vec<_>=if scope.is_none(){paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.clone(),s.parent.identity))).collect()}else{Vec::new()};
-    let replay=if scope.is_none(){state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok())}else{None};
+    let replay=if scope.is_none()&&known.len()<=MAX_PARENTS&&!known.is_empty(){state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok())}else{None};
     let journal=replay.is_some()&&known.len()==paths.len();
     let dirty:HashSet<_>=replay.as_ref().map(|r|r.dirty_paths.iter().cloned().collect()).unwrap_or_default();
     let next_cursor=if scope.is_none(){replay.as_ref().map(|r|r.cursor.clone()).or_else(||folder_journal::snapshot(root,cancel).ok())}else{None};
@@ -556,6 +560,17 @@ pub fn extend(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&P
     extend_mode(tree,known,state,scope,options,cancel,progress,true)
 }
 
+/// Finish a previously verified preview on the same worker. Unlike a
+/// fresh build this does not re-read already verified parents. The cursor
+/// predates those observations, and the root guard still applies.
+pub fn complete_coverage(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<()>{
+    extend(tree,known,state,root,options,cancel,progress)?;
+    if cancel.load(Ordering::Relaxed)||crate::fsops::ensure_plain_path(root).is_err()
+        ||state.root_identity.is_some()&&root_identity(root)!=state.root_identity{return None;}
+    if (0..tree.items.len()).any(|i|tree.is_live(i)&&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d)&&!known.contains(&i)){return None;}
+    Some(())
+}
+
 /// Explicit forced full scan collects restart proofs during the same fresh walk.
 /// Its cursor predates every directory read; no second enumeration is needed.
 pub fn build_fresh(root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path))->Option<(Tree,State)>{
@@ -590,7 +605,8 @@ fn extend_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&
     // Remote metadata round trips dominate small branch reads. Keep every
     // before/after physical-path guard, but overlap independent frontier
     // branches. Local disks retain their single-worker traversal.
-    let width=if fresh&&!crate::listing_cache::supported_local_path(scope){4}else{1};
+    let width=if !fresh{1}else if !crate::listing_cache::supported_local_path(scope){4}
+        else if crate::native::folder_size_media(scope)==crate::native::FolderSizeMedia::Fast{3}else{1};
     extend_frontier(tree,known,state,scope,options,cancel,progress,fresh,width)
 }
 
@@ -598,7 +614,13 @@ fn extend_frontier(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,sco
     extend_frontier_mode(tree,known,state,scope,options,cancel,progress,fresh,width,None)
 }
 
-fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,mut refresh_stats:Option<&mut Revalidation>)->Option<()>{
+fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,refresh_stats:Option<&mut Revalidation>)->Option<()>{
+    with_branch_workers(options,cancel,fresh,width,|workers|{
+        extend_frontier_inner(tree,known,state,scope,options,cancel,progress,fresh,width,refresh_stats,workers)
+    })
+}
+
+fn extend_frontier_inner(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut State,scope:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),fresh:bool,width:usize,mut refresh_stats:Option<&mut Revalidation>,workers:&[BranchWorker])->Option<()>{
     let start=tree.find_path(&scope.to_string_lossy())?;
     let mut stack=vec![start];
     let mut batch=Vec::with_capacity(width.clamp(1,4));
@@ -621,7 +643,7 @@ fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut Stat
             batch.push((i,path));
         }
         if batch.is_empty(){continue;}
-        let results=read_frontier(&batch,options,cancel,fresh)?;
+        let results=read_batch(&batch,options,cancel,fresh,workers)?;
         for ((i,path),result) in batch.drain(..).zip(results){
             if cancel.load(Ordering::Relaxed){return None;}
             if !tree.is_live(i)||Path::new(&tree.full_path(i))!=path{return None;}
@@ -644,28 +666,43 @@ fn extend_frontier_mode(tree:&mut Tree,known:&mut HashSet<usize>,state:&mut Stat
 }
 
 type Branch=(Vec<String>,Option<Stamp>);
-fn read_frontier(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool)->Option<Vec<Option<Branch>>>{
-    if batch.is_empty()||batch.len()>4||cancel.load(Ordering::Relaxed){return None;}
-    if batch.len()==1{return Some(vec![read_branch(&batch[0].1,options,cancel,fresh)]);}
+struct BranchWorker{
+    tx:std::sync::mpsc::SyncSender<PathBuf>,
+    rx:std::sync::mpsc::Receiver<Option<Branch>>,
+}
+fn with_branch_workers<T>(options:&ScanOptions,cancel:&AtomicBool,fresh:bool,width:usize,work:impl FnOnce(&[BranchWorker])->Option<T>)->Option<T>{
     std::thread::scope(|scope|{
-        let mut readers=Vec::with_capacity(batch.len()-1);
-        let mut results:Vec<_>=(0..batch.len()).map(|_|None).collect();
-        for (index,(_,path)) in batch.iter().enumerate().skip(1){
-            match std::thread::Builder::new().name("ndr-folder-branch".into())
-                .spawn_scoped(scope,move||read_branch(path,options,cancel,fresh)){
-                Ok(reader)=>readers.push((index,reader)),
-                // Resource pressure must not make an otherwise readable
-                // branch fail merely because parallel work is unavailable.
-                Err(_)=>results[index]=read_branch(path,options,cancel,fresh),
+        let mut workers=Vec::with_capacity(width.clamp(1,4)-1);
+        let mut handles=Vec::new();
+        for _ in 1..width.clamp(1,4){
+            let (tx,paths)=std::sync::mpsc::sync_channel::<PathBuf>(1);
+            let (results,rx)=std::sync::mpsc::sync_channel(1);
+            if let Ok(handle)=std::thread::Builder::new().name("ndr-folder-branch".into()).spawn_scoped(scope,move||{
+                while let Ok(path)=paths.recv(){
+                    if results.send(read_branch(&path,options,cancel,fresh)).is_err(){break;}
+                }
+            }){
+                workers.push(BranchWorker{tx,rx});handles.push(handle);
             }
         }
-        results[0]=read_branch(&batch[0].1,options,cancel,fresh);
-        // Join every scoped helper even after one panic; scope would otherwise
-        // propagate an unjoined panic. A failed worker cannot publish a proof.
-        let mut failed=false;
-        for (index,reader) in readers{match reader.join(){Ok(result)=>results[index]=result,Err(_)=>failed=true}}
-        (!failed&&!cancel.load(Ordering::Relaxed)).then_some(results)
+        let result=work(&workers);drop(workers);
+        let mut failed=false;for handle in handles{failed|=handle.join().is_err();}
+        if failed||cancel.load(Ordering::Relaxed){None}else{result}
     })
+}
+fn read_batch(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool,workers:&[BranchWorker])->Option<Vec<Option<Branch>>>{
+    if batch.is_empty()||batch.len()>4||cancel.load(Ordering::Relaxed){return None;}
+    let helpers=(batch.len()-1).min(workers.len());
+    for (worker,(_,path)) in workers.iter().zip(batch.iter().skip(1)).take(helpers){worker.tx.send(path.clone()).ok()?;}
+    let mut results:Vec<_>=(0..batch.len()).map(|_|None).collect();
+    results[0]=read_branch(&batch[0].1,options,cancel,fresh);
+    for n in helpers+1..batch.len(){results[n]=read_branch(&batch[n].1,options,cancel,fresh);}
+    for (n,worker) in workers.iter().take(helpers).enumerate(){results[n+1]=worker.rx.recv().ok()?;}
+    (!cancel.load(Ordering::Relaxed)).then_some(results)
+}
+#[cfg(test)]
+fn read_frontier(batch:&[(usize,PathBuf)],options:&ScanOptions,cancel:&AtomicBool,fresh:bool)->Option<Vec<Option<Branch>>>{
+    with_branch_workers(options,cancel,fresh,batch.len(),|workers|read_batch(batch,options,cancel,fresh,workers))
 }
 
 pub fn prune(folder:&Path,keep:&Path){
@@ -681,7 +718,7 @@ pub fn prune(folder:&Path,keep:&Path){
     }
     files.sort_by_key(|f|f.0);let mut total=files.iter().map(|f|f.1).sum::<u64>();let mut count=files.len();
     for (_,bytes,path) in files{
-        if total<=64*1024*1024&&count<=8{break;}
+        if total<=128*1024*1024&&count<=8{break;}
         if path==keep||crate::fsops::ensure_plain_path(&path).is_err(){continue;}
         if fs::remove_file(path).is_ok(){total=total.saturating_sub(bytes);count-=1;}
     }
@@ -1044,6 +1081,29 @@ mod tests{
         assert!(clone.estimated_bytes()<state.estimated_bytes());
         for path in &paths{state.record(path.clone(),None);}
         assert_eq!(state.estimated_bytes(),0);
+    }
+
+    #[test]
+    fn large_coverage_is_independent_of_native_proof_limit(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();
+        let mut lines=vec![(true,0,root.to_string_lossy().into_owned())];
+        lines.extend((0..70_000).map(|n|(true,1,format!("folder-{n:06}"))));
+        let tree=Tree::from_owned_lines(lines).unwrap();
+        save(&tree,None,&State::default(),&options,&fixture.legacy).unwrap();
+        let parsed:Disk=serde_json::from_slice(&fs::read(file(&fixture.legacy)).unwrap()).unwrap();
+        assert!(parsed.complete);assert_eq!(parsed.lines.len(),70_001);assert_eq!(parsed.known.len(),70_001);assert!(parsed.stamps.is_empty());
+    }
+
+    #[test]
+    fn completed_preview_does_not_repeat_its_verified_parents(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        fs::create_dir_all(root.join("a").join("child")).unwrap();
+        fs::create_dir_all(root.join("b").join("leaf")).unwrap();
+        let (mut tree,mut known,mut state)=fixture.seed();
+        let initial=known.len();let mut reads=Vec::new();
+        complete_coverage(&mut tree,&mut known,&mut state,root,&options,&cancel,&mut |p|reads.push(p.to_owned())).unwrap();
+        assert_eq!(initial,1);assert_eq!(known.len(),5);assert_eq!(reads.len(),4);assert!(!reads.iter().any(|p|p==root));
+        assert_eq!(tree.count(),5);
     }
 
     #[test]

@@ -89,8 +89,8 @@ pub(super) struct WarmTree {
 impl WarmTree {
     pub(super) fn expired(&self)->bool{self.at.elapsed()>Duration::from_secs(300)}
 }
-const WARM_TREE_BYTES:usize=32*1024*1024;
-const WARM_TOTAL_BYTES:usize=64*1024*1024;
+const WARM_TREE_BYTES:usize=64*1024*1024;
+const WARM_TOTAL_BYTES:usize=128*1024*1024;
 const WARM_TREE_COUNT:usize=8;
 const PARKED_WATCH_COUNT:usize=2;
 const PARKED_WATCH_AGE:Duration=Duration::from_secs(300);
@@ -186,10 +186,22 @@ fn fresh(observed:&Observations,path:&Path)->bool{
 fn observe(observed:&mut Observations,path:PathBuf,at:Instant){
     observed.insert(path,at);
     if observed.len()>OBSERVATION_COUNT {
-        let mut oldest:Vec<_>=observed.iter().map(|(p,t)|(*t,p.clone())).collect();
-        oldest.sort_unstable();
-        for (_,path) in oldest.into_iter().take(observed.len()-OBSERVATION_COUNT){observed.remove(&path);}
+        while observed.len()>OBSERVATION_COUNT{
+            let oldest=observed.iter().min_by(|(ap,at),(bp,bt)|at.cmp(bt).then_with(||ap.cmp(bp))).map(|(p,_)|p.clone());
+            if let Some(path)=oldest{observed.remove(&path);}else{break;}
+        }
     }
+}
+fn restored_observations(state:&PersistentState,target:&Path,at:Instant)->Observations{
+    let mut observed=Observations::with_capacity(OBSERVATION_COUNT.min(state.stamps.len()));
+    for path in target.ancestors().take(OBSERVATION_COUNT){
+        if state.stamps.contains_key(path){observed.insert(path.to_owned(),at);}
+    }
+    for path in state.stamps.keys(){
+        if observed.len()>=OBSERVATION_COUNT{break;}
+        observed.entry(path.clone()).or_insert(at);
+    }
+    observed
 }
 struct BranchObservation {
     path:PathBuf,
@@ -639,6 +651,10 @@ const QUICK_FIND_SETTLE:Duration=Duration::from_millis(450);
 const SEARCH_DEBOUNCE:Duration=Duration::from_millis(80);
 const SEARCH_FRAME_BUDGET:Duration=Duration::from_millis(3);
 const SEARCH_FRAME_NODES:usize=4096;
+// The popup searches an immutable model. Bound elapsed time as before,
+// but avoid imposing a 4096-item-per-refresh-rate ceiling on cheap names.
+const SEARCH_DIALOG_NODES:usize=32_768;
+const SEARCH_DIALOG_BUDGET:Duration=Duration::from_millis(5);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SearchFolder {
@@ -708,7 +724,8 @@ impl SearchFolder {
                 }else{
                     let needle=&work.terms[0];
                     if name.is_ascii()&&needle.is_ascii(){
-                        name.as_bytes().windows(needle.len()).any(|w|w.eq_ignore_ascii_case(needle.as_bytes()))
+                        work.ascii_lower.clear();work.ascii_lower.push_str(name);work.ascii_lower.make_ascii_lowercase();
+                        work.ascii_lower.contains(needle)
                     }else{name.to_lowercase().contains(needle)}
                 };
                 if matched{
@@ -992,13 +1009,14 @@ impl FolderTreeForm {
                     let serial=ndr::native::volume_serial(&root);
                     let file=folder_tree::cache_file(&cache_folder,&root,serial,&options);
                     let memory=warm.filter(|m|!m.expired()&&m.file==file);
+                    let from_memory=memory.is_some();
                     let loaded=if let Some(m)=memory{
                         Some((Arc::try_unwrap(m.tree).unwrap_or_else(|tree|(*tree).clone()),m.dirty&&!m.saved.as_ref().is_some_and(|s|s.load(Ordering::Acquire)),m.observed,Some(m.view),m.parked,m.partial,m.persistent))
                     }else{
                         if load_cached{
                             if let Some(restored)=folder_snapshot::load(&file,&root,&options,&flag){
-                                let mut observed=Observations::new();let now=Instant::now();
-                                for path in restored.state.stamps.keys(){observe(&mut observed,path.clone(),now);}
+                                let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
+                                let observed=restored_observations(&restored.state,target,Instant::now());
                                 Some((restored.tree,true,observed,None,None,restored.partial,restored.state))
                             }else{
                                 // A rejected newer snapshot must never resurrect an older
@@ -1015,7 +1033,24 @@ impl FolderTreeForm {
                         }else{None}
                     };
                     let loaded=loaded.filter(|(t,..)|t.root.is_some_and(|i|t.items[i].level==0&&t.items[i].name.trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\'))));
-                    if let Some((mut tree,mut dirty,observed,view,parked,partial,persistent))=loaded{
+                    if let Some((mut tree,mut dirty,observed,view,parked,mut partial,mut persistent))=loaded{
+                        if expand_initial&&partial.is_some(){
+                            // The disk loader already reconciled coverage.
+                            // A warm partial snapshot still requires that
+                            // proof, but perform it once on this worker.
+                            if from_memory&&folder_snapshot::reconcile(&mut tree,&mut partial,&mut persistent,&root,&options,&flag).is_none(){
+                                let Some((fresh,state))=folder_snapshot::build_fresh_expanded(&root,&options,&flag,&mut progress)else{return;};
+                                tree=fresh;persistent=state;partial=None;dirty=true;
+                            }
+                            if let Some(mut known)=partial.take(){
+                                // Preserve a verified preview if the user
+                                // cancels while the remainder is discovered.
+                                if tx.send(TreeLoad{tree:tree.clone(),refresh_unchanged:false,file:Some(file.clone()),dirty:true,cached:false,preview:true,observed:observed.clone(),view:None,parked:None,partial:Some(known.clone()),persistent:persistent.clone()}).is_err(){return;}
+                                if let Some(ctx)=&wake{ctx.request_repaint();}
+                                if folder_snapshot::complete_coverage(&mut tree,&mut known,&mut persistent,&root,&options,&flag,&mut progress).is_none(){return;}
+                                dirty=true;
+                            }
+                        }
                         if expand_initial&&partial.is_none(){dirty|=tree.expand_all();}
                         else if !save_state{
                             let mut changed=false;
@@ -1038,6 +1073,19 @@ impl FolderTreeForm {
                         let mut observed=Observations::new();
                         for &i in &known{observe(&mut observed,PathBuf::from(tree.full_path(i)),at);}
                         TreeLoad{tree,refresh_unchanged:false,file:Some(file),dirty:!known.is_empty(),cached:false,preview:false,observed,view:None,parked:None,partial:Some(known),persistent}
+                    }else if expand_initial{
+                        let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
+                        let mut persistent=PersistentState::begin(&root,&flag);
+                        let (mut tree,mut known)=folder_snapshot::preview(&root,target,&options,&flag,&mut persistent)
+                            .unwrap_or_else(||{let mut tree=Tree::with_root(&root.to_string_lossy());tree.assign_rows();(tree,HashSet::new())});
+                        if !known.is_empty(){
+                            let observed=restored_observations(&persistent,target,Instant::now());
+                            if tx.send(TreeLoad{tree:tree.clone(),refresh_unchanged:false,file:Some(file.clone()),dirty:true,cached:false,preview:true,observed,view:None,parked:None,partial:Some(known.clone()),persistent:persistent.clone()}).is_err(){return;}
+                            if let Some(ctx)=&wake{ctx.request_repaint();}
+                        }
+                        if folder_snapshot::complete_coverage(&mut tree,&mut known,&mut persistent,&root,&options,&flag,&mut progress).is_none(){return;}
+                        tree.expand_all();
+                        TreeLoad{tree,refresh_unchanged:false,file:Some(file),dirty:true,cached:false,preview:false,observed:Observations::new(),view:None,parked:None,partial:None,persistent}
                     }else{
                         if load_cached {
                             let target=refresh_path.as_deref().map(Path::new).unwrap_or(&root);
@@ -1169,7 +1217,11 @@ impl FolderTreeForm {
             if scan.cancel.load(Ordering::Relaxed){self.scan=None;return true;}
             let target=scan.then_path.clone();
             self.tree=result;
-            self.cache_file=None; // an incomplete preview is never persisted
+            // Only previews with explicit verified coverage can be saved.
+            // Old path-only previews have no file or proof and stay unknown.
+            self.cache_file=file;
+            self.partial=partial.or_else(||Some(HashSet::new()));
+            self.persistent=persistent;self.observed=observed;self.dirty|=dirty;
             self.focus(target.as_ref().and_then(|p|self.tree.find_path(p)).or(self.tree.root),1);
             self.scan.as_mut().unwrap().preview_ready=true;
             return true;
@@ -2905,7 +2957,7 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         if input&&!index_pending{
             let now=Instant::now();
             search.schedule(&form.tree,now,run||search.focus_when_ready);
-            search.advance(&form.tree,now,SEARCH_FRAME_NODES,SEARCH_FRAME_BUDGET);
+            search.advance(&form.tree,now,SEARCH_DIALOG_NODES,SEARCH_DIALOG_BUDGET);
             if search.focus_when_ready{
                 if !search.results.is_empty(){
                     search.list_focus=true;search.focus_when_ready=false;
@@ -2932,6 +2984,8 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
         let painter = ui.painter().with_clip_rect(list_body.shrink(1.0));
         if index_pending{
             let status=language.raw("formTreeScan.Form.Caption").unwrap_or_else(||"Reading folders".into());
+            let count=form.scan.as_ref().map_or(0,|scan|scan.count.load(Ordering::Relaxed));
+            let status=if count>0{format!("{status} {count}")}else{status};
             painter.text(list.left_top()+egui::vec2(6.0,5.0),egui::Align2::LEFT_TOP,status,menu_font.clone(),super::views::tree_glyph_color(colors.back,true));
         }
         for (n, path) in search.results.iter().enumerate().skip(first) {

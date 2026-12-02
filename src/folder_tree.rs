@@ -215,16 +215,21 @@ impl Tree {
         for parent in 0..tree.items.len() {
             let Some(first) = tree.items[parent].child else { continue };
             if tree.items[first].next.is_none() { continue; }
+            if tree.children(parent).all(|i|tree.items[i].next.is_none_or(|n|name_order(&tree.items[i].name,&tree.items[n].name).is_lt())){continue;}
             let mut children: Vec<_> = tree.children(parent).collect();
-            if !children.windows(2).all(|p| name_order(&tree.items[p[0]].name,&tree.items[p[1]].name).is_lt()) {
-                children.sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
-            }
+            children.sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
             tree.items[parent].child = children.first().copied();
             for (n, &i) in children.iter().enumerate() { tree.items[i].next = children.get(n + 1).copied(); }
         }
         tree.root?;
         tree.assign_rows();
         Some(tree)
+    }
+
+    /// Cache input must not contain duplicate case-insensitive siblings.
+    /// from_owned_lines has sorted each sibling chain.
+    pub(crate) fn unique_sorted_siblings(&self)->bool{
+        self.items.iter().enumerate().all(|(i,item)|!self.is_live(i)||item.next.is_none_or(|n|name_order(&item.name,&self.items[n].name).is_lt()))
     }
 
     /// FUN_007e5330 and FUN_007e5230: all items in preorder (regardless of visibility) as lines.
