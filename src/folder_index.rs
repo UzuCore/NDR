@@ -231,7 +231,8 @@ impl FolderIndex {
     /// A nonblocking idle-scheduling hint. The cache can retain physical
     /// observations even when the main panel has no shell/tree cache.
     pub fn has_retained_snapshots(&self)->bool{
-        self.store.try_lock().map_or(true,|store|!store.entries.is_empty())
+        self.store.try_lock().map_or(true,|store|!store.entries.is_empty()
+            ||store.observers.values().any(|watch|watch.strong_count()==0))
     }
     /// Closing a retired observer may wait for cancellation of an
     /// overlapped kernel read. Keep it off the UI thread and coalesce idle
@@ -308,6 +309,17 @@ mod tests {
         assert!(!index.has_retained_snapshots());
         assert_eq!(index.report()["bytes"].as_u64(),Some(0));
         assert!(index.store.lock().unwrap().observers.is_empty());
+        // An invalidation can retire the last row without pruning the
+        // corresponding weak observer. It still needs idle maintenance.
+        index.read(&fixture.0,&cancel,false).unwrap();
+        index.invalidate(&fixture.0);
+        {
+            let store=index.store.lock().unwrap();
+            assert!(store.entries.is_empty());
+            if !store.observers.is_empty(){assert!(store.observers.values().all(|watch|watch.strong_count()==0));}
+        }
+        if !index.store.lock().unwrap().observers.is_empty(){assert!(index.has_retained_snapshots());}
+        index.prune(Instant::now());assert!(!index.has_retained_snapshots());
         let _guard=index.store.lock().unwrap();
         assert!(index.has_retained_snapshots(),"busy cache schedules another idle pass without blocking");
     }

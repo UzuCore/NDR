@@ -299,14 +299,23 @@ impl CachedPaneFs {
         if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
         // A request crossing a reconnect may return a valid listing to
         // its caller, but cannot seed the new session's navigation cache.
-        if same_session&&epoch==self.inner.browse_epoch(){self.remember(path,rows.clone(),fetched);}
+        if same_session{self.remember_for_epoch(path,rows.clone(),fetched,Instant::now(),epoch);}
         Ok(rows)
     }
+    #[cfg(test)]
     fn remember(&mut self, path: &str, rows: Arc<[RemoteEntry]>, fetched: Instant) {
         self.remember_at(path,rows,fetched,Instant::now());
     }
+    #[cfg(test)]
     fn remember_at(&mut self,path:&str,rows:Arc<[RemoteEntry]>,fetched:Instant,now:Instant){
+        let epoch=self.inner.browse_epoch();
+        self.remember_for_epoch(path,rows,fetched,now,epoch);
+    }
+    fn remember_for_epoch(&mut self,path:&str,rows:Arc<[RemoteEntry]>,fetched:Instant,now:Instant,expected_epoch:u64){
         self.sync_epoch();
+        // Reconnection between the LIST return and insertion must not
+        // relabel rows as belonging to the newly adopted session.
+        if self.epoch!=expected_epoch{return;}
         self.expire(now);
         if let Some(at) = self.listings.iter().position(|entry| entry.path == path) { self.remove(at); }
         // Slow directory requests can consume the entire freshness window.
@@ -323,6 +332,7 @@ impl CachedPaneFs {
             (next <= BROWSE_BYTES).then_some(next)
         });
         let Some(bytes) = bytes else { return; };
+        if self.inner.browse_epoch()!=expected_epoch{self.clear();return;}
         while self.listings.len() >= BROWSE_COUNT || self.bytes.saturating_add(bytes) > BROWSE_BYTES {
             self.remove(0);
         }
@@ -463,6 +473,12 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     let fetched=cache.list_browse_cancel("/reconnect",false,&cancelled).unwrap();
     assert_eq!(fetched[0].name,"reconnected");
     assert!(cache.hit("/reconnect",Instant::now()).is_none(),"cross-session listing seeded the new cache");
+    // Even when LIST completed in its original session, a reconnect
+    // before insertion must not associate old rows with the new epoch.
+    let previous=epoch.load(Ordering::Relaxed);
+    epoch.fetch_add(1,Ordering::Relaxed);
+    cache.remember_for_epoch("/late",rows.clone(),now,now,previous);
+    assert!(cache.hit("/late",now).is_none());assert!(cache.listings.is_empty());
     cache.remember_at("/slow",rows.clone(),now,now+BROWSE_TTL);
     assert!(cache.listings.is_empty());assert_eq!(cache.bytes,0);
 }

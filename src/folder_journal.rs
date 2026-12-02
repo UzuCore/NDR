@@ -365,20 +365,26 @@ fn path_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
-struct Known<'a> {
-    paths: &'a [(PathBuf, Identity)],
-    by_id: HashMap<u64, Vec<usize>>,
+struct Known<'a,P> {
+    paths: &'a [(P, Identity)],
+    // Most NTFS identities have exactly one cached path. A compact head
+    // index and contiguous alias links avoid a heap allocation per ID.
+    by_id: HashMap<u64, usize>,
+    aliases: Vec<usize>,
     direct: HashSet<usize>,
     subtrees: HashSet<usize>,
 }
-impl<'a> Known<'a> {
-    fn new(root: &Path, identity: Identity, paths: &'a [(PathBuf, Identity)]) -> Result<Self, Unavailable> {
+impl<'a,P:AsRef<Path>> Known<'a,P> {
+    fn new(root: &Path, identity: Identity, paths: &'a [(P, Identity)],cancel:&AtomicBool,started:Instant) -> Result<Self, Unavailable> {
         if paths.is_empty() || paths.len() > MAX_KNOWN { return Err(Unavailable::InvalidKnownDirectories); }
-        let mut by_id: HashMap<u64, Vec<usize>> = HashMap::with_capacity(paths.len());
+        let mut by_id: HashMap<u64, usize> = HashMap::with_capacity(paths.len());
+        let mut aliases=Vec::with_capacity(paths.len());
         let mut path_bytes = 0usize;
         let root_depth = root.components().count();
         let mut includes_root = false;
         for (index, (path, id)) in paths.iter().enumerate() {
+            if index%128==0{check_budget(cancel,started)?;}
+            let path=path.as_ref();
             path_bytes = path_bytes.saturating_add(path.as_os_str().len());
             if path_bytes > MAX_KNOWN_PATH_BYTES || id.0 != identity.0 || id.1 == 0
                 || disk_root(path).is_none() || path.components().count() < root_depth
@@ -389,29 +395,31 @@ impl<'a> Known<'a> {
                 if *id != identity { return Err(Unavailable::InvalidKnownDirectories); }
                 includes_root = true;
             }
-            by_id.entry(id.1).or_default().push(index);
+            aliases.push(by_id.insert(id.1,index).unwrap_or(usize::MAX));
         }
         if !includes_root { return Err(Unavailable::InvalidKnownDirectories); }
-        Ok(Self { paths, by_id, direct: HashSet::new(), subtrees: HashSet::new() })
+        check_budget(cancel,started)?;
+        Ok(Self { paths, by_id, aliases, direct: HashSet::new(), subtrees: HashSet::new() })
     }
 
     fn observe(&mut self, record: Record) {
         if record.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 || record.reason & REASONS == 0 { return; }
-        if let Some(parents) = self.by_id.get(&record.parent) { self.direct.extend(parents); }
-        if let Some(paths) = self.by_id.get(&record.file) {
-            // Renames/deletes can invalidate every cached descendant path;
-            // attribute, security and reparse changes also deserve an audit.
-            self.direct.extend(paths);
-            self.subtrees.extend(paths);
+        let mut at=self.by_id.get(&record.parent).copied().unwrap_or(usize::MAX);
+        while at!=usize::MAX{self.direct.insert(at);at=self.aliases[at];}
+        // All aliases and their descendants must be audited, not merely
+        // the most recently inserted path for a directory identity.
+        let mut at=self.by_id.get(&record.file).copied().unwrap_or(usize::MAX);
+        while at!=usize::MAX{
+            self.direct.insert(at);self.subtrees.insert(at);at=self.aliases[at];
         }
     }
 
     fn finish(mut self, cancel: &AtomicBool, started: Instant) -> Result<Vec<PathBuf>, Unavailable> {
-        let roots: HashSet<String> = self.subtrees.iter().map(|&i| path_key(&self.paths[i].0)).collect();
+        let roots: HashSet<String> = self.subtrees.iter().map(|&i| path_key(self.paths[i].0.as_ref())).collect();
         if !roots.is_empty() {
             for (index, (path, _)) in self.paths.iter().enumerate() {
                 if index % 128 == 0 { check_budget(cancel, started)?; }
-                let key = path_key(path);
+                let key = path_key(path.as_ref());
                 let mut end = key.len();
                 loop {
                     if roots.contains(&key[..end]) { self.direct.insert(index); break; }
@@ -422,8 +430,8 @@ impl<'a> Known<'a> {
         }
         check_budget(cancel, started)?;
         let mut indices: Vec<_> = self.direct.into_iter().collect();
-        indices.sort_unstable_by_key(|&i| (self.paths[i].0.components().count(), i));
-        Ok(indices.into_iter().map(|i| self.paths[i].0.clone()).collect())
+        indices.sort_unstable_by_key(|&i| (self.paths[i].0.as_ref().components().count(), i));
+        Ok(indices.into_iter().map(|i| self.paths[i].0.as_ref().to_owned()).collect())
     }
 }
 
@@ -436,14 +444,14 @@ fn check_budget(cancel: &AtomicBool, started: Instant) -> Result<(), Unavailable
 /// enumerates a directory or accepts a journal filename as a trusted path.
 /// Bounds limit user-space work; a synchronous local device call itself is not
 /// forcibly interrupted. Always call from the existing bounded worker lane.
-pub fn changes(root: &Path, previous: &Cursor, known: &[(PathBuf, Identity)], cancel: &AtomicBool) -> Result<Changes, Unavailable> {
+pub fn changes<P:AsRef<Path>>(root: &Path, previous: &Cursor, known: &[(P, Identity)], cancel: &AtomicBool) -> Result<Changes, Unavailable> {
     let started = Instant::now();
     let volume = Volume::open(root, cancel)?;
     if !previous.volume.eq_ignore_ascii_case(&volume.name) || previous.volume_serial != volume.serial
         || previous.root_identity != volume.root_identity { return Err(Unavailable::RootChanged); }
     let state = volume.query()?;
     if !continuous(previous, &state) { return Err(Unavailable::JournalDiscontinuity); }
-    let mut known = Known::new(root, volume.root_identity, known)?;
+    let mut known = Known::new(root, volume.root_identity, known,cancel,started)?;
     let mut next = previous.next_usn;
     let mut total_bytes = 0usize;
     let mut total_records = 0usize;
@@ -601,12 +609,27 @@ mod tests {
         let paths = vec![(root.to_path_buf(), (1, 10, 30)),
             (root.join("old"), (1, 20, 31)), (root.join("old").join("child"), (1, 21, 32)),
             (root.join("destination"), (1, 30, 33)), (root.join("old-but-unrelated"), (1, 40, 34))];
-        let mut known = Known::new(root, (1, 10, 30), &paths).unwrap();
+        let mut known = Known::new(root, (1, 10, 30), &paths,&AtomicBool::new(false),Instant::now()).unwrap();
         known.observe(record(20, 10, 100));
         known.observe(Record { reason: USN_REASON_RENAME_NEW_NAME, ..record(20, 30, 164) });
         known.observe(Record { attributes: 0, ..record(123, 40, 228) });
         let changed = known.finish(&AtomicBool::new(false), Instant::now()).unwrap();
         assert_eq!(changed, [0, 1, 3, 2].into_iter().map(|i| paths[i].0.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn journal_borrowed_known_paths_preserve_all_identity_aliases_and_cancel(){
+        let root=Path::new(r"D:\owned");
+        let paths=[(root.to_owned(),(1,10,30)),(root.join("one"),(1,20,31)),
+            (root.join("two"),(1,20,31)),(root.join("one/child"),(1,21,32)),
+            (root.join("two/child"),(1,22,33)),(root.join("unrelated"),(1,30,34))];
+        let borrowed:Vec<_>=paths.iter().map(|(p,id)|(p.as_path(),*id)).collect();
+        let cancel=AtomicBool::new(false);
+        let mut known=Known::new(root,(1,10,30),&borrowed,&cancel,Instant::now()).unwrap();
+        known.observe(record(20,10,100));
+        assert_eq!(known.finish(&cancel,Instant::now()).unwrap(),paths[..5].iter().map(|(p,_)|p.clone()).collect::<Vec<_>>());
+        cancel.store(true,Ordering::Relaxed);
+        assert!(matches!(Known::new(root,(1,10,30),&borrowed,&cancel,Instant::now()),Err(Unavailable::Cancelled)));
     }
 
     #[test]
@@ -617,7 +640,7 @@ mod tests {
             vec![(root.to_path_buf(), (2, 10, 30))],
             vec![(root.to_path_buf(), id), (PathBuf::from(r"D:\owned-other"), (1, 20, 30))],
             vec![(root.to_path_buf(), id), (root.join("..\\escape"), (1, 20, 30))]] {
-            assert!(Known::new(root, id, &paths).is_err());
+            assert!(Known::new(root, id, &paths,&AtomicBool::new(false),Instant::now()).is_err());
         }
         for path in [r"\\server\share", r"\\wsl.localhost\Ubuntu\tmp", r"relative", r"\\.\D:"] {
             assert_eq!(snapshot(Path::new(path), &AtomicBool::new(false)), Err(Unavailable::UnsupportedPath));

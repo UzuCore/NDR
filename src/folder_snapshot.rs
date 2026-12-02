@@ -20,6 +20,9 @@ impl MetadataStamp {
     fn read(path:&Path)->Option<Self>{
         fast_directory_stamp(path).or_else(||Self::read_fallback(path))
     }
+    fn read_with_buffer(path:&Path,wide:&mut Vec<u16>)->Option<Self>{
+        fast_directory_stamp_with_buffer(path,wide).or_else(||Self::read_fallback(path))
+    }
     fn read_fallback(path:&Path)->Option<Self>{
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION,GetFileInformationByHandle,
@@ -100,14 +103,19 @@ fn nt_query_by_name()->Option<NtQueryByName>{
         Some(std::mem::transmute::<unsafe extern "system" fn()->isize,NtQueryByName>(function))
     })
 }
+#[cfg(test)]
 fn nt_directory_name(path:&Path)->Option<Vec<u16>>{
+    let mut wide=Vec::new();nt_directory_name_into(path,&mut wide)?;Some(wide)
+}
+fn nt_directory_name_into(path:&Path,wide:&mut Vec<u16>)->Option<()>{
+    wide.clear();
     use std::{os::windows::ffi::OsStrExt,path::{Component,Prefix}};
     if !path.is_absolute(){return None;}
     let mut components=path.components();
     let Component::Prefix(prefix)=components.next()?else{return None;};
     let (drive,verbatim)=match prefix.kind(){Prefix::Disk(d)=>(d,false),Prefix::VerbatimDisk(d)=>(d,true),_=>return None};
     if components.next()!=Some(Component::RootDir){return None;}
-    let mut wide=vec![92,63,63,92,u16::from(drive),58,92];
+    wide.extend_from_slice(&[92,63,63,92,u16::from(drive),58,92]);
     let mut first=true;
     for component in components{
         let Component::Normal(name)=component else{return None;};
@@ -127,11 +135,14 @@ fn nt_directory_name(path:&Path)->Option<Vec<u16>>{
         }
     }
     if wide.len()>32766{return None;}
-    wide.push(0);Some(wide)
+    wide.push(0);Some(())
 }
 fn fast_directory_stamp(path:&Path)->Option<MetadataStamp>{
+    fast_directory_stamp_with_buffer(path,&mut Vec::new())
+}
+fn fast_directory_stamp_with_buffer(path:&Path,wide:&mut Vec<u16>)->Option<MetadataStamp>{
     let query=nt_query_by_name()?;
-    let mut wide=nt_directory_name(path)?;
+    nt_directory_name_into(path,wide)?;
     let name=NtName{length:((wide.len()-1)*2)as u16,maximum:(wide.len()*2)as u16,buffer:wide.as_mut_ptr()};
     let attributes=NtAttributes{length:std::mem::size_of::<NtAttributes>()as u32,root:std::ptr::null_mut(),
         name:&name,attributes:0x40|0x1000,security:std::ptr::null_mut(),qos:std::ptr::null_mut()};
@@ -482,56 +493,93 @@ pub fn reconcile(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut S
 }
 
 fn read_current_stamps<'a>(paths:&[&'a Path],cancel:&AtomicBool,width:usize)->Option<CurrentStamps<'a>>{
-    let collect=|chunk:&[&'a Path]|->Option<Vec<(&'a Path,Option<MetadataStamp>)>>{
-        let mut result=Vec::with_capacity(chunk.len());
-        for &path in chunk{if cancel.load(Ordering::Relaxed){return None;}result.push((path,MetadataStamp::read(path)));}
-        Some(result)
-    };
-    if width<=1||paths.len()<2{return Some(collect(paths)?.into_iter().collect());}
+    // Keep at most a small staging batch per worker rather than all
+    // observations twice. A worker reuses its UTF-16 path buffer.
+    let mut current=CurrentStamps::with_capacity(paths.len());
+    if width<=1||paths.len()<2{
+        let mut wide=Vec::new();
+        for &path in paths{
+            if cancel.load(Ordering::Relaxed){return None;}
+            current.insert(path,MetadataStamp::read_with_buffer(path,&mut wide));
+        }
+        return Some(current);
+    }
+    let current=std::sync::Mutex::new(current);
     std::thread::scope(|scope|{
+        let collect=|chunk:&[&'a Path]|->Option<()>{
+            let mut wide=Vec::new();let mut batch=Vec::with_capacity(128);
+            for &path in chunk{
+                if cancel.load(Ordering::Relaxed){return None;}
+                batch.push((path,MetadataStamp::read_with_buffer(path,&mut wide)));
+                if batch.len()==128{current.lock().ok()?.extend(batch.drain(..));}
+            }
+            current.lock().ok()?.extend(batch);
+            Some(())
+        };
         let mut chunks=paths.chunks(paths.len().div_ceil(width));
-        let first=chunks.next()?;
-        let mut helpers=Vec::new();let mut current=CurrentStamps::with_capacity(paths.len());
+        let first=chunks.next()?;let mut helpers=Vec::new();
         for chunk in chunks{
             match std::thread::Builder::new().name("ndr-folder-proof".into()).spawn_scoped(scope,move||collect(chunk)){
                 Ok(handle)=>helpers.push(handle),
-                Err(_)=>current.extend(collect(chunk)?),
+                Err(_)=>collect(chunk)?,
             }
         }
-        current.extend(collect(first)?);
-        for handle in helpers{current.extend(handle.join().ok()??);}
-        (!cancel.load(Ordering::Relaxed)).then_some(current)
-    })
+        collect(first)?;
+        for handle in helpers{handle.join().ok()??;}
+        (!cancel.load(Ordering::Relaxed)).then_some(())
+    })?;
+    current.into_inner().ok()
 }
 fn audit_cached_stamps(paths:&[(usize,PathBuf)],state:&State,dirty:&HashSet<PathBuf>,cancel:&AtomicBool,journal:bool,observed:&CurrentStamps<'_>,width:usize)->Option<Vec<(bool,usize)>>{
-    let collect=|chunk:&[(usize,PathBuf)]|->Option<Vec<(bool,usize)>>{
-        let mut result=Vec::with_capacity(chunk.len());
-        for (_,path) in chunk{
+    let mut result=vec![(false,0);paths.len()];
+    let collect=|chunk:&[(usize,PathBuf)],out:&mut [(bool,usize)]|->Option<()>{
+        for ((_,path),slot) in chunk.iter().zip(out){
             if cancel.load(Ordering::Relaxed){return None;}
             let mut checks=0;
             let unchanged=!dirty.contains(path)&&state.stamps.get(path).is_some_and(|stamp|stamp.unchanged_local(path,cancel,journal,&mut checks,Some(observed)));
-            result.push((unchanged,checks));
+            *slot=(unchanged,checks);
         }
-        Some(result)
+        Some(())
     };
-    if width<=1||paths.len()<2{return collect(paths);}
-    std::thread::scope(|scope|{
-        let mut chunks=paths.chunks(paths.len().div_ceil(width));
-        let first=chunks.next()?;
-        let mut helpers=Vec::new();
-        for chunk in chunks{
-            match std::thread::Builder::new().name("ndr-folder-audit".into()).spawn_scoped(scope,move||collect(chunk)){
-                Ok(handle)=>helpers.push((Some(handle),None)),
-                Err(_)=>helpers.push((None,Some(collect(chunk)?))),
-            }
+    if width<=1||paths.len()<2{collect(paths,&mut result)?;return Some(result);}
+    let completed=std::thread::scope(|scope|{
+        // Workers write disjoint slots. Never concatenate/reallocate large
+        // vectors of already validated rows after their reads finish.
+        let count=paths.len().div_ceil(width);
+        let mut chunks=paths.chunks(count).zip(result.chunks_mut(count));
+        let (first,first_out)=chunks.next()?;let mut helpers=Vec::new();
+        for (chunk,out) in chunks{
+            helpers.push(std::thread::Builder::new().name("ndr-folder-audit".into())
+                .spawn_scoped(scope,move||collect(chunk,out)).ok()?);
         }
-        let mut result=collect(first)?;
-        for (handle,inline) in helpers{
-            if let Some(handle)=handle{result.extend(handle.join().ok()??);}
-            else{result.extend(inline?);}
+        collect(first,first_out)?;
+        for handle in helpers{handle.join().ok()??;}
+        (!cancel.load(Ordering::Relaxed)).then_some(())
+    });
+    // Resource pressure may prevent a worker from starting. All scoped
+    // borrows have ended, so retry serially rather than aborting NDR.
+    if completed.is_none(){collect(paths,&mut result)?;}
+    Some(result)
+}
+/// Remove retired proofs without copying the path of every surviving
+/// directory. Borrow keys until the stale-key set is known, then mutate.
+fn prune_retired_stamps(tree:&Tree,state:&mut State,scope:Option<usize>,scope_path:Option<&Path>,cancel:&AtomicBool)->Option<()>{
+    let stale:Vec<PathBuf>={
+        let mut unseen:HashSet<&Path>=state.stamps.keys().filter(|p|scope_path.is_none_or(|scope|p.starts_with(scope))).map(PathBuf::as_path).collect();
+        let mut scratch=PathBuf::new();let mut ancestors=Vec::new();
+        let level=scope.map(|i|tree.items[i].level);let mut at=scope.or(tree.root);
+        while let Some(i)=at{
+            if cancel.load(Ordering::Relaxed){return None;}
+            if unseen.is_empty(){break;}
+            tree.write_full_path(i,&mut scratch,&mut ancestors);unseen.remove(scratch.as_path());
+            at=tree.next_any(i);
+            if let Some(level)=level{at=at.filter(|&n|tree.items[n].level>level);}
         }
-        (!cancel.load(Ordering::Relaxed)).then_some(result)
-    })
+        if cancel.load(Ordering::Relaxed){return None;}
+        unseen.into_iter().map(Path::to_owned).collect()
+    };
+    for path in stale{state.forget(&path);}
+    Some(())
 }
 fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,state:&mut State,root:&Path,options:&ScanOptions,cancel:&AtomicBool,progress:&mut dyn FnMut(&Path),scope:Option<usize>)->Option<Revalidation>{
     let scope_path=scope.map(|i|PathBuf::from(tree.full_path(i)));
@@ -547,11 +595,16 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     // A branch-only refresh cannot consume the drive-wide journal cursor:
     // an unrelated dirty parent may still need that history on the next F5.
     // Fresh metadata proofs keep F6 local, including repeated small edits.
-    let known:Vec<_>=if scope.is_none()&&state.cursor.is_some(){paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.clone(),s.parent.identity))).collect()}else{Vec::new()};
-    let replay=if scope.is_none()&&known.len()<=MAX_PARENTS&&!known.is_empty(){state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok())}else{None};
-    let journal=replay.is_some()&&known.len()==paths.len();
-    let dirty:HashSet<_>=replay.as_ref().map(|r|r.dirty_paths.iter().cloned().collect()).unwrap_or_default();
-    let next_cursor=if scope.is_none(){replay.as_ref().map(|r|r.cursor.clone()).or_else(||folder_journal::snapshot(root,cancel).ok())}else{None};
+    let (journal,replay)={
+        let known:Vec<_>=if scope.is_none()&&state.cursor.is_some(){paths.iter().filter_map(|(_,p)|state.stamps.get(p).map(|s|(p.as_path(),s.parent.identity))).collect()}else{Vec::new()};
+        let replay=if scope.is_none()&&known.len()<=MAX_PARENTS&&!known.is_empty(){state.cursor.as_ref().and_then(|cursor|folder_journal::changes(root,cursor,&known,cancel).ok())}else{None};
+        (replay.is_some()&&known.len()==paths.len(),replay)
+    };
+    let (dirty,next_cursor)=if let Some(replay)=replay{
+        (replay.dirty_paths.into_iter().collect::<HashSet<_>>(),Some(replay.cursor))
+    }else{
+        (HashSet::new(),if scope.is_none(){folder_journal::snapshot(root,cancel).ok()}else{None})
+    };
     let mut stats=Revalidation{journal,..Default::default()};let mut failed=false;
     // A fallback audit used to read a covered child's attributes once from
     // its parent and then read its full stamp again. Gather each current
@@ -618,18 +671,8 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     drop(audited);
     drop(observed);
     drop(paths);
-    let mut live=HashSet::with_capacity(state.stamps.len());let mut at=scope.or(tree.root);
-    while let Some(i)=at{
-        if cancel.load(Ordering::Relaxed){return None;}
-        tree.write_full_path(i,&mut scratch,&mut ancestors);
-        if state.stamps.contains_key(scratch.as_path()){live.insert(scratch.clone());}
-        at=tree.next_any(i);
-        if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
-    }
-    if cancel.load(Ordering::Relaxed){return None;}
+    prune_retired_stamps(tree,state,scope,scope_path.as_deref(),cancel)?;
     if !failed&&scope.is_none(){state.cursor=next_cursor;}
-    let bytes=&mut state.stamp_bytes;
-    state.stamps.retain(|p,s|if scope_path.as_ref().is_some_and(|scope|!p.starts_with(scope))||live.contains(p){true}else{*bytes=bytes.saturating_sub(stamp_bytes(p,s));false});
     if stats.changed!=0{tree.assign_rows();}state.stats=stats;Some(stats)
 }
 
@@ -1000,6 +1043,46 @@ mod tests{
     }
     impl Drop for Fixture{
         fn drop(&mut self){folder_index::shared().invalidate(&self.base);let _=fs::remove_dir_all(&self.base);}
+    }
+
+    #[test]
+    fn borrowed_retired_proof_cleanup_preserves_outside_scope_and_accounting(){
+        let fixture=Fixture::new();let root=&fixture.root;let cancel=AtomicBool::new(false);
+        let a=root.join("a");let b=root.join("b");
+        fs::create_dir_all(a.join("old")).unwrap();fs::create_dir_all(b.join("old")).unwrap();
+        let (mut tree,mut state)=build_fresh(root,&ScanOptions::default(),&cancel,&mut |_|{}).unwrap();
+        for path in [a.join("old"),b.join("old")]{
+            let i=tree.find_path(&path.to_string_lossy()).unwrap();tree.remove(i);
+        }
+        let scope=tree.find_path(&a.to_string_lossy()).unwrap();
+        let before=state.estimated_bytes();
+        let stopped=AtomicBool::new(true);
+        assert!(prune_retired_stamps(&tree,&mut state,Some(scope),Some(&a),&stopped).is_none());
+        assert_eq!(state.estimated_bytes(),before);
+        prune_retired_stamps(&tree,&mut state,Some(scope),Some(&a),&cancel).unwrap();
+        assert!(!state.stamps.contains_key(&a.join("old")));
+        assert!(state.stamps.contains_key(&b.join("old")));
+        assert!(state.stamps.contains_key(root)&&state.stamps.contains_key(&a)&&state.stamps.contains_key(&b));
+        assert_eq!(state.estimated_bytes(),state.stamps.iter().map(|(p,s)|stamp_bytes(p,s)).sum::<usize>());
+        prune_retired_stamps(&tree,&mut state,None,None,&cancel).unwrap();
+        assert!(!state.stamps.contains_key(&b.join("old")));assert_eq!(state.stamps.len(),3);
+        assert_eq!(state.estimated_bytes(),state.stamps.iter().map(|(p,s)|stamp_bytes(p,s)).sum::<usize>());
+    }
+
+    #[test]
+    fn bounded_stamp_workers_match_serial_results_and_cancel(){
+        let fixture=Fixture::new();let mut paths=Vec::new();
+        for i in 0..513{let path=fixture.root.join(format!("branch-{i}"));fs::create_dir(&path).unwrap();paths.push(path);}
+        paths.push(fixture.root.join("missing"));
+        let borrowed:Vec<_>=paths.iter().map(PathBuf::as_path).collect();
+        let cancel=AtomicBool::new(false);
+        let serial=read_current_stamps(&borrowed,&cancel,1).unwrap();
+        let parallel=read_current_stamps(&borrowed,&cancel,3).unwrap();
+        assert_eq!(serial,parallel);assert_eq!(parallel.len(),paths.len());
+        assert_eq!(parallel.get(paths.last().unwrap().as_path()),Some(&None));
+        let mut wide=Vec::new();
+        for path in &paths[..3]{assert_eq!(MetadataStamp::read_with_buffer(path,&mut wide),MetadataStamp::read(path));}
+        cancel.store(true,Ordering::Relaxed);assert!(read_current_stamps(&borrowed,&cancel,3).is_none());
     }
 
     #[test]
