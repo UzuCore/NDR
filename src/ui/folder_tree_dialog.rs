@@ -851,6 +851,10 @@ pub(super) struct FolderTreeForm {
     defer_cold_scan: bool,
     expand_on_open: bool,
     preserve_initial_view: bool,
+    // A decoded disk snapshot may be shown before its filesystem audit.
+    // It remains a presentation hint until reconciliation commits it.
+    disk_hint: bool,
+    restoring_disk: bool,
     pub(super) main_window: bool,
     after_full: Option<AfterFullScan>,
     pub(super) changed_branches: Vec<PathBuf>,
@@ -1271,6 +1275,8 @@ impl FolderTreeForm {
             defer_cold_scan: true,
             expand_on_open: false,
             preserve_initial_view: false,
+            disk_hint: false,
+            restoring_disk: false,
             main_window: false,
             after_full: None,
             changed_branches: Vec::new(),
@@ -1471,6 +1477,8 @@ impl FolderTreeForm {
         self.stash_tree();
         self.drive = root.clone();
         self.preserve_initial_view = false;
+        self.disk_hint = false;
+        self.restoring_disk = false;
         // A keyboard/favorite drive change should reveal its drive button
         // on the next frame. The caller clamps this to the viewport.
         if let Some(i) = self
@@ -1508,6 +1516,7 @@ impl FolderTreeForm {
         load_cached: bool,
     ) {
         self.clear_quick_find();
+        self.restoring_disk = self.disk_hint && part.is_none();
         self.after_full = None;
         if let Some(search) = self.search.as_mut() {
             search.invalidate_model();
@@ -1572,11 +1581,14 @@ impl FolderTreeForm {
                     });
                     let from_memory = memory.is_some();
                     let session_view = memory.as_ref().is_some_and(|m| m.session);
-                    // Publish the current, access-checked branch BEFORE
-                    // decoding or reconciling a potentially huge disk cache.
-                    // This temporary preview has no cache file: closing it
-                    // cannot overwrite a previous full snapshot.
-                    let mut early = if early_main && !from_memory {
+                    let disk_first = early_main
+                        && !from_memory
+                        && native::direct_disk_hint(&root)
+                        && folder_snapshot::file(&file).is_file();
+                    // Only a cold open or a non-local provider needs the
+                    // small verified path preview. A valid local disk cache
+                    // is shown as a whole before enumerating directories.
+                    let mut early = if early_main && !from_memory && !disk_first {
                         let selected = refresh_path.as_deref().map(Path::new).unwrap_or(&root);
                         let mut state = PersistentState::begin(&root, &flag);
                         folder_snapshot::preview_fresh(
@@ -1642,15 +1654,43 @@ impl FolderTreeForm {
                         ))
                     } else {
                         if load_cached {
-                            // The popup searches the same committed tree as the
-                            // tree control. Do not clone an unverified disk model
-                            // merely for searching during cache reconciliation.
+                            // Publish the structurally checked local snapshot
+                            // immediately. Only reconciled coverage is saved.
                             if let Some(restored) = folder_snapshot::load_with_hint_progress(
                                 &file,
                                 &root,
                                 &options,
                                 &flag,
-                                &mut |_| {},
+                                &mut |hint| {
+                                    if !disk_first || flag.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    let mut tree = hint.clone();
+                                    if expand_initial {
+                                        tree.expand_all();
+                                    }
+                                    if tx
+                                        .send(TreeLoad {
+                                            tree,
+                                            refresh_unchanged: false,
+                                            file: None,
+                                            dirty: false,
+                                            cached: true,
+                                            preview: true,
+                                            observed: Observations::new(),
+                                            view: None,
+                                            parked: None,
+                                            partial: None,
+                                            persistent: PersistentState::default(),
+                                        })
+                                        .is_err()
+                                    {
+                                        flag.store(true, Ordering::Relaxed);
+                                    }
+                                    if let Some(ctx) = &wake {
+                                        ctx.request_repaint();
+                                    }
+                                },
                                 &mut progress,
                             ) {
                                 let target =
@@ -2085,6 +2125,7 @@ impl FolderTreeForm {
             }
         });
         let initial_load = load_cached && part.is_none();
+        let keep_hint = self.disk_hint && part.is_none() && !self.tree.is_empty();
         let mut scan = TreeScan {
             cancel,
             count,
@@ -2092,7 +2133,7 @@ impl FolderTreeForm {
             receiver: rx,
             part,
             then_path,
-            preview_ready: false,
+            preview_ready: keep_hint,
             incremental_refresh: false,
             initial_load,
             work: Some(work),
@@ -2120,6 +2161,14 @@ impl FolderTreeForm {
             return;
         }
         self.queued_refresh = None;
+        if self.disk_hint {
+            let selected = self
+                .focused
+                .map(|i| self.tree.full_path(i))
+                .or_else(|| self.opened_path());
+            self.start_scan_cached(None, selected, true);
+            return;
+        }
         if self.tree.is_empty() {
             if scope.is_none() {
                 self.start_scan_cached(None, self.opened_path(), true);
@@ -2375,14 +2424,15 @@ impl FolderTreeForm {
                 self.queued_refresh = None;
                 return true;
             }
-            if cached {
+            if cached && !(self.main_window && scan.initial_load) {
                 return true;
-            } // Never expose an unverified disk hint.
+            } // Ordinary pickers retain verified-only previews.
             let target = scan.then_path.clone();
             // An intermediate index checkpoint may not yet include the
             // independently verified selected path. Keep that live preview
             // until the full worker supplies a model containing it.
             if scan.preview_ready
+                && !self.disk_hint
                 && target.as_deref().is_some_and(|p| {
                     p == self.address
                         && self.tree.find_path(p).is_some()
@@ -2391,11 +2441,11 @@ impl FolderTreeForm {
             {
                 return true;
             }
-            let pending = self.validation.take().filter(|v| v.priority);
+            let pending = self.validation.take().filter(|v| v.priority && !cached);
             let retry = self
                 .retry_validation
                 .take()
-                .filter(|(_, _, priority)| *priority);
+                .filter(|(_, _, priority)| *priority && !cached);
             if let Some(search) = self.search.as_mut() {
                 search.invalidate_model();
             }
@@ -2411,20 +2461,31 @@ impl FolderTreeForm {
                 result.inherit_expansion(&self.tree);
             }
             self.tree = result;
+            self.disk_hint = cached;
+            if cached {
+                self.restoring_disk = true;
+                self.preserve_initial_view = true;
+            }
             // Only previews with explicit verified coverage can be saved.
             // Old path-only previews have no file or proof and stay unknown.
             self.cache_file = file;
-            self.partial = partial.or_else(|| Some(HashSet::new()));
+            self.partial = if cached {
+                None
+            } else {
+                partial.or_else(|| Some(HashSet::new()))
+            };
             self.persistent = persistent;
             self.observed = observed;
             self.dirty |= dirty;
-            self.focus(
-                target
-                    .as_ref()
-                    .and_then(|p| self.tree.find_path(p))
-                    .or(self.tree.root),
-                1,
-            );
+            let selected = target
+                .as_deref()
+                .and_then(|p| {
+                    Path::new(p)
+                        .ancestors()
+                        .find_map(|p| self.tree.find_path(&p.to_string_lossy()))
+                })
+                .or(self.tree.root);
+            self.focus(selected, 1);
             if let Some((anchor, x, reveal)) = previous_view {
                 if let Some(i) = anchor
                     .as_deref()
@@ -2455,6 +2516,7 @@ impl FolderTreeForm {
             return true;
         }
         let mut scan = self.scan.take().expect("scan");
+        let preserving_disk_view = scan.initial_load && self.main_window && self.restoring_disk;
         if scan.incremental_refresh && refresh_unchanged && !scan.cancel.load(Ordering::Relaxed) {
             // No membership changes: keep the live tree allocation, its
             // exact expansion/selection and viewport, including edits made
@@ -2484,8 +2546,7 @@ impl FolderTreeForm {
             }
             return true;
         }
-        let refresh_view = scan
-            .incremental_refresh
+        let refresh_view = (scan.incremental_refresh || preserving_disk_view)
             .then_some((self.top_row, self.reveal_focus));
         let prior_reveal = self.reveal_focus;
         let preview_view = if scan.preview_ready {
@@ -2533,6 +2594,8 @@ impl FolderTreeForm {
         match scan.part.take() {
             None => {
                 self.tree = result;
+                self.disk_hint = false;
+                self.restoring_disk = false;
                 self.cache_file = file;
                 self.observed = observed;
                 self.partial = partial;
@@ -2616,7 +2679,8 @@ impl FolderTreeForm {
             self.scroll_x = *x;
             self.reveal_focus = reveal;
             self.auto.invalidate_view();
-            if exact.is_none()
+            if !preserving_disk_view
+                && exact.is_none()
                 && !self.find_active()
                 && requested
                     .as_ref()
@@ -2724,6 +2788,10 @@ impl FolderTreeForm {
     }
 
     fn request_full(&mut self, action: AfterFullScan) {
+        if self.disk_hint && self.scan.is_none() {
+            self.start_scan_cached(None, self.opened_path(), true);
+            return;
+        }
         let quick = matches!(&action, AfterFullScan::Find);
         let missing_only = matches!(&action, AfterFullScan::CompleteCoverage);
         if !quick {
@@ -3067,6 +3135,11 @@ impl FolderTreeForm {
         self.start_validation_mode(target, false);
     }
     fn start_validation_mode(&mut self, target: String, priority: bool) {
+        // The entire cached local model is already being audited. Navigation
+        // within it must not launch an additional per-folder read.
+        if self.disk_hint || (self.restoring_disk && self.scan.is_some()) {
+            return;
+        }
         self.cancel_validation();
         self.auto.cancel_read();
         let root = PathBuf::from(&self.drive);
@@ -3447,7 +3520,11 @@ impl FolderTreeForm {
         }
         // Notifications collected during a complete scan or a path check
         // remain queued. Never apply older observations over newer ones.
-        if self.scan.is_some() || self.validation.is_some() || self.retry_validation.is_some() {
+        if self.disk_hint
+            || self.scan.is_some()
+            || self.validation.is_some()
+            || self.retry_validation.is_some()
+        {
             return;
         }
         if self.tree.root.is_none() {
@@ -4898,6 +4975,14 @@ fn scroll_list_top(
 
 /// The original TfFolderTree window. Returned actions are handled by App. Tree navigation inside the window is handled here.
 fn tree_command_enabled(form: &FolderTreeForm, command: &str) -> bool {
+    if form.disk_hint
+        && matches!(
+            command,
+            "rename" | "newFolder" | "delete" | "deletePermanent"
+        )
+    {
+        return false;
+    }
     form.scan.is_none()
         || form.find_scan()
         || matches!(
@@ -4970,8 +5055,12 @@ pub(super) fn folder_tree_ui(
     let initial_progress = form.main_window && form.scan.as_ref().is_some_and(|s| s.initial_load);
     // Index work belongs to the tree. Even with the search overlay open,
     // show progress in the parent strip rather than a second status row.
-    let show_progress =
-        preparing || initial_progress || form.search.is_some() && form.scan.is_some();
+    // Once the disk view is visible, its background audit must not resize
+    // the tree or introduce a blocking/path-specific scan indicator.
+    let background_restore =
+        form.restoring_disk && form.scan.as_ref().is_some_and(|s| s.preview_ready);
+    let show_progress = !background_restore
+        && (preparing || initial_progress || form.search.is_some() && form.scan.is_some());
     let scanning = form.scan.as_ref().is_some_and(|s| !s.preview_ready);
     let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let at = |x: f32, y: f32, w: f32, h: f32| {
@@ -6423,6 +6512,9 @@ pub(super) fn folder_tree_ui(
                 form.tree = Tree::default();
                 form.focused = None;
                 form.cache_file = None;
+                form.disk_hint = false;
+                form.restoring_disk = false;
+                form.preserve_initial_view = false;
                 form.partial = None;
                 form.dirty = false;
                 form.start_scan_cached(None, then, true);
@@ -9383,7 +9475,7 @@ mod tests {
     }
 
     #[test]
-    fn f10_main_publishes_verified_current_branch_before_cached_full_model() {
+    fn f10_main_restores_expanded_disk_snapshot_before_background_reconciliation() {
         let root = owned_root("first-live-preview");
         let drive = root.join("drive");
         let profile = root.join("profile");
@@ -9407,6 +9499,8 @@ mod tests {
         folder_snapshot::save(&tree, None, &state, &form.options, &cache).unwrap();
         let coverage = folder_snapshot::file(&cache);
         let before = fs::read(&coverage).unwrap();
+        let renamed = drive.join("other/deep/new-leaf");
+        fs::rename(&unrelated, &renamed).unwrap();
         form.start_scan_cached(None, Some(target.to_string_lossy().into_owned()), true);
         let begin = Instant::now();
         while !form.poll_scan() {
@@ -9419,8 +9513,21 @@ mod tests {
                 .is_some_and(|s| s.preview_ready && s.initial_load)
         );
         assert_eq!(Path::new(&form.address), target);
-        assert!(form.tree.find_path(&unrelated.to_string_lossy()).is_none());
-        assert!(form.partial.is_some() && form.cache_file.is_none());
+        assert!(
+            form.disk_hint,
+            "cached view is displayed before audit commits"
+        );
+        assert!(
+            form.tree
+                .find_path(&unrelated.to_string_lossy())
+                .is_some_and(|i| form.tree.is_visible(i))
+        );
+        assert!(form.tree.find_path(&renamed.to_string_lossy()).is_none());
+        assert!(form.cache_file.is_none());
+        assert!(!tree_command_enabled(&form, "rename"));
+        assert!(!tree_command_enabled(&form, "deletePermanent"));
+        assert_eq!(check_directory(&unrelated), DirectoryCheck::Missing);
+        assert_eq!(check_directory(&target), DirectoryCheck::Directory);
         assert!(form.finish_cache().is_empty());
         assert_eq!(fs::read(&coverage).unwrap(), before);
         drop(form);
@@ -9429,11 +9536,46 @@ mod tests {
         form.expand_on_open = true;
         form.save_state = false;
         form.start_scan_cached(None, Some(target.to_string_lossy().into_owned()), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !form.poll_scan() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(form.disk_hint);
+        form.set_path(&drive.join("other/deep").to_string_lossy());
+        assert!(
+            form.validation.is_none() && form.retry_validation.is_none(),
+            "navigation never queues a second branch read during disk restore"
+        );
+        form.set_path(&target.to_string_lossy());
+        let other = form
+            .tree
+            .find_path(&drive.join("other").to_string_lossy())
+            .unwrap();
+        form.expand(other, false, false);
+        form.rows_visible = 1;
+        form.top_row = form.tree.items[other].row;
+        form.scroll_x = 12.0;
+        form.reveal_focus = false;
         wait_scan(&mut form);
+        assert!(!form.disk_hint);
+        assert!(form.validation.is_none() && form.retry_validation.is_none());
         assert!(form.partial.is_none());
         assert_eq!(form.tree.count(), tree.count());
         assert_eq!(Path::new(&form.address), target);
-        assert!(form.tree.find_path(&unrelated.to_string_lossy()).is_some());
+        assert!(form.tree.find_path(&unrelated.to_string_lossy()).is_none());
+        assert!(form.tree.find_path(&renamed.to_string_lossy()).is_some());
+        let other = form
+            .tree
+            .find_path(&drive.join("other").to_string_lossy())
+            .unwrap();
+        assert_eq!(form.top_row, form.tree.items[other].row);
+        assert_eq!(form.scroll_x, 12.0);
+        assert!(!form.reveal_focus);
+        assert!(
+            !form.tree.items[other].expanded,
+            "user expansion change survives the audit"
+        );
         drop(form);
         fs::remove_dir_all(root).unwrap();
     }
@@ -9828,6 +9970,20 @@ mod tests {
                 drop(pool);
             }
             form.start_scan_cached(None, Some(selected.to_string_lossy().into_owned()), true);
+            if !warm {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !form.poll_scan() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(form.disk_hint && form.scan.is_some());
+                assert!(
+                    form.tree
+                        .find_path(&selected.join("known").to_string_lossy())
+                        .is_some()
+                );
+                assert!(form.tree.find_path(&target.to_string_lossy()).is_none());
+            }
             wait_scan(&mut form);
             wait_validation(&mut form);
             assert!(form.search.is_none() && form.partial.is_none());
