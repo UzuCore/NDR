@@ -3116,6 +3116,18 @@ impl App {
         let top=remap(pane.page.top).unwrap_or_else(||clamp(pane.page.top));
         let typed_cursor=self.typed_search[index].cursor.and_then(remap);
         let inserted_count=changed.len()-replacement.len();
+        // When every edited file keeps its exact row and spelling,
+        // extension counts and first-spelling order cannot change. Only
+        // its bytes change; preserve the existing summary allocation.
+        let unchanged_summary_bytes=(deleted_count==0&&inserted_count==0
+            &&inserts.iter().all(|&(target,i)|replaces[i]==Some(target)&&pane.entries[target].name==changed[i].name))
+            .then(||{
+                let mut bytes=pane.summary.as_ref()?.bytes;
+                for &(target,i) in &inserts{
+                    bytes=bytes.checked_sub(pane.entries[target].size)?.checked_add(changed[i].size)?;
+                }
+                Some(bytes)
+            }).flatten();
         let pane=&mut self.panes[index];
         let mut additions:Vec<_>=changed.into_iter().zip(partial.view.cells.into_rows())
             .zip(partial.view.colors).map(Some).collect();
@@ -3132,7 +3144,11 @@ impl App {
         pane.adjust=Some((top,false));pane.reveal=false;
         pane.cut_marks.retain(|p|!deleting.contains(p));
         self.typed_search[index].cursor=typed_cursor;
-        pane.summary=Some(super::main_window::summarize(&pane.entries));
+        if let (Some(bytes),Some(summary))=(unchanged_summary_bytes,pane.summary.as_mut()){
+            summary.bytes=bytes;
+        }else{
+            pane.summary=Some(super::main_window::summarize(&pane.entries));
+        }
         pane.thumb_content_revision=pane.thumb_content_revision.wrapping_add(1);
         pane.prepared_field_max=Some((pane.thumb_content_revision,field_plan,fm));
         pane.local_snapshot=Some(DisplayedSnapshot{revision,content_revision:pane.thumb_content_revision,plan,day:partial.day});

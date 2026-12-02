@@ -4923,6 +4923,35 @@ fn metadata_partial_matches_full_layout_and_preserves_marks(){
 
 
 #[test]
+fn structural_same_row_metadata_patch_preserves_extension_summary(){
+    let (root,ctx,mut app)=fixture("structural-summary");
+    let left=root.join("left");
+    for i in 0..4096{fs::write(left.join(format!("ordinary-{i:05}.txt")),vec![1;100]).unwrap();}
+    for (name,size) in [("a.TXT",100usize),("b.txt",200),("c.ZIP",300),("very-long-name-for-max-width.zip",10000)]{
+        fs::write(left.join(name),vec![1;size]).unwrap();
+    }
+    app.settings.set_flag("ShowDriveList",false);
+    app.settings.set_text("LeftSortMode","Name");app.settings.set_text("LeftGroupMode","None");app.settings.set_text("SizeUnit","B");
+    app.refresh(0);wait(&mut app,&ctx);
+    let before=app.panes[0].summary.as_ref().unwrap().extensions.as_ptr();
+    let plan=panes::LocalListingPlan::capture(&app,0);
+    app.panes[0].local_snapshot=Some(panes::DisplayedSnapshot{revision:1,content_revision:app.panes[0].thumb_content_revision,plan:plan.clone(),day:chrono::Local::now().date_naive()});
+    fs::write(left.join("b.txt"),vec![1;250]).unwrap();
+    let changed:Vec<_>=fsops::list_dir(&left,false).unwrap().into_iter().filter(|e|e.name=="b.txt").collect();
+    let descriptions=app.panes[0].descriptions.clone();let drive_infos=app.panes[0].drive_infos.clone();
+    let mut partial=plan.prepare_partial(&left,&changed,&descriptions,&drive_infos,&AtomicBool::new(false),1).unwrap();
+    partial.structural=true;
+    let listing=Listing{pane:0,generation:app.panes[0].generation,folder_auto_volume:None,result:Ok(changed),prepared:None,
+        cache_revision:Some(2),hardlinks:false,partial:Some(partial),timing_us:[0;6],
+        skipped_device_names:0,descriptions,drive_infos};
+    assert!(app.apply_partial_listing_inner(listing));
+    let actual=app.panes[0].summary.as_ref().unwrap();let expected=super::main_window::summarize(&app.panes[0].entries);
+    assert_eq!((actual.folders,actual.files,actual.bytes,&actual.extensions),(expected.folders,expected.files,expected.bytes,&expected.extensions));
+    assert_eq!(actual.extensions.as_ptr(),before);
+    drop(app);fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn structural_partial_insert_rename_remove_matches_full_view_and_selection(){
     let (root,ctx,mut app)=fixture("structural-partial");
     let left=root.join("left");

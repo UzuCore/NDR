@@ -1030,7 +1030,7 @@ impl FolderTreeForm {
                 None=>{
                     let serial=ndr::native::volume_serial(&root);
                     let file=folder_tree::cache_file(&cache_folder,&root,serial,&options);
-                    let memory=warm.filter(|m|!m.expired()&&m.file==file&&(use_mft||!m.persistent.is_mft()));
+                    let memory=warm.filter(|m|!m.expired()&&m.file==file&&m.persistent.permits_restore(&root,use_mft,&flag));
                     let from_memory=memory.is_some();
                     // Publish the current, access-checked branch BEFORE
                     // decoding or reconciling a potentially huge disk cache.
@@ -1075,7 +1075,11 @@ impl FolderTreeForm {
                                     folder_tree::load_file(&file).and_then(|mut tree|{
                                         let mut partial=Some((0..tree.items.len()).filter(|&i|tree.is_live(i)&&options.max_level.is_none_or(|d|d==0||tree.items[i].level<d)).collect());
                                         let mut persistent=PersistentState::begin(&root,&flag);
-                                        folder_snapshot::reconcile(&mut tree,&mut partial,&mut persistent,&root,&options,&flag)?;
+                                        let stats=folder_snapshot::reconcile(&mut tree,&mut partial,&mut persistent,&root,&options,&flag)?;
+                                        // Legacy cache files cannot prove whether they were
+                                        // created by an elevated reader. Never adopt an
+                                        // unreadable branch from such a cache.
+                                        if stats.unreadable!=0{return None;}
                                         Some((tree,true,Observations::new(),None,None,partial,persistent))
                                     })
                                 }

@@ -227,6 +227,11 @@ impl FolderIndex {
         }else{return;};
         drop(retired);
     }
+    /// A nonblocking idle-scheduling hint. The cache can retain physical
+    /// observations even when the main panel has no shell/tree cache.
+    pub fn has_retained_snapshots(&self)->bool{
+        self.store.try_lock().map_or(true,|store|!store.entries.is_empty())
+    }
     pub fn prune(&self,now:Instant){
         let mut retired=Vec::new();
         if let Ok(mut store)=self.store.lock(){
@@ -234,6 +239,9 @@ impl FolderIndex {
             store.bytes=store.bytes.saturating_sub(retired.iter().map(|s|s.bytes).sum::<usize>());
         }
         drop(retired);
+        if let Ok(mut store)=self.store.try_lock(){
+            store.observers.retain(|_,watch|watch.strong_count()!=0);
+        }
     }
     pub fn report(&self)->serde_json::Value{
         let store=self.store.lock().unwrap_or_else(|e|e.into_inner());
@@ -271,6 +279,26 @@ mod tests {
         assert_eq!(rows.iter().filter(|r|r.physical()&&r.visible(true)).count(),2);
         assert_eq!(rows.iter().filter(|r|r.visible(false)).count(),2);
     }
+    #[test]
+    fn idle_prune_retires_expired_rows_and_dead_observers(){
+        let fixture=Fixture::new();let index=FolderIndex::default();let cancel=AtomicBool::new(false);
+        fs::create_dir(fixture.0.join("child")).unwrap();
+        assert!(!index.has_retained_snapshots());
+        index.read(&fixture.0,&cancel,false).unwrap();
+        // On an unsupported provider no reusable observer is created.
+        let before=index.has_retained_snapshots();
+        if before{
+            assert!(index.report()["parents"].as_u64().unwrap()>0);
+            assert!(!index.store.lock().unwrap().observers.is_empty());
+        }
+        index.prune(Instant::now()+MAX_AGE+Duration::from_secs(1));
+        assert!(!index.has_retained_snapshots());
+        assert_eq!(index.report()["bytes"].as_u64(),Some(0));
+        assert!(index.store.lock().unwrap().observers.is_empty());
+        let _guard=index.store.lock().unwrap();
+        assert!(index.has_retained_snapshots(),"busy cache schedules another idle pass without blocking");
+    }
+
     #[test]
     fn direct_snapshot_reuses_only_current_identity_and_complete_reads(){
         let fixture=Fixture::new();let index=FolderIndex::default();let cancel=AtomicBool::new(false);

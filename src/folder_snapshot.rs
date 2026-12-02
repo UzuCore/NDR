@@ -209,6 +209,8 @@ pub struct State {
 #[derive(Clone,Copy,Default,Debug)]
 pub struct Revalidation {
     pub checked:usize,pub enumerated:usize,pub changed:usize,pub journal:bool,
+    /// Direct branch observations that could not be verified.
+    pub unreadable:usize,
     /// Cached parent/child metadata observations, not a Win32 syscall count.
     pub metadata_checks:usize,
 }
@@ -238,6 +240,9 @@ fn root_identity(root:&Path)->Option<folder_journal::Identity>{
 
 impl State {
     pub fn is_mft(&self)->bool{self.mft}
+    pub fn permits_restore(&self,root:&Path,allow_mft:bool,cancel:&AtomicBool)->bool{
+        !cancel.load(Ordering::Relaxed)&&(!self.mft||(allow_mft&&folder_journal::mft_cache_access(root,cancel)))
+    }
     pub fn has_complete_journal_proof(&self,tree:&Tree,partial:Option<&HashSet<usize>>,options:&ScanOptions)->bool{
         // If every covered parent has a proof, ordinary F5 can replay USN
         // and check only changes. Discontinuity still falls back to reads.
@@ -374,8 +379,8 @@ pub fn load_with_hint_progress(legacy:&Path,root:&Path,options:&ScanOptions,canc
     let mut restored=decode_snapshot(legacy,root,options,cancel,allow_mft)?;
     // Privileged MFT snapshots cannot be used as unverified search hints.
     if !restored.state.mft{hint(&restored.tree);}
-    reconcile_with_progress(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel,progress,None)?;
-    if restored.state.mft&&restored.partial.is_some(){return None;}
+    let stats=reconcile_with_progress(&mut restored.tree,&mut restored.partial,&mut restored.state,root,options,cancel,progress,None)?;
+    if restored.state.mft&&(restored.partial.is_some()||stats.unreadable!=0){return None;}
     Some(restored)
 }
 fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBool,allow_mft:bool)->Option<Restored>{
@@ -384,6 +389,9 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
     let mut bytes=Vec::new();fs::File::open(&file).ok()?.take((MAX_BYTES+1)as u64).read_to_end(&mut bytes).ok()?;
     if bytes.len()>MAX_BYTES{return None;}
     let data:Disk=serde_json::from_slice(&bytes).ok()?;
+    // Deserialization owns its strings. Do not retain the serialized file
+    // alongside the reconstructed tree and proof tables.
+    drop(bytes);
     if data.mft&&(!allow_mft||!folder_journal::mft_cache_access(root,cancel)){return None;}
     if data.version!=VERSION||data.root!=root||data.serial!=crate::native::volume_serial(root)
         ||data.show_hidden!=options.show_hidden||data.excluded!=rules(options)||data.max_level!=options.max_level
@@ -416,10 +424,10 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
         for &i in &known{if cancel.load(Ordering::Relaxed){return None;}tree.write_full_path(i,&mut path,&mut ancestors);paths.insert(path.clone());}
     }
     let mut state=State{root_identity:identity,cursor:data.cursor,mft:data.mft,..Default::default()};
-    let mut seen_stamps=HashSet::new();
+    state.stamps.reserve(data.stamps.len());
     for (path,stamp) in data.stamps{
-        if !paths.contains(&path)||!path.starts_with(root)||stamp.children.iter().any(|(name,_)|name.is_empty()||name=="."||name==".."||name.contains(['\\','/',':','\0'])){return None;}
-        if !seen_stamps.insert(path.clone()){return None;}
+        if !paths.remove(&path)||!path.starts_with(root)||stamp.children.iter().any(|(name,_)|name.is_empty()||name=="."||name==".."||name.contains(['\\','/',':','\0'])){return None;}
+        // Removing the coverage key also rejects duplicate proof paths.
         state.record(path,Some(stamp));
     }
     if cancel.load(Ordering::Relaxed){return None;}
@@ -557,7 +565,7 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
                 *partial=Some(covered);
             }
         }else{
-            state.forget(&path);failed=true;
+            state.forget(&path);failed=true;stats.unreadable+=1;
             // Preserve the last visible names, but revoke their verified
             // coverage. An explicit search/expand must retry this branch.
             let covered=partial.get_or_insert_with(||(0..tree.items.len()).filter(|&n|tree.is_live(n)&&options.max_level.is_none_or(|d|d==0||tree.items[n].level<d)).collect());
@@ -565,10 +573,15 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
         }
     }
     if cancel.load(Ordering::Relaxed){return None;}
-    let mut live=HashSet::with_capacity(if scope.is_none(){tree.count()}else{paths.len()});let mut at=scope.or(tree.root);
+    drop(audited);
+    drop(observed);
+    drop(paths);
+    let mut live=HashSet::with_capacity(state.stamps.len());let mut at=scope.or(tree.root);
     while let Some(i)=at{
         if cancel.load(Ordering::Relaxed){return None;}
-        tree.write_full_path(i,&mut scratch,&mut ancestors);live.insert(scratch.clone());at=tree.next_any(i);
+        tree.write_full_path(i,&mut scratch,&mut ancestors);
+        if state.stamps.contains_key(scratch.as_path()){live.insert(scratch.clone());}
+        at=tree.next_any(i);
         if let Some(level)=scope_level{at=at.filter(|&n|tree.items[n].level>level);}
     }
     if cancel.load(Ordering::Relaxed){return None;}
@@ -1190,6 +1203,25 @@ mod tests{
     }
 
     #[test]
+    fn disk_proof_path_consumption_rejects_duplicates_and_outside_coverage(){
+        let fixture=Fixture::new();let root=&fixture.root;let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        fs::create_dir(root.join("child")).unwrap();
+        let (tree,state)=build_fresh(root,&options,&cancel,&mut |_|{}).unwrap();
+        save(&tree,None,&state,&options,&fixture.legacy).unwrap();
+        let cache=file(&fixture.legacy);let original=fs::read(&cache).unwrap();
+        let mut data:Disk=serde_json::from_slice(&original).unwrap();
+        let duplicate=data.stamps.first().unwrap().clone();data.stamps.push(duplicate);
+        fs::write(&cache,serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(decode_snapshot(&fixture.legacy,root,&options,&cancel,true).is_none());
+        let mut data:Disk=serde_json::from_slice(&original).unwrap();
+        data.stamps[0].0=root.join("not-covered");
+        fs::write(&cache,serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(decode_snapshot(&fixture.legacy,root,&options,&cancel,true).is_none());
+        fs::write(&cache,original).unwrap();
+        assert!(decode_snapshot(&fixture.legacy,root,&options,&cancel,true).is_some());
+    }
+
+    #[test]
     fn replaced_root_cannot_reuse_same_path_persistent_membership(){
         let fixture=Fixture::new();let options=ScanOptions::default();let cancel=AtomicBool::new(false);
         fs::create_dir(fixture.root.join("original")).unwrap();
@@ -1213,6 +1245,7 @@ mod tests{
         let moved=fixture.base.join("temporarily-unavailable");fs::rename(&fixture.root,&moved).unwrap();
         let stats=reconcile(&mut tree,&mut complete,&mut state,&fixture.root,&options,&cancel).unwrap();
         assert!(stats.enumerated>0);
+        assert_eq!(stats.unreadable,stats.enumerated);
         assert_eq!(tree.to_lines(),lines,"failed observation erased retained data");
         assert!(complete.as_ref().unwrap().is_empty(),"failed branches still marked verified");
         assert_eq!(state.cursor,before_cursor,"failed reconciliation advanced journal cursor");
@@ -1320,6 +1353,10 @@ mod tests{
         state.mft=true;save(&tree,None,&state,&options,&fixture.legacy).unwrap();
         assert!(load_with_hint_mode(&fixture.legacy,root,&options,&cancel,false,&mut |_|panic!("privileged hint leaked")).is_none());
         assert!(state.is_mft());assert!(state.clone().is_mft());
+        assert!(!state.permits_restore(root,false,&cancel));
+        assert!(State::default().permits_restore(root,false,&cancel));
+        let stopped=AtomicBool::new(true);
+        assert!(!State::default().permits_restore(root,true,&stopped));
     }
     #[test]
     fn mft_materializer_checks_identity_and_preserves_normal_tree_filtering(){

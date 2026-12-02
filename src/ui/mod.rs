@@ -1732,7 +1732,8 @@ impl App {
             if self.skin_crumb_menu.is_none()&&!egui::Popup::is_any_open(ctx){self.crumb_cache.prune_idle(now);}
             self.folder_size_prune_at = now;
         }
-        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||!self.crumb_cache.is_empty()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
+        if !self.folder_size_cache.is_empty()||!self.tree_cache.is_empty()||!self.crumb_cache.is_empty()
+            ||ndr::folder_index::shared().has_retained_snapshots()||self.panes.iter().any(|pane|pane.remote.is_some()||!pane.remote_tabs.is_empty()) {
             ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(self.folder_size_prune_at.elapsed()));
         }
         let mut auth_panes = std::mem::take(&mut self.auth_pending);
