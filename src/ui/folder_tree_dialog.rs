@@ -674,11 +674,13 @@ pub(super) struct SearchFolder {
     due:Option<Instant>,
     matches:Vec<usize>,
     focus_when_ready:bool,
+    model_changed:bool,
 }
 impl SearchFolder {
     pub(super) fn with_query(query:String)->Self{Self{query,..Default::default()}}
     fn schedule(&mut self,tree:&Tree,now:Instant,immediate:bool){
         let query=normalized_query(&self.query);
+        let model_changed=std::mem::take(&mut self.model_changed);
         if query==self.active_query{
             if immediate{
                 if self.work.is_some(){self.due=Some(now);}
@@ -699,7 +701,9 @@ impl SearchFolder {
             else{vec![self.active_query.clone()]};
         let candidates=if narrow{SearchCandidates::Matches{ids:old_matches,next:0}}else{SearchCandidates::Tree(tree.root)};
         self.work=Some(SearchWork{candidates,terms,path_mode,path:PathBuf::new(),ancestors:Vec::new(),ascii_lower:String::new()});
-        self.due=Some(now+if immediate{Duration::ZERO}else{SEARCH_DEBOUNCE});
+        // A committed tree update is not a typing event. Reapply the
+        // current query immediately, still using the bounded frame budget.
+        self.due=Some(now+if immediate||model_changed{Duration::ZERO}else{SEARCH_DEBOUNCE});
     }
     /// Incrementally search a stable tree. Bound both node count and
     /// elapsed time, checking the timer in small groups of nodes. Never
@@ -747,6 +751,7 @@ impl SearchFolder {
     fn invalidate_model(&mut self){
         // Node IDs and matches belong to the previous immutable model.
         // Keep the user's query, but never accept a stale row index.
+        self.model_changed=true;
         self.active_query.clear();self.work=None;self.due=None;self.matches.clear();
         self.results.clear();self.selected=None;self.top_result=0;self.list_focus=false;
     }
@@ -3231,6 +3236,14 @@ pub(super) fn folder_tree_ui(ui: &mut egui::Ui, form: &mut FolderTreeForm, langu
             form.select_search_result(&path);
         }else if close{form.close_search();}
         else if read_missing{form.read_missing_for_search();}
+        else if keys.iter().any(|(key,m)|*key==egui::Key::F5&&!m.ctrl&&!m.alt&&!m.shift){
+            // The search popup is modal for selection, not for refresh.
+            // Forward F5 to the same tree refresh used by the parent.
+            // Keep the popup/query alive and let model commits invalidate
+            // its results; an in-flight refresh coalesces another F5.
+            form.refresh_incremental();
+            ui.ctx().request_repaint();
+        }
         return None;
     }
     if scanning {
@@ -4729,6 +4742,86 @@ mod tests {
         assert_eq!(search.results,["D:\\needle-one"]);assert!(!search.list_focus);
         assert!(!search.pending());
         drop(form);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f10_search_popup_f5_refreshes_shared_tree_and_live_results(){
+        for complete in [false,true]{
+            let owned=owned_root(if complete{"search-f5-complete"}else{"search-f5-partial"});
+            let drive=owned.join("drive");let profile=owned.join("profile");
+            let a=drive.join("a");
+            let old=a.join("old-needle");let new=a.join("new-needle");
+            fs::create_dir_all(&old).unwrap();
+            fs::create_dir_all(drive.join("b/unseen/deep")).unwrap();
+            let mut form=lazy_form(&drive,&profile);
+            let target=Some(a.to_string_lossy().into_owned());
+            if complete{form.start_scan(None,target);}else{form.start_scan_cached(None,target,true);}
+            wait_scan(&mut form);wait_validation(&mut form);
+            assert_eq!(form.partial.is_none(),complete);
+            let ctx=egui::Context::default();
+            let mut fonts=egui::FontDefinitions::default();
+            let proportional=fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(egui::FontFamily::Name(crate::ui::TREE_FONT_FAMILY.into()),proportional);
+            ctx.set_fonts(fonts);
+            let lang=compat::Language::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages"),"ko");
+            let colors=TreeColors::read(&ndr::settings::Settings::default());
+            let paint=|form:&mut FolderTreeForm,events:Vec<egui::Event>|{
+                let raw=egui::RawInput{events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0))),..Default::default()};
+                let _=ctx.run(raw,|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
+                    assert!(folder_tree_ui(ui,form,&lang,&colors,egui::vec2(850.0,620.0),true,&[]).is_none());
+                });});
+            };
+            let key=|key,pressed|egui::Event::Key{key,physical_key:None,pressed,repeat:false,modifiers:egui::Modifiers::NONE};
+            form.open_search();paint(&mut form,vec![]);paint(&mut form,vec![]);
+            paint(&mut form,vec![egui::Event::Text("needle".into())]);
+            form.search.as_mut().unwrap().due=Some(Instant::now());
+            paint(&mut form,vec![]);
+            assert_eq!(form.search.as_ref().unwrap().query,"needle");
+            assert_eq!(form.search.as_ref().unwrap().results.len(),1);
+            assert_eq!(Path::new(&form.search.as_ref().unwrap().results[0]),old);
+            if complete{
+                // F5 must work with focus in the results as well as the edit.
+                paint(&mut form,vec![key(egui::Key::ArrowDown,true)]);
+                paint(&mut form,vec![key(egui::Key::ArrowDown,false)]);
+                assert!(form.search.as_ref().unwrap().list_focus);
+            }else{
+                assert!(ctx.memory(|m|m.has_focus(egui::Id::new("ndr-tree-search-text"))));
+            }
+            let address=form.address.clone();
+            fs::rename(&old,&new).unwrap();
+            paint(&mut form,vec![key(egui::Key::F5,true)]);
+            assert!(form.scan.as_ref().is_some_and(|s|s.incremental_refresh&&s.preview_ready));
+            assert_eq!(form.search.as_ref().unwrap().query,"needle");
+            paint(&mut form,vec![key(egui::Key::F5,false)]);
+            let deadline=Instant::now()+Duration::from_secs(15);
+            while form.scan.is_some(){
+                assert!(Instant::now()<deadline,"F5 refresh timeout");
+                paint(&mut form,vec![]);thread::sleep(Duration::from_millis(1));
+            }
+            // The same frame that publishes the new tree reapplies the query.
+            let search=form.search.as_ref().unwrap();
+            assert_eq!(search.query,"needle");assert!(!search.pending());
+            assert_eq!(search.results.len(),1);assert_eq!(Path::new(&search.results[0]),new);
+            assert_eq!(form.address,address);
+            assert!(form.tree.find_path(&old.to_string_lossy()).is_none());
+            assert!(form.tree.find_path(&new.to_string_lossy()).is_some());
+            assert_eq!(form.partial.is_none(),complete);
+            if !complete{assert!(form.tree.find_path(&drive.join("b/unseen").to_string_lossy()).is_none());}
+            // A no-op F5 leaves the committed model and search rows intact.
+            let ptr=form.tree.items.as_ptr();let results=search.results.clone();
+            paint(&mut form,vec![key(egui::Key::F5,true)]);
+            assert!(form.scan.as_ref().is_some_and(|s|s.incremental_refresh));
+            paint(&mut form,vec![key(egui::Key::F5,false)]);
+            let deadline=Instant::now()+Duration::from_secs(15);
+            while form.scan.is_some(){
+                assert!(Instant::now()<deadline,"no-op refresh timeout");
+                paint(&mut form,vec![]);thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(form.tree.items.as_ptr(),ptr);
+            assert_eq!(form.search.as_ref().unwrap().results,results);
+            assert_eq!(form.search.as_ref().unwrap().query,"needle");
+            drop(form);fs::remove_dir_all(owned).unwrap();
+        }
     }
 
     #[test]
