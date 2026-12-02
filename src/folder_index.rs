@@ -60,6 +60,7 @@ pub struct FolderIndex {
     hits:AtomicU64,
     reads:AtomicU64,
     observer_opens:AtomicU64,
+    prune_pending:AtomicBool,
 }
 pub fn shared()->&'static FolderIndex{
     static INDEX:OnceLock<FolderIndex>=OnceLock::new();
@@ -231,6 +232,18 @@ impl FolderIndex {
     /// observations even when the main panel has no shell/tree cache.
     pub fn has_retained_snapshots(&self)->bool{
         self.store.try_lock().map_or(true,|store|!store.entries.is_empty())
+    }
+    /// Closing a retired observer may wait for cancellation of an
+    /// overlapped kernel read. Keep it off the UI thread and coalesce idle
+    /// maintenance; a worker blocked on the provider cannot spawn others.
+    pub fn schedule_prune(&'static self,now:Instant){
+        if !self.has_retained_snapshots()||self.prune_pending.swap(true,Ordering::AcqRel){return;}
+        if std::thread::Builder::new().name("ndr-folder-idle-prune".into()).spawn(move||{
+            struct Reset<'a>(&'a AtomicBool);
+            impl Drop for Reset<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+            let _reset=Reset(&self.prune_pending);
+            self.prune(now);
+        }).is_err(){self.prune_pending.store(false,Ordering::Release);}
     }
     pub fn prune(&self,now:Instant){
         let mut retired=Vec::new();

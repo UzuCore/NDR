@@ -1589,7 +1589,7 @@ impl App {
     /// Keep active/visible shell branches, but bound disposable closed
     /// observations. No changes to the Windows Shell namespace semantics.
     pub(super) fn prune_closed_tree_cache(&mut self){
-        ndr::folder_index::shared().prune(Instant::now());
+        ndr::folder_index::shared().schedule_prune(Instant::now());
         use ndr::shell_tree::key_identity;
         self.tree_cache_fetched.retain(|key,_|self.tree_cache.contains_key(key));
         if self.tree_cache.is_empty(){return}

@@ -527,6 +527,11 @@ impl Tree {
     /// A worker provides a complete sorted direct-child snapshot. Preserve
     /// IDs of surviving nodes and never follow reparse points from cached data.
     pub fn reconcile_children(&mut self,parent:usize,names:Vec<String>)->Option<bool>{
+        self.reconcile_children_with_renames(parent,names).map(|(changed,_)|changed)
+    }
+    /// Also report exact-spelling edits of retained IDs. New and retired
+    /// nodes do not change any other live item's full path.
+    pub(crate) fn reconcile_children_with_renames(&mut self,parent:usize,names:Vec<String>)->Option<(bool,bool)>{
         use std::collections::{HashMap, HashSet};
         if !self.is_live(parent)||self.items[parent].level>=99{return None}
         // Most observations are identical. Avoid the temporary index,
@@ -534,7 +539,7 @@ impl Tree {
         // Strictly ordered names also exclude ambiguous case-folded ties.
         if names.windows(2).all(|pair|name_order(&pair[0],&pair[1]).is_lt())
             && self.children(parent).map(|i|self.items[i].name.as_str()).eq(names.iter().map(String::as_str)){
-            return Some(false)
+            return Some((false,false))
         }
         let existing:Vec<_>=self.children(parent).collect();
         if names.windows(2).all(|pair|name_order(&pair[0],&pair[1]).is_lt())
@@ -544,10 +549,10 @@ impl Tree {
         let mut by_name:HashMap<String,usize>=existing.iter().map(|&i|(self.items[i].name.to_lowercase(),i)).collect();
         if by_name.len()!=existing.len(){return None;}
         let mut ordered=Vec::with_capacity(names.len());
-        let mut changed=false;
+        let mut changed=false;let mut renamed=false;
         for name in names{
             let i=if let Some(i)=by_name.remove(&name.to_lowercase()){
-                if self.items[i].name!=name{self.items[i].name=name;changed=true;}
+                if self.items[i].name!=name{self.items[i].name=name;changed=true;renamed=true;}
                 i
             }else{
                 changed=true;
@@ -568,16 +573,16 @@ impl Tree {
             self.items[parent].child=ordered.first().copied();
             for (n,&i) in ordered.iter().enumerate(){self.items[i].next=ordered.get(n+1).copied();}
         }
-        Some(changed)
+        Some((changed,renamed))
     }
 
     /// Sorted physical names and existing links form two monotonic streams.
     /// A real update needs no per-sibling hash keys or retained-ID set.
-    fn merge_children(&mut self,parent:usize,existing:Vec<usize>,names:Vec<String>)->Option<bool>{
+    fn merge_children(&mut self,parent:usize,existing:Vec<usize>,names:Vec<String>)->Option<(bool,bool)>{
         use std::cmp::Ordering::{Less,Equal,Greater};
         let mut old=existing.iter().copied().peekable();
         let mut ordered=Vec::with_capacity(names.len());
-        let mut retired=Vec::new();let mut changed=false;
+        let mut retired=Vec::new();let mut changed=false;let mut renamed=false;
         for name in names{
             loop{
                 let Some(i)=old.peek().copied()else{break};
@@ -587,7 +592,7 @@ impl Tree {
             let i=match old.peek().copied().map(|i|name_order(&self.items[i].name,&name)){
                 Some(Equal)=>{
                     let i=old.next().unwrap();
-                    if self.items[i].name!=name{self.items[i].name=name;changed=true;}
+                    if self.items[i].name!=name{self.items[i].name=name;changed=true;renamed=true;}
                     i
                 }
                 Some(Greater)|None=>{
@@ -616,7 +621,7 @@ impl Tree {
             self.items[parent].child=ordered.first().copied();
             for (n,&i) in ordered.iter().enumerate(){self.items[i].next=ordered.get(n+1).copied();}
         }
-        Some(changed)
+        Some((changed,renamed))
     }
 
     /// A warm open revalidates only the chosen ancestor chain and direct
@@ -1223,9 +1228,10 @@ mod tests {
         let retired=tree.find_path("C:\\Beta\\retired").unwrap();
         let delta=tree.find_path("C:\\Delta").unwrap();
         let before=tree.to_lines();
-        assert_eq!(tree.reconcile_children(parent,["Alpha","Beta","Delta","Omega"].map(str::to_owned).to_vec()),Some(false));
+        assert_eq!(tree.reconcile_children_with_renames(parent,["Alpha","Beta","Delta","Omega"].map(str::to_owned).to_vec()),Some((false,false)));
         assert_eq!(tree.to_lines(),before);
-        assert_eq!(tree.reconcile_children(parent,["alpha","Charlie","Delta","Omega","Zulu"].map(str::to_owned).to_vec()),Some(true));
+        assert_eq!(tree.reconcile_children_with_renames(parent,["Alpha","Charlie","Delta","Omega"].map(str::to_owned).to_vec()),Some((true,false)));
+        assert_eq!(tree.reconcile_children_with_renames(parent,["alpha","Charlie","Delta","Omega","Zulu"].map(str::to_owned).to_vec()),Some((true,true)));
         tree.assign_rows();
         assert_eq!(tree.find_path("C:\\alpha"),Some(alpha));
         assert_eq!(tree.find_path("C:\\alpha\\child"),Some(child));

@@ -331,6 +331,28 @@ struct Disk {
     lines:Vec<folder_tree::Line>,known:Vec<usize>,complete:bool,stamps:Vec<(PathBuf,Stamp)>,
     #[serde(default)] mft:bool,
 }
+// Keep the v3 wire representation, but borrow the large immutable strings
+// and proofs while writing instead of cloning them into a second snapshot.
+#[derive(Serialize)]
+struct DiskView<'a>{
+    version:u32,root:&'a Path,serial:Option<u32>,show_hidden:bool,excluded:Vec<String>,max_level:Option<usize>,
+    root_identity:Option<folder_journal::Identity>,cursor:Option<&'a folder_journal::Cursor>,
+    lines:Vec<(bool,usize,&'a str)>,known:Vec<usize>,complete:bool,stamps:Vec<(&'a Path,&'a Stamp)>,mft:bool,
+}
+struct LimitedWrite<W>{inner:W,remaining:usize}
+impl<W:std::io::Write> std::io::Write for LimitedWrite<W>{
+    fn write(&mut self,buf:&[u8])->std::io::Result<usize>{
+        if buf.len()>self.remaining{return Err(std::io::Error::other("folder coverage byte limit"));}
+        let written=self.inner.write(buf)?;self.remaining-=written;Ok(written)
+    }
+    fn flush(&mut self)->std::io::Result<()>{self.inner.flush()}
+}
+fn write_disk(writer:impl std::io::Write,data:&impl Serialize,limit:usize)->std::io::Result<()>{
+    use std::io::Write;
+    let mut writer=LimitedWrite{inner:std::io::BufWriter::with_capacity(64*1024,writer),remaining:limit};
+    serde_json::to_writer(&mut writer,data).map_err(std::io::Error::other)?;
+    writer.flush()
+}
 fn rules(options:&ScanOptions)->Vec<String>{
     let mut result:Vec<_>=options.excluded.iter().map(|s|s.trim_end_matches('\\').to_lowercase()).collect();
     result.sort_unstable();result.dedup();result
@@ -350,19 +372,17 @@ pub fn save(tree:&Tree,partial:Option<&HashSet<usize>>,state:&State,options:&Sca
             known.push(lines.len());
             if !state.stamps.is_empty(){
                 tree.write_full_path(i,&mut path,&mut ancestors);
-                if let Some(stamp)=state.stamps.get(&path){stamps.push((path.clone(),stamp.clone()));}
+                if let Some((key,stamp))=state.stamps.get_key_value(&path){stamps.push((key.as_path(),stamp));}
             }
         }
-        lines.push((item.expanded,item.level,item.name.clone()));at=tree.next_any(i);
+        lines.push((item.expanded,item.level,item.name.as_str()));at=tree.next_any(i);
     }
     if known.len()>MAX_COVERED_PARENTS{return Err("folder coverage parent limit".into());}
-    let data=Disk{version:VERSION,serial:crate::native::volume_serial(&root),root,show_hidden:options.show_hidden,excluded:rules(options),max_level:options.max_level,
-        root_identity:state.root_identity,cursor:state.cursor.clone(),lines,known,complete:partial.is_none(),stamps,mft:state.mft};
-    let bytes=serde_json::to_vec(&data).map_err(|e|e.to_string())?;
-    if bytes.len()>MAX_BYTES{return Err("folder coverage byte limit".into());}
+    let data=DiskView{version:VERSION,serial:crate::native::volume_serial(&root),root:&root,show_hidden:options.show_hidden,excluded:rules(options),max_level:options.max_level,
+        root_identity:state.root_identity,cursor:state.cursor.as_ref(),lines,known,complete:partial.is_none(),stamps,mft:state.mft};
     let file=file(legacy);crate::cache::prepare(file.parent().ok_or("invalid cache path")?)?;
     crate::fsops::ensure_plain_path(&file)?;
-    crate::settings::atomic_write(&file,&bytes)
+    crate::settings::atomic_write_with(&file,|writer|write_disk(writer,&data,MAX_BYTES))
 }
 
 pub struct Restored { pub tree:Tree,pub partial:Option<HashSet<usize>>,pub state:State }
@@ -405,7 +425,7 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
     if data.known.iter().any(|&i|i>=data.lines.len())||!data.known.windows(2).all(|w|w[0]<w[1]){return None;}
     let tree=Tree::from_owned_lines(data.lines)?;
     if !tree.unique_sorted_siblings(){return None;}
-    let known:HashSet<_>=data.known.into_iter().collect();
+    let known:HashSet<_>=data.known.iter().copied().collect();
     if data.complete{
         // The complete marker is meaningful only when every enumerable
         // parent has recorded coverage. A partial file cannot acquire full
@@ -416,18 +436,28 @@ fn decode_snapshot(legacy:&Path,root:&Path,options:&ScanOptions,cancel:&AtomicBo
         for i in expected{count+=1;if !known.contains(&i){return None;}}
         if known.len()!=count{return None;}
     }
-    // No expensive full-path projection when no proof was retained.
-    let mut paths=HashSet::new();
+    // Borrow existing disk proof keys. Reconstruct paths in original node
+    // order and consume matching keys; no duplicate path strings are needed.
     if !data.stamps.is_empty(){
+        let mut paths=HashSet::with_capacity(data.stamps.len());
+        for (path,stamp) in &data.stamps{
+            if cancel.load(Ordering::Relaxed)||!path.starts_with(root)
+                ||stamp.children.iter().any(|(name,_)|name.is_empty()||name=="."||name==".."||name.contains(['\\','/',':','\0']))
+                ||!paths.insert(path.as_path()){return None;}
+        }
         let mut path=PathBuf::new();let mut ancestors=Vec::new();
-        paths.reserve(known.len());
-        for &i in &known{if cancel.load(Ordering::Relaxed){return None;}tree.write_full_path(i,&mut path,&mut ancestors);paths.insert(path.clone());}
+        for &i in &data.known{
+            if cancel.load(Ordering::Relaxed){return None;}
+            tree.write_full_path(i,&mut path,&mut ancestors);paths.remove(path.as_path());
+            if paths.is_empty(){break;}
+        }
+        if !paths.is_empty(){return None;}
     }
+    drop(data.known);
     let mut state=State{root_identity:identity,cursor:data.cursor,mft:data.mft,..Default::default()};
     state.stamps.reserve(data.stamps.len());
     for (path,stamp) in data.stamps{
-        if !paths.remove(&path)||!path.starts_with(root)||stamp.children.iter().any(|(name,_)|name.is_empty()||name=="."||name==".."||name.contains(['\\','/',':','\0'])){return None;}
-        // Removing the coverage key also rejects duplicate proof paths.
+        if cancel.load(Ordering::Relaxed){return None;}
         state.record(path,Some(stamp));
     }
     if cancel.load(Ordering::Relaxed){return None;}
@@ -528,17 +558,17 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
     // Reuse the same read-only parent observations for the child-attribute
     // audit. Bound parallel readers to confirmed non-seeking local media.
     let audited=if width>1{Some(audit_cached_stamps(&paths,state,&dirty,cancel,journal,observed.as_ref()?,width)?)}else{None};
+    let mut spelling_changed=false;
     for (index,(i,old_path)) in paths.iter().enumerate(){
         if cancel.load(Ordering::Relaxed){return None;}
         let i=*i;
         // IDs survive reconciliation. Repeated find_path calls would scan
         // a wide sibling list once for every parent, producing O(N^2) work.
         if !tree.is_live(i){state.forget(old_path);continue;}
-        // Before the first membership change, the collected preorder
-        // path is still exact. After a change, case-only renames can retain
-        // IDs, so reconstruct paths and invalidate observations for renamed
-        // descendants rather than applying a proof to the old spelling.
-        let path=if stats.changed==0{old_path.as_path()}else{
+        // Adds/removes preserve all surviving paths. Only case-spelling
+        // changes of a retained item can invalidate a collected descendant
+        // path. Reconstruct after that event, not after every membership edit.
+        let path=if !spelling_changed{old_path.as_path()}else{
             tree.write_full_path(i,&mut scratch,&mut ancestors);scratch.as_path()
         };
         let renamed=path!=old_path;
@@ -554,7 +584,8 @@ fn reconcile_with_progress(tree:&mut Tree,partial:&mut Option<HashSet<usize>>,st
         progress(&path);
         if let Some((names,stamp))=read_branch(path,options,cancel,true){
             let before=tree.items.len();
-            let changed=tree.reconcile_children(i,names)?;
+            let (changed,renamed)=tree.reconcile_children_with_renames(i,names)?;
+            spelling_changed|=renamed;
             if changed{stats.changed+=1;}
             state.record(path.to_owned(),stamp);
             if let Some(known)=partial.as_mut(){for n in before..tree.items.len(){tree.items[n].expanded=false;}known.insert(i);}
@@ -1200,6 +1231,22 @@ mod tests{
         assert!(load(&fixture.legacy,&fixture.root.join("unknown"),&options,&cancel).is_none(),"different root");
         fs::write(&cache,b"{broken cache").unwrap();
         assert!(load(&fixture.legacy,&fixture.root,&options,&cancel).is_none(),"malformed file");
+    }
+
+    #[test]
+    fn streaming_snapshot_preserves_v3_wire_bytes_and_atomic_limit(){
+        let fixture=Fixture::new();let options=ScanOptions::default();let cancel=AtomicBool::new(false);
+        fs::create_dir_all(fixture.root.join("child/sub")).unwrap();
+        let (tree,state)=build_fresh(&fixture.root,&options,&cancel,&mut |_|{}).unwrap();
+        save(&tree,None,&state,&options,&fixture.legacy).unwrap();
+        let cache=file(&fixture.legacy);let original=fs::read(&cache).unwrap();
+        let disk:Disk=serde_json::from_slice(&original).unwrap();
+        assert_eq!(serde_json::to_vec(&disk).unwrap(),original);
+        assert!(crate::settings::atomic_write_with(&cache,|w|write_disk(w,&disk,original.len()-1)).is_err());
+        assert_eq!(fs::read(&cache).unwrap(),original);
+        let mut exact=Vec::new();write_disk(&mut exact,&disk,original.len()).unwrap();
+        assert_eq!(exact,original);
+        assert!(load(&fixture.legacy,&fixture.root,&options,&cancel).is_some());
     }
 
     #[test]

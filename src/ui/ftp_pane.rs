@@ -292,11 +292,14 @@ impl CachedPaneFs {
         let fetched=Instant::now();
         let epoch=self.inner.browse_epoch();
         let result=self.inner.list_browse_cancel(path,false,cancel);
-        if result.is_err()||epoch!=self.inner.browse_epoch(){self.clear();}
+        let same_session=epoch==self.inner.browse_epoch();
+        if result.is_err()||!same_session{self.clear();}
         else if let Some(at)=self.listings.iter().position(|entry|entry.path==path){self.remove(at);}
         let rows=result?;
         if cancel.load(Ordering::Relaxed){return Err("Operation cancelled".into());}
-        self.remember(path,rows.clone(),fetched);
+        // A request crossing a reconnect may return a valid listing to
+        // its caller, but cannot seed the new session's navigation cache.
+        if same_session&&epoch==self.inner.browse_epoch(){self.remember(path,rows.clone(),fetched);}
         Ok(rows)
     }
     fn remember(&mut self, path: &str, rows: Arc<[RemoteEntry]>, fetched: Instant) {
@@ -417,7 +420,7 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
         fn set_browse_context(&mut self,_:&str){self.1.store(true,Ordering::Relaxed);}
         fn pwd(&mut self)->Result<String,String>{unreachable!()}
         fn change_directory(&mut self,_:&str,_:&str)->Result<(String,Option<String>),String>{unreachable!()}
-        fn list(&mut self,_:&str)->Result<Vec<RemoteEntry>,String>{unreachable!()}
+        fn list(&mut self,_:&str)->Result<Vec<RemoteEntry>,String>{self.0.fetch_add(1,Ordering::Relaxed);Ok(vec![RemoteEntry{name:"reconnected".into(),..Default::default()}])}
         fn download(&mut self,_:&str,_:&Path,_:&AtomicBool,_:&mut dyn FnMut(&str,&str,&ndr::remote::ConflictInfo)->ConflictChoice,_:&mut dyn FnMut(TransferProgress))->Result<(),String>{unreachable!()}
         fn upload(&mut self,_:&Path,_:&str,_:&AtomicBool,_:&mut dyn FnMut(&str,&str,&ndr::remote::ConflictInfo)->ConflictChoice,_:&mut dyn FnMut(TransferProgress))->Result<(),String>{unreachable!()}
         fn mkdir(&mut self,_:&str)->Result<(),String>{unreachable!()}
@@ -456,6 +459,10 @@ fn batch452_remote_browse_cache_enforces_age_and_budget() {
     // The cancellation can arrive while setting the cached log context.
     assert!(cache.list_browse_cancel("/first",true,&cancelled).is_err());
     assert!(cancelled.load(Ordering::Relaxed));
+    cancelled.store(false,Ordering::Relaxed);
+    let fetched=cache.list_browse_cancel("/reconnect",false,&cancelled).unwrap();
+    assert_eq!(fetched[0].name,"reconnected");
+    assert!(cache.hit("/reconnect",Instant::now()).is_none(),"cross-session listing seeded the new cache");
     cache.remember_at("/slow",rows.clone(),now,now+BROWSE_TTL);
     assert!(cache.listings.is_empty());assert_eq!(cache.bytes,0);
 }
