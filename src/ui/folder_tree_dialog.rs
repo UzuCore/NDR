@@ -64,6 +64,71 @@ impl Drop for TreeScan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualRefreshKind {
+    Tree,
+    Branch,
+    Full,
+}
+impl ManualRefreshKind {
+    fn shortcut(self) -> &'static str {
+        match self {
+            Self::Tree => "F5",
+            Self::Branch => "F6",
+            Self::Full => "Ctrl+F5",
+        }
+    }
+    fn from_key(key: egui::Key, m: egui::Modifiers) -> Option<Self> {
+        if m.shift {
+            return None;
+        }
+        match (key, m.ctrl, m.alt) {
+            (egui::Key::F5, false, false) | (egui::Key::F, false, true) => Some(Self::Tree),
+            (egui::Key::F6, false, false) | (egui::Key::S, false, true) => Some(Self::Branch),
+            (egui::Key::F5, true, false) => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualRefreshOutcome {
+    Done,
+    Failed,
+    Cancelled,
+}
+#[derive(Clone, Copy, Debug)]
+struct ManualRefresh {
+    kind: ManualRefreshKind,
+    finished: Option<(ManualRefreshOutcome, Instant)>,
+}
+
+/// Coalesce whole-tree requests and the latest explicitly selected branch
+/// independently. F6 may extend beyond the configured F5 depth.
+#[derive(Default)]
+struct RefreshQueue {
+    tree: bool,
+    branch: Option<String>,
+}
+impl RefreshQueue {
+    fn push(&mut self, scope: Option<String>) {
+        if let Some(branch) = scope {
+            self.branch = Some(branch);
+        } else {
+            self.tree = true;
+        }
+    }
+    fn pop(&mut self) -> Option<Option<String>> {
+        if std::mem::take(&mut self.tree) {
+            Some(None)
+        } else {
+            self.branch.take().map(Some)
+        }
+    }
+    fn is_empty(&self) -> bool {
+        !self.tree && self.branch.is_none()
+    }
+}
+
 type Observations = HashMap<PathBuf, Instant>;
 
 struct TreeLoad {
@@ -827,8 +892,9 @@ pub(super) struct FolderTreeForm {
     /// The opened folder per drive (+0x348, red text).
     pub opened: Vec<String>,
     pub scan: Option<TreeScan>,
-    // At most one deferred refresh; a whole-tree refresh subsumes a scope.
-    queued_refresh: Option<Option<String>>,
+    queued_refresh: RefreshQueue,
+    // Parent-owned feedback, including when the search overlay is open.
+    manual_refresh: Option<ManualRefresh>,
     pub options: ScanOptions,
     pub column: f32,
     pub(super) font_size: f32,
@@ -1241,7 +1307,8 @@ impl FolderTreeForm {
             find_work: None,
             opened,
             scan: None,
-            queued_refresh: None,
+            queued_refresh: RefreshQueue::default(),
+            manual_refresh: None,
             options: ScanOptions {
                 show_hidden: settings.flag("ShowHiddenFoldersInTree", false),
                 excluded,
@@ -1379,7 +1446,8 @@ impl FolderTreeForm {
         self.clear_quick_find();
         self.cancel_validation();
         self.scan = None;
-        self.queued_refresh = None;
+        self.queued_refresh = RefreshQueue::default();
+        self.manual_refresh = None;
         self.after_full = None;
         if self.tree.is_empty() || self.cache_file.is_none() {
             self.auto = AutoRefresh::default();
@@ -1523,7 +1591,7 @@ impl FolderTreeForm {
         }
         self.auto = AutoRefresh::default();
         self.cancel_validation();
-        self.queued_refresh = None;
+        self.queued_refresh = RefreshQueue::default();
         if let Some(old) = self.scan.take() {
             old.cancel.store(true, Ordering::Relaxed);
         }
@@ -2148,30 +2216,68 @@ impl FolderTreeForm {
         self.refresh_scope(None);
     }
 
+    /// A single entry point for keyboard, menu, and search-overlay refresh.
+    /// Capture the requested branch before an initial scan finishes.
+    fn request_manual_refresh(&mut self, kind: ManualRefreshKind) {
+        self.manual_refresh = Some(ManualRefresh {
+            kind,
+            finished: None,
+        });
+        self.clear_quick_find();
+        let target = self
+            .focused
+            .filter(|&i| self.tree.is_live(i))
+            .map(|i| self.tree.full_path(i))
+            .or_else(|| self.scan.as_ref().and_then(|s| s.then_path.clone()))
+            .or_else(|| self.opened_path())
+            .or_else(|| (!self.drive.is_empty()).then(|| self.drive.clone()));
+        match kind {
+            ManualRefreshKind::Tree => self.refresh_incremental(),
+            ManualRefreshKind::Branch => {
+                if let Some(path) = target {
+                    self.refresh_scope(Some(path));
+                }
+            }
+            ManualRefreshKind::Full => self.start_scan(None, target),
+        }
+        if self.scan.is_none() && self.queued_refresh.is_empty() {
+            self.finish_manual_refresh(ManualRefreshOutcome::Failed);
+        }
+        if let Some(ctx) = &self.wake {
+            ctx.request_repaint();
+        }
+    }
+
+    fn finish_manual_refresh(&mut self, outcome: ManualRefreshOutcome) {
+        if let Some(refresh) = self
+            .manual_refresh
+            .as_mut()
+            .filter(|r| r.finished.is_none())
+        {
+            refresh.finished = Some((outcome, Instant::now()));
+        }
+    }
+
     fn refresh_scope(&mut self, scope: Option<String>) {
         self.clear_quick_find();
         if self.scan.is_some() {
-            self.queued_refresh = Some(
-                if matches!(self.queued_refresh, Some(None)) || scope.is_none() {
-                    None
-                } else {
-                    scope
-                },
-            );
+            self.queued_refresh.push(scope);
             return;
         }
-        self.queued_refresh = None;
-        if self.disk_hint {
+        // A warm restore can start another worker before queued requests
+        // are dispatched. Never discard those requests during restoration.
+        if self.disk_hint || self.tree.is_empty() {
             let selected = self
                 .focused
+                .filter(|&i| self.tree.is_live(i))
                 .map(|i| self.tree.full_path(i))
+                .or_else(|| scope.clone())
                 .or_else(|| self.opened_path());
+            let pending = std::mem::take(&mut self.queued_refresh);
             self.start_scan_cached(None, selected, true);
-            return;
-        }
-        if self.tree.is_empty() {
-            if scope.is_none() {
-                self.start_scan_cached(None, self.opened_path(), true);
+            self.queued_refresh = pending;
+            if scope.is_some() {
+                self.queued_refresh.push(scope);
             }
             return;
         }
@@ -2352,9 +2458,15 @@ impl FolderTreeForm {
     pub(super) fn poll_scan(&mut self) -> bool {
         let changed = self.poll_scan_inner();
         if self.scan.is_none() {
-            if let Some(scope) = self.queued_refresh.take() {
+            if let Some(scope) = self.queued_refresh.pop() {
                 self.refresh_scope(scope);
+                if self.scan.is_none() {
+                    self.finish_manual_refresh(ManualRefreshOutcome::Failed);
+                }
                 return true;
+            }
+            if changed {
+                self.finish_manual_refresh(ManualRefreshOutcome::Done);
             }
         }
         changed
@@ -2376,8 +2488,9 @@ impl FolderTreeForm {
             .is_some_and(|s| s.cancel.load(Ordering::Relaxed))
         {
             self.scan = None;
-            self.queued_refresh = None;
+            self.queued_refresh = RefreshQueue::default();
             self.after_full = None;
+            self.finish_manual_refresh(ManualRefreshOutcome::Cancelled);
             if self.tree.is_empty() {
                 self.tree = Tree::with_root(&self.drive);
                 self.tree.assign_rows();
@@ -2407,8 +2520,16 @@ impl FolderTreeForm {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.scan = None;
-                self.queued_refresh = None;
                 self.after_full = None;
+                // Do not retry a failed disk-hint reconciliation forever.
+                // No scoped request can safely use that unverified model.
+                if self.disk_hint {
+                    self.queued_refresh = RefreshQueue::default();
+                }
+                // A later queued request must survive an earlier failed scan.
+                if self.queued_refresh.is_empty() {
+                    self.finish_manual_refresh(ManualRefreshOutcome::Failed);
+                }
                 if self.tree.is_empty() {
                     self.tree = Tree::with_root(&self.drive);
                     self.tree.assign_rows();
@@ -2421,7 +2542,8 @@ impl FolderTreeForm {
         if preview {
             if scan.cancel.load(Ordering::Relaxed) {
                 self.scan = None;
-                self.queued_refresh = None;
+                self.queued_refresh = RefreshQueue::default();
+                self.finish_manual_refresh(ManualRefreshOutcome::Cancelled);
                 return true;
             }
             if cached && !(self.main_window && scan.initial_load) {
@@ -2588,6 +2710,8 @@ impl FolderTreeForm {
         // Cancellation never replaces a valid tree or publishes partial data.
         if scan.cancel.load(Ordering::Relaxed) {
             self.after_full = None;
+            self.queued_refresh = RefreshQueue::default();
+            self.finish_manual_refresh(ManualRefreshOutcome::Cancelled);
             if self.tree.is_empty() {
                 self.tree = Tree::with_root(&self.drive);
                 self.tree.assign_rows();
@@ -3050,7 +3174,8 @@ impl FolderTreeForm {
     }
     fn cancel_tree_scan(&mut self) {
         self.scan = None;
-        self.queued_refresh = None;
+        self.queued_refresh = RefreshQueue::default();
+        self.finish_manual_refresh(ManualRefreshOutcome::Cancelled);
         self.after_full = None;
         self.cancel_validation();
         if self.tree.is_empty() {
@@ -4234,6 +4359,103 @@ impl FolderTreeForm {
         );
     }
 
+    /// Use the already reserved toolbar gap. Never insert a progress row
+    /// into the live tree for an explicit refresh (which shifts its scroll).
+    fn paint_refresh_feedback(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        language: &compat::Language,
+        input: bool,
+    ) {
+        let Some(refresh) = self.manual_refresh else {
+            return;
+        };
+        let now = Instant::now();
+        let active = refresh.finished.is_none();
+        let (detail, symbol) = match refresh.finished {
+            None => (
+                language.text("formTreeScan.Form.Caption", "Reading folders"),
+                "...",
+            ),
+            Some((outcome, at)) => {
+                let remaining =
+                    Duration::from_secs(3).saturating_sub(now.saturating_duration_since(at));
+                if remaining.is_zero() {
+                    self.manual_refresh = None;
+                    return;
+                }
+                ui.ctx().request_repaint_after(remaining);
+                match outcome {
+                    ManualRefreshOutcome::Done => (
+                        language.text("NDR.OP_TRANSFER_DONE", "Operation completed"),
+                        "OK",
+                    ),
+                    ManualRefreshOutcome::Failed => (
+                        language.text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed"),
+                        "!",
+                    ),
+                    ManualRefreshOutcome::Cancelled => {
+                        (language.text("NDR.NET_FTP_CANCELLED", "Cancelled"), "-")
+                    }
+                }
+            }
+        };
+        if rect.width() < 16.0 {
+            return;
+        }
+        let font = egui::FontId::proportional(super::BASE_TEXT_SIZE);
+        let count = self
+            .scan
+            .as_ref()
+            .filter(|_| active)
+            .map(|s| s.count.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let description = if count > 0 {
+            format!("{}: {detail} {count}", refresh.kind.shortcut())
+        } else {
+            format!("{}: {detail}", refresh.kind.shortcut())
+        };
+        let short = format!("{} {symbol}", refresh.kind.shortcut());
+        let color = ui.visuals().text_color();
+        let painter = ui.painter().with_clip_rect(rect);
+        let full = painter.layout_no_wrap(description.clone(), font.clone(), color);
+        let galley = if full.size().x <= rect.width() {
+            full
+        } else {
+            painter.layout_no_wrap(short, font, color)
+        };
+        let shown = egui::Rect::from_min_size(
+            egui::pos2(
+                (rect.right() - galley.size().x).max(rect.left()),
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            egui::vec2(galley.size().x.min(rect.width()), galley.size().y),
+        );
+        painter.galley(shown.min, galley, color);
+        let response = ui.interact(
+            shown.expand(2.0).intersect(rect),
+            egui::Id::new("ndr-tree-manual-refresh-feedback"),
+            if active && input {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let tooltip = if active {
+            format!(
+                "{description} / {}",
+                language.text("formTreeScan.Caption.btnCancel", "Cancel")
+            )
+        } else {
+            description
+        };
+        if response.on_hover_text(tooltip).clicked() && active && input {
+            self.cancel_tree_scan();
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// Expand/Collapse (+ recursive) 0x7e4544/0x7e4498 — OneLevelExpandClick 0x42543c·RecurseExpandClick 0x42548c (Tag 1 = expand, 0 = collapse, on the
     /// selected item)·numpad +/−. If collapsing hides the selected item,
     /// select that item (MouseDown's HasAsParent).
@@ -5050,7 +5272,7 @@ pub(super) fn folder_tree_ui(
     if form.scan.is_some()
         || form.validation.is_some()
         || form.retry_validation.is_some()
-        || form.queued_refresh.is_some()
+        || !form.queued_refresh.is_empty()
     {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
@@ -5067,7 +5289,10 @@ pub(super) fn folder_tree_ui(
     // the tree or introduce a blocking/path-specific scan indicator.
     let background_restore =
         form.restoring_disk && form.scan.as_ref().is_some_and(|s| s.preview_ready);
+    let manual_live = form.scan.as_ref().is_some_and(|s| s.preview_ready)
+        && form.manual_refresh.is_some_and(|r| r.finished.is_none());
     let show_progress = !background_restore
+        && !manual_live
         && (preparing || initial_progress || form.search.is_some() && form.scan.is_some());
     let scanning = form.scan.as_ref().is_some_and(|s| !s.preview_ready);
     let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -5112,7 +5337,9 @@ pub(super) fn folder_tree_ui(
     };
     let tree_available = input && form.search.is_none() && !scanning;
     let tree_input = tree_available && !form.favorites_open;
-    let full_tree_input = tree_input && !preparing;
+    // Individual commands are still guarded by tree_command_enabled.
+    // Keep refresh menu and function bar usable during a live audit.
+    let full_tree_input = tree_input;
     let visuals = ui.visuals().clone();
     // tbMainMenu: menu buttons (text).
     let mut x = 2.0;
@@ -5216,7 +5443,7 @@ pub(super) fn folder_tree_ui(
                             "Menu.miSubRefresh",
                             "&S. Refresh Subfolders",
                             "subRefresh",
-                            "Alt+S",
+                            "F6 / Alt+S",
                         ),
                         (
                             "Menu.miTreeRefresh",
@@ -5913,11 +6140,14 @@ pub(super) fn folder_tree_ui(
                 if let egui::Event::Key {
                     key,
                     pressed: true,
+                    repeat,
                     modifiers,
                     ..
                 } = event
                 {
-                    keys.push((*key, *modifiers));
+                    if !*repeat || ManualRefreshKind::from_key(*key, *modifiers).is_none() {
+                        keys.push((*key, *modifiers));
+                    }
                 }
                 if FolderTreeForm::quick_find_event(event) {
                     find_events.push(event.clone());
@@ -5925,6 +6155,24 @@ pub(super) fn folder_tree_ui(
             }
         });
     }
+    // Refresh keys are dialog-wide commands, not tree row or text input.
+    // Extract once before any early return for a search or initial scan.
+    let manual_key = keys
+        .iter()
+        .rev()
+        .find_map(|&(key, m)| ManualRefreshKind::from_key(key, m));
+    keys.retain(|&(key, m)| ManualRefreshKind::from_key(key, m).is_none());
+    let feedback_rect = egui::Rect::from_min_max(
+        egui::pos2(
+            if compact {
+                area.left() + x + 6.0
+            } else {
+                search_button.right() + 8.0
+            },
+            area.top(),
+        ),
+        egui::pos2(area.right() - 8.0, area.top() + 22.0),
+    );
     // pmFavorites: name and shortcut (on the right). Selecting one calls FUN_00425b54 = SetPath(path).
     let mut picked_favorite = None;
     if form.favorites_open {
@@ -6240,26 +6488,12 @@ pub(super) fn folder_tree_ui(
         } else if scan_cancel {
             form.cancel_tree_scan();
             ui.ctx().request_repaint();
-        } else if keys
-            .iter()
-            .any(|(key, m)| *key == egui::Key::F5 && !m.ctrl && !m.alt && !m.shift)
-        {
-            // The search popup is modal for selection, not for refresh.
-            // Forward F5 to the same tree refresh used by the parent.
-            // Keep the popup/query alive and let model commits invalidate
-            // its results; an in-flight refresh coalesces another F5.
-            form.refresh_incremental();
-            ui.ctx().request_repaint();
-        } else if keys
-            .iter()
-            .any(|(key, m)| *key == egui::Key::F5 && m.ctrl && !m.alt && !m.shift)
-        {
-            // Ctrl+F5 remains the tree's explicit forced rescan, including
-            // in a demand-loaded folder picker. Never scan from a query.
-            let then = form.focused.map(|i| form.tree.full_path(i));
-            form.start_scan(None, then);
+        } else if let Some(kind) = manual_key {
+            // Search owns only its query, never a second filesystem scan.
+            form.request_manual_refresh(kind);
             ui.ctx().request_repaint();
         }
+        form.paint_refresh_feedback(ui, feedback_rect, language, input);
         return None;
     }
     if scanning {
@@ -6279,7 +6513,11 @@ pub(super) fn folder_tree_ui(
         }
         if scan_cancel || keys.iter().any(|(k, _)| *k == egui::Key::Escape) {
             form.cancel_tree_scan();
+        } else if let Some(kind) = manual_key {
+            form.request_manual_refresh(kind);
+            ui.ctx().request_repaint();
         }
+        form.paint_refresh_feedback(ui, feedback_rect, language, input);
         return None;
     }
     if scan_cancel {
@@ -6376,11 +6614,6 @@ pub(super) fn folder_tree_ui(
             egui::Key::F9 => menu_action = Some("properties"),
             egui::Key::F3 if plain_key => menu_action = Some("findNext"),
             egui::Key::L if m.ctrl && !m.alt => menu_action = Some("findNext"),
-            egui::Key::F5 if plain_key => menu_action = Some("treeRefresh"),
-            egui::Key::F5 if m.ctrl && !m.alt && !m.shift => menu_action = Some("treeRefreshFull"),
-            egui::Key::F6 if plain_key => menu_action = Some("subRefresh"),
-            egui::Key::F if m.alt && !m.ctrl => menu_action = Some("treeRefresh"),
-            egui::Key::S if m.alt && !m.ctrl => menu_action = Some("subRefresh"),
             egui::Key::Num1
             | egui::Key::Num2
             | egui::Key::Num3
@@ -6462,6 +6695,13 @@ pub(super) fn folder_tree_ui(
     if open_search {
         form.open_search();
     }
+    if let Some(kind) = manual_key {
+        menu_action = Some(match kind {
+            ManualRefreshKind::Tree => "treeRefresh",
+            ManualRefreshKind::Branch => "subRefresh",
+            ManualRefreshKind::Full => "treeRefreshFull",
+        });
+    }
     if let Some(n) = bar_click {
         // bbFunctionsClick 0x4258a0: 0 rename, 1 find next, 2 incremental refresh, 3 part refresh, 4 new folder, 5 properties.
         menu_action = match n {
@@ -6528,18 +6768,9 @@ pub(super) fn folder_tree_ui(
                 form.start_scan_cached(None, then, true);
                 action = Some(FolderTreeAction::ShowHidden(on));
             }
-            "treeRefresh" => {
-                form.refresh_incremental();
-            }
-            "treeRefreshFull" => {
-                let then = focused.map(|i| form.tree.full_path(i));
-                form.start_scan(None, then);
-            }
-            "subRefresh" => {
-                if let Some(item) = focused {
-                    form.refresh_scope(Some(form.tree.full_path(item)));
-                }
-            }
+            "treeRefresh" => form.request_manual_refresh(ManualRefreshKind::Tree),
+            "treeRefreshFull" => form.request_manual_refresh(ManualRefreshKind::Full),
+            "subRefresh" => form.request_manual_refresh(ManualRefreshKind::Branch),
             _ => {}
         }
     }
@@ -6552,21 +6783,20 @@ pub(super) fn folder_tree_ui(
     if input && action.is_none() && form.search.is_none() {
         form.advance_quick_find(ui.ctx(), Instant::now());
     }
-    // Draw after processing input so the new characters appear this frame.
-    let left = if compact {
-        area.left() + x + 6.0
-    } else {
-        search_button.right() + 8.0
-    };
-    let right = area.right() - 8.0;
-    if right > left {
-        form.paint_find_indicator(
-            ui,
-            egui::Rect::from_min_max(
-                egui::pos2(left, area.top()),
-                egui::pos2(right, area.top() + 22.0),
-            ),
-        );
+    // Draw feedback after dispatch in the same frame. Quick-find typing
+    // takes priority over a completed notification (not a running job).
+    if form.find.is_empty() {
+        form.paint_refresh_feedback(ui, feedback_rect, language, input);
+    } else if feedback_rect.width() > 0.0 {
+        // The user resumed quick-find; retain its normal feedback. A
+        // manual refresh continues independently and expires normally.
+        form.paint_find_indicator(ui, feedback_rect);
+        if form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(3))
+        }) {
+            form.manual_refresh = None;
+        }
     }
     form.first_frame = false;
     action
@@ -8464,6 +8694,17 @@ mod tests {
                 .raw("formFolderTree.Menu.miTreeRefreshFull")
                 .expect("forced rescan label");
             assert!(!label.is_empty() && !label.contains('?'), "{code}: {label}");
+            for key in [
+                "formTreeScan.Form.Caption",
+                "NDR.OP_TRANSFER_DONE",
+                "NDR.OP_TRANSFER_OPERATION_FAILED",
+                "NDR.NET_FTP_CANCELLED",
+            ] {
+                assert!(
+                    lang.raw(key).is_some_and(|label| !label.trim().is_empty()),
+                    "{code}: {key}"
+                );
+            }
         }
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -8517,6 +8758,16 @@ mod tests {
         );
         wait_scan(&mut form);
         assert!(form.partial.is_some());
+        paint(
+            &mut form,
+            vec![egui::Event::Key {
+                key: egui::Key::F5,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
         paint(&mut form, vec![key(egui::Modifiers::CTRL)]);
         assert!(
             form.scan
@@ -8558,6 +8809,231 @@ mod tests {
                 .is_some()
         );
         assert!(form.persistent.stats.checked < 10);
+        drop(form);
+        fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_manual_refresh_keys_queue_before_preview_and_report_outcomes() {
+        let owned = owned_root("cold-manual-refresh");
+        let drive = owned.join("drive");
+        let branch = drive.join("a");
+        fs::create_dir_all(branch.join("original")).unwrap();
+        let mut form = new_form(&drive, &owned.join("profile"));
+        form.main_window = true;
+        // Hold a cold load open until the test has delivered actual keys.
+        let (tx, rx) = mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        form.scan = Some(TreeScan {
+            cancel: flag.clone(),
+            count: Arc::new(AtomicUsize::new(0)),
+            current: Arc::new(Mutex::new(String::new())),
+            receiver: rx,
+            part: None,
+            then_path: Some(branch.to_string_lossy().into_owned()),
+            preview_ready: false,
+            incremental_refresh: false,
+            initial_load: true,
+            work: None,
+        });
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(
+            egui::FontFamily::Name(crate::ui::TREE_FONT_FAMILY.into()),
+            proportional,
+        );
+        ctx.set_fonts(fonts);
+        let languages = Path::new(env!("CARGO_MANIFEST_DIR")).join("Resources/Languages");
+        let lang = compat::Language::load(&languages, "en");
+        let colors = TreeColors::read(&ndr::settings::Settings::default());
+        let paint = |form: &mut FolderTreeForm, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(
+                        folder_tree_ui(
+                            ui,
+                            form,
+                            &lang,
+                            &colors,
+                            egui::vec2(850.0, 620.0),
+                            true,
+                            &[]
+                        )
+                        .is_none()
+                    );
+                });
+            })
+        };
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            pressed,
+            physical_key: None,
+            repeat: false,
+            modifiers,
+        };
+        let _ = paint(&mut form, vec![]);
+        let output = paint(
+            &mut form,
+            vec![key(egui::Key::F5, true, egui::Modifiers::NONE)],
+        );
+        fn feedback_text(shape: &egui::epaint::Shape, key: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    let text = t.galley.text();
+                    text.starts_with(&format!("{key}:"))
+                        || text == format!("{key} ...")
+                        || text == format!("{key} OK")
+                }
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().any(|s| feedback_text(s, key)),
+                _ => false,
+            }
+        }
+        assert!(
+            output.shapes.iter().any(|s| feedback_text(&s.shape, "F5")),
+            "refresh feedback must paint immediately"
+        );
+        assert!(form.queued_refresh.tree);
+        assert!(
+            form.manual_refresh
+                .is_some_and(|r| r.kind == ManualRefreshKind::Tree && r.finished.is_none())
+        );
+        let _ = paint(
+            &mut form,
+            vec![key(egui::Key::F5, false, egui::Modifiers::NONE)],
+        );
+        let output = paint(
+            &mut form,
+            vec![key(egui::Key::F6, true, egui::Modifiers::NONE)],
+        );
+        assert!(output.shapes.iter().any(|s| feedback_text(&s.shape, "F6")));
+        assert_eq!(form.queued_refresh.branch.as_deref(), branch.to_str());
+        assert!(
+            form.manual_refresh
+                .is_some_and(|r| r.kind == ManualRefreshKind::Branch && r.finished.is_none())
+        );
+        let _ = paint(
+            &mut form,
+            vec![key(egui::Key::F6, false, egui::Modifiers::NONE)],
+        );
+        assert!(!flag.load(Ordering::Relaxed));
+        let stop = AtomicBool::new(false);
+        let (tree, persistent) =
+            folder_snapshot::build_fresh(&drive, &form.options, &stop, &mut |_| {}).unwrap();
+        fs::create_dir_all(branch.join("added")).unwrap();
+        tx.send(TreeLoad {
+            tree,
+            refresh_unchanged: false,
+            file: None,
+            dirty: false,
+            cached: false,
+            preview: false,
+            observed: Observations::new(),
+            view: None,
+            parked: None,
+            partial: None,
+            persistent,
+        })
+        .ok()
+        .unwrap();
+        wait_scan(&mut form);
+        assert!(form.queued_refresh.is_empty());
+        assert!(
+            form.tree
+                .find_path(&branch.join("added").to_string_lossy())
+                .is_some()
+        );
+        assert!(form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(o, _)| o == ManualRefreshOutcome::Done)
+        }));
+        let output = paint(&mut form, vec![]);
+        assert!(
+            output.shapes.iter().any(|s| feedback_text(&s.shape, "F6")),
+            "completion feedback remains visible even on a fast worker"
+        );
+        // A manual no-op scan must retain the same visible row capacity.
+        let rows = form.rows_visible;
+        let _ = paint(
+            &mut form,
+            vec![key(egui::Key::F5, true, egui::Modifiers::NONE)],
+        );
+        assert!(form.scan.is_some());
+        let _ = paint(
+            &mut form,
+            vec![key(egui::Key::F5, false, egui::Modifiers::NONE)],
+        );
+        assert_eq!(form.rows_visible, rows);
+        wait_scan(&mut form);
+        assert!(form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(o, _)| o == ManualRefreshOutcome::Done)
+        }));
+        // A removed branch cannot report a successful scoped refresh.
+        form.focus(form.tree.find_path(&branch.to_string_lossy()), 1);
+        fs::remove_dir_all(&branch).unwrap();
+        form.request_manual_refresh(ManualRefreshKind::Branch);
+        wait_scan(&mut form);
+        assert!(form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(o, _)| o == ManualRefreshOutcome::Failed)
+        }));
+        form.request_manual_refresh(ManualRefreshKind::Tree);
+        form.cancel_tree_scan();
+        assert!(form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(o, _)| o == ManualRefreshOutcome::Cancelled)
+        }));
+        // Expiration uses the UI clock, not a new filesystem operation.
+        form.manual_refresh.as_mut().unwrap().finished = Some((
+            ManualRefreshOutcome::Done,
+            Instant::now() - Duration::from_secs(4),
+        ));
+        let _ = paint(&mut form, vec![]);
+        assert!(form.manual_refresh.is_none());
+        // Force refresh must be accepted while a cold load owns input.
+        let (_tx, rx) = mpsc::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        form.scan = Some(TreeScan {
+            cancel: flag.clone(),
+            count: Arc::new(AtomicUsize::new(0)),
+            current: Arc::new(Mutex::new(String::new())),
+            receiver: rx,
+            part: None,
+            then_path: Some(drive.to_string_lossy().into_owned()),
+            preview_ready: false,
+            incremental_refresh: false,
+            initial_load: true,
+            work: None,
+        });
+        let output = paint(
+            &mut form,
+            vec![key(egui::Key::F5, true, egui::Modifiers::CTRL)],
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| feedback_text(&s.shape, "Ctrl+F5"))
+        );
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(
+            form.manual_refresh
+                .is_some_and(|r| r.kind == ManualRefreshKind::Full && r.finished.is_none())
+        );
+        wait_scan(&mut form);
+        assert!(form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(o, _)| o == ManualRefreshOutcome::Done)
+        }));
         drop(form);
         fs::remove_dir_all(owned).unwrap();
     }
@@ -9259,14 +9735,15 @@ mod tests {
             work: None,
         });
         form.refresh_scope(Some(root.join("child").to_string_lossy().into_owned()));
-        assert!(matches!(form.queued_refresh, Some(Some(_))));
+        assert!(form.queued_refresh.branch.is_some());
         form.refresh_incremental();
-        assert_eq!(form.queued_refresh, Some(None));
+        assert!(form.queued_refresh.tree);
         form.refresh_scope(Some(root.to_string_lossy().into_owned()));
-        assert_eq!(form.queued_refresh, Some(None));
+        assert!(form.queued_refresh.tree);
+        assert_eq!(form.queued_refresh.branch.as_deref(), root.to_str());
         flag.store(true, Ordering::Relaxed);
         assert!(form.poll_scan());
-        assert!(form.scan.is_none() && form.queued_refresh.is_none());
+        assert!(form.scan.is_none() && form.queued_refresh.is_empty());
         drop(form);
         fs::remove_dir_all(root).unwrap();
     }
@@ -10225,6 +10702,35 @@ mod tests {
             assert_eq!(form.tree.items.as_ptr(), ptr);
             assert_eq!(form.search.as_ref().unwrap().results, results);
             assert_eq!(form.search.as_ref().unwrap().query, "needle");
+            assert!(form.manual_refresh.is_some_and(|r| {
+                r.kind == ManualRefreshKind::Tree
+                    && r.finished
+                        .is_some_and(|(outcome, _)| outcome == ManualRefreshOutcome::Done)
+            }));
+            let branch = form.tree.find_path(&a.to_string_lossy()).unwrap();
+            form.focus(Some(branch), 1);
+            let added = a.join("second-needle");
+            fs::create_dir_all(&added).unwrap();
+            paint(&mut form, vec![key(egui::Key::F6, true)]);
+            assert!(form.scan.as_ref().is_some_and(|s| s.incremental_refresh));
+            assert!(
+                form.manual_refresh
+                    .is_some_and(|r| r.kind == ManualRefreshKind::Branch && r.finished.is_none())
+            );
+            paint(&mut form, vec![key(egui::Key::F6, false)]);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while form.scan.is_some() {
+                assert!(Instant::now() < deadline, "F6 refresh timeout");
+                paint(&mut form, vec![]);
+                thread::sleep(Duration::from_millis(1));
+            }
+            let search = form.search.as_ref().unwrap();
+            assert_eq!(search.query, "needle");
+            assert!(search.results.iter().any(|p| Path::new(p) == added));
+            assert!(form.manual_refresh.is_some_and(|r| {
+                r.finished
+                    .is_some_and(|(outcome, _)| outcome == ManualRefreshOutcome::Done)
+            }));
             drop(form);
             fs::remove_dir_all(owned).unwrap();
         }
