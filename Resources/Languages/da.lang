@@ -640,6 +640,8 @@ Caption.btnCancel=Annuller
 [formSearchFolder]
 Form.Caption=Find en mappe
 Caption.btnSearch=Søg
+Status.Partial=Kun indlæste mapper
+Caption.btnReadMissing=Læs resten
 
 [formFTPQuickConnect]
 Caption.btnOk=OK(&C)

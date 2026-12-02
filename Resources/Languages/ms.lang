@@ -640,6 +640,8 @@ Caption.btnCancel=Batal
 [formSearchFolder]
 Form.Caption=Cari folder
 Caption.btnSearch=Cari
+Status.Partial=Folder dimuat sahaja
+Caption.btnReadMissing=Baca selebihnya
 
 [formFTPQuickConnect]
 Caption.btnOk=OK(&C)

@@ -633,6 +633,8 @@ Caption.btnCancel=Avbryt
 [formSearchFolder]
 Form.Caption=Hitta en mapp
 Caption.btnSearch=Sök
+Status.Partial=Endast inlästa mappar
+Caption.btnReadMissing=Läs resten
 
 [formFTPQuickConnect]
 Form.Caption=Snabb FTP-anslutning

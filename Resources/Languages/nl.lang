@@ -633,6 +633,8 @@ Caption.btnCancel=Annuleren
 [formSearchFolder]
 Form.Caption=Map zoeken
 Caption.btnSearch=Zoeken
+Status.Partial=Alleen geladen mappen
+Caption.btnReadMissing=Lees overige
 
 [formFTPQuickConnect]
 Form.Caption=Snelle FTP-verbinding

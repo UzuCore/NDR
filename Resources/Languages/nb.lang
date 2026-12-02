@@ -1691,6 +1691,8 @@ caption.btncancel=Avbryt
 [formsearchfolder]
 Form.Caption=Finn en mappe
 caption.btnsearch=Søk
+Status.Partial=Kun innlastede mapper
+Caption.btnReadMissing=Les resten
 
 [formsavelist]
 Form.Caption=Eksporter filliste

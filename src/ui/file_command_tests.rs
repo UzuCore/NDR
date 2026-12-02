@@ -2482,9 +2482,15 @@ fn compact_folder_tree_search_selects_and_accepts_real_folder() {
     }
     let search = app.language_pack.text("formFolderTree.ToolButton.tbSearch", "Search");
     flow.click(&mut app, &search);
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.search.is_some()&&f.scan.is_none()));
+    // The explicit opt-in is needed only for a lazy initial tree.
+    if matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.search_has_missing()){
+        let read=compact_caption(&app,"formSearchFolder.Caption.btnReadMissing");
+        flow.click(&mut app,&read);
+    }
     let until=Instant::now()+Duration::from_secs(15);
     while matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.scan.is_some()){
-        assert!(Instant::now()<until,"explicit search index timeout");
+        assert!(Instant::now()<until,"explicit remaining coverage timeout");
         flow.frame(&mut app,vec![],egui::Modifiers::NONE);
         thread::sleep(Duration::from_millis(5));
     }
@@ -2708,9 +2714,15 @@ fn compact_tree_search_scroll_does_not_select_or_accept_stale_results() {
     }
     let search = compact_caption(&app, "formFolderTree.ToolButton.tbSearch");
     flow.click(&mut app, &search);
+    assert!(matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.search.is_some()&&f.scan.is_none()));
+    // The explicit opt-in is needed only for a lazy initial tree.
+    if matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.search_has_missing()){
+        let read=compact_caption(&app,"formSearchFolder.Caption.btnReadMissing");
+        flow.click(&mut app,&read);
+    }
     let until=Instant::now()+Duration::from_secs(15);
     while matches!(app.original_dialogs.last().map(|d|&d.kind),Some(DialogKind::FolderTree(f)) if f.scan.is_some()){
-        assert!(Instant::now()<until,"explicit search index timeout");
+        assert!(Instant::now()<until,"explicit remaining coverage timeout");
         flow.frame(&mut app,vec![],egui::Modifiers::NONE);
         thread::sleep(Duration::from_millis(5));
     }

@@ -635,6 +635,8 @@ Caption.btnCancel=취소
 [formSearchFolder]
 Form.Caption=폴더 찾기
 Caption.btnSearch=검색
+Status.Partial=로드된 폴더만 검색
+Caption.btnReadMissing=나머지 폴더 읽기
 
 [formFTPQuickConnect]
 Form.Caption=FTP 빠른 연결

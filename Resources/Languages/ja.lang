@@ -633,6 +633,8 @@ Caption.btnCancel=キャンセル
 [formSearchFolder]
 Form.Caption=フォルダーの検索
 Caption.btnSearch=検索
+Status.Partial=読み込み済みフォルダーのみ
+Caption.btnReadMissing=残りを読み込む
 
 [formFTPQuickConnect]
 Form.Caption=FTP クイック接続

@@ -1691,6 +1691,8 @@ caption.btnok=Đồng ý
 [formsearchfolder]
 Form.Caption=Tìm thư mục
 caption.btnsearch=Tìm kiếm
+Status.Partial=Chỉ thư mục đã tải
+Caption.btnReadMissing=Đọc phần còn lại
 
 [formsavelist]
 Form.Caption=Xuất danh sách tệp

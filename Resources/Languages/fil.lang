@@ -1691,6 +1691,8 @@ caption.btnok=Sige
 [formsearchfolder]
 Form.Caption=Maghanap ng folder
 caption.btnsearch=Maghanap
+Status.Partial=Mga na-load na folder lang
+Caption.btnReadMissing=Basahin ang natitira
 
 [formsavelist]
 Form.Caption=I-export ang listahan ng file

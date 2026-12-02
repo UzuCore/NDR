@@ -633,6 +633,8 @@ Caption.btnCancel=Zrušit
 [formSearchFolder]
 Form.Caption=Najít složku
 Caption.btnSearch=Hledat
+Status.Partial=Jen načtené složky
+Caption.btnReadMissing=Načíst zbývající
 
 [formFTPQuickConnect]
 Form.Caption=Rychlé připojení FTP

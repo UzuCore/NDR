@@ -1691,6 +1691,8 @@ caption.btnok=U redu
 [formsearchfolder]
 Form.Caption=Pronađi direktorijum
 caption.btnsearch=Pretraži
+Status.Partial=Samo učitane fascikle
+Caption.btnReadMissing=Učitaj preostale
 
 [formsavelist]
 Form.Caption=Izvezi spisak datoteka

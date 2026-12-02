@@ -1691,6 +1691,8 @@ caption.btnok=Ados
 [formsearchfolder]
 Form.Caption=Bilatu karpeta bat
 caption.btnsearch=Bilatu
+Status.Partial=Kargatutako karpetak soilik
+Caption.btnReadMissing=Irakurri gainerakoak
 
 [formsavelist]
 Form.Caption=Esportatu fitxategien zerrenda

@@ -633,6 +633,8 @@ Caption.btnCancel=Cancelar
 [formSearchFolder]
 Form.Caption=Localizar uma pasta
 Caption.btnSearch=Buscar
+Status.Partial=Somente pastas carregadas
+Caption.btnReadMissing=Ler restantes
 
 [formFTPQuickConnect]
 Form.Caption=Conexão FTP rápida

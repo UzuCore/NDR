@@ -1691,6 +1691,8 @@ caption.btnok=V redu
 [formsearchfolder]
 Form.Caption=Najdi mapo
 caption.btnsearch=Išči
+Status.Partial=Samo naložene mape
+Caption.btnReadMissing=Preberi preostale
 
 [formsavelist]
 Form.Caption=Izvozi seznam datotek

@@ -1691,6 +1691,8 @@ caption.btnok=Reg so
 [formsearchfolder]
 Form.Caption=Soek ’n gids
 caption.btnsearch=Soek
+Status.Partial=Slegs gelaaide gidse
+Caption.btnReadMissing=Lees res
 
 [formsavelist]
 Form.Caption=Voer die lêerlys uit

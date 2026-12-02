@@ -640,6 +640,8 @@ Caption.btnCancel=Отказ
 [formSearchFolder]
 Form.Caption=Намиране на папка
 Caption.btnSearch=Търсене
+Status.Partial=Само заредени папки
+Caption.btnReadMissing=Прочети останалите
 
 [formFTPQuickConnect]
 Caption.btnOk=Потвърждаване(&C)
