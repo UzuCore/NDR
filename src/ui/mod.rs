@@ -1,6 +1,7 @@
 mod archive_browse;
 mod archive_dialog;
 mod archive_edit;
+mod audio_preview;
 mod auto_view;
 mod cell_rows;
 mod commands;
@@ -53,7 +54,6 @@ mod vault_transfer_ui;
 mod vault_window;
 #[cfg(feature = "winfsp-vault")]
 mod vault_winfsp;
-mod wave_preview;
 
 mod dinosaur_names;
 #[cfg(test)]
@@ -1269,7 +1269,7 @@ pub struct App {
     status: String,
     /// Bounded, short-lived bottom-right in-window operation notices.
     completion_toasts: completion_toast::Notices,
-    wave_preview: wave_preview::Preview,
+    audio_preview: audio_preview::Preview,
     last_find: String,
     started: Instant,
     frames: u64,
@@ -1724,7 +1724,7 @@ impl App {
             text: None,
             status: error.clone().unwrap_or_default(),
             completion_toasts: Default::default(),
-            wave_preview: Default::default(),
+            audio_preview: Default::default(),
             last_find: String::new(),
             started: Instant::now(),
             frames: 0,
@@ -4417,7 +4417,7 @@ impl eframe::App for App {
         self.update_progress_ui(ctx);
         self.msgbox_ui(ctx);
         self.pane_message_ui(ctx);
-        self.wave_preview_ui(ctx);
+        self.audio_preview_ui(ctx);
         self.completion_toasts_ui(ctx);
         self.fade_menus(ctx);
         if let Some(seconds) = self.options.smoke_seconds {
@@ -4641,7 +4641,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.wave_preview.stop();
+        self.audio_preview.stop();
         self.flush_folder_tree_cache();
         for pane in &mut self.panes {
             if let Some((_, stop)) = pane.watch.take() {

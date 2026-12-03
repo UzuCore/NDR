@@ -1,5 +1,6 @@
 //! Rust implementation of NDR's services and compatibility behavior.
 pub mod archive;
+pub mod audio_preview;
 pub mod cache;
 pub mod command_line;
 pub mod commands;
@@ -36,7 +37,6 @@ pub mod styles;
 pub mod tools;
 pub mod update;
 pub mod vault;
-pub mod wave_preview;
 #[cfg(windows)]
 mod wsl_delete;
 #[cfg(windows)]

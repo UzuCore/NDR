@@ -835,3 +835,58 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Audio preview libraries (Windows release; original, unmodified sources):
+  arrayvec 0.7.9: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/arrayvec/0.7.9/download
+  cpal 0.17.3: Apache-2.0
+    Source: https://crates.io/api/v1/crates/cpal/0.17.3/download
+  dasp_sample 0.11.0: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/dasp_sample/0.11.0/download
+  extended 0.1.0: MIT
+    Source: https://crates.io/api/v1/crates/extended/0.1.0/download
+  lazy_static 1.5.1: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/lazy_static/1.5.1/download
+  num-bigint 0.4.8: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/num-bigint/0.4.8/download
+  num-integer 0.1.47: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/num-integer/0.1.47/download
+  num-rational 0.4.2: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/num-rational/0.4.2/download
+  rodio 0.22.2: MIT OR Apache-2.0
+    Source: https://crates.io/api/v1/crates/rodio/0.22.2/download
+  symphonia 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia/0.5.5/download
+  symphonia-bundle-flac 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-bundle-flac/0.5.5/download
+  symphonia-bundle-mp3 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-bundle-mp3/0.5.5/download
+  symphonia-codec-aac 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-codec-aac/0.5.5/download
+  symphonia-codec-adpcm 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-codec-adpcm/0.5.5/download
+  symphonia-codec-alac 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-codec-alac/0.5.5/download
+  symphonia-codec-pcm 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-codec-pcm/0.5.5/download
+  symphonia-codec-vorbis 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-codec-vorbis/0.5.5/download
+  symphonia-core 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-core/0.5.5/download
+  symphonia-format-isomp4 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-format-isomp4/0.5.5/download
+  symphonia-format-ogg 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-format-ogg/0.5.5/download
+  symphonia-format-riff 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-format-riff/0.5.5/download
+  symphonia-metadata 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-metadata/0.5.5/download
+  symphonia-utils-xiph 0.5.5: MPL-2.0
+    Source: https://crates.io/api/v1/crates/symphonia-utils-xiph/0.5.5/download
+
+Symphonia and its codec/format crates are available under the Mozilla
+Public License Version 2.0 (MPL-2.0). Recipients can obtain their complete
+corresponding, unmodified Source Code Form at the exact crate archive URLs
+listed above, or from https://github.com/pdeljanov/Symphonia.
+License: https://www.mozilla.org/MPL/2.0/.
+Rodio and CPAL are linked libraries, not separate executables.

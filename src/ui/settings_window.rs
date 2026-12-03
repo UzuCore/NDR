@@ -517,10 +517,7 @@ fn original_pages(
         ),
         take(
             "PlayWaveInProgram",
-            l(
-                "Caption.chkPlayWave",
-                "Play .wav(Wave Sound) file in this program.",
-            ),
+            l("Caption.chkPlayWave", "Play audio files in NDR"),
         ),
         take("UseTabs", l("Caption.chkUseTab", "Use Tabs")),
         take(
@@ -1018,10 +1015,7 @@ impl SettingsForm {
             ),
             check(
                 "PlayWaveInProgram",
-                lang(
-                    "Caption.chkPlayWave",
-                    "Play .wav(Wave Sound) file in this program.",
-                ),
+                lang("Caption.chkPlayWave", "Play audio files in NDR"),
                 true,
             ),
             check(

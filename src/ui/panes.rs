@@ -3311,14 +3311,11 @@ impl App {
             });
             self.refresh(i);
         } else if self.settings.flag("PlayWaveInProgram", true)
-            && entry
-                .path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            && ndr::audio_preview::supports(&entry.path)
         {
-            // WAV preview owns its native playback device, so its layer
-            // follows actual completion and does not interrupt task chimes.
-            self.start_wave_preview(entry.path);
+            // Preserve the existing user's playback preference for all
+            // supported audio extensions; the preview owns its device.
+            self.start_audio_preview(entry.path);
         } else if let Some(folder) = entry
             .path
             .extension()

@@ -7,10 +7,10 @@ const GAP: f32 = 9.0;
 const LAYER_ID: &str = "ndr-wave-preview";
 
 #[cfg(not(test))]
-type Device = ndr::wave_preview::WaveDevice;
+type Device = ndr::audio_preview::AudioDevice;
 
-// UI tests never play real audio. The actual WinMM backend has a separate,
-// opt-in silent-PCM integration test in the library.
+// UI tests never play real audio. The actual audio backends have separate,
+// opt-in silent-fixture integration tests in the library.
 #[cfg(test)]
 struct Device {
     playing: bool,
@@ -72,35 +72,35 @@ enum Action {
 }
 
 impl App {
-    pub(super) fn start_wave_preview(&mut self, path: PathBuf) {
-        self.wave_preview.stop();
+    pub(super) fn start_audio_preview(&mut self, path: PathBuf) {
+        self.audio_preview.stop();
         match Device::start(&path) {
             Ok(device) => {
-                self.wave_preview.session = Some(Session {
+                self.audio_preview.session = Some(Session {
                     path,
                     device,
                     next_poll: Instant::now(),
                 });
             }
-            Err(error) => self.wave_preview_error(error),
+            Err(error) => self.audio_preview_error(error),
         }
         self.egui_ctx.request_repaint();
     }
 
-    fn wave_preview_error(&mut self, error: String) {
+    fn audio_preview_error(&mut self, error: String) {
         let title = self.catalog(
-            "NDR.UI_WAV_FAILED",
-            "WAV 파일을 재생할 수 없습니다",
-            "Could not play WAV file",
+            "NDR.UI_AUDIO_FAILED",
+            "음원 파일을 재생할 수 없습니다",
+            "Could not play audio file",
         );
         self.status = format!("{title}: {error}");
     }
 
-    fn wave_preview_action(&mut self, action: Action) {
+    fn audio_preview_action(&mut self, action: Action) {
         // Close the device BEFORE handing the same path to the external app.
         // Selection and pane navigation cannot change the path being opened.
-        let path = self.wave_preview.session.as_ref().map(|s| s.path.clone());
-        self.wave_preview.stop();
+        let path = self.audio_preview.session.as_ref().map(|s| s.path.clone());
+        self.audio_preview.stop();
         if action == Action::Open
             && let Some(path) = path
         {
@@ -111,12 +111,12 @@ impl App {
         self.egui_ctx.request_repaint();
     }
 
-    pub(super) fn wave_preview_ui(&mut self, ctx: &egui::Context) {
+    pub(super) fn audio_preview_ui(&mut self, ctx: &egui::Context) {
         if !self.settings.flag("PlayWaveInProgram", true) {
-            self.wave_preview.stop();
+            self.audio_preview.stop();
             return;
         }
-        let Some(session) = self.wave_preview.session.as_mut() else {
+        let Some(session) = self.audio_preview.session.as_mut() else {
             return;
         };
         let now = Instant::now();
@@ -124,32 +124,88 @@ impl App {
             match session.device.is_playing() {
                 Ok(true) => session.next_poll = now + POLL,
                 Ok(false) => {
-                    self.wave_preview.stop();
+                    self.audio_preview.stop();
                     return;
                 }
                 Err(error) => {
-                    self.wave_preview.stop();
-                    self.wave_preview_error(error);
+                    self.audio_preview.stop();
+                    self.audio_preview_error(error);
                     return;
                 }
             }
         }
         ctx.request_repaint_after(session.next_poll.saturating_duration_since(now));
         let path = session.path.clone();
-        let title = self.catalog("NDR.UI_WAV_PLAYING", "재생 중", "Playing");
-        let open = self.catalog("NDR.UI_WAV_OPEN", "열기", "Open");
-        let close = self.catalog("NDR.UI_WAV_CLOSE", "닫기", "Close");
+        let title = self.catalog("NDR.UI_AUDIO_PLAYING", "재생 중", "Playing");
+        let open = self.catalog("NDR.UI_AUDIO_OPEN", "열기", "Open");
+        let close = self.catalog("NDR.UI_AUDIO_CLOSE", "닫기", "Close");
         // Keep modal input exclusive: preview remains visible, but its
         // buttons cannot bypass a dialog or an update confirmation.
         let enabled = !self.keyboard_blocked(ctx) && self.update_progress.is_none();
         let bottom =
             super::completion_toast::notice_bottom(self.settings.flag("ShowFunctionBar", true));
         let (height, action) = render(ctx, &path, &title, &open, &close, bottom, enabled);
-        self.wave_preview.layer_height = height;
+        self.audio_preview.layer_height = height;
         if let Some(action) = action {
-            self.wave_preview_action(action);
+            self.audio_preview_action(action);
         }
     }
+}
+
+impl Action {
+    fn id(self) -> egui::Id {
+        egui::Id::new((
+            LAYER_ID,
+            match self {
+                Self::Open => "open",
+                Self::Close => "close",
+            },
+        ))
+    }
+}
+
+/// Vector icon, no button frame/fill. A full 24px hit target and localized
+/// tooltip/accessibility label remain, regardless of visible glyph size.
+fn icon_button(ui: &mut egui::Ui, action: Action, label: &str, enabled: bool) -> bool {
+    ui.add_enabled_ui(enabled, |ui| {
+        let (_, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
+        let response = ui.interact(rect, action.id(), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
+        });
+        let stroke = egui::Stroke::new(1.6, ui.style().interact(&response).fg_stroke.color);
+        let center = rect.center();
+        let p = |x: f32, y: f32| center + egui::vec2(x, y);
+        let painter = ui.painter();
+        match action {
+            Action::Open => {
+                painter.add(egui::Shape::line(
+                    vec![
+                        p(-1.0, -6.0),
+                        p(-6.0, -6.0),
+                        p(-6.0, 6.0),
+                        p(6.0, 6.0),
+                        p(6.0, 1.0),
+                    ],
+                    stroke,
+                ));
+                painter.line_segment([p(-0.5, 0.5), p(7.0, -7.0)], stroke);
+                painter.add(egui::Shape::line(
+                    vec![p(0.8, -7.0), p(7.0, -7.0), p(7.0, -0.8)],
+                    stroke,
+                ));
+            }
+            Action::Close => {
+                painter.line_segment([p(-5.5, -5.5), p(5.5, 5.5)], stroke);
+                painter.line_segment([p(5.5, -5.5), p(-5.5, 5.5)], stroke);
+            }
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+            .clicked()
+    })
+    .inner
 }
 
 fn render(
@@ -162,19 +218,14 @@ fn render(
     enabled: bool,
 ) -> (f32, Option<Action>) {
     let font = egui::FontId::proportional(13.0);
-    let label_width = |s: &str| {
-        ctx.fonts_mut(|f| {
-            f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-        })
-    };
-    // Use the translated button widths rather than a fixed-width English
-    // layout. At extremely narrow sizes wrap the controls on another row.
-    let action_width =
-        (label_width(open) + 20.0).max(50.0) + (label_width(close) + 20.0).max(50.0) + 6.0;
+    let label_width = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(title.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    });
+    let action_width = 54.0;
     let available = (ctx.content_rect().width() - 30.0).max(80.0);
-    let width = (label_width(title) + action_width + 48.0)
+    let width = (label_width + action_width + 48.0)
         .max(274.0)
         .min(available);
     let id = egui::Id::new(LAYER_ID);
@@ -186,6 +237,7 @@ fn render(
         .movable(false)
         .show(ctx, |ui| {
             let mut action = None;
+            // Keep the same popup frame, margins and theme as the existing notice.
             egui::Frame::popup(ui.style())
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(10, 7))
@@ -193,30 +245,7 @@ fn render(
                     let inner_width = (width - 20.0).max(1.0);
                     ui.set_width(inner_width);
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                    let buttons = |ui: &mut egui::Ui, action: &mut Option<Action>| {
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(egui::RichText::new(open).font(font.clone()))
-                                    .min_size(egui::vec2(44.0, 23.0)),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(Action::Open);
-                        }
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(egui::RichText::new(close).font(font.clone()))
-                                    .min_size(egui::vec2(44.0, 23.0)),
-                            )
-                            .clicked()
-                        {
-                            *action = Some(Action::Close);
-                        }
-                    };
                     let status = |ui: &mut egui::Ui| {
-                        // Draw the play glyph using geometry, independent of the installed font.
                         let (r, _) =
                             ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
                         let c = ui.visuals().selection.stroke.color;
@@ -236,43 +265,28 @@ fn render(
                             .truncate(),
                         );
                     };
-                    if inner_width >= label_width(title) + action_width + 24.0 {
+                    let mut controls = |ui: &mut egui::Ui| {
+                        if icon_button(ui, Action::Close, close, enabled) {
+                            action = Some(Action::Close);
+                        }
+                        if icon_button(ui, Action::Open, open, enabled) {
+                            action = Some(Action::Open);
+                        }
+                    };
+                    if inner_width >= label_width + action_width + 24.0 {
                         ui.horizontal(|ui| {
                             status(ui);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    // Right-to-left allocation puts Close at the far right.
-                                    if ui
-                                        .add_enabled(
-                                            enabled,
-                                            egui::Button::new(
-                                                egui::RichText::new(close).font(font.clone()),
-                                            )
-                                            .min_size(egui::vec2(44.0, 23.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Close);
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            enabled,
-                                            egui::Button::new(
-                                                egui::RichText::new(open).font(font.clone()),
-                                            )
-                                            .min_size(egui::vec2(44.0, 23.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(Action::Open);
-                                    }
-                                },
+                                &mut controls,
                             );
                         });
                     } else {
                         ui.horizontal(status);
-                        ui.horizontal_wrapped(|ui| buttons(ui, &mut action));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            &mut controls,
+                        );
                     }
                     let name = path
                         .file_name()
@@ -339,21 +353,18 @@ mod tests {
     }
     fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         ctx.run(raw(egui::vec2(960.0, 720.0), events), |ctx| {
-            app.wave_preview_ui(ctx);
+            app.audio_preview_ui(ctx);
             app.completion_toasts_ui(ctx);
         })
     }
-    fn click(app: &mut App, ctx: &egui::Context, label: &str) {
-        let mut output = frame(app, ctx, vec![]);
-        for _ in 0..3 {
-            output = frame(app, ctx, vec![]);
+    fn click(app: &mut App, ctx: &egui::Context, action: Action) {
+        for _ in 0..4 {
+            let _ = frame(app, ctx, vec![]);
         }
-        let painted = labels(&output);
-        let at = painted
-            .iter()
-            .find(|(s, _)| s == label)
-            .unwrap_or_else(|| panic!("missing {label}: {painted:?}"))
-            .1
+        let at = ctx
+            .read_response(action.id())
+            .expect("icon hit region")
+            .rect
             .center();
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
@@ -368,39 +379,39 @@ mod tests {
     fn preview_open_close_replacement_and_natural_completion() {
         let (root, ctx, mut app) = super::super::tools_tests::fixture("wav-preview-controls", "ko");
         let a = root.join("left/first.wav");
-        let b = root.join("right/second.WAV");
+        let b = root.join("right/second.MP3");
         std::fs::write(&a, b"RIFF").unwrap();
         std::fs::write(&b, b"RIFF").unwrap();
         app.system.run_verb = external;
         app.settings.set_flag("ShowCompletionToast", false);
-        app.start_wave_preview(a.clone());
-        assert_eq!(app.wave_preview.path(), Some(a.as_path()));
+        app.start_audio_preview(a.clone());
+        assert_eq!(app.audio_preview.path(), Some(a.as_path()));
         app.active = 1;
-        click(&mut app, &ctx, "열기");
-        assert!(app.wave_preview.path().is_none());
+        click(&mut app, &ctx, Action::Open);
+        assert!(app.audio_preview.path().is_none());
         assert_eq!(
             OPENED.with(|v| std::mem::take(&mut *v.borrow_mut())),
             vec![a.clone()]
         );
-        app.start_wave_preview(a.clone());
-        app.start_wave_preview(b.clone());
-        assert_eq!(app.wave_preview.path(), Some(b.as_path()));
-        click(&mut app, &ctx, "닫기");
-        assert!(app.wave_preview.path().is_none());
+        app.start_audio_preview(a.clone());
+        app.start_audio_preview(b.clone());
+        assert_eq!(app.audio_preview.path(), Some(b.as_path()));
+        click(&mut app, &ctx, Action::Close);
+        assert!(app.audio_preview.path().is_none());
         assert!(OPENED.with(|v| v.borrow().is_empty()));
-        app.start_wave_preview(b.clone());
+        app.start_audio_preview(b.clone());
         let _ = frame(&mut app, &ctx, vec![]);
-        app.wave_preview.finish_for_test();
+        app.audio_preview.finish_for_test();
         let output = frame(&mut app, &ctx, vec![]);
-        assert!(app.wave_preview.path().is_none() && app.wave_preview.toast_offset() == 0.0);
+        assert!(app.audio_preview.path().is_none() && app.audio_preview.toast_offset() == 0.0);
         assert!(!labels(&output).iter().any(|(s, _)| s == "재생 중"));
-        app.start_wave_preview(a.clone());
+        app.start_audio_preview(a.clone());
         app.settings.set_flag("PlayWaveInProgram", false);
         let _ = frame(&mut app, &ctx, vec![]);
-        assert!(app.wave_preview.path().is_none());
+        assert!(app.audio_preview.path().is_none());
         app.settings.set_flag("PlayWaveInProgram", true);
-        app.start_wave_preview(root.join("missing.wav"));
-        assert!(app.wave_preview.path().is_none() && app.status.contains("WAV"));
+        app.start_audio_preview(root.join("missing.wav"));
+        assert!(app.audio_preview.path().is_none() && app.status.contains("음원"));
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -411,7 +422,7 @@ mod tests {
         std::fs::write(&a, b"RIFF").unwrap();
         app.settings.set_flag("ShowFunctionBar", true);
         app.settings.set_flag("ShowCompletionToast", true);
-        app.start_wave_preview(a);
+        app.start_audio_preview(a);
         app.completion_toasts.push_at(
             "Completed",
             "Copied 4 files",
@@ -436,7 +447,7 @@ mod tests {
             preview.width() < 420.0 && preview.height() < 84.0,
             "{preview:?}"
         );
-        app.wave_preview.stop();
+        app.audio_preview.stop();
         for _ in 0..4 {
             let _ = frame(&mut app, &ctx, vec![]);
         }
@@ -452,13 +463,13 @@ mod tests {
         let (root, ctx, app) = super::super::tools_tests::fixture("wav-preview-locales", "en");
         for &(code, _) in compat::BUILTIN_LANGUAGES {
             let pack = compat::Language::load(&app.resources.join("Languages"), code);
-            let title = pack.primary_raw("NDR.UI_WAV_PLAYING").unwrap();
-            let open = pack.primary_raw("NDR.UI_WAV_OPEN").unwrap();
-            let close = pack.primary_raw("NDR.UI_WAV_CLOSE").unwrap();
+            let title = pack.primary_raw("NDR.UI_AUDIO_PLAYING").unwrap();
+            let open = pack.primary_raw("NDR.UI_AUDIO_OPEN").unwrap();
+            let close = pack.primary_raw("NDR.UI_AUDIO_CLOSE").unwrap();
             for width in [960.0, 360.0] {
                 let mut result = None;
                 for _ in 0..4 {
-                    result = Some(ctx.run(raw(egui::vec2(width, 720.0), vec![]), |ctx| { render(ctx, Path::new("C:/long folder/very long file name that should not stretch the layer.wav"), title, open, close, 47.0, true); }));
+                    result = Some(ctx.run(raw(egui::vec2(width, 720.0), vec![]), |ctx| { render(ctx, Path::new("C:/long folder/very long file name that should not stretch the layer.flac"), title, open, close, 47.0, true); }));
                 }
                 let area = ctx
                     .memory(|m| m.area_rect(egui::Id::new(LAYER_ID)))
@@ -468,12 +479,24 @@ mod tests {
                     "{code} {width}: {area:?}"
                 );
                 let painted = labels(&result.unwrap());
-                for label in [title, open, close] {
-                    assert!(
-                        painted.iter().any(|(text, _)| text == label),
-                        "{code} {width}: missing {label:?} in {painted:?}"
-                    );
-                }
+                assert!(
+                    painted.iter().any(|(text, _)| text == title),
+                    "{code} {width}: missing title"
+                );
+                assert!(
+                    !painted
+                        .iter()
+                        .any(|(text, _)| text == open || text == close),
+                    "icon buttons must not paint text labels"
+                );
+                let open_rect = ctx.read_response(Action::Open.id()).unwrap().rect;
+                let close_rect = ctx.read_response(Action::Close.id()).unwrap().rect;
+                assert!(
+                    area.contains_rect(open_rect)
+                        && area.contains_rect(close_rect)
+                        && open_rect.right() <= close_rect.left(),
+                    "{code} {width}: {area:?} {open_rect:?} {close_rect:?}"
+                );
             }
         }
         drop(app);

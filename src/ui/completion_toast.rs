@@ -125,7 +125,7 @@ impl App {
         // Anchor above the function-key row and leave a little breathing
         // room. New notices stack upward using their actual painted height.
         let mut bottom = notice_bottom(self.settings.flag("ShowFunctionBar", true))
-            + self.wave_preview.toast_offset();
+            + self.audio_preview.toast_offset();
         let width = WIDTH.min((ctx.content_rect().width() - 30.0).max(80.0));
         for position in (0..len).rev() {
             let notice = &self.completion_toasts.entries[position];

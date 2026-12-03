@@ -2561,13 +2561,32 @@ fn encrypted_compaction_is_visible_only_in_folder_menu_after_creation() {
 }
 /// Original 0x43d9fc: the completion sound is complete.wav in the program folder.
 #[test]
-fn wave_files_play_inside_ndr_and_the_completion_sound_is_complete_wav() {
+fn audio_files_play_inside_ndr_and_the_completion_sound_is_complete_wav() {
     let (root, ctx, mut app) = fixture("playwav", "en");
     let wave = root.join("left").join("Ding.WAV");
     fs::write(&wave, b"RIFF").unwrap();
+    let audio_files = ndr::audio_preview::EXTENSIONS
+        .iter()
+        .map(|ext| {
+            root.join("left")
+                .join(format!("preview.{}", ext.to_ascii_uppercase()))
+        })
+        .collect::<Vec<_>>();
+    for path in &audio_files {
+        fs::write(path, b"fixture").unwrap();
+    }
     app.refresh(0);
     wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
     app.active = 0;
+    for path in audio_files {
+        app.panes[0].cursor = app.panes[0]
+            .entries
+            .iter()
+            .position(|e| e.path == path)
+            .unwrap();
+        app.open_current();
+        assert_eq!(app.audio_preview.path(), Some(path.as_path()));
+    }
     app.panes[0].cursor = app.panes[0]
         .entries
         .iter()
@@ -2575,7 +2594,7 @@ fn wave_files_play_inside_ndr_and_the_completion_sound_is_complete_wav() {
         .expect("the wav row");
     super::tools_dialog::PLAYED.with(|p| p.borrow_mut().clear());
     app.open_current();
-    assert_eq!(app.wave_preview.path(), Some(wave.as_path()));
+    assert_eq!(app.audio_preview.path(), Some(wave.as_path()));
     assert!(
         super::tools_dialog::PLAYED.with(|p| p.borrow().is_empty()),
         "file preview does not use the completion chime channel"
@@ -2596,10 +2615,10 @@ fn wave_files_play_inside_ndr_and_the_completion_sound_is_complete_wav() {
         super::tools_dialog::PLAYED.with(|p| p.borrow().clone()),
         vec![Some(app.resources.join("complete.wav"))]
     );
-    assert_eq!(app.wave_preview.path(), Some(wave.as_path()));
-    app.wave_preview.finish_for_test();
-    let _ = ctx.run(egui::RawInput::default(), |ctx| app.wave_preview_ui(ctx));
-    assert!(app.wave_preview.path().is_none());
+    assert_eq!(app.audio_preview.path(), Some(wave.as_path()));
+    app.audio_preview.finish_for_test();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.audio_preview_ui(ctx));
+    assert!(app.audio_preview.path().is_none());
     let _ = fs::remove_dir_all(root);
 }
 

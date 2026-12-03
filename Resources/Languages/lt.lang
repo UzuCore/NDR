@@ -741,7 +741,7 @@ caption.lactivatekey=Aktyvinimo spartusis klavišas
 caption.lwinkey=Windows klavišas +
 caption.lapplyafterrestart=Taikoma paleidus iš naujo.
 caption.chkdrivefolders=Įsiminti paskutinį kiekvieno disko aplanką
-caption.chkplaywave=Įjungti WAV atkūrimą
+caption.chkplaywave=Atkurti garso failus NDR
 groupbox.gbstartpath=Pradinės vietos
 groupbox.gbmyfolders=Specialieji aplankai
 groupbox.gbprograms=Teksto programos
@@ -1999,10 +1999,10 @@ OP_JOB_FINISH_FIRST=Pirmiausia užbaikite vykdomą operaciją.
 OP_JOB_LIMIT=Vienu metu leidžiama vykdyti iki 16 failų operacijų.
 OP_JOB_PATH_BUSY=Kita operacija naudoja tuos pačius failų kelius.
 
-UI_WAV_PLAYING=Atkuriama
-UI_WAV_OPEN=Atverti
-UI_WAV_CLOSE=Užverti
-UI_WAV_FAILED=Nepavyko atkurti WAV failo
+UI_AUDIO_PLAYING=Atkuriama
+UI_AUDIO_OPEN=Atverti
+UI_AUDIO_CLOSE=Užverti
+UI_AUDIO_FAILED=Nepavyko atkurti garso failo
 [NDRRemoteSites]
 Advanced=Papildomi nustatymai
 QuickConnectSaved=FTP svetainė išsaugota: {0}

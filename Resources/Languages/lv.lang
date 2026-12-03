@@ -741,7 +741,7 @@ caption.lactivatekey=Aktivizēšanas saīsne
 caption.lwinkey=Windows taustiņš +
 caption.lapplyafterrestart=Stājas spēkā pēc restartēšanas.
 caption.chkdrivefolders=Atcerēties katra diska pēdējo mapi
-caption.chkplaywave=Iespējot WAV atskaņošanu
+caption.chkplaywave=Atskaņot audio failus NDR
 groupbox.gbstartpath=Sākuma atrašanās vietas
 groupbox.gbmyfolders=Īpašās mapes
 groupbox.gbprograms=Teksta lietotnes
@@ -1999,10 +1999,10 @@ OP_JOB_FINISH_FIRST=Vispirms pabeidziet pašreizējo darbību.
 OP_JOB_LIMIT=Vienlaikus var veikt ne vairāk kā 16 failu darbības.
 OP_JOB_PATH_BUSY=Cita darbība izmanto tos pašus failu ceļus.
 
-UI_WAV_PLAYING=Atskaņo
-UI_WAV_OPEN=Atvērt
-UI_WAV_CLOSE=Aizvērt
-UI_WAV_FAILED=Neizdevās atskaņot WAV failu
+UI_AUDIO_PLAYING=Atskaņo
+UI_AUDIO_OPEN=Atvērt
+UI_AUDIO_CLOSE=Aizvērt
+UI_AUDIO_FAILED=Neizdevās atskaņot audio failu
 [NDRRemoteSites]
 Advanced=Papildu iestatījumi
 QuickConnectSaved=FTP vietne saglabāta: {0}
