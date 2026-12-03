@@ -16,6 +16,7 @@ $script:installerForm = $null
 $script:installerHeading = $null
 $script:installerLabel = $null
 $script:installerBar = $null
+$script:installerPercent = 0
 # Standalone/headless test invocation remains possible without a text file.
 $script:installerText = @{
     title = 'NDR Update'
@@ -50,8 +51,16 @@ Import-InstallerText $TextPath
 # compact, real installation-progress window alive. The QA mode stays headless.
 function Set-InstallProgress([string]$message, [int]$percent) {
     if (-not $script:installerForm) { return }
-    $script:installerLabel.Text = ('{0}  ({1}%)' -f $message, $percent)
-    $script:installerBar.Value = [Math]::Max(0, [Math]::Min(100, $percent))
+    $failed = $message -eq $script:installerText.failed
+    if (-not $failed) {
+        $script:installerPercent = [Math]::Max($script:installerPercent, [Math]::Min(100, [Math]::Max(0, $percent)))
+    }
+    $script:installerLabel.Text = if ($failed) { $message } else {
+        $prefix = if ($script:installerPercent -lt 100) { '~' } else { '' }
+        ('{0}  ({1}{2}%)' -f $message, $prefix, $script:installerPercent)
+    }
+    $script:installerBar.AccessibleDescription = $script:installerLabel.Text
+    $script:installerBar.Invalidate()
     # Reflow after the actual translated text and font sizes are known, even
     # after the form's first layout or a DPI/text-size change.
     $script:installerForm.PerformLayout()
@@ -64,6 +73,61 @@ function Set-InstallProgress([string]$message, [int]$percent) {
         $script:installerForm.ClientSize = [System.Drawing.Size]::new($client.Width, $minimumHeight)
     }
     [System.Windows.Forms.Application]::DoEvents()
+}
+# The main NDR UI uses a 9px track with a rounded, luminous leading edge.
+# This independent WinForms installer uses the same geometry and a
+# neutral light palette without loading another runtime or theme file.
+function New-InstallProgressPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
+    $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $d = [float](2 * [Math]::Min($r, [Math]::Min($w, $h) / 2))
+    if ($d -lt 1) {
+        $path.AddRectangle([System.Drawing.RectangleF]::new($x, $y, $w, $h))
+    } else {
+        $path.AddArc($x, $y, $d, $d, 180, 90)
+        $path.AddArc([float]($x + $w - $d), $y, $d, $d, 270, 90)
+        $path.AddArc([float]($x + $w - $d), [float]($y + $h - $d), $d, $d, 0, 90)
+        $path.AddArc($x, [float]($y + $h - $d), $d, $d, 90, 90)
+    }
+    $path.CloseFigure()
+    return $path
+}
+function Paint-InstallProgress($control, $graphics, [int]$percent) {
+    $w = [float]$control.ClientSize.Width
+    $h = [float][Math]::Min($control.ClientSize.Height, [Math]::Max(1, $control.ClientSize.Height * 9 / 16))
+    if ($w -lt 1 -or $h -lt 1) { return }
+    $y = [float](($control.ClientSize.Height - $h) / 2)
+    $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $track = New-InstallProgressPath 0 $y $w $h 3
+    $trackBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(222, 227, 235))
+    try { $graphics.FillPath($trackBrush, $track) } finally {
+        $trackBrush.Dispose()
+        $track.Dispose()
+    }
+    $filled = [float]($w * [Math]::Min(100, [Math]::Max(0, $percent)) / 100)
+    if ($filled -le 0) { return }
+    $fill = New-InstallProgressPath 0 $y $filled $h 3
+    $baseColor = [System.Drawing.Color]::FromArgb(56, 151, 221)
+    $edgeColor = [System.Drawing.Color]::FromArgb(192, 236, 255)
+    $baseBrush = [System.Drawing.SolidBrush]::new($baseColor)
+    try {
+        $graphics.FillPath($baseBrush, $fill)
+        if ($filled -ge 2 -and $h -ge 2) {
+            $state = $graphics.Save()
+            $graphics.SetClip($fill, [System.Drawing.Drawing2D.CombineMode]::Intersect)
+            try {
+                $edgeWidth = [float][Math]::Min(14, $filled)
+                $edgeRect = [System.Drawing.RectangleF]::new([float]($filled - $edgeWidth), $y, $edgeWidth, $h)
+                $edge = [System.Drawing.Drawing2D.LinearGradientBrush]::new($edgeRect, $baseColor, $edgeColor, [System.Drawing.Drawing2D.LinearGradientMode]::Horizontal)
+                try { $graphics.FillRectangle($edge, $edgeRect) } finally { $edge.Dispose() }
+                $sheenRect = [System.Drawing.RectangleF]::new(0, $y, $filled, $h)
+                $sheen = [System.Drawing.Drawing2D.LinearGradientBrush]::new($sheenRect, [System.Drawing.Color]::FromArgb(75, 255, 255, 255), [System.Drawing.Color]::FromArgb(0, 255, 255, 255), [System.Drawing.Drawing2D.LinearGradientMode]::Vertical)
+                try { $graphics.FillRectangle($sheen, $sheenRect) } finally { $sheen.Dispose() }
+            } finally { $graphics.Restore($state) }
+        }
+    } finally {
+        $baseBrush.Dispose()
+        $fill.Dispose()
+    }
 }
 function New-InstallProgress {
     Add-Type -AssemblyName System.Windows.Forms
@@ -93,10 +157,17 @@ function New-InstallProgress {
     $script:installerLabel.AutoSize = $true
     $script:installerLabel.Font = [System.Drawing.Font]::new('Segoe UI', 9)
     $script:installerForm.Controls.Add($script:installerLabel)
-    $script:installerBar = [System.Windows.Forms.ProgressBar]::new()
+    $script:installerBar = [System.Windows.Forms.Panel]::new()
     $script:installerBar.Location = [System.Drawing.Point]::new(23, 88)
     $script:installerBar.Size = [System.Drawing.Size]::new(408, 16)
-    $script:installerBar.Style = 'Continuous'
+    $script:installerBar.BackColor = $script:installerForm.BackColor
+    $script:installerBar.AccessibleRole = [System.Windows.Forms.AccessibleRole]::ProgressBar
+    $script:installerBar.AccessibleName = $script:installerText.heading
+    $script:installerBar.TabStop = $false
+    $script:installerBar.add_Paint({
+        param($sender, $eventArgs)
+        Paint-InstallProgress $sender $eventArgs.Graphics $script:installerPercent
+    })
     $script:installerForm.Controls.Add($script:installerBar)
 
     Set-InstallProgress $script:installerText.checking 2

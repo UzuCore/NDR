@@ -111,6 +111,7 @@ pub(super) struct VaultTransferJob {
     skipped: usize,
     pub(super) started: Instant,
     pub(super) finished: Option<Instant>,
+    progress_shown: f32,
     pub(super) failed: Option<String>,
     pub(super) cancelled: bool,
     pub(super) waiting_conflict: Option<Receiver<ConflictChoice>>,
@@ -318,6 +319,7 @@ impl App {
             skipped: 0,
             started: Instant::now(),
             finished: None,
+            progress_shown: 0.0,
             failed: None,
             cancelled: false,
             waiting_conflict: None,
@@ -1278,14 +1280,13 @@ impl App {
                     stream.done as f64 / stream.total as f64
                 }
             });
-            let ratio = if job.finished.is_some() && job.failed.is_none() && !job.cancelled {
-                1.0
-            } else {
-                ((job.index as f64 + fraction) / job.names.len().max(1) as f64) as f32
-            };
+            let complete = job.finished.is_some() && job.failed.is_none() && !job.cancelled;
+            let measured = ((job.index as f64 + fraction) / job.names.len().max(1) as f64) as f32;
+            job.progress_shown =
+                super::progress_bar::advance(job.progress_shown, Some(measured), complete);
             ui.put(
                 at(18.0, 94.0, 327.0, 16.0),
-                super::file_operation::file_progress_bar(Some(ratio), 16.0, false),
+                super::progress_bar::bar(Some(job.progress_shown), 16.0),
             );
             if ui
                 .put(at(355.0, 90.0, 78.0, 25.0), egui::Button::new(cancel_text))

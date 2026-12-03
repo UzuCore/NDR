@@ -182,11 +182,75 @@ impl UpdateProgress {
         }
     }
 
+    /// Download uses the release's expected size, not a timer.
+    fn download_fraction(&self) -> Option<f32> {
+        if self.total == 0 {
+            return None;
+        }
+        super::progress_bar::ratio(self.downloaded.min(self.total) as u64, self.total as u64)
+    }
+
+    fn download_label(&self) -> String {
+        let bytes = self.downloaded as f64 / 1048576.0;
+        if self.total > 0 {
+            let percent = if self.downloaded > self.total {
+                "~100".to_owned()
+            } else {
+                format!(
+                    "{}",
+                    (self.download_fraction().unwrap_or(0.0) * 100.0).floor() as u32
+                )
+            };
+            format!(
+                "{percent}%  |  {bytes:.1} / {:.1} MiB",
+                self.total as f64 / 1048576.0
+            )
+        } else {
+            format!("{bytes:.1} MiB")
+        }
+    }
+
     fn fail(&mut self, message: String) {
         self.failed_phase = Some(self.phase);
         self.phase = ndr::update::UpdatePhase::Failed;
         self.error = Some(message);
     }
+}
+
+#[test]
+fn update_download_progress_uses_the_release_bytes_in_every_phase() {
+    use ndr::update::UpdatePhase;
+    let mut p = UpdateProgress {
+        tag: "test".into(),
+        phase: UpdatePhase::Downloading,
+        downloaded: 0,
+        total: 1024,
+        error: None,
+        failed_phase: None,
+    };
+    assert_eq!(p.download_fraction(), Some(0.0));
+    p.downloaded = 256;
+    assert_eq!(p.download_fraction(), Some(0.25));
+    assert!(p.download_label().starts_with("25%"));
+    p.phase = UpdatePhase::Verifying;
+    assert_eq!(
+        p.download_fraction(),
+        Some(0.25),
+        "verification must not invent a completed download"
+    );
+    p.downloaded = 1024;
+    for phase in [
+        UpdatePhase::Verifying,
+        UpdatePhase::Preparing,
+        UpdatePhase::Installing,
+    ] {
+        p.phase = phase;
+        assert_eq!(p.download_fraction(), Some(1.0));
+        assert!(p.download_label().starts_with("100%"));
+    }
+    p.total = 0;
+    assert_eq!(p.download_fraction(), None);
+    assert!(!p.download_label().contains('%'));
 }
 
 /// The normal egui spinner requests an immediate repaint on every frame.
@@ -1410,6 +1474,7 @@ impl App {
             let progress_tx = tx.clone();
             let phase_tx = tx.clone();
             let mut last_reported = 0usize;
+            let mut last_report_time = std::time::Instant::now();
             let fetch = |url: &str, max: usize| {
                 if std::ptr::fn_addr_eq(
                     get,
@@ -1420,17 +1485,28 @@ impl App {
                         )
                             -> Result<ndr::update::HttpResponse, ndr::update::HttpError>,
                 ) {
-                    native::https_get_with_progress(url, max, |bytes, _| {
-                        if bytes.saturating_sub(last_reported) >= 256 * 1024
-                            || bytes == release.size
+                    let response = native::https_get_with_progress(url, max, |bytes, _| {
+                        if bytes > last_reported
+                            && (last_reported == 0
+                                || bytes.saturating_sub(last_reported) >= 256 * 1024
+                                || last_report_time.elapsed() >= Duration::from_millis(100)
+                                || bytes == release.size)
                         {
                             last_reported = bytes;
+                            last_report_time = std::time::Instant::now();
                             let _ = progress_tx.send(AsyncResult::UpdateProgress {
                                 downloaded: bytes,
                                 total: release.size,
                             });
                         }
-                    })
+                    });
+                    if let Ok(ref response) = response {
+                        let _ = progress_tx.send(AsyncResult::UpdateProgress {
+                            downloaded: response.body.len(),
+                            total: release.size,
+                        });
+                    }
+                    response
                 } else {
                     let result = get(url, max);
                     if let Ok(ref response) = result {
@@ -1589,19 +1665,11 @@ impl App {
                         ui.add_space(2.0);
                         match progress.phase {
                             UpdatePhase::Downloading => {
-                                let total = progress.total.max(1);
-                                let fraction =
-                                    (progress.downloaded as f32 / total as f32).clamp(0.0, 1.0);
-                                ui.add(
-                                    egui::ProgressBar::new(fraction)
-                                        .text(format!(
-                                            "{:.0}% · {:.1} / {:.1} MiB",
-                                            fraction * 100.0,
-                                            progress.downloaded as f64 / 1048576.0,
-                                            total as f64 / 1048576.0
-                                        ))
-                                        .desired_width(ui.available_width()),
-                                );
+                                ui.add(super::progress_bar::bar(
+                                    progress.download_fraction(),
+                                    12.0,
+                                ));
+                                ui.label(egui::RichText::new(progress.download_label()).small());
                             }
                             UpdatePhase::Verifying
                             | UpdatePhase::Preparing
@@ -1629,11 +1697,12 @@ impl App {
                                         .wrap(),
                                     );
                                 });
-                                ui.add(
-                                    egui::ProgressBar::new(1.0)
-                                        .text("ZIP 100%")
-                                        .desired_width(ui.available_width()),
-                                );
+                                // Keep the downloaded byte position through verification.
+                                ui.add(super::progress_bar::bar(
+                                    progress.download_fraction(),
+                                    12.0,
+                                ));
+                                ui.label(egui::RichText::new(progress.download_label()).small());
                             }
                             UpdatePhase::Failed => {
                                 ui.colored_label(

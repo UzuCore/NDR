@@ -1552,6 +1552,7 @@ struct FtpQueueSummary {
     total: u64,
     percent: u64,
     unknown: bool,
+    estimated_fraction: f32,
     visible: usize,
     has_rows: bool,
     speed: f64,
@@ -1565,7 +1566,9 @@ fn ftp_queue_summary(rows: &[FtpResultRow], now: Instant) -> FtpQueueSummary {
     let (mut done, mut total, mut unknown, mut visible) = (0u64, 0u64, false, 0usize);
     let mut running = false;
     let mut speed = 0.0;
+    let mut finished_rows = 0usize;
     for r in rows {
+        finished_rows += usize::from(r.state == RowState::Done);
         let size = r.size.filter(|s| *s >= r.done);
         total = total.saturating_add(size.unwrap_or(r.done));
         unknown |= size.is_none() && matches!(r.state, RowState::Waiting | RowState::Running);
@@ -1597,6 +1600,8 @@ fn ftp_queue_summary(rows: &[FtpResultRow], now: Instant) -> FtpQueueSummary {
         total,
         percent,
         unknown,
+        // Unknown byte totals can still use the actual completed queue rows.
+        estimated_fraction: (finished_rows as f32 / rows.len().max(1) as f32).min(0.85),
         visible,
         has_rows: !rows.is_empty(),
         speed,
@@ -2799,6 +2804,7 @@ impl App {
         // End of original FUN_0043f800: show the bottom pane (pBottom).
         self.show_results = true;
         self.ftp_started = Some(std::time::Instant::now());
+        self.ftp_progress_shown = 0.0;
         self.ftp_pause.store(false, Ordering::Relaxed);
         let pause = self.ftp_pause.clone();
         let title = self.language_pack.text("RES.FTPGET", "FTP Download");
@@ -2953,6 +2959,7 @@ impl App {
         }
         self.show_results = true;
         self.ftp_started = Some(std::time::Instant::now());
+        self.ftp_progress_shown = 0.0;
         self.ftp_pause.store(false, Ordering::Relaxed);
         let pause = self.ftp_pause.clone();
         let completion = self.async_tx.clone();
@@ -3295,6 +3302,7 @@ impl App {
             total,
             percent,
             unknown,
+            estimated_fraction,
             visible: row_count,
             has_rows,
             speed,
@@ -3353,20 +3361,32 @@ impl App {
         }
         // Original FUN_0043f04c event 1: pbFTPTransfer = percentage, lFTPTransferred = "%d %% (received / total) - speed". Without a transfer, 0 and empty text.
         let running = transferring && has_rows;
-        if running && unknown {
-            ui.put(at(159.0, 2.0, 150.0, 16.0), egui::Spinner::new().size(14.0));
+        let measured = if unknown {
+            estimated_fraction
         } else {
-            ui.put(
-                at(159.0, 2.0, 150.0, 16.0),
-                egui::ProgressBar::new(if running { percent as f32 / 100.0 } else { 0.0 })
-                    .desired_height(16.0)
-                    .corner_radius(0.0),
-            );
-        }
+            super::progress_bar::ratio(done, total).unwrap_or(0.0)
+        };
         if running {
-            let text = if unknown {
+            self.ftp_progress_shown =
+                super::progress_bar::advance(self.ftp_progress_shown, Some(measured), false);
+        }
+        ui.put(
+            at(159.0, 2.0, 150.0, 16.0),
+            super::progress_bar::bar(
+                Some(if has_rows {
+                    self.ftp_progress_shown
+                } else {
+                    0.0
+                }),
+                16.0,
+            ),
+        );
+        if running {
+            let approximate = unknown || self.ftp_progress_shown > measured + 0.005;
+            let text = if approximate {
                 format!(
-                    "{} - {speed:.2} KB/s",
+                    "~{}% | {} - {speed:.2} KB/s",
+                    (self.ftp_progress_shown * 100.0).floor() as u32,
                     localized_byte_size(&self.language_pack, done)
                 )
             } else {

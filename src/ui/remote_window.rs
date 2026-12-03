@@ -1182,7 +1182,7 @@ pub(super) fn remote_ui(
 pub(super) struct TransferForm {
     language: Arc<compat::Language>,
     pub status: String,
-    /// 0..1, None when the total size is unknown (indeterminate bar).
+    /// Last measured position, retained when the total becomes unknown.
     pub progress: Option<f32>,
     pub details: Vec<String>,
     current_detail: Option<String>,
@@ -1257,9 +1257,10 @@ impl TransferForm {
         if !self.cancelling {
             self.status = format!("{path}\n{count}{size}");
         }
-        self.progress = total
-            .filter(|t| *t > 0)
-            .map(|total| (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32);
+        let measured = total.and_then(|n| super::progress_bar::ratio(bytes, n));
+        let previous = self.progress.unwrap_or(0.0);
+        let shown = super::progress_bar::advance(previous, measured, false);
+        self.progress = (shown > 0.0 || measured.is_some()).then_some(shown);
         if self.current_detail.as_deref() != Some(path) {
             self.current_detail = Some(path.to_owned());
             self.details.push(path.to_owned());
@@ -1268,7 +1269,15 @@ impl TransferForm {
             }
         }
         let progress = match self.progress {
-            Some(p) => format!("{}%", (p as f64 * 100.0).round()),
+            Some(p) => format!(
+                "{}{}%",
+                if measured.is_none_or(|n| n + 0.005 < p) {
+                    "~"
+                } else {
+                    ""
+                },
+                (p as f64 * 100.0).floor()
+            ),
             None => format_bytes(bytes),
         };
         if let Some(last) = self.details.last_mut() {
@@ -1296,11 +1305,7 @@ pub(super) fn transfer_ui(ui: &mut egui::Ui, form: &mut TransferForm) -> Option<
     ui.set_width(560.0);
     ui.add(egui::Label::new(form.status.as_str()).wrap());
     ui.add_space(12.0);
-    ui.add(super::file_operation::file_progress_bar(
-        form.progress,
-        10.0,
-        false,
-    ));
+    ui.add(super::progress_bar::bar(form.progress, 10.0));
     if form.show_details {
         ui.add_space(12.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {

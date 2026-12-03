@@ -1180,7 +1180,12 @@ impl App {
     /// Modal progress window (in place of FolderComparisonProgressWindow / SearchProgressWindow / sync FileOperationProgressWindow).
     /// A button or Esc (close) only requests cancel; the window closes when the job ends.
     pub(super) fn modal_progress_ui(&mut self, ctx: &egui::Context) {
-        let Some(job) = self.job.as_ref() else { return };
+        let search_count_template = self.catalog(
+            "NDR.UI_COMPARE_SEARCH_COUNTS",
+            "검색 항목 {0} · 결과 {1}",
+            "Scanned {0} · Results {1}",
+        );
+        let Some(job) = self.job.as_mut() else { return };
         let Some(modal) = job.modal.as_ref() else {
             return;
         };
@@ -1194,16 +1199,16 @@ impl App {
             ),
             ModalKind::Search => {
                 let counts = fc::render_message(
-                    &self.catalog(
-                        "NDR.UI_COMPARE_SEARCH_COUNTS",
-                        "검색 항목 {0} · 결과 {1}",
-                        "Scanned {0} · Results {1}",
-                    ),
+                    &search_count_template,
                     &[&n0(job.files as usize), &n0(job.bytes as usize)],
                 );
                 (format!("{counts}\n{}", job.path), None, None)
             }
         };
+        job.transfer_progress_shown =
+            super::progress_bar::advance(job.transfer_progress_shown as f32, fraction, false)
+                as f64;
+        let fraction = Some(job.transfer_progress_shown as f32);
         let status = if stopping {
             modal.stopping_text.clone()
         } else {
@@ -1229,9 +1234,7 @@ impl App {
                 ui.label(detail);
             }
             ui.add_space(10.0);
-            ui.add(super::file_operation::file_progress_bar(
-                fraction, 14.0, false,
-            ));
+            ui.add(super::progress_bar::bar(fraction, 14.0));
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 let label = if stopping {

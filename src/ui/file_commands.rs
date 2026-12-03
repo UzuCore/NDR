@@ -717,10 +717,7 @@ impl App {
                     ui.add(egui::Label::new(message).wrap());
                     ui.add(egui::Label::new(&preparation.label).truncate());
                     ui.add_space(6.0);
-                    ui.add_sized(
-                        [width, 14.0],
-                        super::file_operation::file_progress_bar(None, 14.0, false),
-                    );
+                    ui.add_sized([width, 14.0], super::progress_bar::bar(None, 14.0));
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui

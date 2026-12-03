@@ -541,7 +541,21 @@ impl DiskCopyForm {
         } else {
             copied as f64 / total as f64
         };
-        self.progress = ratio as f32;
+        let measured = if let Some(run) = self.run.as_ref() {
+            let passes =
+                if run.plan.same { 2.0 } else { 1.0 } + if run.plan.verify { 1.0 } else { 0.0 };
+            let completed_passes = if verifying {
+                passes - 1.0
+            } else if matches!(run.stage, DiskStage::SameWrite) {
+                1.0
+            } else {
+                0.0
+            };
+            ((completed_passes + ratio) / passes) as f32
+        } else {
+            ratio as f32
+        };
+        self.progress = super::progress_bar::advance(self.progress, Some(measured), false);
         let prefix = if verifying {
             format!(
                 "{} · ",
@@ -761,7 +775,7 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
     ui.add_space(12.0);
     ui.add_sized(
         [574.0, 9.0],
-        super::file_operation::file_progress_bar(Some(form.progress), 9.0, false),
+        super::progress_bar::bar(Some(form.progress), 9.0),
     );
     ui.add_space(18.0);
     let can_start = form.can_start();
@@ -1085,6 +1099,9 @@ impl App {
         let language = form.language.clone();
         let follow = match (run.stage, result) {
             (DiskStage::SameRead, Ok(())) => {
+                form.progress = form
+                    .progress
+                    .max(if run.plan.verify { 1.0 / 3.0 } else { 0.5 });
                 form.status = language.text("NDR.OP_DISK_THE_SOURCE_HAS_BEEN_READ_EJECT_IT_INSERT_DESTINATION", "The source has been read. Eject it, insert destination media of the same capacity, then continue.");
                 let text = format!(
                     "{}\n\n{}",
@@ -1101,6 +1118,7 @@ impl App {
                 Follow::Swap(text)
             }
             (_, Ok(())) => {
+                form.progress = 1.0;
                 form.status = form.success_text(&run.plan);
                 discard_temp(&run);
                 Follow::Close

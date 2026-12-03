@@ -36,6 +36,7 @@ mod original_dialogs;
 mod pane_chrome;
 mod pane_commands;
 mod panes;
+mod progress_bar;
 mod quick_search;
 mod remote_sites;
 mod remote_tree;
@@ -973,9 +974,9 @@ struct ModalProgress {
 /// How to read the Job's path/files/bytes.
 #[derive(Clone, PartialEq, Eq)]
 enum ModalKind {
-    /// Compare: status text = path, bar = files / bytes (a marquee bar if bytes is 0).
+    /// Compare: status text = path, bar = files / bytes (an empty track if the total is unknown).
     Message,
-    /// Search: "Searched N items - N results" then path on the next line (files = items checked, bytes = results); the bar is always a marquee.
+    /// Search: "Searched N items - N results" then path on the next line (files = items checked, bytes = results); no percentage is invented when the search total is unknown.
     Search,
 }
 
@@ -1248,6 +1249,7 @@ pub struct App {
     drive_watch_stop: Arc<AtomicBool>,
     /// When a transfer started (for lFTPTransferred's KB/s).
     ftp_started: Option<std::time::Instant>,
+    ftp_progress_shown: f32,
     ftp_results: Arc<Mutex<Vec<ftp_pane::FtpResultRow>>>,
     ftp_result_snapshot: Option<ftp_pane::FtpResultSnapshot>,
     ftp_pause: Arc<AtomicBool>,
@@ -1708,6 +1710,7 @@ impl App {
             egui_ctx: ctx.clone(),
             drive_watch_stop: Arc::new(AtomicBool::new(false)),
             ftp_started: None,
+            ftp_progress_shown: 0.0,
             ftp_results: Arc::new(Mutex::new(Vec::new())),
             ftp_result_snapshot: None,
             ftp_pause: Arc::new(AtomicBool::new(false)),
@@ -3278,8 +3281,12 @@ impl App {
                 AsyncResult::UpdateProgress { downloaded, total } => {
                     if let Some(progress) = self.update_progress.as_mut() {
                         if progress.phase == ndr::update::UpdatePhase::Downloading {
-                            progress.downloaded = downloaded;
-                            progress.total = total;
+                            // Keep the release's expected size authoritative
+                            // and ignore stale byte notifications.
+                            progress.downloaded = progress.downloaded.max(downloaded);
+                            if progress.total == 0 {
+                                progress.total = total;
+                            }
                         }
                     }
                 }
