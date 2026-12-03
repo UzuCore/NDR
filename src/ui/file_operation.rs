@@ -747,8 +747,8 @@ fn indeterminate_segment(rect: egui::Rect, time: f64) -> egui::Rect {
     let padding = (rect.width().min(rect.height()) * 0.2).clamp(0.0, 2.0);
     let inner = rect.shrink(padding);
     let span = (inner.width() * 0.24).max(0.0);
-    let phase = (time / 1.6).rem_euclid(2.0);
-    let position = if phase <= 1.0 { phase } else { 2.0 - phase } as f32;
+    // Travel only left to right; restart at the left on the next cycle.
+    let position = (time / 1.6).rem_euclid(1.0) as f32;
     let left = inner.left() + (inner.width() - span).max(0.0) * position;
     egui::Rect::from_min_size(
         egui::pos2(left, inner.top()),
@@ -778,10 +778,17 @@ pub(super) fn paint_indeterminate_progress(ui: &egui::Ui, response: &egui::Respo
 fn batch6781_indeterminate_progress_has_visible_moving_segment() {
     let rect = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(327., 16.));
     let first = indeterminate_segment(rect, 0.0);
-    let last = indeterminate_segment(rect, 1.6);
+    let last = indeterminate_segment(rect, 1.59);
     assert!(first.width() > 0.0 && first.height() > 0.0 && last.left() > first.left());
     for time in [0.0, 0.3, 1.6, 2.0, 3.2, 100.0] {
         assert!(rect.contains_rect(indeterminate_segment(rect, time)));
+    }
+    for cycle in 0..3 {
+        let t = cycle as f64 * 1.6;
+        let positions: Vec<_> = (0..16)
+            .map(|i| indeterminate_segment(rect, t + i as f64 * 0.095).left())
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] <= pair[1]));
     }
 }
 /// C# FileOperationProgressWindow arguments.

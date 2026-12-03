@@ -1036,10 +1036,11 @@ impl App {
                     let width = (screen.width() - 40.0).clamp(120.0, 320.0);
                     ui.set_width(width);
                     ui.set_max_width(width);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.add(egui::Label::new(message.as_str()).wrap());
-                    });
+                    ui.add(egui::Label::new(message.as_str()).wrap());
+                    ui.add_space(6.0);
+                    let response =
+                        ui.add_sized([ui.available_width(), 14.0], egui::ProgressBar::new(0.0));
+                    super::file_operation::paint_indeterminate_progress(ui, &response);
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui

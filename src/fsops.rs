@@ -174,6 +174,8 @@ pub struct OperationOptions {
     pub prompt_rename: bool,
     /// A local UI job can publish its apply-to-all decision to its own worker.
     pub copy_conflict_policy: Option<Arc<Mutex<Option<ConflictChoice>>>>,
+    /// Advisory total from a completed protected-item scan; never authorization.
+    pub delete_files_hint: Option<u64>,
 }
 impl Default for OperationOptions {
     fn default() -> Self {
@@ -183,6 +185,7 @@ impl Default for OperationOptions {
             interactive_errors: false,
             prompt_rename: false,
             copy_conflict_policy: None,
+            delete_files_hint: None,
         }
     }
 }
@@ -477,6 +480,8 @@ pub fn run_with_locale(
                             .filter(|p| fs::symlink_metadata(p).is_ok())
                             .count() as u64
                     })
+                } else if let Some(files) = j.options.delete_files_hint {
+                    Some(files)
                 } else if !local_progress {
                     // Protected-item preparation may already have traversed
                     // the tree. Avoid a second provider walk just for totals.
@@ -5540,7 +5545,22 @@ pub fn inspect_protected_delete_items(
     const PROTECTED: u32 = 0x1 | 0x2 | 0x4;
     let mut result = Vec::new();
     let mut visited = std::collections::HashSet::new();
-    let mut count = (paths.len() == 1).then_some(0u64);
+    // A normal multi-selection contains distinct siblings. Their traversals
+    // are disjoint, so the same scan can also supply the progress denominator.
+    // Arbitrary overlapping selections still use an unknown total.
+    let disjoint = paths.len() == 1
+        || paths
+            .first()
+            .and_then(|p| p.parent())
+            .is_some_and(|parent| {
+                let parent = operation_path_key(parent);
+                let mut roots = std::collections::HashSet::with_capacity(paths.len());
+                paths.iter().all(|p| {
+                    p.parent().is_some_and(|p| operation_path_key(p) == parent)
+                        && roots.insert(operation_path_key(p))
+                })
+            });
+    let mut count = disjoint.then_some(0u64);
     fn walk(
         path: &Path,
         listed: Option<fs::Metadata>,

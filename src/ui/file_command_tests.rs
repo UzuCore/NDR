@@ -74,7 +74,12 @@ fn wait_job(app: &mut App, ctx: &egui::Context) {
 /// The protected item check runs separately, so wait until a dialog or job appears.
 fn wait_dialog_or_job(app: &mut App, ctx: &egui::Context) {
     let end = Instant::now() + Duration::from_secs(10);
-    while app.original_dialogs.is_empty() && app.job.as_ref().is_none_or(|j| j.finished) {
+    while app
+        .original_dialogs
+        .last()
+        .is_some_and(|d| matches!(&d.kind, DialogKind::DeletePreparing { .. }))
+        || (app.original_dialogs.is_empty() && app.job.as_ref().is_none_or(|j| j.finished))
+    {
         assert!(Instant::now() < end, "protected-item scan timeout");
         app.poll(ctx);
         thread::sleep(Duration::from_millis(5));
@@ -1017,8 +1022,11 @@ fn korean_delete_warning_arrow_keys_keep_dialog_open_and_d_activates_delete() {
     );
     frame(&mut app, &ctx, vec![key(egui::Key::D)]);
     assert!(
-        app.original_dialogs.is_empty(),
-        "bare D is the Delete button access key"
+        matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(DialogKind::DeletePreparing { .. })
+        ),
+        "bare D starts visible deletion preparation"
     );
     wait_dialog_or_job(&mut app, &ctx);
     wait_job(&mut app, &ctx);
@@ -1047,12 +1055,132 @@ fn delete_warning_enter_activates_currently_focused_button_not_a_different_actio
     assert_ne!(ctx.memory(|m| m.focused()), yes_focus);
     frame(&mut app, &ctx, vec![key(egui::Key::Enter)]);
     assert!(
-        app.original_dialogs.is_empty(),
-        "Enter activates the selected Delete button"
+        matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(DialogKind::DeletePreparing { .. })
+        ),
+        "Enter activates the selected Delete button and shows preparation"
     );
     wait_dialog_or_job(&mut app, &ctx);
     wait_job(&mut app, &ctx);
     assert!(!left.join("alpha.txt").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn delete_flow_blocks_duplicates_and_discards_cancelled_scan_results() {
+    let (root, ctx, mut app) = fixture("delete-single-flight", "en");
+    let left = root.join("left");
+    let target = left.join("owned");
+    let hidden = target.join("hidden.txt");
+    let other = left.join("beta.txt");
+    fs::create_dir(&target).unwrap();
+    fs::write(&hidden, b"hidden").unwrap();
+    fs::write(target.join("plain.txt"), b"plain").unwrap();
+    native::set_attributes(&hidden, false, true).unwrap();
+
+    app.request_delete_paths(vec![target.clone()], false, None);
+    let warning_serial = app.original_dialogs.last().unwrap().serial;
+    for _ in 0..20 {
+        app.request_delete_paths(vec![target.clone()], false, None);
+        app.request_delete_paths(vec![other.clone()], false, None);
+    }
+    assert_eq!(app.original_dialogs.len(), 1);
+    assert_eq!(app.original_dialogs.last().unwrap().serial, warning_serial);
+    answer_warning(&mut app, &ctx, DeleteWarningChoice::Yes);
+    let (preparing_serial, cancelled) = {
+        let dialog = app.original_dialogs.last().unwrap();
+        let DialogKind::DeletePreparing { cancel, .. } = &dialog.kind else {
+            panic!("preparation must be visible before the worker result")
+        };
+        (dialog.serial, cancel.clone())
+    };
+    for _ in 0..20 {
+        app.request_delete_paths(vec![other.clone()], false, None);
+    }
+    assert_eq!(app.original_dialogs.len(), 1);
+    assert_eq!(
+        app.original_dialogs.last().unwrap().serial,
+        preparing_serial
+    );
+    assert!(app.job.is_none() && hidden.exists());
+    app.answer_dialog(
+        DialogResult::DeleteConfirm(DeleteConfirmChoice::Cancel),
+        &ctx,
+    );
+    assert!(cancelled.load(Ordering::Relaxed));
+    assert!(app.original_dialogs.is_empty() && hidden.exists());
+
+    app.request_delete_paths(vec![target.clone()], false, None);
+    answer_warning(&mut app, &ctx, DeleteWarningChoice::Yes);
+    let newer_serial = app.original_dialogs.last().unwrap().serial;
+    // Deliver an obsolete completion even if the real cancelled worker
+    // already completed; it must neither remove nor replace the new modal.
+    app.protected_step(super::file_commands::DeleteRun {
+        scan: Some(cancelled),
+        tree_target: None,
+        paths: vec![target.clone()],
+        items: vec![(hidden.clone(), 2)],
+        total_items: Some(3),
+        index: 0,
+        approve_all: false,
+        skipped: vec![],
+    });
+    assert_eq!(app.original_dialogs.len(), 1);
+    assert_eq!(app.original_dialogs.last().unwrap().serial, newer_serial);
+    wait_dialog_or_job(&mut app, &ctx);
+    let confirmation = app.original_dialogs.last().unwrap();
+    assert!(matches!(
+        &confirmation.kind,
+        DialogKind::DeleteConfirm { .. }
+    ));
+    let confirm_serial = confirmation.serial;
+    for _ in 0..20 {
+        app.request_delete_paths(vec![other.clone()], false, None);
+    }
+    assert_eq!(app.original_dialogs.len(), 1);
+    assert_eq!(app.original_dialogs.last().unwrap().serial, confirm_serial);
+    assert!(hidden.exists(), "no deletion before approval");
+
+    app.answer_dialog(DialogResult::DeleteConfirm(DeleteConfirmChoice::Yes), &ctx);
+    assert!(app.original_dialogs.is_empty());
+    let job_serial = app.job.as_ref().unwrap().serial;
+    assert_eq!(
+        app.job
+            .as_ref()
+            .unwrap()
+            .progress
+            .as_ref()
+            .unwrap()
+            .total_files,
+        Some(3)
+    );
+    for _ in 0..20 {
+        app.request_delete_paths(vec![other.clone()], false, None);
+    }
+    assert!(app.original_dialogs.is_empty());
+    assert_eq!(app.job.as_ref().unwrap().serial, job_serial);
+    wait_job(&mut app, &ctx);
+    assert!(!target.exists() && other.exists());
+    assert_eq!(app.job.as_ref().unwrap().files, 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn delete_preflight_counts_distinct_siblings_without_counting_overlapping_roots() {
+    let (root, _ctx, app) = fixture("delete-sibling-count", "en");
+    let left = root.join("left");
+    let folder = left.join("folder1");
+    let child = folder.join("owned.txt");
+    fs::write(&child, b"owned").unwrap();
+    let alpha = left.join("alpha.txt");
+    let cancel = AtomicBool::new(false);
+    let (_, total) =
+        fsops::inspect_protected_delete_items(&[folder.clone(), alpha], &cancel).unwrap();
+    assert_eq!(total, Some(3));
+    let (_, total) = fsops::inspect_protected_delete_items(&[folder, child], &cancel).unwrap();
+    assert_eq!(total, None);
+    drop(app);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1094,8 +1222,11 @@ fn delete_warning_and_protected_item_confirmation() {
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![key(egui::Key::D)]);
     assert!(
-        app.original_dialogs.is_empty(),
-        "plain D presses &Delete while a button has focus"
+        matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(DialogKind::DeletePreparing { .. })
+        ),
+        "plain D starts preparation while a button has focus"
     );
     wait_dialog_or_job(&mut app, &ctx);
     wait_job(&mut app, &ctx);

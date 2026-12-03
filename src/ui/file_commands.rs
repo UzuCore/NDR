@@ -590,6 +590,9 @@ impl App {
     /// Original FUN_0042c734 (C# DeleteAsync): TfDelWarning when delconfirm is on or the mode is not the Recycle Bin.
     /// No stops; the Delete button switches to permanent delete. Permanent delete asks TfDelConfirm for each item with protected attributes.
     pub(super) fn delete_items(&mut self, recycle: bool) {
+        if self.delete_flow_busy() {
+            return;
+        }
         if self.panes[self.active].vault.is_some() {
             return self.vault_remove_items();
         }
@@ -607,6 +610,55 @@ impl App {
         self.request_delete_paths(paths, recycle, None);
     }
 
+    /// One delete flow owns its warning, preparation, protection questions
+    /// and job. A repeated Delete command must not queue another flow.
+    fn delete_flow_busy(&self) -> bool {
+        self.delete_route_pending.is_some()
+            || self.original_dialogs.iter().any(|dialog| {
+                matches!(
+                    &dialog.kind,
+                    DialogKind::DeleteWarning { .. }
+                        | DialogKind::DeletePreparing { .. }
+                        | DialogKind::DeleteConfirm { .. }
+                )
+            })
+            || self.job.as_ref().is_some_and(|job| {
+                !job.finished && matches!(&job.report, JobReport::Delete { .. } | JobReport::Shred)
+            })
+    }
+
+    fn show_delete_preparing(&mut self, cancel: Arc<AtomicBool>) {
+        let abort = cancel.clone();
+        let title = self.language_pack.text("RES.DELETING", "Deleting...");
+        let message = self.language_pack.text(
+            "NDR.OP_TRANSFER_PREPARING_THE_OPERATION",
+            "Preparing the operation.",
+        );
+        self.push_original_dialog(
+            title,
+            DialogKind::DeletePreparing { message, cancel },
+            move |app, _, _| {
+                abort.store(true, Ordering::Relaxed);
+                if app
+                    .delete_route_pending
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &abort))
+                {
+                    app.delete_route_pending = None;
+                }
+            },
+        );
+        self.egui_ctx.request_repaint();
+    }
+
+    fn close_delete_preparing(&mut self, cancel: &Arc<AtomicBool>) -> bool {
+        let before = self.original_dialogs.len();
+        self.original_dialogs.retain(|dialog| {
+            !matches!(&dialog.kind, DialogKind::DeletePreparing { cancel: token, .. } if Arc::ptr_eq(token, cancel))
+        });
+        self.original_dialogs.len() != before
+    }
+
     /// Keep the same confirmation and default buttons across providers.
     /// Capability discovery for WSL is read-only and runs off the UI thread.
     pub(super) fn request_delete_paths(
@@ -617,7 +669,7 @@ impl App {
     ) {
         // Suppress repeated Delete keypresses while a probe is active.
         // Escape explicitly cancels it, and stale scopes never execute.
-        if paths.is_empty() || self.delete_route_pending.is_some() {
+        if paths.is_empty() || self.delete_flow_busy() || !self.exclusive_io_available() {
             return;
         }
         let network = paths.iter().any(|p| fsops::is_network_delete_path(p));
@@ -625,6 +677,8 @@ impl App {
             let Some(request) = self.begin_delete_route(paths, tree_target) else {
                 return;
             };
+            let cancel = request.cancel.clone();
+            self.show_delete_preparing(cancel.clone());
             let tx = self.async_tx.clone();
             let repaint = self.egui_ctx.clone();
             let spawned = thread::Builder::new()
@@ -641,6 +695,7 @@ impl App {
                 });
             if spawned.is_err() {
                 self.delete_route_pending = None;
+                self.close_delete_preparing(&cancel);
                 self.status = self
                     .language_pack
                     .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed");
@@ -689,6 +744,7 @@ impl App {
     pub(super) fn cancel_pending_delete_route(&mut self) -> bool {
         if let Some(cancel) = self.delete_route_pending.take() {
             cancel.store(true, Ordering::Relaxed);
+            self.close_delete_preparing(&cancel);
             true
         } else {
             false
@@ -705,6 +761,7 @@ impl App {
             return;
         }
         self.delete_route_pending = None;
+        self.close_delete_preparing(&request.cancel);
         if request.cancel.load(Ordering::Relaxed) {
             return;
         }
@@ -755,7 +812,7 @@ impl App {
         available: bool,
         network: bool,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() || self.delete_flow_busy() || !self.exclusive_io_available() {
             return;
         }
         let use_bin = recycle && available;
@@ -796,11 +853,16 @@ impl App {
         recycle: bool,
         tree_target: Option<PathBuf>,
     ) {
+        if !self.exclusive_io_available() {
+            return;
+        }
         if tree_target.is_none() {
             self.original_take_marks(&paths);
         }
         if recycle {
-            let progress = super::file_operation::delete_progress(&paths, false);
+            let mut progress = super::file_operation::delete_progress(&paths, false);
+            // Recycling reports completed selected roots, not their descendants.
+            progress.total_files = Some(paths.len() as u64);
             let serial = self.next_job_serial;
             self.start_job(
                 "Delete".into(),
@@ -821,54 +883,50 @@ impl App {
             }
             return;
         }
-        // C# FindProtectedDeleteItems runs in Task.Run. Search separately so large trees do not freeze the screen, and pick up the result in poll.
+        // Keep a cancellable modal visible throughout the no-follow scan,
+        // including local disks. The result must still own that modal.
         let tx = self.async_tx.clone();
-        let wsl = paths.iter().any(|p| fsops::is_wsl_unc(p));
         let cancel = Arc::new(AtomicBool::new(false));
-        if wsl {
-            let abort = cancel.clone();
-            let title = self.language_pack.text("RES.DELETING", "Deleting...");
-            let message = self.language_pack.text(
-                "NDR.OP_TRANSFER_PREPARING_THE_OPERATION",
-                "Preparing the operation.",
-            );
-            self.push_original_dialog(
-                title,
-                DialogKind::DeletePreparing {
-                    message,
-                    cancel: cancel.clone(),
-                },
-                move |_, _, _| {
-                    abort.store(true, Ordering::Relaxed);
-                },
-            );
-            self.egui_ctx.request_repaint();
+        let worker_cancel = cancel.clone();
+        let repaint = self.egui_ctx.clone();
+        self.show_delete_preparing(cancel.clone());
+        let spawned = thread::Builder::new()
+            .name("ndr-delete-prepare".into())
+            .spawn(move || {
+                if let Some((items, total_items)) =
+                    fsops::inspect_protected_delete_items(&paths, &worker_cancel)
+                {
+                    if tx
+                        .send(AsyncResult::ProtectedItems(DeleteRun {
+                            scan: Some(worker_cancel),
+                            tree_target,
+                            paths,
+                            items,
+                            total_items,
+                            index: 0,
+                            approve_all: false,
+                            skipped: vec![],
+                        }))
+                        .is_ok()
+                    {
+                        repaint.request_repaint();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.close_delete_preparing(&cancel);
+            self.status = self
+                .language_pack
+                .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed");
         }
-        thread::spawn(move || {
-            if let Some((items, total_items)) =
-                fsops::inspect_protected_delete_items(&paths, &cancel)
-            {
-                let total_items = if wsl { total_items } else { None };
-                let _ = tx.send(AsyncResult::ProtectedItems(DeleteRun {
-                    scan: wsl.then_some(cancel),
-                    tree_target,
-                    paths,
-                    items,
-                    total_items,
-                    index: 0,
-                    approve_all: false,
-                    skipped: vec![],
-                }));
-            }
-        });
     }
 
     /// TfDelConfirm for each protected item (QUE_DELCONFIRM with %s = path, HAS_ATTRIBUTES with %s = attribute names).
     /// Yes to all approves the rest, No keeps that item (for a folder, everything inside). At the end the delete job starts.
     pub(super) fn protected_step(&mut self, mut run: DeleteRun) {
         if let Some(scan) = run.scan.take() {
-            self.original_dialogs.retain(|d|!matches!(&d.kind,DialogKind::DeletePreparing{cancel,..} if Arc::ptr_eq(cancel,&scan)));
-            if scan.load(Ordering::Relaxed) {
+            // Discard late completions even when a newer scan is active.
+            if !self.close_delete_preparing(&scan) || scan.load(Ordering::Relaxed) {
                 return;
             }
         }
@@ -949,6 +1007,9 @@ impl App {
 
     /// C# ShredAsync (original FUN_0042c734 mode 2): the MSG_DELWARN_SHRED warning always shows and has no Delete button. Only Yes proceeds.
     pub(super) fn shred_items(&mut self) {
+        if self.delete_flow_busy() {
+            return;
+        }
         let pane = self.active;
         // Original miShredClick (0x431c60) also goes to FUN_0042c734 (mode 2), whose FTP mode branch deletes remotely regardless of the mode.
         if self.panes[pane].remote.is_some() {
