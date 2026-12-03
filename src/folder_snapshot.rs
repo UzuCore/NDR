@@ -11,9 +11,15 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
+// Logical coverage schema remains v3. The v4 wire envelope is binary;
+// legacy JSON is accepted through the same structural and identity gates.
+mod binary;
 const VERSION: u32 = 3;
 // Separate coverage capacity from expensive native identity proofs.
 const MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -333,7 +339,33 @@ pub struct Stamp {
     parent: MetadataStamp,
     // Include hidden/reparse directories too: an attribute change on a
     // previously hidden child need not change its parent's last-write time.
-    children: Vec<(String, u32)>,
+    #[serde(with = "shared_children")]
+    children: Arc<Vec<(String, u32)>>,
+}
+// Proofs are immutable after publication. Cloning a State now shares child
+// names/attributes instead of allocating a second copy on the GUI thread.
+// Preserve the original JSON representation without new serde features.
+mod shared_children {
+    use super::*;
+    pub(super) fn owned(children: Vec<(String, u32)>) -> Arc<Vec<(String, u32)>> {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<(String, u32)>>> = std::sync::OnceLock::new();
+        if children.is_empty() && children.capacity() == 0 {
+            EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+        } else {
+            Arc::new(children)
+        }
+    }
+    pub(super) fn serialize<S: serde::Serializer>(
+        children: &Arc<Vec<(String, u32)>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        children.as_ref().serialize(serializer)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<(String, u32)>>, D::Error> {
+        Vec::deserialize(deserializer).map(owned)
+    }
 }
 type CurrentStamps<'a> = HashMap<&'a Path, Option<MetadataStamp>>;
 impl Stamp {
@@ -374,7 +406,7 @@ impl Stamp {
             return true;
         }
         let mut child = path.to_path_buf();
-        for (name, attributes) in &self.children {
+        for (name, attributes) in self.children.iter() {
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
@@ -442,13 +474,13 @@ fn stamp_bytes(path: &Path, stamp: &Stamp) -> usize {
 }
 impl Clone for State {
     fn clone(&self) -> Self {
-        let stamps = self.stamps.clone();
-        let stamp_bytes = stamps.iter().map(|(p, s)| stamp_bytes(p, s)).sum();
         Self {
             cursor: self.cursor.clone(),
-            stamps,
+            stamps: self.stamps.clone(),
             root_identity: self.root_identity,
-            stamp_bytes,
+            // The same conservative per-snapshot proof budget. Keys use
+            // byte lengths and shared payload capacities are unchanged.
+            stamp_bytes: self.stamp_bytes,
             stats: self.stats,
         }
     }
@@ -552,7 +584,7 @@ pub fn read_branch(
             .collect::<Option<Vec<_>>>();
         children.map(|children| Stamp {
             parent: before.unwrap(),
-            children,
+            children: shared_children::owned(children),
         })
     } else {
         None
@@ -620,9 +652,8 @@ struct Disk {
     #[serde(default, rename = "mft")]
     legacy_privileged_index: bool,
 }
-// Keep the v3 wire representation, but borrow the large immutable strings
-// and proofs while writing instead of cloning them into a second snapshot.
-#[derive(Serialize)]
+// Borrow the large immutable strings and proofs while writing instead
+// of cloning them into a second snapshot.
 struct DiskView<'a> {
     version: u32,
     root: &'a Path,
@@ -635,8 +666,7 @@ struct DiskView<'a> {
     lines: Vec<(bool, usize, &'a str)>,
     known: Vec<usize>,
     complete: bool,
-    stamps: Vec<(&'a Path, &'a Stamp)>,
-    #[serde(rename = "mft")]
+    stamps: Vec<(usize, &'a Stamp)>,
     legacy_privileged_index: bool,
 }
 struct LimitedWrite<W> {
@@ -656,7 +686,8 @@ impl<W: std::io::Write> std::io::Write for LimitedWrite<W> {
         self.inner.flush()
     }
 }
-fn write_disk(
+#[cfg(test)]
+fn write_json_disk(
     writer: impl std::io::Write,
     data: &impl Serialize,
     limit: usize,
@@ -680,7 +711,25 @@ fn rules(options: &ScanOptions) -> Vec<String> {
     result
 }
 pub fn file(legacy: &Path) -> PathBuf {
+    legacy.with_extension("coverage-v4")
+}
+fn legacy_json_file(legacy: &Path) -> PathBuf {
     legacy.with_extension("coverage-v3")
+}
+fn readable_file(legacy: &Path) -> PathBuf {
+    let current = file(legacy);
+    // Fall back only when the new generation is absent, never on a
+    // corrupted/inaccessible v4 file or a reparse point at its name.
+    match fs::symlink_metadata(&current) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy_json_file(legacy),
+        _ => current,
+    }
+}
+pub fn has_file(legacy: &Path) -> bool {
+    readable_file(legacy).is_file()
+}
+pub fn has_snapshot(legacy: &Path) -> bool {
+    !matches!(fs::symlink_metadata(readable_file(legacy)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 pub fn save(
@@ -696,7 +745,7 @@ pub fn save(
     if tree.is_empty() || tree.items.len() > MAX_NODES {
         return Err("folder coverage exceeds limit".into());
     }
-    let root = PathBuf::from(&tree.items[tree.root.ok_or("missing root")?].name);
+    let root = PathBuf::from(tree.items[tree.root.ok_or("missing root")?].name.as_ref());
     let mut lines = Vec::with_capacity(tree.count());
     let mut known = Vec::new();
     let mut stamps = Vec::new();
@@ -708,11 +757,11 @@ pub fn save(
         );
         if covered {
             known.push(lines.len());
-            if let Some((key, stamp)) = path.and_then(|path| state.stamps.get_key_value(path)) {
-                stamps.push((key.as_path(), stamp));
+            if let Some(stamp) = path.and_then(|path| state.stamps.get(path)) {
+                stamps.push((lines.len(), stamp));
             }
         }
-        lines.push((item.expanded, item.level, item.name.as_str()));
+        lines.push((item.expanded, item.level, item.name.as_ref()));
     };
     if state.stamps.is_empty() {
         // Network snapshots without local proofs do not need full paths
@@ -749,7 +798,7 @@ pub fn save(
     let file = file(legacy);
     crate::cache::prepare(file.parent().ok_or("invalid cache path")?)?;
     crate::fsops::ensure_plain_path(&file)?;
-    crate::settings::atomic_write_with(&file, |writer| write_disk(writer, &data, MAX_BYTES))
+    crate::settings::atomic_write_with(&file, |writer| binary::write(writer, &data, MAX_BYTES))
 }
 
 pub struct Restored {
@@ -802,7 +851,7 @@ fn decode_snapshot(
     options: &ScanOptions,
     cancel: &AtomicBool,
 ) -> Option<Restored> {
-    let file = file(legacy);
+    let file = readable_file(legacy);
     crate::fsops::ensure_plain_path(&file).ok()?;
     if cancel.load(Ordering::Relaxed) {
         return None;
@@ -820,7 +869,8 @@ fn decode_snapshot(
     if bytes.len() > MAX_BYTES {
         return None;
     }
-    let data: Disk = serde_json::from_slice(&bytes).ok()?;
+    let proof_ids_validated = bytes.starts_with(binary::MAGIC);
+    let data = binary::read_compatible(&bytes, cancel)?;
     // Deserialization owns its strings. Do not retain the serialized file
     // alongside the reconstructed tree and proof tables.
     drop(bytes);
@@ -881,7 +931,11 @@ fn decode_snapshot(
     // Borrow existing disk proof keys. Reconstruct paths in original node
     // order and consume matching keys; no duplicate path strings are needed.
     if !data.stamps.is_empty() {
-        let mut paths = HashSet::with_capacity(data.stamps.len());
+        let mut paths = HashSet::with_capacity(if proof_ids_validated {
+            0
+        } else {
+            data.stamps.len()
+        });
         for (path, stamp) in &data.stamps {
             if cancel.load(Ordering::Relaxed)
                 || !path.starts_with(root)
@@ -891,29 +945,31 @@ fn decode_snapshot(
                         || name == ".."
                         || name.contains(['\\', '/', ':', '\0'])
                 })
-                || !paths.insert(path.as_path())
+                || (!proof_ids_validated && !paths.insert(path.as_path()))
             {
                 return None;
             }
         }
-        // The disk IDs need not be in sorted sibling order. A compact
-        // membership bitmap preserves the original coverage IDs even if
-        // the legacy input needed sibling sorting.
-        let mut known = vec![false; tree.items.len()];
-        for &i in &data.known {
-            known[i] = true;
-        }
-        tree.visit_paths(tree.root?, |i, path| {
-            if cancel.load(Ordering::Relaxed) || paths.is_empty() {
-                return false;
+        // Binary proof IDs are strictly increasing covered line IDs and
+        // their paths have already been reconstructed from that topology.
+        // The legacy JSON format needs this additional key-consumption pass.
+        if !proof_ids_validated {
+            let mut known = vec![false; tree.items.len()];
+            for &i in &data.known {
+                known[i] = true;
             }
-            if known[i] {
-                paths.remove(path);
+            tree.visit_paths(tree.root?, |i, path| {
+                if cancel.load(Ordering::Relaxed) || paths.is_empty() {
+                    return false;
+                }
+                if known[i] {
+                    paths.remove(path);
+                }
+                true
+            });
+            if cancel.load(Ordering::Relaxed) || !paths.is_empty() {
+                return None;
             }
-            true
-        });
-        if cancel.load(Ordering::Relaxed) || !paths.is_empty() {
-            return None;
         }
     }
     let partial = if data.complete {
@@ -1433,7 +1489,7 @@ pub fn refresh(
     if cancel.load(Ordering::Relaxed)
         || !tree
             .root
-            .is_some_and(|i| Path::new(&tree.items[i].name) == root)
+            .is_some_and(|i| Path::new(tree.items[i].name.as_ref()) == root)
     {
         return None;
     }
@@ -1525,7 +1581,7 @@ pub fn refresh_subtree(
     if cancel.load(Ordering::Relaxed)
         || !tree
             .root
-            .is_some_and(|i| Path::new(&tree.items[i].name) == root)
+            .is_some_and(|i| Path::new(tree.items[i].name.as_ref()) == root)
     {
         return None;
     }
@@ -2057,10 +2113,10 @@ pub fn prune(folder: &Path, keep: &Path) {
     for entry in read.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let Some(key) = name
-            .strip_prefix("tree-v2-")
-            .and_then(|s| s.strip_suffix(".coverage-v3"))
-        else {
+        let Some(key) = name.strip_prefix("tree-v2-").and_then(|s| {
+            s.strip_suffix(".coverage-v4")
+                .or_else(|| s.strip_suffix(".coverage-v3"))
+        }) else {
             continue;
         };
         if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -2257,7 +2313,7 @@ mod tests {
         fs::create_dir_all(&leaf).unwrap();
         let proof = Stamp {
             parent: MetadataStamp::read(&leaf).unwrap(),
-            children: Vec::new(),
+            children: Arc::new(Vec::new()),
         };
         let relocated = fixture.base.join("relocated");
         fs::rename(&branch, &relocated).unwrap();
@@ -2880,21 +2936,21 @@ mod tests {
         save(&tree, Some(&known), &state, &options, &fixture.legacy).unwrap();
         let cache = file(&fixture.legacy);
         let original = fs::read(&cache).unwrap();
-        let mut data: Disk = serde_json::from_slice(&original).unwrap();
+        let mut data: Disk = binary::read_compatible(&original, &cancel).unwrap();
         data.complete = true;
         fs::write(&cache, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(
             load(&fixture.legacy, &fixture.root, &options, &cancel).is_none(),
             "partial coverage forged as complete"
         );
-        let mut data: Disk = serde_json::from_slice(&original).unwrap();
+        let mut data: Disk = binary::read_compatible(&original, &cancel).unwrap();
         data.known.push(data.lines.len());
         fs::write(&cache, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(
             load(&fixture.legacy, &fixture.root, &options, &cancel).is_none(),
             "out-of-range coverage"
         );
-        let mut data: Disk = serde_json::from_slice(&original).unwrap();
+        let mut data: Disk = binary::read_compatible(&original, &cancel).unwrap();
         data.root_identity = Some((u32::MAX, u64::MAX, u64::MAX));
         fs::write(&cache, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(
@@ -2928,7 +2984,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_snapshot_preserves_v3_wire_bytes_and_atomic_limit() {
+    fn binary_snapshot_atomic_limit_and_v3_migration() {
         let fixture = Fixture::new();
         let options = ScanOptions::default();
         let cancel = AtomicBool::new(false);
@@ -2937,21 +2993,43 @@ mod tests {
         save(&tree, None, &state, &options, &fixture.legacy).unwrap();
         let cache = file(&fixture.legacy);
         let original = fs::read(&cache).unwrap();
-        let disk: Disk = serde_json::from_slice(&original).unwrap();
-        assert_eq!(serde_json::to_vec(&disk).unwrap(), original);
+        let disk: Disk = binary::read_compatible(&original, &cancel).unwrap();
+        let view = binary::view(&disk);
+        assert!(original.starts_with(binary::MAGIC));
         assert!(
-            crate::settings::atomic_write_with(&cache, |w| write_disk(
+            crate::settings::atomic_write_with(&cache, |w| binary::write(
                 w,
-                &disk,
+                &view,
                 original.len() - 1
             ))
             .is_err()
         );
         assert_eq!(fs::read(&cache).unwrap(), original);
         let mut exact = Vec::new();
-        write_disk(&mut exact, &disk, original.len()).unwrap();
+        binary::write(&mut exact, &view, original.len()).unwrap();
         assert_eq!(exact, original);
         assert!(load(&fixture.legacy, &fixture.root, &options, &cancel).is_some());
+        // v3 migration leaves the original cache intact until ordinary
+        // pruning. A newer invalid generation never falls back silently.
+        let old = legacy_json_file(&fixture.legacy);
+        let mut json = Vec::new();
+        write_json_disk(&mut json, &disk, MAX_BYTES).unwrap();
+        fs::write(&old, &json).unwrap();
+        fs::remove_file(&cache).unwrap();
+        assert!(has_file(&fixture.legacy));
+        let restored = load(&fixture.legacy, &fixture.root, &options, &cancel).unwrap();
+        save(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            &fixture.legacy,
+        )
+        .unwrap();
+        assert!(fs::read(&cache).unwrap().starts_with(binary::MAGIC));
+        assert_eq!(fs::read(&old).unwrap(), json);
+        fs::write(&cache, b"broken v4").unwrap();
+        assert!(decode_snapshot(&fixture.legacy, &fixture.root, &options, &cancel).is_none());
     }
 
     #[test]
@@ -2965,12 +3043,12 @@ mod tests {
         save(&tree, None, &state, &options, &fixture.legacy).unwrap();
         let cache = file(&fixture.legacy);
         let original = fs::read(&cache).unwrap();
-        let mut data: Disk = serde_json::from_slice(&original).unwrap();
+        let mut data: Disk = binary::read_compatible(&original, &cancel).unwrap();
         let duplicate = data.stamps.first().unwrap().clone();
         data.stamps.push(duplicate);
         fs::write(&cache, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
-        let mut data: Disk = serde_json::from_slice(&original).unwrap();
+        let mut data: Disk = binary::read_compatible(&original, &cancel).unwrap();
         data.stamps[0].0 = root.join("not-covered");
         fs::write(&cache, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
@@ -3285,7 +3363,7 @@ mod tests {
                     modified: 4,
                     attributes: 0x10,
                 },
-                children: vec![(name, 0x10)],
+                children: Arc::new(vec![(name, 0x10)]),
             }
         };
         let mut state = State::default();
@@ -3316,7 +3394,10 @@ mod tests {
                 .map(|(p, s)| stamp_bytes(p, s))
                 .sum::<usize>()
         );
-        assert!(clone.estimated_bytes() < state.estimated_bytes());
+        assert_eq!(clone.estimated_bytes(), state.estimated_bytes());
+        for (path, stamp) in &state.stamps {
+            assert!(Arc::ptr_eq(&stamp.children, &clone.stamps[path].children));
+        }
         for path in &paths {
             state.record(path.clone(), None);
         }
@@ -3324,10 +3405,85 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "owned copy of an actual v3 cache; NDR_F10_QA_COVERAGE points to the copy"]
+    fn binary_vs_json_actual_cache_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));
+        assert_eq!(old.extension().unwrap(), "coverage-v3");
+        let old_bytes = fs::read(&old).unwrap();
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&old_bytes, &cancel).unwrap();
+        let root = data.root.clone();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let nodes = data.lines.len();
+        let proofs = data.stamps.len();
+        let legacy = old.with_extension("xcd");
+        let new = file(&legacy);
+        assert!(!new.exists());
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        binary::write(&mut bytes, &binary::view(&data), MAX_BYTES).unwrap();
+        let binary_bytes = bytes.len();
+        fs::write(&new, &bytes).unwrap();
+        let encode_ms = started.elapsed().as_secs_f64() * 1000.;
+        let parsed = binary::read_compatible(&bytes, &cancel).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&parsed).unwrap(),
+            serde_json::to_vec(&data).unwrap()
+        );
+        drop((bytes, parsed, data));
+        let old_only = old.with_file_name(format!(
+            "legacy-only-{}",
+            old.file_name().unwrap().to_string_lossy()
+        ));
+        fs::copy(&old, &old_only).unwrap();
+        let old_base = old_only.with_extension("xcd");
+        let mut times = Vec::new();
+        for trial in 0..3 {
+            let decode = |path: &Path| {
+                let t = Instant::now();
+                let result = decode_snapshot(path, &root, &options, &cancel).unwrap();
+                (result, t.elapsed().as_secs_f64() * 1000.)
+            };
+            let (a, b) = if trial % 2 == 0 {
+                (decode(&old_base), decode(&legacy))
+            } else {
+                let b = decode(&legacy);
+                (decode(&old_base), b)
+            };
+            assert_eq!(a.0.tree.to_lines(), b.0.tree.to_lines());
+            assert_eq!(a.0.partial, b.0.partial);
+            assert_eq!(a.0.state.cursor, b.0.state.cursor);
+            assert_eq!(a.0.state.stamps.len(), b.0.state.stamps.len());
+            let start = Instant::now();
+            let cloned = b.0.tree.clone();
+            let tree_clone = start.elapsed().as_secs_f64() * 1000.;
+            let start = Instant::now();
+            let state_clone = b.0.state.clone();
+            let proof_clone = start.elapsed().as_secs_f64() * 1000.;
+            assert!(cloned.same_membership(&b.0.tree));
+            assert_eq!(state_clone.stamps.len(), b.0.state.stamps.len());
+            eprintln!(
+                "F10_BINARY_AB nodes={nodes} proofs={proofs} json_bytes={} binary_bytes={binary_bytes} json_ms={:.3} binary_ms={:.3} tree_clone_ms={tree_clone:.3} proof_clone_ms={proof_clone:.3} encode_ms={encode_ms:.3}",
+                old_bytes.len(),
+                a.1,
+                b.1
+            );
+            times.push((a.1, b.1));
+        }
+        fs::remove_file(old_only).unwrap();
+        fs::remove_file(new).unwrap();
+    }
+
+    #[test]
     #[ignore = "read-only user-authorized existing cache benchmark; NDR_F10_QA_COVERAGE points to a copy"]
     fn actual_large_cache_hint_and_validation_benchmark() {
         let file = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));
-        let data: Disk = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let data: Disk =
+            binary::read_compatible(&fs::read(&file).unwrap(), &AtomicBool::new(false)).unwrap();
         let root = data.root.clone();
         let options = ScanOptions {
             show_hidden: data.show_hidden,
@@ -3337,6 +3493,10 @@ mod tests {
         let total = data.lines.len();
         let proofs = data.stamps.len();
         drop(data);
+        assert!(
+            file.extension()
+                .is_some_and(|ext| ext == "coverage-v3" || ext == "coverage-v4")
+        );
         let legacy = file.with_extension("xcd");
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
@@ -3370,7 +3530,7 @@ mod tests {
         save(&tree, None, &state, &options, &fixture.legacy).unwrap();
         let cache = file(&fixture.legacy);
         let original = fs::read(&cache).unwrap();
-        let mut disk: Disk = serde_json::from_slice(&original).unwrap();
+        let mut disk: Disk = binary::read_compatible(&original, &cancel).unwrap();
         assert!(!disk.legacy_privileged_index);
         disk.legacy_privileged_index = true;
         let retired = serde_json::to_vec(&disk).unwrap();
@@ -3386,7 +3546,8 @@ mod tests {
         save(&tree, None, &state, &options, &fixture.legacy).unwrap();
         let restored = load(&fixture.legacy, root, &options, &cancel).unwrap();
         assert_eq!(restored.tree.to_lines(), tree.to_lines());
-        let mut old: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let mut old =
+            serde_json::to_value(binary::read_compatible(&original, &cancel).unwrap()).unwrap();
         old.as_object_mut().unwrap().remove("mft");
         fs::write(&cache, serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(load(&fixture.legacy, root, &options, &cancel).is_some());
@@ -3401,8 +3562,11 @@ mod tests {
         lines.extend((0..70_000).map(|n| (true, 1, format!("folder-{n:06}"))));
         let tree = Tree::from_owned_lines(lines).unwrap();
         save(&tree, None, &State::default(), &options, &fixture.legacy).unwrap();
-        let parsed: Disk =
-            serde_json::from_slice(&fs::read(file(&fixture.legacy)).unwrap()).unwrap();
+        let parsed: Disk = binary::read_compatible(
+            &fs::read(file(&fixture.legacy)).unwrap(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(parsed.complete);
         assert_eq!(parsed.lines.len(), 70_001);
         assert_eq!(parsed.known.len(), 70_001);
@@ -3534,7 +3698,7 @@ mod tests {
         let serialized_bytes = bytes.len();
         assert!(serialized_bytes <= MAX_BYTES);
         let started = Instant::now();
-        let parsed: Disk = serde_json::from_slice(&bytes).unwrap();
+        let parsed: Disk = binary::read_compatible(&bytes, &cancel).unwrap();
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(parsed.lines.len(), 10_101);
         assert_eq!(parsed.known.len(), 10_101);
@@ -3554,7 +3718,8 @@ mod tests {
             // access proofs and a reconciliation defect. Collect diagnostics
             // only on failure so the normal benchmark adds no extra reads.
             let saved: Disk =
-                serde_json::from_slice(&fs::read(file(&fixture.legacy)).unwrap()).unwrap();
+                binary::read_compatible(&fs::read(file(&fixture.legacy)).unwrap(), &cancel)
+                    .unwrap();
             let mut mismatches = std::collections::BTreeMap::<&str, usize>::new();
             let mut samples = Vec::new();
             for (path, stamp) in saved.stamps {

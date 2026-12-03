@@ -8,7 +8,10 @@ use std::{
     fs,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// FILE_ATTRIBUTE_HIDDEN (`local_290 & 2` of ScanDir).
@@ -18,7 +21,8 @@ fn hidden(meta: &fs::Metadata) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
-    pub name: String,
+    // Share immutable folder names across background scan snapshots.
+    pub name: Arc<str>,
     pub level: usize,
     pub expanded: bool,
     pub parent: Option<usize>,
@@ -120,7 +124,7 @@ impl Tree {
 
     fn push_owned(&mut self, name: String, level: usize, expanded: bool) -> usize {
         self.items.push(Item {
-            name,
+            name: name.into(),
             level,
             expanded,
             parent: None,
@@ -256,7 +260,7 @@ impl Tree {
             }
             let item = tree.items.len();
             tree.items.push(Item {
-                name,
+                name: name.into(),
                 level,
                 expanded,
                 parent: None,
@@ -321,7 +325,7 @@ impl Tree {
         let mut at = self.root;
         while let Some(i) = at {
             let item = &self.items[i];
-            out.push((item.expanded, item.level, item.name.clone()));
+            out.push((item.expanded, item.level, item.name.to_string()));
             at = self.next_any(i);
         }
         out
@@ -484,7 +488,7 @@ impl Tree {
     pub fn full_path(&self, i: usize) -> String {
         let item = &self.items[i];
         if item.level == 0 && item.parent.is_none() {
-            let mut name = item.name.clone();
+            let mut name = item.name.to_string();
             if !name.is_empty()
                 && (name.contains(':') || name.starts_with(['/', '\\']))
                 && !name.ends_with('\\')
@@ -512,7 +516,7 @@ impl Tree {
             at = parent;
         }
         let root = &self.items[at];
-        path.as_mut_os_string().push(&root.name);
+        path.as_mut_os_string().push(root.name.as_ref());
         if root.level == 0
             && !root.name.is_empty()
             && (root.name.contains(':') || root.name.starts_with(['/', '\\']))
@@ -521,7 +525,7 @@ impl Tree {
             path.as_mut_os_string().push("\\");
         }
         for &part in ancestors.iter().rev() {
-            path.push(&self.items[part].name);
+            path.push(self.items[part].name.as_ref());
         }
     }
 
@@ -549,7 +553,7 @@ impl Tree {
                 }
             }
             if reusable {
-                path.push(&self.items[next].name);
+                path.push(self.items[next].name.as_ref());
             } else {
                 self.write_full_path(next, &mut path, &mut ancestors);
             }
@@ -566,8 +570,9 @@ impl Tree {
             std::borrow::Cow::Borrowed(path)
         };
         let trimmed = path.trim_end_matches('\\');
-        let root_text = self.full_path(root);
-        let root_trim = root_text.trim_end_matches('\\');
+        // The synthesized root trailing separator is trimmed here anyway.
+        // Avoid allocating a root string for every path lookup.
+        let root_trim = self.items[root].name.trim_end_matches('\\');
         if same_name(trimmed, root_trim) {
             return Some(root);
         }
@@ -695,7 +700,15 @@ impl Tree {
         self.items
             .capacity()
             .saturating_mul(std::mem::size_of::<Item>())
-            .saturating_add(self.items.iter().map(|i| i.name.capacity()).sum::<usize>())
+            // Count shared string payloads conservatively, including the
+            // allocation header of nonempty names, in each warm snapshot.
+            .saturating_add(
+                self.items
+                    .iter()
+                    .filter(|i| !i.name.is_empty())
+                    .map(|i| i.name.len() + 2 * std::mem::size_of::<usize>())
+                    .sum::<usize>(),
+            )
             .saturating_add(
                 self.row_starts
                     .capacity()
@@ -742,7 +755,7 @@ impl Tree {
         if names_ordered
             && self
                 .children(parent)
-                .map(|i| self.items[i].name.as_str())
+                .map(|i| self.items[i].name.as_ref())
                 .eq(names.iter().map(String::as_str))
         {
             return Some((false, false));
@@ -767,8 +780,8 @@ impl Tree {
         let mut renamed = false;
         for name in names {
             let i = if let Some(i) = by_name.remove(&name.to_lowercase()) {
-                if self.items[i].name != name {
-                    self.items[i].name = name;
+                if self.items[i].name.as_ref() != name {
+                    self.items[i].name = name.into();
                     changed = true;
                     renamed = true;
                 }
@@ -820,8 +833,8 @@ impl Tree {
             {
                 Some(Equal) => {
                     let i = old.next().unwrap();
-                    if self.items[i].name != name {
-                        self.items[i].name = name;
+                    if self.items[i].name.as_ref() != name {
+                        self.items[i].name = name.into();
                         changed = true;
                         renamed = true;
                     }
@@ -938,7 +951,8 @@ impl Tree {
         while let Some(i) = pending.pop() {
             pending.extend(self.children(i));
             self.removed[i] = true;
-            self.items[i].name = String::new();
+            static EMPTY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+            self.items[i].name = EMPTY.get_or_init(|| Arc::from("")).clone();
             self.items[i].child = None;
             self.items[i].next = None;
         }
@@ -1827,7 +1841,7 @@ mod tests {
     }
 
     fn names(tree: &Tree, ids: impl Iterator<Item = usize>) -> Vec<String> {
-        ids.map(|i| tree.items[i].name.clone()).collect()
+        ids.map(|i| tree.items[i].name.to_string()).collect()
     }
 
     #[test]
@@ -1971,7 +1985,7 @@ mod tests {
         assert!(!tree.is_live(beta) && !tree.is_live(retired));
         assert_eq!(
             tree.children(parent)
-                .map(|i| tree.items[i].name.as_str())
+                .map(|i| tree.items[i].name.as_ref())
                 .collect::<Vec<_>>(),
             vec!["alpha", "Charlie", "Delta", "Omega", "Zulu"]
         );
@@ -2031,7 +2045,9 @@ mod tests {
         for mode in 0..3 {
             let mut tree = original.clone();
             if mode == 2 {
-                tree.items[removed].name.replace_range(..5, "Zulu_");
+                let mut renamed = tree.items[removed].name.to_string();
+                renamed.replace_range(..5, "Zulu_");
+                tree.items[removed].name = renamed.into();
             }
             let before = tree.estimated_bytes();
             if mode == 0 {
@@ -2049,7 +2065,7 @@ mod tests {
             assert!(tree.estimated_bytes() + 4096 < before);
             for i in [removed, removed + 1, removed + 2] {
                 assert!(!tree.is_live(i));
-                assert_eq!(tree.items[i].name.capacity(), 0);
+                assert_eq!(tree.items[i].name.len(), 0);
                 assert!(tree.items[i].child.is_none() && tree.items[i].next.is_none());
             }
             assert_eq!(
@@ -2090,7 +2106,7 @@ mod tests {
         let tree = Tree::from_lines(&lines).unwrap();
         let names: Vec<_> = tree
             .children(tree.root.unwrap())
-            .map(|i| tree.items[i].name.as_str())
+            .map(|i| tree.items[i].name.as_ref())
             .collect();
         assert_eq!(names.len(), 4096);
         assert!(names.windows(2).all(|p| p[0] < p[1]));
@@ -2098,7 +2114,7 @@ mod tests {
         assert_eq!(Tree::from_lines(&saved).unwrap().to_lines(), saved);
         assert_eq!(
             tree.find_path("C:\\folder-00008\\child-00008")
-                .map(|i| tree.items[i].name.as_str()),
+                .map(|i| tree.items[i].name.as_ref()),
             Some("child-00008")
         );
         assert!(tree.find_path("D:\\folder-00008").is_none());
@@ -2309,10 +2325,10 @@ mod tests {
                 let mut parts = vec![];
                 let mut n = i;
                 while let Some(parent) = t.items[n].parent {
-                    parts.push(&t.items[n].name);
+                    parts.push(t.items[n].name.as_ref());
                     n = parent;
                 }
-                let mut root = t.items[n].name.clone();
+                let mut root = t.items[n].name.to_string();
                 if !root.is_empty()
                     && (root.contains(':') || root.starts_with(['/', '\\']))
                     && !root.ends_with('\\')
@@ -2406,6 +2422,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_names_keep_snapshot_isolated_after_mutation() {
+        let mut tree = Tree::from_owned_lines(vec![
+            (true, 0, "C:\\".into()),
+            (true, 1, "Alpha".into()),
+            (true, 2, "Child".into()),
+            (true, 1, "Beta".into()),
+        ])
+        .unwrap();
+        let previous = tree.clone();
+        for (a, b) in tree.items.iter().zip(&previous.items) {
+            assert!(Arc::ptr_eq(&a.name, &b.name));
+        }
+        tree.reconcile_children(tree.root.unwrap(), vec!["ALPHA".into(), "New".into()])
+            .unwrap();
+        assert!(previous.find_path("C:\\Beta").is_some());
+        assert!(tree.find_path("C:\\Beta").is_none());
+        assert_eq!(previous.items[1].name.as_ref(), "Alpha");
+        assert_eq!(tree.items[1].name.as_ref(), "ALPHA");
+        assert!(Arc::ptr_eq(&tree.items[2].name, &previous.items[2].name));
+    }
+
+    #[test]
     fn cache_linking_rejects_duplicates_and_keeps_original_ids() {
         let lines = vec![
             (true, 0, "C:\\".into()),
@@ -2458,7 +2496,12 @@ mod tests {
     #[test]
     fn rows_put_the_first_child_on_its_parent_row() {
         let tree = sample();
-        let id = |name: &str| tree.items.iter().position(|i| i.name == name).unwrap();
+        let id = |name: &str| {
+            tree.items
+                .iter()
+                .position(|i| i.name.as_ref() == name)
+                .unwrap()
+        };
         // C:\ a        (row 0: root, first child a)
         //     b  b1    (row 1)
         //        b2    (row 2)

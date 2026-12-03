@@ -5765,7 +5765,7 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
     let form = |app: &App| match app.original_dialogs.last().map(|d| &d.kind) {
         Some(DialogKind::FolderTree(form)) => (
             form.address.clone(),
-            form.focused.map(|i| form.tree.items[i].name.clone()),
+            form.focused.map(|i| form.tree.items[i].name.to_string()),
         ),
         _ => panic!("no folder tree"),
     };
@@ -5896,6 +5896,10 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
     );
     frame(&mut app, &ctx, vec![key(egui::Key::ArrowLeft)]);
     assert_eq!(form(&app).1.as_deref(), Some("a"));
+    let DialogKind::FolderTree(live) = &app.original_dialogs.last().unwrap().kind else {
+        panic!("tree must remain open")
+    };
+    let saved_options = live.options.clone();
     frame(
         &mut app,
         &ctx,
@@ -5921,10 +5925,16 @@ fn folder_tree_window_follows_the_original_tffoldertree() {
     let coverage = ndr::folder_snapshot::file(&legacy);
     let tree =
         ndr::folder_tree::load_file(&legacy).expect("complete legacy snapshot remains readable");
-    let disk: serde_json::Value = serde_json::from_slice(&fs::read(coverage).unwrap()).unwrap();
-    assert_eq!(disk["version"], 3);
-    assert_eq!(disk["complete"], true);
-    assert_eq!(disk["lines"].as_array().unwrap().len(), tree.count());
+    assert!(fs::read(coverage).unwrap().starts_with(b"NDRFTV4\0"));
+    let restored = ndr::folder_snapshot::load(
+        &legacy,
+        &drive,
+        &saved_options,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect("verified binary coverage is readable");
+    assert!(restored.partial.is_none());
+    assert_eq!(restored.tree.count(), tree.count());
     fs::remove_dir_all(root).unwrap();
 }
 

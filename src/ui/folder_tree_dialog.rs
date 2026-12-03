@@ -243,15 +243,15 @@ impl WarmTrees {
             .filter_map(|snapshot| {
                 let root = snapshot.tree.root?;
                 let name = &snapshot.tree.items[root].name;
-                let path = Path::new(name);
+                let path = Path::new(name.as_ref());
                 // Exact component containment, not a case-folded string
                 // prefix. Never borrow an observation across UNC shares.
                 (target.starts_with(path)
                     && snapshot.key == folder_tree::cache_file(folder, path, None, options))
                 .then_some(name)
             })
-            .max_by_key(|name| Path::new(name).components().count())
-            .cloned()
+            .max_by_key(|name| Path::new(name.as_ref()).components().count())
+            .map(|name| name.to_string())
     }
     fn take(&mut self, key: &Path) -> Option<WarmTree> {
         self.prune();
@@ -985,7 +985,34 @@ struct SearchWork {
     path_mode: bool,
     path: PathBuf,
     ancestors: Vec<usize>,
+    previous_path_item: Option<usize>,
     ascii_lower: String,
+}
+impl SearchWork {
+    fn write_path(&mut self, tree: &Tree, i: usize) {
+        if self.path_mode && matches!(self.candidates, SearchCandidates::Tree(_)) {
+            if let Some(previous) = self
+                .previous_path_item
+                .filter(|&previous| tree.next_any(previous) == Some(i))
+            {
+                let old = tree.items[previous].level;
+                let new = tree.items[i].level;
+                let mut reusable = true;
+                if new <= old {
+                    for _ in new..=old {
+                        reusable &= self.path.pop();
+                    }
+                }
+                if reusable {
+                    self.path.push(tree.items[i].name.as_ref());
+                    self.previous_path_item = Some(i);
+                    return;
+                }
+            }
+        }
+        tree.write_full_path(i, &mut self.path, &mut self.ancestors);
+        self.previous_path_item = Some(i);
+    }
 }
 fn path_query(query: &str) -> bool {
     query.contains('\\') || query.split_whitespace().nth(1).is_some()
@@ -1077,6 +1104,7 @@ impl SearchFolder {
             path_mode,
             path: PathBuf::new(),
             ancestors: Vec::new(),
+            previous_path_item: None,
             ascii_lower: String::new(),
         });
         // A committed tree update is not a typing event. Reapply the
@@ -1110,7 +1138,7 @@ impl SearchFolder {
             if tree.is_live(i) {
                 let name = &tree.items[i].name;
                 let matched = if work.path_mode {
-                    tree.write_full_path(i, &mut work.path, &mut work.ancestors);
+                    work.write_path(tree, i);
                     let full = work.path.to_string_lossy();
                     if full.is_ascii() {
                         work.ascii_lower.clear();
@@ -1127,10 +1155,14 @@ impl SearchFolder {
                 } else {
                     let needle = &work.terms[0];
                     if name.is_ascii() && needle.is_ascii() {
-                        work.ascii_lower.clear();
-                        work.ascii_lower.push_str(name);
-                        work.ascii_lower.make_ascii_lowercase();
-                        work.ascii_lower.contains(needle)
+                        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                            name.contains(needle)
+                        } else {
+                            work.ascii_lower.clear();
+                            work.ascii_lower.push_str(name);
+                            work.ascii_lower.make_ascii_lowercase();
+                            work.ascii_lower.contains(needle)
+                        }
                     } else {
                         name.to_lowercase().contains(needle)
                     }
@@ -1138,7 +1170,7 @@ impl SearchFolder {
                 if matched {
                     self.matches.push(i);
                     if !work.path_mode {
-                        tree.write_full_path(i, &mut work.path, &mut work.ancestors);
+                        work.write_path(tree, i);
                     }
                     self.results.push(work.path.to_string_lossy().into_owned());
                     if self.selected.is_none() {
@@ -1584,12 +1616,28 @@ impl FolderTreeForm {
         load_cached: bool,
     ) {
         self.clear_quick_find();
+        let keep_live = self.main_window
+            && !load_cached
+            && part.is_none()
+            && self.cache_file.is_some()
+            && !self.tree.is_empty()
+            && !self.disk_hint
+            && self
+                .manual_refresh
+                .is_some_and(|r| r.kind == ManualRefreshKind::Full && r.finished.is_none());
         self.restoring_disk = self.disk_hint && part.is_none();
         self.after_full = None;
-        if let Some(search) = self.search.as_mut() {
-            search.invalidate_model();
+        if !keep_live {
+            if let Some(search) = self.search.as_mut() {
+                search.invalidate_model();
+            }
         }
-        self.auto = AutoRefresh::default();
+        if keep_live {
+            // Preserve the armed notification inbox during a forced audit.
+            self.auto.cancel_read();
+        } else {
+            self.auto = AutoRefresh::default();
+        }
         self.cancel_validation();
         self.queued_refresh = RefreshQueue::default();
         if let Some(old) = self.scan.take() {
@@ -1652,7 +1700,7 @@ impl FolderTreeForm {
                     let disk_first = early_main
                         && !from_memory
                         && native::direct_disk_hint(&root)
-                        && folder_snapshot::file(&file).is_file();
+                        && folder_snapshot::has_file(&file);
                     // Only a cold open or a non-local provider needs the
                     // small verified path preview. A valid local disk cache
                     // is shown as a whole before enumerating directories.
@@ -1777,7 +1825,7 @@ impl FolderTreeForm {
                             } else {
                                 // A rejected newer snapshot must never resurrect an older
                                 // complete cache. Legacy data migrates as unverified coverage.
-                                if folder_snapshot::file(&file).exists() {
+                                if folder_snapshot::has_snapshot(&file) {
                                     None
                                 } else {
                                     folder_tree::load_file(&file).and_then(|mut tree| {
@@ -2168,7 +2216,8 @@ impl FolderTreeForm {
                         tree.items[root].name = Path::new(&path)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or(path);
+                            .unwrap_or(path)
+                            .into();
                     }
                     TreeLoad {
                         tree,
@@ -2201,7 +2250,7 @@ impl FolderTreeForm {
             receiver: rx,
             part,
             then_path,
-            preview_ready: keep_hint,
+            preview_ready: keep_hint || keep_live,
             incremental_refresh: false,
             initial_load,
             work: Some(work),
@@ -2639,11 +2688,17 @@ impl FolderTreeForm {
         }
         let mut scan = self.scan.take().expect("scan");
         let preserving_disk_view = scan.initial_load && self.main_window && self.restoring_disk;
-        let same_disk_model = preserving_disk_view
+        let preserving_forced_view = self.main_window
+            && scan.preview_ready
+            && !scan.initial_load
+            && !scan.incremental_refresh
+            && scan.part.is_none()
+            && self.after_full.is_none();
+        let same_visible_model = (preserving_disk_view || preserving_forced_view)
             && scan.part.is_none()
             && scan.preview_ready
             && self.tree.same_membership(&result);
-        if (scan.incremental_refresh && refresh_unchanged || same_disk_model)
+        if (scan.incremental_refresh && refresh_unchanged || same_visible_model)
             && !scan.cancel.load(Ordering::Relaxed)
         {
             // No membership changes: keep the live tree allocation, its
@@ -2676,8 +2731,9 @@ impl FolderTreeForm {
             }
             return true;
         }
-        let refresh_view = (scan.incremental_refresh || preserving_disk_view)
-            .then_some((self.top_row, self.reveal_focus));
+        let refresh_view =
+            (scan.incremental_refresh || preserving_disk_view || preserving_forced_view)
+                .then_some((self.top_row, self.reveal_focus));
         let prior_reveal = self.reveal_focus;
         let preview_view = if scan.preview_ready {
             let anchor = self
@@ -4882,7 +4938,7 @@ fn draw_item(
             }
         }
     }
-    let mut text = std::borrow::Cow::Borrowed(item.name.as_str());
+    let mut text = std::borrow::Cow::Borrowed(item.name.as_ref());
     let mut width = text_width(ui, &text, font);
     if item.child.is_some() && item.expanded {
         if !is_root {
@@ -5877,7 +5933,7 @@ pub(super) fn folder_tree_ui(
     let root_name = form
         .tree
         .root
-        .map(|r| form.tree.items[r].name.clone())
+        .map(|r| form.tree.items[r].name.to_string())
         .unwrap_or_default();
     let root_width = text_width(ui, &root_name, &font);
     let row = (ui.fonts_mut(|fonts| fonts.row_height(&font)).ceil() + 2.0).max(ROW_HEIGHT);
@@ -7113,7 +7169,7 @@ impl App {
             return;
         };
         let (name, old) = (
-            form.tree.items[item].name.clone(),
+            form.tree.items[item].name.to_string(),
             form.tree.full_path(item),
         );
         if form.scan.is_some() {
@@ -7145,7 +7201,7 @@ impl App {
                     return app.show_name_operation_error(error, false, |_, _, _| {});
                 }
                 if let Some(form) = app.folder_tree_form() {
-                    form.tree.items[item].name = new;
+                    form.tree.items[item].name = new.into();
                     form.dirty = true;
                     form.address = form.tree.full_path(item);
                 }
@@ -8224,6 +8280,63 @@ mod tests {
         }]);
         assert!(form.find.is_empty() && !form.find_active() && form.find_due.is_none());
         assert!(form.scan.is_none());
+        drop(form);
+        fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn f10_forced_manual_rescan_keeps_live_selection_and_scroll() {
+        let owned = owned_root("forced-live-view");
+        let drive = owned.join("drive");
+        for i in 0..40 {
+            fs::create_dir_all(drive.join(format!("branch-{i:02}/child"))).unwrap();
+        }
+        let mut form = new_form(&drive, &owned.join("profile"));
+        form.main_window = true;
+        form.start_scan(None, None);
+        wait_scan(&mut form);
+        assert!(form.cache_file.is_some());
+        form.rows_visible = 5;
+        let chosen = drive.join("branch-12/child");
+        let selected = form.tree.find_path(&chosen.to_string_lossy()).unwrap();
+        form.focus(Some(selected), 1);
+        form.top_row = 10;
+        form.scroll_x = 17.;
+        form.reveal_focus = false;
+        let old = form.tree.items.as_ptr();
+        let old_rows = form.tree.row_starts.clone();
+        fs::create_dir_all(drive.join("z-new/leaf")).unwrap();
+        form.request_manual_refresh(ManualRefreshKind::Full);
+        assert!(
+            form.scan
+                .as_ref()
+                .is_some_and(|s| s.preview_ready && !s.incremental_refresh)
+        );
+        assert_eq!(form.tree.items.as_ptr(), old);
+        assert_eq!(form.tree.row_starts, old_rows);
+        let newer = drive.join("branch-14/child");
+        let next = form.tree.find_path(&newer.to_string_lossy()).unwrap();
+        form.focus(Some(next), 1);
+        form.top_row = 11;
+        form.reveal_focus = false;
+        let anchor = form.tree.full_path(form.tree.row_starts[form.top_row]);
+        wait_scan(&mut form);
+        assert_eq!(Path::new(&form.address), newer);
+        assert_eq!(
+            form.tree.full_path(form.tree.row_starts[form.top_row]),
+            anchor
+        );
+        assert_eq!(form.scroll_x, 17.);
+        assert!(!form.reveal_focus);
+        assert!(
+            form.tree
+                .find_path(&drive.join("z-new/leaf").to_string_lossy())
+                .is_some()
+        );
+        assert!(form.manual_refresh.is_some_and(|r| {
+            r.finished
+                .is_some_and(|(o, _)| o == ManualRefreshOutcome::Done)
+        }));
         drop(form);
         fs::remove_dir_all(owned).unwrap();
     }
@@ -9344,7 +9457,7 @@ mod tests {
         assert!(form.partial.is_some() && form.search.is_some());
         drop(form.finish_cache());
         assert!(!file.exists());
-        assert!(!folder_snapshot::file(&file).exists());
+        assert!(!folder_snapshot::has_file(&file));
         drop(form);
         fs::remove_dir_all(root).unwrap();
     }
@@ -10444,10 +10557,18 @@ mod tests {
         seed.save();
         let legacy = seed.cache_file.clone().unwrap();
         let cache = folder_snapshot::file(&legacy);
-        let mut disk: serde_json::Value =
-            serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
-        disk["mft"] = serde_json::json!(true);
-        fs::write(&cache, serde_json::to_vec(&disk).unwrap()).unwrap();
+        let retired = legacy.with_extension("coverage-v3");
+        // Simulate the original retired privileged JSON cache rather than
+        // editing the new binary envelope as if it were JSON.
+        let lines = seed.tree.to_lines();
+        let disk = serde_json::json!({
+            "version":3,"root":drive,"serial":native::volume_serial(&drive),
+            "show_hidden":seed.options.show_hidden,"excluded":[],"max_level":seed.options.max_level,
+            "root_identity":null,"cursor":null,"lines":lines,
+            "known":(0..lines.len()).collect::<Vec<_>>(),"complete":true,"stamps":[],"mft":true
+        });
+        fs::remove_file(&cache).unwrap();
+        fs::write(&retired, serde_json::to_vec(&disk).unwrap()).unwrap();
         drop(seed);
         fs::rename(&old, &new).unwrap();
         let mut form = new_form(&drive, &profile);
@@ -10463,8 +10584,11 @@ mod tests {
         form.close_search();
         form.dirty = true;
         form.save();
-        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
-        assert_eq!(saved["mft"], serde_json::json!(false));
+        assert!(fs::read(&cache).unwrap().starts_with(b"NDRFTV4\0"));
+        let restored =
+            folder_snapshot::load(&legacy, &drive, &form.options, &AtomicBool::new(false))
+                .expect("ordinary verified binary replacement");
+        assert!(restored.tree.find_path(&new.to_string_lossy()).is_some());
         drop(form);
         fs::remove_dir_all(owned).unwrap();
     }
@@ -10493,7 +10617,7 @@ mod tests {
             seed.dirty = true;
             seed.save();
             let file = seed.cache_file.clone().unwrap();
-            assert!(folder_snapshot::file(&file).is_file());
+            assert!(folder_snapshot::has_file(&file));
             let pool = seed.finish_cache();
             drop(seed);
             let mut form = new_form(&drive, &profile);
@@ -10831,7 +10955,7 @@ mod tests {
             if item.level == 0 && item.parent.is_none() {
                 return tree.full_path(i);
             }
-            let mut parts = vec![item.name.as_str()];
+            let mut parts = vec![item.name.as_ref()];
             let mut at = item.parent;
             let mut root = None;
             while let Some(p) = at {
@@ -10840,7 +10964,7 @@ mod tests {
                     root = Some(p);
                     break;
                 }
-                parts.push(parent.name.as_str());
+                parts.push(parent.name.as_ref());
                 at = parent.parent;
             }
             let mut path = root
@@ -11705,7 +11829,7 @@ mod tests {
             let mut names: Vec<String> = form
                 .tree
                 .children(root)
-                .map(|c| form.tree.items[c].name.clone())
+                .map(|c| form.tree.items[c].name.to_string())
                 .collect();
             names.sort();
             names
@@ -11766,7 +11890,7 @@ mod tests {
         first.dirty = true;
         first.save();
         let file = first.cache_file.clone().unwrap();
-        assert!(folder_snapshot::file(&file).is_file());
+        assert!(folder_snapshot::has_file(&file));
         assert!(
             !file.exists(),
             "partial data must not masquerade as legacy complete data"
