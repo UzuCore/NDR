@@ -14,15 +14,28 @@ fn invalid() -> io::Error {
     )
 }
 
-struct Encoder<W> {
-    writer: W,
+// Checksum buffered blocks rather than every one-byte flag or integer.
+// The checksum still covers the exact original v4 body and no footer.
+struct ChecksumWriter<W> {
+    inner: W,
     crc: crc32fast::Hasher,
+}
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        self.crc.update(&bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+struct Encoder<W: Write> {
+    writer: io::BufWriter<ChecksumWriter<W>>,
 }
 impl<W: Write> Encoder<W> {
     fn bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)?;
-        self.crc.update(bytes);
-        Ok(())
+        self.writer.write_all(bytes)
     }
     fn byte(&mut self, value: u8) -> io::Result<()> {
         self.bytes(&[value])
@@ -62,19 +75,27 @@ impl<W: Write> Encoder<W> {
         self.u64(id.1)?;
         self.u64(id.2)
     }
-    fn finish(mut self) -> io::Result<()> {
-        self.writer.write_all(&self.crc.finalize().to_le_bytes())?;
-        self.writer.flush()
+    fn finish(self) -> io::Result<()> {
+        let mut checked = self.writer.into_inner().map_err(|e| e.into_error())?;
+        checked
+            .inner
+            .write_all(&checked.crc.finalize().to_le_bytes())?;
+        checked.inner.flush()
     }
 }
 
 pub(super) fn write(writer: impl Write, data: &DiskView<'_>, limit: usize) -> io::Result<()> {
     let mut out = Encoder {
-        writer: LimitedWrite {
-            inner: io::BufWriter::with_capacity(64 * 1024, writer),
-            remaining: limit.min(MAX_BYTES),
-        },
-        crc: crc32fast::Hasher::new(),
+        writer: io::BufWriter::with_capacity(
+            64 * 1024,
+            ChecksumWriter {
+                inner: LimitedWrite {
+                    inner: writer,
+                    remaining: limit.min(MAX_BYTES),
+                },
+                crc: crc32fast::Hasher::new(),
+            },
+        ),
     };
     out.bytes(MAGIC)?;
     out.u32(data.version)?;

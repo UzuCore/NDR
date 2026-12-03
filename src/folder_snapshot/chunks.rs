@@ -265,11 +265,38 @@ impl Write for Writer<'_> {
         {
             return Err(invalid());
         }
-        for &b in data {
-            self.buffer.push(b);
-            self.hash = (self.hash << 1).wrapping_add(GEAR[b as usize]);
-            let n = self.buffer.len();
-            if n == MAX_PART || (n >= MIN_PART && self.hash & MASK == 0) {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            // No boundary can be selected before MIN_PART. The gear hash
+            // forgets every earlier byte after 64 shifts, so the prefix
+            // before the final 64 bytes of that minimum is irrelevant.
+            let skip = (MIN_PART - 64)
+                .saturating_sub(self.buffer.len())
+                .min(remaining.len());
+            if skip != 0 {
+                self.buffer.extend_from_slice(&remaining[..skip]);
+                remaining = &remaining[skip..];
+                self.hash = 0;
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            let start = self.buffer.len();
+            let available = (MAX_PART - start).min(remaining.len());
+            let mut take = available;
+            let mut boundary = false;
+            for (offset, &byte) in remaining[..available].iter().enumerate() {
+                self.hash = (self.hash << 1).wrapping_add(GEAR[byte as usize]);
+                let len = start + offset + 1;
+                if len == MAX_PART || (len >= MIN_PART && self.hash & MASK == 0) {
+                    take = offset + 1;
+                    boundary = true;
+                    break;
+                }
+            }
+            self.buffer.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if boundary {
                 self.seal()?;
             }
         }
@@ -538,6 +565,72 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn bulk_chunking_preserves_every_legacy_boundary_across_write_splits() {
+        let owned = fixture();
+        let file = owned.join("tree.coverage-v5");
+        let cancel = AtomicBool::new(false);
+        // Reference exactly reproduces the old bytewise boundary logic.
+        fn reference(bytes: &[u8]) -> Manifest {
+            let mut parts = Vec::new();
+            let mut hash = 0u64;
+            let mut start = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                hash = (hash << 1).wrapping_add(GEAR[b as usize]);
+                let len = i + 1 - start;
+                if len == MAX_PART || (len >= MIN_PART && hash & MASK == 0) {
+                    parts.push(Part {
+                        len: len as u32,
+                        digest: digest(&bytes[start..i + 1]),
+                    });
+                    start = i + 1;
+                    hash = 0;
+                }
+            }
+            if start < bytes.len() {
+                parts.push(Part {
+                    len: (bytes.len() - start) as u32,
+                    digest: digest(&bytes[start..]),
+                });
+            }
+            Manifest {
+                len: bytes.len(),
+                parts,
+            }
+        }
+        let mut x = 0x1289abcd_u64;
+        let mut data = vec![0; MAX_PART * 5 + MIN_PART + 17];
+        for b in &mut data {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        for bytes in [
+            &data[..],
+            &data[..MIN_PART - 1],
+            &data[..MIN_PART],
+            &data[..MAX_PART + 1],
+        ] {
+            let expected = reference(bytes);
+            for size in [17, 63, 64, MIN_PART - 1, 64 * 1024, MAX_PART + 9] {
+                save(&file, |w| {
+                    for part in bytes.chunks(size) {
+                        w.write_all(part)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(
+                    Manifest::decode(&fs::read(&file).unwrap()).unwrap(),
+                    expected,
+                    "write size {size}"
+                );
+                assert_eq!(read(&file, &cancel).unwrap(), bytes);
+            }
+        }
+        fs::remove_dir_all(owned).unwrap();
+    }
     #[test]
     fn changed_chunks_only_and_atomic_manifest_on_failed_save() {
         let owned = fixture();

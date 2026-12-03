@@ -5,10 +5,13 @@ use std::{
     ops::{Index, IndexMut},
     sync::Arc,
 };
-const PAGE: usize = 512;
+pub(super) const PAGE: usize = 512;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ItemPages {
     pages: Arc<Vec<Arc<Vec<Item>>>>,
+    // Separate per-page topology identities survive geometry-only edits.
+    // Weak versions let an index reuse names without holding old pages alive.
+    versions: Arc<Vec<Arc<()>>>,
     len: usize,
     // A separate identity for names, links and membership. Layout-only
     // edits do not invalidate a name index or membership proof.
@@ -39,11 +42,14 @@ impl ItemPages {
         let needed = self.len.saturating_add(n).div_ceil(PAGE);
         let current = self.pages.len();
         Arc::make_mut(&mut self.pages).reserve(needed.saturating_sub(current));
+        Arc::make_mut(&mut self.versions).reserve(needed.saturating_sub(current));
     }
     pub(super) fn push(&mut self, item: Item) {
         Arc::make_mut(&mut self.topology);
         let pages = Arc::make_mut(&mut self.pages);
+        let versions = Arc::make_mut(&mut self.versions);
         if self.len % PAGE == 0 {
+            versions.push(Arc::new(()));
             // Do not reserve a full page for single-folder pickers.
             pages.push(Arc::new(Vec::with_capacity(if self.len == 0 {
                 16
@@ -51,6 +57,7 @@ impl ItemPages {
                 PAGE
             })));
         }
+        Arc::make_mut(versions.last_mut().expect("version allocated"));
         Arc::make_mut(pages.last_mut().expect("page allocated")).push(item);
         self.len += 1;
     }
@@ -60,11 +67,14 @@ impl ItemPages {
         }
         Arc::make_mut(&mut self.topology);
         let pages = Arc::make_mut(&mut self.pages);
+        let versions = Arc::make_mut(&mut self.versions);
         let page = Arc::make_mut(pages.last_mut()?);
+        Arc::make_mut(versions.last_mut()?);
         let item = page.pop()?;
         self.len -= 1;
         if page.is_empty() {
             pages.pop();
+            versions.pop();
         }
         Some(item)
     }
@@ -84,6 +94,9 @@ impl ItemPages {
             self.edit(i).row = value;
         }
     }
+    pub(super) fn page_versions(&self) -> &[Arc<()>] {
+        &self.versions
+    }
     pub(super) fn estimated_bytes(&self) -> usize {
         self.capacity()
             .saturating_mul(std::mem::size_of::<Item>())
@@ -95,6 +108,16 @@ impl ItemPages {
             .saturating_add(self.pages.len().saturating_mul(
                 std::mem::size_of::<Vec<Item>>() + 2 * std::mem::size_of::<usize>(),
             ))
+            .saturating_add(
+                self.versions
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Arc<()>>()),
+            )
+            .saturating_add(
+                self.versions
+                    .len()
+                    .saturating_mul(2 * std::mem::size_of::<usize>()),
+            )
     }
     #[cfg(test)]
     pub(super) fn shares(&self, other: &Self) -> bool {
@@ -135,6 +158,7 @@ impl Index<usize> for ItemPages {
 impl IndexMut<usize> for ItemPages {
     fn index_mut(&mut self, i: usize) -> &mut Item {
         Arc::make_mut(&mut self.topology);
+        Arc::make_mut(&mut Arc::make_mut(&mut self.versions)[i / PAGE]);
         self.edit(i)
     }
 }

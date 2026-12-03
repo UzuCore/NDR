@@ -1128,13 +1128,26 @@ impl SearchFolder {
     }
     fn schedule(&mut self, tree: &Tree, now: Instant, immediate: bool) {
         let query = normalized_query(&self.query);
-        let model_changed = std::mem::take(&mut self.model_changed);
-        if self
+        let mut model_changed = std::mem::take(&mut self.model_changed);
+        let stale = self
             .name_index
             .as_ref()
-            .is_some_and(|job| !job.matches_model(tree))
-        {
-            self.name_index = None;
+            .is_some_and(|job| !job.matches_model(tree));
+        if stale {
+            // Defensive admission: even if a caller replaced the model
+            // without explicitly invalidating search, stale candidate IDs
+            // must never survive the same-query early return.
+            self.invalidate_model();
+            self.model_changed = false;
+            model_changed = true;
+            let previous = self.name_index.take();
+            if query.len() >= 3 && !path_query(&query) {
+                self.name_index =
+                    folder_tree::NameIndexJob::start_reusing(tree, previous.as_deref());
+            }
+        }
+        if self.name_index.is_none() && query.len() >= 3 && !path_query(&query) {
+            self.name_index = folder_tree::NameIndexJob::start_reusing(tree, None);
         }
         if query == self.active_query {
             if immediate {
@@ -1186,9 +1199,6 @@ impl SearchFolder {
                     })
                 })
         };
-        if !path_mode && self.name_index.is_none() && self.active_query.len() >= 3 {
-            self.name_index = folder_tree::NameIndexJob::start(tree);
-        }
         let candidates = if narrow {
             SearchCandidates::Matches {
                 ids: old_matches,
@@ -3321,10 +3331,8 @@ impl FolderTreeForm {
         self.clear_quick_find();
         self.favorites_open = false;
         if self.search.is_none() {
-            let name_index = self
-                .closed_name_index
-                .take()
-                .filter(|job| job.matches_model(&self.tree));
+            // A changed model can still reuse the older index's unchanged pages.
+            let name_index = self.closed_name_index.take();
             self.search = Some(SearchFolder {
                 first_frame: true,
                 name_index,
