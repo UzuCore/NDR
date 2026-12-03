@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=複製\nM=移動\nD=刪除\nR=重新命名\nK=新增資料夾\nU=全選\nV=檢視文字\nB=編輯文字
 ARC_CHANGEVOL=%s\n請連接包含此壓縮分片的磁碟，然後選擇「確定」。
 CTRLFUNCTIONS=Z=檔案屬性\nA=壓縮\nE=解壓縮\nD=桌面\nG=文件\nB=資源回收筒\n<-=複製到左側\n->=複製到右側
-FOLDERCOMPARE_RESULT=<c666666>相符 <b>%d</b></c> · <cFF0000>不相符 <b>%d</b></c> · <c008000>僅左側 <b>%d</b></c> · <c0000FF>僅右側 <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>相符 <b>%d</b></c> · <cFF0000>不相符 <b>%d</b></c> · <c008000>僅左側 <b>%d</b></c> · <c0000FF>僅右側 <b>%d</b></c>
 FTP_CANNOTDISCONNECT=中斷連線前，請先等待進行中的傳輸完成。
 FTP_GET=從 FTP 取得檔案
 FTPGET=透過 FTP 下載
@@ -413,7 +413,6 @@ Menu.miJoinFile=&A. 合併分割檔…
 Menu.miDiskCopy=&D. 複製磁碟…
 Menu.miCleanupDisk=&X. 清理磁碟…
 Menu.miSynchronizeFolder=&W. 同步資料夾…
-Menu.miCompareFolder=&R. 比較資料夾…
 Menu.miOptions=&O. 設定
 Menu.miHelp=&H. 說明
 Menu.miShortcut=&S. 鍵盤快速鍵…
@@ -577,15 +576,9 @@ Caption.btnUp=上移(&u)
 Caption.chkIsText=分割檔包含文字(&T)
 Caption.lFileName=合併後的檔案名稱(&F)
 
-[formCompareFolder]
-Form.Caption=比較資料夾
-ListViewCols.lvList=;;差異;
-Caption.btnCancel=取消
-Caption.btnOk=確定
+[formSyncPreview]
 Caption.btnSave=儲存
 Caption.btnStop=停止
-Caption.chkCompareContents=比較檔案內容(&C)
-Caption.chkRecursive=包含子資料夾(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=可用按鍵
@@ -1550,7 +1543,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=同步比較
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=部分項目無法讀取，比較結果不完整。為避免複製錯誤的檔案，未啟動同步。\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=同步已停止 · {0} 項無法讀取
 UI_COMPARE_SYNC_SUMMARY=同步完成 · 已複製 {0} 個檔案 · 已建立 {1} 個資料夾 · 已略過 {2} 項 · {3} 個錯誤
-UI_COMPARE_TOTAL_STATUS=共 {0} 項 · {1} 項相同 · {2} 項不同 · {3} 項無法讀取
 UI_COMPARE_FILTER_ALL=所有檔案 (*.*)
 UI_COMPARE_FILTER_HTML=HTML 檔案 (*.html)
 UI_COMPARE_FILTER_TEXT=文字檔案 (*.txt)
@@ -1567,7 +1559,6 @@ UI_COMPARE_ROOT_NOT_FOUND=找不到資料夾：{0}
 UI_COMPARE_SOURCE_FILE_MISSING=來源檔案不存在：{0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=來源資料夾不存在：{0}
 UI_COMPARE_UNSAFE_RELATIVE=比較結果中有不安全的相對路徑：{0}
-UI_COMPARE_LOCAL_ONLY=資料夾比較僅適用於一般資料夾。
 UI_COMPARE_SYNC_LOCAL_ONLY=資料夾同步僅適用於一般資料夾。
 UI_COMPARE_MOUNT_REQUIRED=請先透過 WinFsp 連接已解除鎖定的加密資料夾。
 UI_COMPARE_ROOTS_DISTINCT=要比較或同步的兩個資料夾不能相同或互相包含。
@@ -1617,9 +1608,6 @@ UI_COMPARE_STATE_SAME=相同
 UI_COMPARE_TYPE_CONFLICT=檔案/資料夾衝突
 UI_COMPARE_CLEAR_ALL=取消全選
 UI_COMPARE_COMPARING_PROGRESS=正在比較檔案
-UI_COMPARE_CANCELLED=已取消資料夾比較。
-UI_COMPARE_COMPLETE=比較完成 · {0} 項已變更
-UI_COMPARE_COMPLETE_UNREADABLE=比較完成 · {0} 項已變更 · {1} 項無法讀取
 UI_COMPARE_PREPARING=正在準備資料夾比較…
 UI_COMPARE_STOPPING=正在停止…
 UI_COMPARE_STOPPING_DETAIL=正在安全停止目前工作…

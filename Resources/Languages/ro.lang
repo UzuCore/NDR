@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Copiază\nM=Mută\nD=Șterge\nR=Redenumește\nK=Folder nou\nU=Selectează tot\nV=Citește text\nB=Editează text
 ARC_CHANGEVOL=%s\nConectați discul care conține această parte de arhivă, apoi alegeți OK.
 CTRLFUNCTIONS=Z=Atribute fișier\nA=Comprimă\nE=Extrage\nD=Desktop\nG=Documente\nB=Coș de reciclare\n<-=Copiază la stânga\n->=Copiază la dreapta
-FOLDERCOMPARE_RESULT=<c666666>Potriviri <b>%d</b></c> · <cFF0000>Diferențe <b>%d</b></c> · <c008000>Doar stânga <b>%d</b></c> · <c0000FF>Doar dreapta <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Potriviri <b>%d</b></c> · <cFF0000>Diferențe <b>%d</b></c> · <c008000>Doar stânga <b>%d</b></c> · <c0000FF>Doar dreapta <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Așteptați finalizarea transferului activ înainte de deconectare.
 FTP_GET=Preia fișiere prin FTP
 FTPGET=Descarcă prin FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Deselectează după tipar…
 menu.miadvselect=&G. Selectează după tipar…
 menu.micleardescriptions=&C. Ștergeți comentariile fișierelor
 menu.micommandline=&F. Execută o comandă shell…
-menu.micomparefolder=&R. Compară foldere…
 menu.miemptytemp=&W. Șterge fișierele temporare
 menu.mihelp=&H. Ajutor
 menu.miselectsameext=&T. Selectează extensiile identice
@@ -1064,7 +1063,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Comparare pentru sincronizare
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Unele elemente nu au putut fi citite, deci compararea este incompletă. Sincronizarea nu a fost pornită pentru a evita copierea fișierelor greșite.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sincronizare oprită · {0} elemente imposibil de citit
 UI_COMPARE_SYNC_SUMMARY=Sincronizare finalizată · {0} fișiere copiate · {1} foldere create · {2} omise · {3} erori
-UI_COMPARE_TOTAL_STATUS={0} total · {1} identice · {2} diferite · {3} imposibil de citit
 UI_COMPARE_FILTER_ALL=Toate fișierele (*.*)
 UI_COMPARE_FILTER_HTML=Fișiere HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Fișiere text (*.txt)
@@ -1081,7 +1079,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Folderul nu a fost găsit: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Lipsește fișierul sursă: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Lipsește folderul sursă: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Cale relativă nesigură în rezultatul comparării: {0}
-UI_COMPARE_LOCAL_ONLY=Compararea este disponibilă numai pentru foldere obișnuite.
 UI_COMPARE_SYNC_LOCAL_ONLY=Sincronizarea este disponibilă numai pentru foldere obișnuite.
 UI_COMPARE_MOUNT_REQUIRED=Conectați mai întâi folderul criptat deblocat prin WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Cele două foldere de comparat sau sincronizat nu pot fi identice sau incluse unul în celălalt.
@@ -1132,9 +1129,6 @@ UI_COMPARE_TYPE_FILE=Fișier
 UI_COMPARE_TYPE_CONFLICT=Conflict fișier/folder
 UI_COMPARE_CLEAR_ALL=Deselectează tot
 UI_COMPARE_COMPARING_PROGRESS=Se compară fișierele
-UI_COMPARE_CANCELLED=Compararea folderelor a fost anulată.
-UI_COMPARE_COMPLETE=Comparare finalizată · {0} modificate
-UI_COMPARE_COMPLETE_UNREADABLE=Comparare finalizată · {0} modificate · {1} imposibil de citit
 UI_COMPARE_PREPARING=Se pregătește compararea folderelor…
 UI_COMPARE_STOPPING=Se oprește…
 UI_COMPARE_STOPPING_DETAIL=Se oprește în siguranță sarcina curentă…
@@ -1865,14 +1859,8 @@ Form.Caption=Atribuie o tastă funcțională
 caption.btncancel=Anulează
 caption.lname=Nume
 
-[formcomparefolder]
-caption.btnok=&OK
-Caption.chkCompareContents=Compară conținutul fișierelor(&C)
-Caption.chkRecursive=Include subfolderele(&R)
+[formSyncPreview]
 Caption.btnSave=Salvează
-Form.Caption=Compară foldere
-ListViewCols.lvList=;;Diferență;
-caption.btncancel=Anulează
 caption.btnstop=Oprește
 
 [formcleanup]

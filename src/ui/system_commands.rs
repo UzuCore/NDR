@@ -247,7 +247,7 @@ pub(super) struct MenuCapabilities {
     remote_connected_idle: bool,
     other_vault: bool,
     system_paste: bool,
-    compare: bool,
+    synchronize: bool,
     upload: bool,
     upload_target: bool,
     transfer_other: bool,
@@ -328,7 +328,7 @@ impl MenuCapabilities {
             }
             "selectSameExt" => self.ready && t.focused_item,
             "selectSameName" => self.ready && t.focused_file,
-            "compare" | "synchronize" => self.compare,
+            "synchronize" => self.synchronize,
             "folderTree" => self.ready && self.ordinary && !self.vault,
             "goParent" => self.parent,
             "newTab" => self.tabs,
@@ -543,7 +543,7 @@ impl App {
             remote_connected_idle,
             other_vault: other.vault.is_some(),
             system_paste,
-            compare: ready && !other.loading && local_pair,
+            synchronize: ready && !other.loading && local_pair,
             upload,
             upload_target: idle && remote_ready && !vault_busy,
             transfer_other: idle

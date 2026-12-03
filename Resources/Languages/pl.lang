@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiuj\nM=Przenieś\nD=Usuń\nR=Zmień nazwę\nK=Nowy folder\nU=Zaznacz wszystko\nV=Czytaj tekst\nB=Edytuj tekst
 ARC_CHANGEVOL=%s\nPodłącz dysk z tą częścią archiwum, a następnie wybierz OK.
 CTRLFUNCTIONS=Z=Atrybuty pliku\nA=Kompresuj\nE=Wypakuj\nD=Pulpit\nG=Dokumenty\nB=Kosz\n<-=Kopiuj w lewo\n->=Kopiuj w prawo
-FOLDERCOMPARE_RESULT=<c666666>Zgodne <b>%d</b></c> · <cFF0000>Niezgodne <b>%d</b></c> · <c008000>Tylko po lewej <b>%d</b></c> · <c0000FF>Tylko po prawej <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Zgodne <b>%d</b></c> · <cFF0000>Niezgodne <b>%d</b></c> · <c008000>Tylko po lewej <b>%d</b></c> · <c0000FF>Tylko po prawej <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Poczekaj na zakończenie aktywnego transferu przed rozłączeniem.
 FTP_GET=Pobierz pliki z FTP
 FTPGET=Pobierz przez FTP
@@ -413,7 +413,6 @@ Menu.miJoinFile=&A. Połącz części pliku…
 Menu.miDiskCopy=&D. Kopiuj dysk…
 Menu.miCleanupDisk=&X. Oczyść dysk…
 Menu.miSynchronizeFolder=&W. Synchronizuj foldery…
-Menu.miCompareFolder=&R. Porównaj foldery…
 Menu.miOptions=&O. Ustawienia
 Menu.miHelp=&H. Pomoc
 Menu.miShortcut=&S. Skróty klawiszowe…
@@ -577,15 +576,9 @@ Caption.btnUp=W górę(&W)
 Caption.chkIsText=Części zawierają tekst(&T)
 Caption.lFileName=Nazwa połączonego &pliku
 
-[formCompareFolder]
-Form.Caption=Porównaj foldery
-ListViewCols.lvList=;;Różnica;
-Caption.btnCancel=Anuluj
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Zapisz
 Caption.btnStop=Zatrzymaj
-Caption.chkCompareContents=Porównaj zawartość plików(&C)
-Caption.chkRecursive=Uwzględnij podfoldery(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Dostępne klawisze
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Porównanie do synchronizacji
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Nie udało się odczytać niektórych elementów, dlatego porównanie jest niepełne. Nie uruchomiono synchronizacji, aby uniknąć kopiowania niewłaściwych plików.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synchronizacja zatrzymana · Nieczytelne elementy: {0}
 UI_COMPARE_SYNC_SUMMARY=Synchronizacja ukończona · Skopiowane pliki: {0} · Utworzone foldery: {1} · Pominięte: {2} · Błędy: {3}
-UI_COMPARE_TOTAL_STATUS=Razem: {0} · Identyczne: {1} · Różne: {2} · Nieczytelne: {3}
 UI_COMPARE_FILTER_ALL=Wszystkie pliki (*.*)
 UI_COMPARE_FILTER_HTML=Pliki HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Pliki tekstowe (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Nie znaleziono folderu: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Brakuje pliku źródłowego: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Brakuje folderu źródłowego: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Niebezpieczna ścieżka względna w wyniku porównania: {0}
-UI_COMPARE_LOCAL_ONLY=Porównywanie jest dostępne tylko dla zwykłych folderów.
 UI_COMPARE_SYNC_LOCAL_ONLY=Synchronizacja jest dostępna tylko dla zwykłych folderów.
 UI_COMPARE_MOUNT_REQUIRED=Najpierw podłącz odblokowany zaszyfrowany folder za pomocą WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Dwa porównywane lub synchronizowane foldery nie mogą być tym samym folderem ani zawierać się w sobie.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Plik
 UI_COMPARE_TYPE_CONFLICT=Konflikt pliku i folderu
 UI_COMPARE_CLEAR_ALL=Odznacz wszystko
 UI_COMPARE_COMPARING_PROGRESS=Porównywanie plików
-UI_COMPARE_CANCELLED=Anulowano porównywanie folderów.
-UI_COMPARE_COMPLETE=Porównanie ukończone · Zmienione: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Porównanie ukończone · Zmienione: {0} · Nieczytelne: {1}
 UI_COMPARE_PREPARING=Przygotowywanie porównania folderów…
 UI_COMPARE_STOPPING=Zatrzymywanie…
 UI_COMPARE_STOPPING_DETAIL=Bezpieczne zatrzymywanie bieżącego zadania…

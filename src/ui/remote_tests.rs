@@ -1680,7 +1680,7 @@ fn ftp_pane_mode_connects_lists_transfers_and_disconnects_like_the_original() {
     );
     assert!(app.job.is_none() && app.original_dialogs.is_empty() && app.msgboxes.is_empty());
     // Commands that only work on local files are still blocked.
-    app.dispatch("compare", &ctx);
+    app.dispatch("synchronize", &ctx);
     assert!(app.job.is_none() && app.original_dialogs.is_empty() && app.msgboxes.is_empty());
     // FTP branch of original miNewFolderClick: TfGetText(TITLE_NEWFOLDER) -> FTP new folder -> reread with the cursor on that name.
     app.dispatch("newFolder", &ctx);
@@ -1927,16 +1927,22 @@ fn ftp_pane_mode_connects_lists_transfers_and_disconnects_like_the_original() {
     app.run_command("NOOP".into());
     wait_until(&mut app, &ctx, |app| app.status == "200 NOOP ok");
     assert!(app.panes[0].remote.is_some());
-    // Original FUN_0043c602: folder comparison only when both panes are local (even when started from the local side).
+    // Synchronization must not start while a pane is remote. The prior
+    // NOOP may have reported its response before its worker retires.
     app.active = 1;
     let before = app.original_dialogs.len();
-    app.dispatch("compare", &ctx);
-    assert!(
-        !app.original_dialogs[before..]
-            .iter()
-            .any(|d| matches!(d.kind, DialogKind::FolderCompare(_)))
+    let before_job = app
+        .job
+        .as_ref()
+        .map(|job| std::sync::Arc::as_ptr(&job.cancel));
+    app.dispatch("synchronize", &ctx);
+    assert_eq!(app.original_dialogs.len(), before);
+    assert_eq!(
+        app.job
+            .as_ref()
+            .map(|job| std::sync::Arc::as_ptr(&job.cancel)),
+        before_job
     );
-    app.original_dialogs.truncate(before);
     app.msgboxes.clear();
     app.active = 0;
     // Original FUN_0043d5ec (swap paths): only when both panes are local.

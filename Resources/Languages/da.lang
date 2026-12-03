@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiér\nM=Flyt\nD=Slet\nR=Omdøb\nK=Ny mappe\nU=Vælg alle\nV=Læs tekst\nB=Rediger tekst
 ARC_CHANGEVOL=%s\nTilslut disken med denne arkivdel, og vælg derefter OK.
 CTRLFUNCTIONS=Z=Filattributter\nA=Komprimer\nE=Udpak\nD=Skrivebord\nG=Dokumenter\nB=Papirkurv\n<-=Kopiér til venstre\n->=Kopiér til højre
-FOLDERCOMPARE_RESULT=<c666666>Ens <b>%d</b></c> · <cFF0000>Forskellige <b>%d</b></c> · <c008000>Kun venstre <b>%d</b></c> · <c0000FF>Kun højre <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Ens <b>%d</b></c> · <cFF0000>Forskellige <b>%d</b></c> · <c008000>Kun venstre <b>%d</b></c> · <c0000FF>Kun højre <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Vent på den aktive overførsel, før du afbryder forbindelsen.
 FTP_GET=Hent filer fra FTP
 FTPGET=Download via FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Opret arkiv…
 menu.miarcextractauto=&X. Udpak automatisk
 menu.micleardescriptions=&C. Ryd filkommentarer
 menu.micommandline=&F. Kør en shellkommando…
-menu.micomparefolder=&R. Sammenlign mapper…
 menu.miemptytemp=&W. Ryd midlertidige filer
 menu.mifind=&D. Find på denne liste…
 menu.miftpquickconnect=&Q. Hurtig FTP-forbindelse…
@@ -579,13 +578,7 @@ Caption.btnDelete=Slet(&D)
 Caption.btnDown=Flyt ned(&w)
 Caption.btnUp=Flyt op(&u)
 
-[formCompareFolder]
-Caption.chkCompareContents=Sammenlign filindhold(&C)
-Caption.chkRecursive=Medtag undermapper(&R)
-Form.Caption=Sammenlign mapper
-ListViewCols.lvList=;;Forskel;
-Caption.btnCancel=Annuller
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Gem
 Caption.btnStop=Stop
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Sammenligning til synkronisering
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Nogle elementer kunne ikke læses, så sammenligningen er ufuldstændig. Synkroniseringen blev ikke startet for at undgå kopiering af forkerte filer.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synkronisering stoppet · {0} ulæselige elementer
 UI_COMPARE_SYNC_SUMMARY=Synkronisering fuldført · {0} filer kopieret · {1} mapper oprettet · {2} sprunget over · {3} fejl
-UI_COMPARE_TOTAL_STATUS={0} i alt · {1} ens · {2} forskellige · {3} ulæselige
 UI_COMPARE_FILTER_ALL=Alle filer (*.*)
 UI_COMPARE_FILTER_HTML=HTML-filer (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstfiler (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mappe ikke fundet: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Kildefilen mangler: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Kildemappen mangler: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Usikker relativ sti i sammenligningsresultatet: {0}
-UI_COMPARE_LOCAL_ONLY=Mappesammenligning er kun tilgængelig for almindelige mapper.
 UI_COMPARE_SYNC_LOCAL_ONLY=Mappesynkronisering er kun tilgængelig for almindelige mapper.
 UI_COMPARE_MOUNT_REQUIRED=Tilslut først den oplåste krypterede mappe via WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=De to mapper, der sammenlignes eller synkroniseres, må ikke være samme mappe eller indeholde hinanden.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Fil
 UI_COMPARE_TYPE_CONFLICT=Fil-/mappekonflikt
 UI_COMPARE_CLEAR_ALL=Fjern alle markeringer
 UI_COMPARE_COMPARING_PROGRESS=Sammenligner filer
-UI_COMPARE_CANCELLED=Mappesammenligning annulleret.
-UI_COMPARE_COMPLETE=Sammenligning fuldført · {0} ændret
-UI_COMPARE_COMPLETE_UNREADABLE=Sammenligning fuldført · {0} ændret · {1} ulæselige
 UI_COMPARE_PREPARING=Forbereder mappesammenligning…
 UI_COMPARE_STOPPING=Stopper…
 UI_COMPARE_STOPPING_DETAIL=Stopper den aktuelle opgave sikkert…

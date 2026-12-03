@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Copiar\nM=Mover\nD=Excluir\nR=Renomear\nK=Nova pasta\nU=Selecionar tudo\nV=Ler texto\nB=Editar texto
 ARC_CHANGEVOL=%s\nConecte o disco com esta parte do arquivo compactado e escolha OK.
 CTRLFUNCTIONS=Z=Atributos do arquivo\nA=Compactar\nE=Extrair\nD=Área de trabalho\nG=Documentos\nB=Lixeira\n<-=Copiar para a esquerda\n->=Copiar para a direita
-FOLDERCOMPARE_RESULT=<c666666>Iguais <b>%d</b></c> · <cFF0000>Diferentes <b>%d</b></c> · <c008000>Só à esquerda <b>%d</b></c> · <c0000FF>Só à direita <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Iguais <b>%d</b></c> · <cFF0000>Diferentes <b>%d</b></c> · <c008000>Só à esquerda <b>%d</b></c> · <c0000FF>Só à direita <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Aguarde a transferência ativa terminar antes de desconectar.
 FTP_GET=Obter arquivos via FTP
 FTPGET=Baixar via FTP
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Juntar partes de um arquivo…
 Menu.miDiskCopy=&D. Copiar um disco…
 Menu.miCleanupDisk=&X. Limpar disco…
 Menu.miSynchronizeFolder=&W. Sincronizar pastas…
-Menu.miCompareFolder=&R. Comparar pastas…
 Menu.miOptions=&O. Configurações
 Menu.miHelp=&H. Ajuda
 Menu.miShortcut=&S. Atalhos de teclado…
@@ -577,15 +576,9 @@ Caption.btnUp=Mover para cima(&S)
 Caption.chkIsText=As partes contêm texto(&T)
 Caption.lFileName=Nome do &arquivo unido
 
-[formCompareFolder]
-Form.Caption=Comparar pastas
-ListViewCols.lvList=;;Diferença;
-Caption.btnCancel=Cancelar
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Salvar
 Caption.btnStop=Parar
-Caption.chkCompareContents=Comparar conteúdo dos arquivos(&C)
-Caption.chkRecursive=Incluir subpastas(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Teclas disponíveis
@@ -1608,7 +1601,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Comparação para sincronização
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Não foi possível ler alguns itens, portanto a comparação está incompleta. A sincronização não foi iniciada para evitar a cópia de arquivos incorretos.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sincronização interrompida · {0} itens ilegíveis
 UI_COMPARE_SYNC_SUMMARY=Sincronização concluída · {0} arquivos copiados · {1} pastas criadas · {2} ignorados · {3} erros
-UI_COMPARE_TOTAL_STATUS={0} no total · {1} iguais · {2} diferentes · {3} ilegíveis
 UI_COMPARE_FILTER_ALL=Todos os arquivos (*.*)
 UI_COMPARE_FILTER_HTML=Arquivos HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Arquivos de texto (*.txt)
@@ -1625,7 +1617,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Pasta não encontrada: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Arquivo de origem ausente: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Pasta de origem ausente: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Caminho relativo inseguro no resultado da comparação: {0}
-UI_COMPARE_LOCAL_ONLY=A comparação está disponível apenas para pastas comuns.
 UI_COMPARE_SYNC_LOCAL_ONLY=A sincronização está disponível apenas para pastas comuns.
 UI_COMPARE_MOUNT_REQUIRED=Conecte primeiro a pasta criptografada desbloqueada pelo WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=As duas pastas a comparar ou sincronizar não podem ser iguais nem estar contidas uma na outra.
@@ -1676,9 +1667,6 @@ UI_COMPARE_TYPE_FILE=Arquivo
 UI_COMPARE_TYPE_CONFLICT=Conflito de arquivo/pasta
 UI_COMPARE_CLEAR_ALL=Desmarcar tudo
 UI_COMPARE_COMPARING_PROGRESS=Comparando arquivos
-UI_COMPARE_CANCELLED=Comparação de pastas cancelada.
-UI_COMPARE_COMPLETE=Comparação concluída · {0} modificados
-UI_COMPARE_COMPLETE_UNREADABLE=Comparação concluída · {0} modificados · {1} ilegíveis
 UI_COMPARE_PREPARING=Preparando a comparação de pastas…
 UI_COMPARE_STOPPING=Parando…
 UI_COMPARE_STOPPING_DETAIL=Interrompendo a tarefa atual com segurança…

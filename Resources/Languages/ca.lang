@@ -93,7 +93,7 @@ ERROR=Error
 ALTFUNCTIONS=C=Copia\nM=Mou\nD=Suprimeix\nR=Canvia el nom\nK=Carpeta nova\nU=Selecciona-ho tot\nV=Llegeix text\nB=Edita text
 ARC_CHANGEVOL=%s\nConnecteu el disc amb aquesta part de l’arxiu i trieu D’acord.
 CTRLFUNCTIONS=Z=Atributs del fitxer\nA=Comprimeix\nE=Extreu\nD=Escriptori\nG=Documents\nB=Paperera\n<-=Copia a l’esquerra\n->=Copia a la dreta
-FOLDERCOMPARE_RESULT=<c666666>Coincidències <b>%d</b></c> · <cFF0000>Diferències <b>%d</b></c> · <c008000>Només esquerra <b>%d</b></c> · <c0000FF>Només dreta <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Coincidències <b>%d</b></c> · <cFF0000>Diferències <b>%d</b></c> · <c008000>Només esquerra <b>%d</b></c> · <c0000FF>Només dreta <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Espereu que acabi la transferència activa abans de desconnectar.
 FTP_GET=Obtén fitxers des de l’FTP
 FTPGET=Baixa per FTP
@@ -413,7 +413,6 @@ Menu.miJoinFile=&A. Uneix les parts d’un fitxer…
 Menu.miDiskCopy=&D. Copia un disc…
 Menu.miCleanupDisk=&X. Neteja el disc…
 Menu.miSynchronizeFolder=&W. Sincronitza carpetes…
-Menu.miCompareFolder=&R. Compara carpetes…
 Menu.miOptions=&O. Configuració
 Menu.miHelp=&H. Ajuda
 Menu.miShortcut=&S. Dreceres de teclat…
@@ -577,15 +576,9 @@ Caption.btnUp=Mou amunt(&M)
 Caption.chkIsText=Les parts contenen text(&T)
 Caption.lFileName=Nom del &fitxer unit
 
-[formCompareFolder]
-Form.Caption=Compara carpetes
-ListViewCols.lvList=;;Diferència;
-Caption.btnCancel=Cancel·la
-Caption.btnOk=D’acord
+[formSyncPreview]
 Caption.btnSave=Desa
 Caption.btnStop=Atura
-Caption.chkCompareContents=Compara el contingut dels fitxers(&C)
-Caption.chkRecursive=Inclou les subcarpetes(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Tecles disponibles
@@ -1608,7 +1601,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Comparació per sincronitzar
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=No s'han pogut llegir alguns elements, de manera que la comparació és incompleta. No s'ha iniciat la sincronització per evitar copiar fitxers equivocats.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sincronització aturada · {0} elements il·legibles
 UI_COMPARE_SYNC_SUMMARY=Sincronització completada · {0} fitxers copiats · {1} carpetes creades · {2} omesos · {3} errors
-UI_COMPARE_TOTAL_STATUS={0} en total · {1} iguals · {2} diferents · {3} il·legibles
 UI_COMPARE_FILTER_ALL=Tots els fitxers (*.*)
 UI_COMPARE_FILTER_HTML=Fitxers HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Fitxers de text (*.txt)
@@ -1625,7 +1617,6 @@ UI_COMPARE_ROOT_NOT_FOUND=No s'ha trobat la carpeta: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Falta el fitxer d'origen: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Falta la carpeta d'origen: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Camí relatiu no segur al resultat de la comparació: {0}
-UI_COMPARE_LOCAL_ONLY=La comparació només està disponible per a carpetes normals.
 UI_COMPARE_SYNC_LOCAL_ONLY=La sincronització només està disponible per a carpetes normals.
 UI_COMPARE_MOUNT_REQUIRED=Connecteu primer la carpeta xifrada desbloquejada mitjançant WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Les dues carpetes per comparar o sincronitzar no poden ser la mateixa ni contenir-se l'una a l'altra.
@@ -1676,9 +1667,6 @@ UI_COMPARE_TYPE_FILE=Fitxer
 UI_COMPARE_TYPE_CONFLICT=Conflicte fitxer/carpeta
 UI_COMPARE_CLEAR_ALL=Desmarca-ho tot
 UI_COMPARE_COMPARING_PROGRESS=Comparant fitxers
-UI_COMPARE_CANCELLED=S'ha cancel·lat la comparació de carpetes.
-UI_COMPARE_COMPLETE=Comparació completada · {0} modificats
-UI_COMPARE_COMPLETE_UNREADABLE=Comparació completada · {0} modificats · {1} il·legibles
 UI_COMPARE_PREPARING=Preparant la comparació de carpetes…
 UI_COMPARE_STOPPING=Aturant…
 UI_COMPARE_STOPPING_DETAIL=Aturant la tasca actual de manera segura…

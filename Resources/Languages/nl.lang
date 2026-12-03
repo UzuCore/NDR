@@ -93,7 +93,7 @@ UPDATE=Updates
 ALTFUNCTIONS=C=Kopiëren\nM=Verplaatsen\nD=Verwijderen\nR=Hernoemen\nK=Nieuwe map\nU=Alles selecteren\nV=Tekst lezen\nB=Tekst bewerken
 ARC_CHANGEVOL=%s\nSluit de schijf met dit archiefdeel aan en kies daarna OK.
 CTRLFUNCTIONS=Z=Bestandskenmerken\nA=Comprimeren\nE=Uitpakken\nD=Bureaublad\nG=Documenten\nB=Prullenbak\n<-=Naar links kopiëren\n->=Naar rechts kopiëren
-FOLDERCOMPARE_RESULT=<c666666>Gelijk <b>%d</b></c> · <cFF0000>Verschillend <b>%d</b></c> · <c008000>Alleen links <b>%d</b></c> · <c0000FF>Alleen rechts <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Gelijk <b>%d</b></c> · <cFF0000>Verschillend <b>%d</b></c> · <c008000>Alleen links <b>%d</b></c> · <c0000FF>Alleen rechts <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Wacht tot de actieve overdracht is voltooid voordat u de verbinding verbreekt.
 FTP_GET=Bestanden ophalen via FTP
 FTPGET=Downloaden via FTP
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Bestandsdelen samenvoegen…
 Menu.miDiskCopy=&D. Schijf kopiëren…
 Menu.miCleanupDisk=&X. Schijf opruimen…
 Menu.miSynchronizeFolder=&W. Mappen synchroniseren…
-Menu.miCompareFolder=&R. Mappen vergelijken…
 Menu.miOptions=&O. Instellingen
 Menu.miHelp=&H. Help
 Menu.miShortcut=&S. Sneltoetsen…
@@ -577,15 +576,9 @@ Caption.btnUp=Omhoog(&o)
 Caption.chkIsText=Delen bevatten tekst(&T)
 Caption.lFileName=Samengevoegde &bestandsnaam
 
-[formCompareFolder]
-Form.Caption=Mappen vergelijken
-ListViewCols.lvList=;;Verschil;
-Caption.btnCancel=Annuleren
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Opslaan
 Caption.btnStop=Stoppen
-Caption.chkCompareContents=Bestandsinhoud vergelijken(&C)
-Caption.chkRecursive=Submappen opnemen(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Beschikbare toetsen
@@ -1608,7 +1601,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Vergelijking voor synchronisatie
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Sommige items konden niet worden gelezen, waardoor de vergelijking onvolledig is. Synchronisatie is niet gestart om te voorkomen dat verkeerde bestanden worden gekopieerd.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synchronisatie gestopt · {0} onleesbare items
 UI_COMPARE_SYNC_SUMMARY=Synchronisatie voltooid · {0} bestanden gekopieerd · {1} mappen gemaakt · {2} overgeslagen · {3} fouten
-UI_COMPARE_TOTAL_STATUS={0} totaal · {1} gelijk · {2} verschillend · {3} onleesbaar
 UI_COMPARE_FILTER_ALL=Alle bestanden (*.*)
 UI_COMPARE_FILTER_HTML=HTML-bestanden (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstbestanden (*.txt)
@@ -1625,7 +1617,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Map niet gevonden: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Bronbestand ontbreekt: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Bronmap ontbreekt: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Onveilig relatief pad in het vergelijkingsresultaat: {0}
-UI_COMPARE_LOCAL_ONLY=Mapvergelijking is alleen beschikbaar voor gewone mappen.
 UI_COMPARE_SYNC_LOCAL_ONLY=Mapsynchronisatie is alleen beschikbaar voor gewone mappen.
 UI_COMPARE_MOUNT_REQUIRED=Koppel eerst de ontgrendelde versleutelde map via WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=De twee te vergelijken of synchroniseren mappen mogen niet dezelfde zijn of in elkaar liggen.
@@ -1676,9 +1667,6 @@ UI_COMPARE_TYPE_FILE=Bestand
 UI_COMPARE_TYPE_CONFLICT=Bestands-/mapconflict
 UI_COMPARE_CLEAR_ALL=Alles deselecteren
 UI_COMPARE_COMPARING_PROGRESS=Bestanden vergelijken
-UI_COMPARE_CANCELLED=Mapvergelijking geannuleerd.
-UI_COMPARE_COMPLETE=Vergelijking voltooid · {0} gewijzigd
-UI_COMPARE_COMPLETE_UNREADABLE=Vergelijking voltooid · {0} gewijzigd · {1} onleesbaar
 UI_COMPARE_PREPARING=Mapvergelijking voorbereiden…
 UI_COMPARE_STOPPING=Bezig met stoppen…
 UI_COMPARE_STOPPING_DETAIL=Huidige taak veilig stoppen…

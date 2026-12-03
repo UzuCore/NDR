@@ -93,7 +93,7 @@ PAUSE=Pause
 ALTFUNCTIONS=C=Copier\nM=Déplacer\nD=Supprimer\nR=Renommer\nK=Nouveau dossier\nU=Tout sélectionner\nV=Lire le texte\nB=Modifier le texte
 ARC_CHANGEVOL=%s\nConnectez le disque contenant cette partie de l’archive, puis choisissez OK.
 CTRLFUNCTIONS=Z=Attributs du fichier\nA=Compresser\nE=Extraire\nD=Bureau\nG=Documents\nB=Corbeille\n<-=Copier à gauche\n->=Copier à droite
-FOLDERCOMPARE_RESULT=<c666666>Identiques <b>%d</b></c> · <cFF0000>Différents <b>%d</b></c> · <c008000>Gauche uniquement <b>%d</b></c> · <c0000FF>Droite uniquement <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Identiques <b>%d</b></c> · <cFF0000>Différents <b>%d</b></c> · <c008000>Gauche uniquement <b>%d</b></c> · <c0000FF>Droite uniquement <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Attendez la fin du transfert actif avant de vous déconnecter.
 FTP_GET=Récupérer des fichiers par FTP
 FTPGET=Télécharger par FTP
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Réunir les parties d’un fichier…
 Menu.miDiskCopy=&D. Copier un disque…
 Menu.miCleanupDisk=&X. Nettoyer le disque…
 Menu.miSynchronizeFolder=&W. Synchroniser les dossiers…
-Menu.miCompareFolder=&R. Comparer des dossiers…
 Menu.miOptions=&O. Paramètres
 Menu.miHelp=&H. Aide
 Menu.miShortcut=&S. Raccourcis clavier…
@@ -577,15 +576,9 @@ Caption.btnUp=Monter(&M)
 Caption.chkIsText=Les parties contiennent du texte(&T)
 Caption.lFileName=Nom du &fichier assemblé
 
-[formCompareFolder]
-Form.Caption=Comparer des dossiers
-ListViewCols.lvList=;;Différence;
-Caption.btnCancel=Annuler
-Caption.btnOk=O&K
+[formSyncPreview]
 Caption.btnSave=Enregistrer
 Caption.btnStop=Arrêter
-Caption.chkCompareContents=Comparer le contenu des fichiers(&C)
-Caption.chkRecursive=Inclure les sous-dossiers(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Touches disponibles
@@ -1551,7 +1544,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Comparaison pour la synchronisation
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Certains éléments n’ont pas pu être lus ; la comparaison est donc incomplète. La synchronisation n'a pas démarré afin d'éviter de copier des fichiers incorrects.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synchronisation arrêtée · {0} éléments illisibles
 UI_COMPARE_SYNC_SUMMARY=Synchronisation terminée · {0} fichiers copiés · {1} dossiers créés · {2} ignorés · {3} erreurs
-UI_COMPARE_TOTAL_STATUS={0} au total · {1} identiques · {2} différents · {3} illisibles
 UI_COMPARE_FILTER_ALL=Tous les fichiers (*.*)
 UI_COMPARE_FILTER_HTML=Fichiers HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Fichiers texte (*.txt)
@@ -1568,7 +1560,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Dossier introuvable : {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Fichier source manquant : {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Dossier source manquant : {0}
 UI_COMPARE_UNSAFE_RELATIVE=Chemin relatif non sécurisé dans le résultat de comparaison : {0}
-UI_COMPARE_LOCAL_ONLY=La comparaison est disponible uniquement pour les dossiers ordinaires.
 UI_COMPARE_SYNC_LOCAL_ONLY=La synchronisation est disponible uniquement pour les dossiers ordinaires.
 UI_COMPARE_MOUNT_REQUIRED=Connectez d'abord le dossier chiffré déverrouillé via WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Les deux dossiers à comparer ou synchroniser ne peuvent être identiques ni imbriqués.
@@ -1618,9 +1609,6 @@ UI_COMPARE_STATE_SAME=Identiques
 UI_COMPARE_TYPE_CONFLICT=Conflit fichier/dossier
 UI_COMPARE_CLEAR_ALL=Tout désélectionner
 UI_COMPARE_COMPARING_PROGRESS=Comparaison des fichiers
-UI_COMPARE_CANCELLED=Comparaison des dossiers annulée.
-UI_COMPARE_COMPLETE=Comparaison terminée · {0} modifiés
-UI_COMPARE_COMPLETE_UNREADABLE=Comparaison terminée · {0} modifiés · {1} illisibles
 UI_COMPARE_PREPARING=Préparation de la comparaison des dossiers…
 UI_COMPARE_STOPPING=Arrêt en cours…
 UI_COMPARE_STOPPING_DETAIL=Arrêt sécurisé de la tâche en cours…

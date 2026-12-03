@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Αντιγραφή\nM=Μετακίνηση\nD=Διαγραφή\nR=Μετονομασία\nK=Νέος φάκελος\nU=Επιλογή όλων\nV=Ανάγνωση κειμένου\nB=Επεξεργασία κειμένου
 ARC_CHANGEVOL=%s\nΣυνδέστε τον δίσκο με αυτό το τμήμα αρχείου και επιλέξτε Εντάξει.
 CTRLFUNCTIONS=Z=Ιδιότητες αρχείου\nA=Συμπίεση\nE=Εξαγωγή\nD=Επιφάνεια εργασίας\nG=Έγγραφα\nB=Κάδος ανακύκλωσης\n<-=Αντιγραφή αριστερά\n->=Αντιγραφή δεξιά
-FOLDERCOMPARE_RESULT=<c666666>Ίδια <b>%d</b></c> · <cFF0000>Διαφορετικά <b>%d</b></c> · <c008000>Μόνο αριστερά <b>%d</b></c> · <c0000FF>Μόνο δεξιά <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Ίδια <b>%d</b></c> · <cFF0000>Διαφορετικά <b>%d</b></c> · <c008000>Μόνο αριστερά <b>%d</b></c> · <c0000FF>Μόνο δεξιά <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Περιμένετε να ολοκληρωθεί η ενεργή μεταφορά πριν αποσυνδεθείτε.
 FTP_GET=Λήψη αρχείων από FTP
 FTPGET=Λήψη μέσω FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Δημιουργία αρχείου συμπίεσης…
 menu.miarcextractauto=&X. Αυτόματη αποσυμπίεση
 menu.micleardescriptions=&C. Εκκαθάριση σχολίων αρχείων
 menu.micommandline=&F. Εκτέλεση εντολής κελύφους…
-menu.micomparefolder=&R. Σύγκριση φακέλων…
 menu.miemptytemp=&W. Εκκαθάριση προσωρινών αρχείων
 menu.mifind=&D. Εύρεση σε αυτήν τη λίστα…
 menu.miftpquickconnect=&Q. Γρήγορη σύνδεση FTP…
@@ -579,13 +578,7 @@ Caption.btnDelete=Διαγραφή(&D)
 Caption.btnDown=Μετακίνηση κάτω(&w)
 Caption.btnUp=Μετακίνηση πάνω(&u)
 
-[formCompareFolder]
-Caption.chkCompareContents=Σύγκριση περιεχομένων αρχείων(&C)
-Caption.chkRecursive=Συμπερίληψη υποφακέλων(&R)
-Form.Caption=Σύγκριση φακέλων
-ListViewCols.lvList=;;Διαφορά;
-Caption.btnCancel=Ακύρωση
-Caption.btnOk=Εντάξει
+[formSyncPreview]
 Caption.btnSave=Αποθήκευση
 Caption.btnStop=Διακοπή
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Σύγκριση για συγχρονισμό
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Δεν ήταν δυνατή η ανάγνωση ορισμένων στοιχείων, επομένως η σύγκριση δεν είναι πλήρης. Ο συγχρονισμός δεν ξεκίνησε ώστε να αποφευχθεί η αντιγραφή λανθασμένων αρχείων.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Ο συγχρονισμός διακόπηκε · {0} μη αναγνώσιμα στοιχεία
 UI_COMPARE_SYNC_SUMMARY=Ο συγχρονισμός ολοκληρώθηκε · {0} αρχεία αντιγράφηκαν · {1} φάκελοι δημιουργήθηκαν · {2} παραλείφθηκαν · {3} σφάλματα
-UI_COMPARE_TOTAL_STATUS={0} σύνολο · {1} ίδια · {2} διαφορετικά · {3} μη αναγνώσιμα
 UI_COMPARE_FILTER_ALL=Όλα τα αρχεία (*.*)
 UI_COMPARE_FILTER_HTML=Αρχεία HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Αρχεία κειμένου (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Ο φάκελος δεν βρέθηκε: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Λείπει το αρχείο προέλευσης: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Λείπει ο φάκελος προέλευσης: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Μη ασφαλής σχετική διαδρομή στο αποτέλεσμα σύγκρισης: {0}
-UI_COMPARE_LOCAL_ONLY=Η σύγκριση είναι διαθέσιμη μόνο για κανονικούς φακέλους.
 UI_COMPARE_SYNC_LOCAL_ONLY=Ο συγχρονισμός είναι διαθέσιμος μόνο για κανονικούς φακέλους.
 UI_COMPARE_MOUNT_REQUIRED=Συνδέστε πρώτα τον ξεκλειδωμένο κρυπτογραφημένο φάκελο μέσω WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Οι δύο φάκελοι για σύγκριση ή συγχρονισμό δεν μπορούν να είναι ίδιοι ή να περιέχονται ο ένας στον άλλο.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Αρχείο
 UI_COMPARE_TYPE_CONFLICT=Διένεξη αρχείου/φακέλου
 UI_COMPARE_CLEAR_ALL=Εκκαθάριση όλων
 UI_COMPARE_COMPARING_PROGRESS=Σύγκριση αρχείων
-UI_COMPARE_CANCELLED=Η σύγκριση φακέλων ακυρώθηκε.
-UI_COMPARE_COMPLETE=Η σύγκριση ολοκληρώθηκε · {0} τροποποιημένα
-UI_COMPARE_COMPLETE_UNREADABLE=Η σύγκριση ολοκληρώθηκε · {0} τροποποιημένα · {1} μη αναγνώσιμα
 UI_COMPARE_PREPARING=Προετοιμασία σύγκρισης φακέλων…
 UI_COMPARE_STOPPING=Διακοπή…
 UI_COMPARE_STOPPING_DETAIL=Ασφαλής διακοπή της τρέχουσας εργασίας…

@@ -363,22 +363,6 @@ pub fn compare(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(CompareProgress),
 ) -> Result<(Vec<Difference>, Vec<String>), String> {
-    match compare_partial(left, right, recursive, contents, cancel, progress)? {
-        (_, _, true) => Err("Cancelled".into()),
-        (results, issues, false) => Ok((results, issues)),
-    }
-}
-
-/// Original btnOkClick (0x41d464): stopping (+0x410) inside the comparison loop keeps the rows inserted so far in lvList. (results, unreadable, whether stopped).
-/// Stopping while reading the lists gives Err("Cancelled").
-pub fn compare_partial(
-    left: &Path,
-    right: &Path,
-    recursive: bool,
-    contents: bool,
-    cancel: &AtomicBool,
-    progress: &mut dyn FnMut(CompareProgress),
-) -> Result<(Vec<Difference>, Vec<String>, bool), String> {
     let (left, right) = (full(left), full(right));
     ensure_distinct_roots(&left, &right)?;
     let (a, issues_left) = index(&left, recursive, true, cancel, progress)?;
@@ -404,7 +388,7 @@ pub fn compare_partial(
     let mut buffers = None;
     for (index, (_, name, left_item, right_row)) in keys.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return Ok((results, issues, true));
+            return Err("Cancelled".into());
         }
         let right_name = right_row.map_or_else(|| name.clone(), |(n, _)| n.clone());
         let difference = match (left_item, right_row.map(|(_, item)| item)) {
@@ -446,7 +430,7 @@ pub fn compare_partial(
                             Ok(same) => same,
                             Err(error) => {
                                 if cancel.load(Ordering::Relaxed) {
-                                    return Ok((results, issues, true));
+                                    return Err("Cancelled".into());
                                 }
                                 issues.push(format!(
                                     "{name}: 파일 내용을 비교하지 못했습니다. {error}"
@@ -485,7 +469,8 @@ pub fn compare_partial(
             });
         }
     }
-    Ok((results, issues, false))
+    cancelled(cancel)?;
+    Ok((results, issues))
 }
 
 /// Result window text (FolderComparisonRow).
@@ -1605,7 +1590,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_keeps_rows_and_right_names_keep_their_case() {
+    fn synchronization_scan_cancels_without_partial_rows_and_keeps_right_names() {
         let root = std::env::temp_dir().join(format!(
             "ndr-compare-partial-{}-{}",
             std::process::id(),
@@ -1623,9 +1608,7 @@ mod tests {
         fs::write(right.join("B.TXT"), "b.txt").unwrap();
         // Original lvList cell 3 is the right list name as is ("B.TXT"), cell 1 the left name.
         let cancel = AtomicBool::new(false);
-        let (rows, _, stopped) =
-            compare_partial(&left, &right, false, true, &cancel, &mut |_| {}).unwrap();
-        assert!(!stopped);
+        let (rows, _) = compare(&left, &right, false, true, &cancel, &mut |_| {}).unwrap();
         let b = rows.iter().find(|d| d.relative == "b.txt").unwrap();
         assert_eq!(
             (b.right_relative.as_str(), b.kind),
@@ -1639,24 +1622,17 @@ mod tests {
             "a.txt",
             "left-only rows keep the left name"
         );
-        // Original btnStopClick (+0x410): stopping in the comparison loop keeps the rows so far. The sync compare returns Err.
         let mut seen = 0;
-        let (rows, _, stopped) =
-            compare_partial(&left, &right, false, true, &cancel, &mut |report| {
-                if let CompareProgress::Comparing { completed, .. } = report {
-                    seen += 1;
-                    if completed >= 1 {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
+        let result = compare(&left, &right, false, true, &cancel, &mut |report| {
+            if let CompareProgress::Comparing { completed, .. } = report {
+                seen += 1;
+                if completed >= 1 {
+                    cancel.store(true, Ordering::Relaxed);
                 }
-            })
-            .unwrap();
-        assert!(stopped && seen >= 2);
-        assert_eq!(
-            rows.iter().map(|d| d.relative.as_str()).collect::<Vec<_>>(),
-            ["a.txt"],
-            "rows compared before the stop"
-        );
+            }
+        });
+        assert_eq!(result.unwrap_err(), "Cancelled");
+        assert!(seen >= 2);
         cancel.store(false, Ordering::Relaxed);
         let mut stop_now = |_: CompareProgress| cancel.store(true, Ordering::Relaxed);
         assert_eq!(

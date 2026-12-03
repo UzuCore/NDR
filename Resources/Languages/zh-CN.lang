@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=复制\nM=移动\nD=删除\nR=重命名\nK=新建文件夹\nU=全选\nV=阅读文本\nB=编辑文本
 ARC_CHANGEVOL=%s\n请连接包含此压缩分卷的磁盘，然后选择“确定”。
 CTRLFUNCTIONS=Z=文件属性\nA=压缩\nE=解压\nD=桌面\nG=文档\nB=回收站\n<-=复制到左侧\n->=复制到右侧
-FOLDERCOMPARE_RESULT=<c666666>相同 <b>%d</b></c> · <cFF0000>不同 <b>%d</b></c> · <c008000>仅左侧 <b>%d</b></c> · <c0000FF>仅右侧 <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>相同 <b>%d</b></c> · <cFF0000>不同 <b>%d</b></c> · <c008000>仅左侧 <b>%d</b></c> · <c0000FF>仅右侧 <b>%d</b></c>
 FTP_CANNOTDISCONNECT=请等待当前传输完成后再断开连接。
 FTP_GET=从 FTP 获取文件
 FTPGET=通过 FTP 下载
@@ -413,7 +413,6 @@ Menu.miJoinFile=&A. 合并文件分片…
 Menu.miDiskCopy=&D. 复制磁盘…
 Menu.miCleanupDisk=&X. 清理磁盘…
 Menu.miSynchronizeFolder=&W. 同步文件夹…
-Menu.miCompareFolder=&R. 比较文件夹…
 Menu.miOptions=&O. 设置
 Menu.miHelp=&H. 帮助
 Menu.miShortcut=&S. 键盘快捷键…
@@ -577,15 +576,9 @@ Caption.btnUp=上移(&u)
 Caption.chkIsText=分卷包含文本(&T)
 Caption.lFileName=合并后的文件名(&F)
 
-[formCompareFolder]
-Form.Caption=比较文件夹
-ListViewCols.lvList=;;差异;
-Caption.btnCancel=取消
-Caption.btnOk=确定
+[formSyncPreview]
 Caption.btnSave=保存
 Caption.btnStop=停止
-Caption.chkCompareContents=比较文件内容(&C)
-Caption.chkRecursive=包括子文件夹(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=可用按键
@@ -1550,7 +1543,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=同步比较
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=部分项目无法读取，比较结果不完整。为避免复制错误的文件，未启动同步。\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=同步已停止 · {0} 项无法读取
 UI_COMPARE_SYNC_SUMMARY=同步完成 · 已复制 {0} 个文件 · 已创建 {1} 个文件夹 · 已跳过 {2} 项 · {3} 个错误
-UI_COMPARE_TOTAL_STATUS=共 {0} 项 · {1} 项相同 · {2} 项不同 · {3} 项无法读取
 UI_COMPARE_FILTER_ALL=所有文件 (*.*)
 UI_COMPARE_FILTER_HTML=HTML 文件 (*.html)
 UI_COMPARE_FILTER_TEXT=文本文件 (*.txt)
@@ -1567,7 +1559,6 @@ UI_COMPARE_ROOT_NOT_FOUND=找不到文件夹：{0}
 UI_COMPARE_SOURCE_FILE_MISSING=源文件缺失：{0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=源文件夹缺失：{0}
 UI_COMPARE_UNSAFE_RELATIVE=比较结果中存在不安全的相对路径：{0}
-UI_COMPARE_LOCAL_ONLY=文件夹比较仅适用于普通文件夹。
 UI_COMPARE_SYNC_LOCAL_ONLY=文件夹同步仅适用于普通文件夹。
 UI_COMPARE_MOUNT_REQUIRED=请先通过 WinFsp 连接已解锁的加密文件夹。
 UI_COMPARE_ROOTS_DISTINCT=要比较或同步的两个文件夹不能相同或互相包含。
@@ -1617,9 +1608,6 @@ UI_COMPARE_STATE_SAME=相同
 UI_COMPARE_TYPE_CONFLICT=文件/文件夹冲突
 UI_COMPARE_CLEAR_ALL=取消全选
 UI_COMPARE_COMPARING_PROGRESS=正在比较文件
-UI_COMPARE_CANCELLED=已取消文件夹比较。
-UI_COMPARE_COMPLETE=比较完成 · {0} 项已更改
-UI_COMPARE_COMPLETE_UNREADABLE=比较完成 · {0} 项已更改 · {1} 项无法读取
 UI_COMPARE_PREPARING=正在准备文件夹比较…
 UI_COMPARE_STOPPING=正在停止…
 UI_COMPARE_STOPPING_DETAIL=正在安全停止当前任务…

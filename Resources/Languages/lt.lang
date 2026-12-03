@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopijuoti\nM=Perkelti\nD=Ištrinti\nR=Pervadinti\nK=Naujas aplankas\nU=Pažymėti viską\nV=Skaityti tekstą\nB=Redaguoti tekstą
 ARC_CHANGEVOL=%s\nPrijunkite diską su šia archyvo dalimi, tada pasirinkite Gerai.
 CTRLFUNCTIONS=Z=Failo atributai\nA=Glaudinti\nE=Išskleisti\nD=Darbalaukis\nG=Dokumentai\nB=Šiukšlinė\n<-=Kopijuoti į kairę\n->=Kopijuoti į dešinę
-FOLDERCOMPARE_RESULT=<c666666>Sutampa <b>%d</b></c> · <cFF0000>Skiriasi <b>%d</b></c> · <c008000>Tik kairėje <b>%d</b></c> · <c0000FF>Tik dešinėje <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Sutampa <b>%d</b></c> · <cFF0000>Skiriasi <b>%d</b></c> · <c008000>Tik kairėje <b>%d</b></c> · <c0000FF>Tik dešinėje <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Prieš atsijungdami palaukite, kol baigsis aktyvus perdavimas.
 FTP_GET=Gauti failus iš FTP
 FTPGET=Atsisiųsti per FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Kurti archyvą…
 menu.miarcextractauto=&X. Išskleisti automatiškai
 menu.micleardescriptions=&C. Ištrinti failų komentarus
 menu.micommandline=&F. Vykdyti apvalkalo komandą…
-menu.micomparefolder=&R. Palyginti aplankus…
 menu.miemptytemp=&W. Išvalyti laikinuosius failus
 menu.mifind=&D. Rasti šiame sąraše…
 menu.miftpquickconnect=&Q. Greitasis FTP ryšys…
@@ -579,13 +578,7 @@ Caption.btnDelete=Ištrinti(&D)
 Caption.btnDown=Perkelti žemyn(&w)
 Caption.btnUp=Perkelti a&ukštyn
 
-[formCompareFolder]
-Caption.chkCompareContents=Palyginti failų turinį(&C)
-Caption.chkRecursive=Įtraukti poaplankius(&R)
-Form.Caption=Palyginti aplankus
-ListViewCols.lvList=;;Skirtumas;
-Caption.btnCancel=Atšaukti
-Caption.btnOk=Gerai
+[formSyncPreview]
 Caption.btnSave=Įrašyti
 Caption.btnStop=Stabdyti
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Palyginimas sinchronizavimui
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Nepavyko perskaityti kai kurių elementų, todėl palyginimas neišsamus. Sinchronizavimas nepradėtas, kad nebūtų nukopijuoti netinkami failai.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinchronizavimas sustabdytas · Neperskaitomų elementų: {0}
 UI_COMPARE_SYNC_SUMMARY=Sinchronizavimas baigtas · Nukopijuota failų: {0} · Sukurta aplankų: {1} · Praleista: {2} · Klaidų: {3}
-UI_COMPARE_TOTAL_STATUS=Iš viso: {0} · Vienodi: {1} · Skiriasi: {2} · Neperskaityta: {3}
 UI_COMPARE_FILTER_ALL=Visi failai (*.*)
 UI_COMPARE_FILTER_HTML=HTML failai (*.html)
 UI_COMPARE_FILTER_TEXT=Teksto failai (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Aplankas nerastas: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Trūksta šaltinio failo: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Trūksta šaltinio aplanko: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Palyginimo rezultate rastas nesaugus santykinis kelias: {0}
-UI_COMPARE_LOCAL_ONLY=Aplankų palyginimas galimas tik įprastiems aplankams.
 UI_COMPARE_SYNC_LOCAL_ONLY=Aplankų sinchronizavimas galimas tik įprastiems aplankams.
 UI_COMPARE_MOUNT_REQUIRED=Pirmiausia prijunkite atrakintą šifruotą aplanką per WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Du lyginami arba sinchronizuojami aplankai negali būti tapatūs arba vienas kito viduje.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Failas
 UI_COMPARE_TYPE_CONFLICT=Failo ir aplanko konfliktas
 UI_COMPARE_CLEAR_ALL=Atžymėti viską
 UI_COMPARE_COMPARING_PROGRESS=Lyginami failai
-UI_COMPARE_CANCELLED=Aplankų palyginimas atšauktas.
-UI_COMPARE_COMPLETE=Palyginimas baigtas · Pakeista: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Palyginimas baigtas · Pakeista: {0} · Neperskaityta: {1}
 UI_COMPARE_PREPARING=Ruošiamasi lyginti aplankus…
 UI_COMPARE_STOPPING=Stabdoma…
 UI_COMPARE_STOPPING_DETAIL=Saugiai stabdoma dabartinė užduotis…

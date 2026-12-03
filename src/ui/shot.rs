@@ -993,49 +993,12 @@ impl App {
                     folder.join("a").to_string_lossy().into_owned(),
                     folder.join("b").to_string_lossy().into_owned(),
                     rows,
-                    true,
                     vec![],
                     &self.language_pack,
                 );
                 self.push_original_dialog(
                     text(self, "NDR.UI_COMPARE_SYNC_PREVIEW"),
                     DialogKind::Comparison(Box::new(form)),
-                    |_, _, _| {},
-                );
-            }
-            "compareopts" | "compareresult" => {
-                use ndr::folder_compare::{Difference, DifferenceKind};
-                let mut form = super::compare_dialog::FolderCompareForm::new(
-                    folder.join("a"),
-                    folder.join("b"),
-                    true,
-                );
-                if kind == "compareresult" {
-                    let now = Some(std::time::SystemTime::now());
-                    let row = |relative: &str, kind, left: bool, right: bool| Difference {
-                        relative: relative.into(),
-                        right_relative: relative.into(),
-                        kind,
-                        left_size: if left { 1234 } else { 0 },
-                        right_size: if right { 4321 } else { 0 },
-                        left_modified: left.then_some(now).flatten(),
-                        right_modified: right.then_some(now).flatten(),
-                        left_dir: false,
-                        right_dir: false,
-                    };
-                    form.rows = vec![
-                        row("same.txt", DifferenceKind::Same, true, true),
-                        row("changed.txt", DifferenceKind::Different, true, true),
-                        row("left-only.txt", DifferenceKind::LeftOnly, true, false),
-                        row("right-only.txt", DifferenceKind::RightOnly, false, true),
-                    ];
-                    form.grid = super::grid::GridState::new(form.rows.len());
-                    form.compared = true;
-                    form.result = Some(form.result_text(&text(self, "RES.FOLDERCOMPARE_RESULT")));
-                }
-                self.push_original_dialog(
-                    text(self, "formCompareFolder.Form.Caption"),
-                    DialogKind::FolderCompare(Box::new(form)),
                     |_, _, _| {},
                 );
             }
@@ -1214,8 +1177,6 @@ fn all_locale_dialog_layout_sweep() {
         "vaultcreate",
         "vaultunlock",
         "advselect",
-        "compareopts",
-        "compareresult",
         "syncpreview",
         "split",
         "join",
@@ -2133,8 +2094,6 @@ fn all_locale_dialog_layout_sweep() {
                 "advrename-extension",
                 "advrename-rules",
                 "advrename-preview",
-                "compareopts",
-                "compareresult",
                 "syncpreview",
                 "foldertree-search-many",
                 "foldertree-favorites",

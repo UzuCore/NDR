@@ -954,9 +954,9 @@ impl Job {
 }
 /// Text and buttons of the modal progress window.
 struct ModalProgress {
-    /// Button text (compare: formCompareFolder.Caption.btnStop; search/sync: Cancel).
+    /// Button text for the running modal task.
     stop: String,
-    /// Button text after pressing (compare: Stopping...). None leaves it as-is and only disables the button.
+    /// Button text after requesting cancellation. None leaves it as-is and only disables the button.
     stopping: Option<String>,
     /// Status text after pressing.
     stopping_text: String,

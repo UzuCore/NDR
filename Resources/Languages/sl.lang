@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiraj\nM=Premakni\nD=Izbriši\nR=Preimenuj\nK=Nova mapa\nU=Izberi vse\nV=Beri besedilo\nB=Uredi besedilo
 ARC_CHANGEVOL=%s\nPovežite disk s tem delom arhiva in nato izberite V redu.
 CTRLFUNCTIONS=Z=Atributi datoteke\nA=Stisni\nE=Razširi\nD=Namizje\nG=Dokumenti\nB=Koš\n<-=Kopiraj na levo\n->=Kopiraj na desno
-FOLDERCOMPARE_RESULT=<c666666>Enako <b>%d</b></c> · <cFF0000>Različno <b>%d</b></c> · <c008000>Samo levo <b>%d</b></c> · <c0000FF>Samo desno <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Enako <b>%d</b></c> · <cFF0000>Različno <b>%d</b></c> · <c008000>Samo levo <b>%d</b></c> · <c0000FF>Samo desno <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Pred prekinitvijo povezave počakajte, da se aktivni prenos konča.
 FTP_GET=Pridobi datoteke s strežnika FTP
 FTPGET=Prenesi prek FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Prekliči izbor po vzorcu…
 menu.miadvselect=&G. Izberi po vzorcu…
 menu.micleardescriptions=&C. Izbriši komentarje datotek
 menu.micommandline=&F. Izvedi ukaz lupine…
-menu.micomparefolder=&R. Primerjaj mape…
 menu.miemptytemp=&W. Počisti začasne datoteke
 menu.mihelp=&H. Pomoč
 menu.miselectsameext=&T. Izberi ujemajoče se končnice
@@ -1063,7 +1062,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Primerjava za sinhronizacijo
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Nekaterih elementov ni bilo mogoče prebrati, zato je primerjava nepopolna. Sinhronizacija se ni začela, da bi preprečili kopiranje napačnih datotek.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinhronizacija ustavljena · Neberljivi elementi: {0}
 UI_COMPARE_SYNC_SUMMARY=Sinhronizacija končana · Kopirane datoteke: {0} · Ustvarjene mape: {1} · Preskočeno: {2} · Napake: {3}
-UI_COMPARE_TOTAL_STATUS=Skupaj: {0} · Enako: {1} · Različno: {2} · Neberljivo: {3}
 UI_COMPARE_FILTER_ALL=Vse datoteke (*.*)
 UI_COMPARE_FILTER_HTML=Datoteke HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Besedilne datoteke (*.txt)
@@ -1080,7 +1078,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mape ni mogoče najti: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Manjka izvorna datoteka: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Manjka izvorna mapa: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nevarna relativna pot v rezultatu primerjave: {0}
-UI_COMPARE_LOCAL_ONLY=Primerjava je na voljo le za običajne mape.
 UI_COMPARE_SYNC_LOCAL_ONLY=Sinhronizacija je na voljo le za običajne mape.
 UI_COMPARE_MOUNT_REQUIRED=Najprej povežite odklenjeno šifrirano mapo prek WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Mapi za primerjavo ali sinhronizacijo ne smeta biti isti niti vsebovani ena v drugi.
@@ -1131,9 +1128,6 @@ UI_COMPARE_TYPE_FILE=Datoteka
 UI_COMPARE_TYPE_CONFLICT=Spor med datoteko in mapo
 UI_COMPARE_CLEAR_ALL=Počisti vse izbire
 UI_COMPARE_COMPARING_PROGRESS=Primerjanje datotek
-UI_COMPARE_CANCELLED=Primerjanje map je preklicano.
-UI_COMPARE_COMPLETE=Primerjanje končano · Spremenjeno: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Primerjanje končano · Spremenjeno: {0} · Neberljivo: {1}
 UI_COMPARE_PREPARING=Priprava primerjanja map…
 UI_COMPARE_STOPPING=Ustavljanje…
 UI_COMPARE_STOPPING_DETAIL=Varno ustavljanje trenutnega opravila…
@@ -1865,14 +1859,8 @@ caption.btncancel=Prekliči
 caption.btnok=V redu
 caption.lname=Ime
 
-[formcomparefolder]
-Caption.chkCompareContents=Primerjaj vsebino datotek(&C)
-Caption.chkRecursive=Vključi podmape(&R)
+[formSyncPreview]
 Caption.btnSave=Shrani
-Form.Caption=Primerjaj mape
-ListViewCols.lvList=;;Razlika;
-caption.btncancel=Prekliči
-caption.btnok=V redu
 caption.btnstop=Ustavi
 
 [formcleanup]

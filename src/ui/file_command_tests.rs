@@ -3553,250 +3553,26 @@ fn compare_fixture(label: &str, language: &str) -> (PathBuf, egui::Context, App)
     (root, ctx, app)
 }
 
-fn folder_compare(app: &App) -> &super::compare_dialog::FolderCompareForm {
-    app.original_dialogs
-        .iter()
-        .rev()
-        .find_map(|d| {
-            if let DialogKind::FolderCompare(form) = &d.kind {
-                Some(form.as_ref())
-            } else {
-                None
-            }
-        })
-        .expect("no TfCompareFolder window")
-}
-fn wait_compare(app: &mut App, ctx: &egui::Context) {
-    let end = Instant::now() + Duration::from_secs(20);
-    while folder_compare(app).running.is_some() {
-        assert!(Instant::now() < end, "compare timeout");
-        app.poll(ctx);
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 #[test]
-fn folder_compare_follows_original_tfcomparefolder() {
-    use super::compare_dialog::FolderCompareAction;
-    let (root, ctx, mut app) = compare_fixture("compare", "ko");
-    app.dispatch("compare", &ctx);
-    assert_eq!(
-        app.original_dialogs[0].title, "폴더 비교",
-        "[formCompareFolder] Form.Caption"
-    );
-    // Original FUN_0041d280: column headers are the two folders (without the trailing "\"). Initially subfolders off, content comparison on, save off, list empty.
-    let form = folder_compare(&app);
-    assert_eq!(
-        (form.left_caption.as_str(), form.right_caption.as_str()),
-        (
-            root.join("left").to_str().unwrap(),
-            root.join("right").to_str().unwrap()
-        )
-    );
+fn removed_folder_comparison_is_not_exposed_and_sync_still_validates_roots() {
+    let (root, ctx, mut app) = compare_fixture("removed-compare", "ko");
+    assert!(App::original_menu_name("compare").is_none());
     assert!(
-        !form.recursive
-            && form.contents
-            && !form.compared
-            && form.rows.is_empty()
-            && form.result.is_none()
-    );
-    frame(&mut app, &ctx, vec![]);
-    // Start (btnOkClick): compares inside the window and the window stays.
-    app.folder_compare_action(FolderCompareAction::Start, &ctx);
-    assert!(
-        folder_compare(&app).running.is_some(),
-        "btnStop replaces btnOk while comparing"
-    );
-    frame(&mut app, &ctx, vec![]);
-    wait_compare(&mut app, &ctx);
-    assert_eq!(
-        app.original_dialogs.len(),
-        1,
-        "the same window shows the result"
-    );
-    assert_eq!(app.status, "비교 완료 · 변경 5개");
-    let form = folder_compare(&app);
-    assert!(form.compared, "btnSave is enabled after a comparison");
-    // Original FUN_0041e0b4: FOLDERCOMPARE_RESULT (same 1, different 1, left only 3, right only 1).
-    let template = app.language_pack.text("RES.FOLDERCOMPARE_RESULT", "?");
-    let expected = ["1", "1", "3", "1"]
-        .iter()
-        .fold(template, |text, n| text.replacen("%d", n, 1));
-    assert_eq!(form.result.as_deref(), Some(expected.as_str()));
-    // Original 0x41d464 rows: left name, result ("=", "< >", "<  ", "  >"), right name (empty for the missing side). Same-size files compare content, folders are equal.
-    let cells: Vec<[String; 3]> = (0..form.rows.len())
-        .map(|r| [form.cell(r, 1), form.cell(r, 2), form.cell(r, 3)])
-        .collect();
-    let row = |l: &str, m: &str, r: &str| [l.to_owned(), m.to_owned(), r.to_owned()];
-    assert_eq!(
-        cells,
-        [
-            row("alpha.txt", "<  ", ""),
-            row("Alphabet.doc", "<  ", ""),
-            row("beta.txt", "< >", "beta.txt"),
-            row("folder1", "=", "FOLDER1"),
-            row("gamma.log", "<  ", ""),
-            row("", "  >", "omega.txt"),
-        ]
-    );
-    // Original lvListCompare: the result column sorts by result code (same 0 < different 1 < left only 2 < right only 3) then left name, always ascending. Column 0 does not sort.
-    app.edit_dialog_kind(|kind| {
-        if let DialogKind::FolderCompare(form) = kind {
-            form.sort(0);
-            assert_eq!(form.grid.sort, None);
-            form.sort(2);
-            let order: Vec<String> = form
-                .grid
-                .order
-                .iter()
-                .map(|&r| form.rows[r].relative.clone())
-                .collect();
-            assert_eq!(
-                order,
-                [
-                    "folder1",
-                    "beta.txt",
-                    "alpha.txt",
-                    "Alphabet.doc",
-                    "gamma.log",
-                    "omega.txt"
-                ]
-            );
-            form.sort(2);
-            assert_eq!(
-                form.grid.sort,
-                Some((2, false)),
-                "clicking again keeps ascending order"
-            );
-            form.sort(3);
-            assert_eq!(
-                form.rows[form.grid.order[0]].relative, "alpha.txt",
-                "left-only rows have an empty right name"
-            );
-            form.sort(2);
-        }
-    });
-    // Save (btnSaveClick): "compare result.html", HTML only. Display order, even rows line1, odd rows line2, UTF-8 BOM, CRLF per line.
-    app.save_dialog = pick_save_target;
-    SAVE_TARGET.with(|t| *t.borrow_mut() = Some(root.join("report.html")));
-    app.folder_compare_action(FolderCompareAction::Save, &ctx);
-    let page = fs::read(root.join("report.html")).unwrap();
-    assert!(page.starts_with(&[0xEF, 0xBB, 0xBF]));
-    let page = String::from_utf8(page[3..].to_vec()).unwrap();
-    let lines: Vec<&str> = page.split("\r\n").collect();
-    assert!(
-        lines[0]
-            .starts_with("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//ENhttp://")
-            && lines[0].contains(&format!(
-                "\t<title>{}</title>\t",
-                app.language_pack.localized(
-                    "NDR.UI_COMPARE_SAVE_TITLE",
-                    "폴더 비교 결과 저장",
-                    "Save folder comparison"
-                )
-            ))
-    );
-    assert_eq!(
-        lines[1],
-        format!(
-            "<tr class=\"header\"><td align=\"right\" class=\"headleft\">{}</td><td>&nbsp;</td><td class=\"headright\">{}</td></tr>",
-            root.join("left").display(),
-            root.join("right").display()
-        )
-    );
-    assert_eq!(
-        lines[2..7],
-        [
-            "<tr class=\"line1\">",
-            "<td align=\"right\" class=\"same\">folder1</td>",
-            "<td width=\"50\" align=\"center\" class=\"same\">=</td>",
-            "<td class=\"same\">FOLDER1</td>",
-            "</tr>"
-        ]
-    );
-    assert_eq!(
-        lines[7..12],
-        [
-            "<tr class=\"line2\">",
-            "<td align=\"right\" class=\"diff\">beta.txt</td>",
-            "<td width=\"50\" align=\"center\" class=\"diff\">&lt; &gt;</td>",
-            "<td class=\"diff\">beta.txt</td>",
-            "</tr>"
-        ]
-    );
-    assert_eq!(
-        lines[lines.len() - 3..],
-        ["</table></div></body>", "</html>", ""]
-    );
-    // Including subfolders: comparing again in the same window also lists the files inside folder1.
-    fs::write(root.join("left").join("folder1").join("inner.txt"), b"x").unwrap();
-    app.edit_dialog_kind(|kind| {
-        if let DialogKind::FolderCompare(form) = kind {
-            form.recursive = true;
-            form.contents = false;
-        }
-    });
-    app.folder_compare_action(FolderCompareAction::Start, &ctx);
-    wait_compare(&mut app, &ctx);
-    assert!(
-        folder_compare(&app)
-            .rows
+        !super::menu_data::MENUS
             .iter()
-            .any(|r| r.relative == "folder1\\inner.txt"
-                && r.kind == ndr::folder_compare::DifferenceKind::LeftOnly)
+            .any(|(_, _, _, items)| items.iter().any(|(id, _, _)| *id == "compare"))
     );
-    // Stop (btnStopClick) and close. Closing stops a running comparison too.
-    app.folder_compare_action(FolderCompareAction::Start, &ctx);
-    app.folder_compare_action(FolderCompareAction::Stop, &ctx);
-    wait_compare(&mut app, &ctx);
-    assert!(folder_compare(&app).result.is_some() && folder_compare(&app).compared);
-    app.folder_compare_action(FolderCompareAction::Close, &ctx);
-    assert!(app.original_dialogs.is_empty());
-    // Esc closes too (btnCancel Cancel=True).
     app.dispatch("compare", &ctx);
-    frame(&mut app, &ctx, vec![key(egui::Key::Escape)]);
-    assert!(app.original_dialogs.is_empty(), "Esc closes the window");
-    // A comparison that finishes with no window: cancel shows only the status line. A missing folder error uses the C# RunSafely box.
-    let run = |source_is_left| super::compare_dialog::CompareRun {
-        left: root.join("left"),
-        right: root.join("right"),
-        source_is_left,
-    };
-    app.compare_done(run(None), Err("Cancelled".into()), true);
-    assert_eq!(app.status, "폴더 비교를 취소했습니다.");
-    app.compare_done(run(Some(true)), Err("Cancelled".into()), true);
-    assert_eq!(app.status, "폴더 동기화를 취소했습니다.");
-    app.dispatch("compare", &ctx);
-    app.edit_dialog_kind(|kind| {
-        if let DialogKind::FolderCompare(form) = kind {
-            form.left = root.join("gone");
-        }
-    });
-    app.folder_compare_action(FolderCompareAction::Start, &ctx);
-    wait_compare(&mut app, &ctx);
-    assert_eq!(
-        (app.msgboxes[0].title.as_str(), app.msgboxes[0].flags),
-        ("NDR", MB_OK | ndr::msgbox::MB_ICONEXCLAMATION),
-        "RunSafely"
-    );
-    assert!(
-        app.msgboxes[0]
-            .text
-            .starts_with("폴더를 찾을 수 없습니다: ")
-    );
-    app.answer_message_box(1, &ctx);
-    app.folder_compare_action(FolderCompareAction::Close, &ctx);
-    // The same folder, or folders containing each other, do not start.
+    assert!(app.original_dialogs.is_empty() && app.job.is_none());
     app.navigate(1, root.join("left").join("folder1"), true);
     wait_listing(&mut app, &ctx);
-    app.dispatch("compare", &ctx);
+    app.dispatch("synchronize", &ctx);
     assert!(app.original_dialogs.is_empty());
     assert_eq!(
         app.msgboxes[0].text,
         "비교하거나 동기화할 두 폴더는 서로 같거나 포함 관계일 수 없습니다."
     );
     app.answer_message_box(1, &ctx);
-    // Korean texts of synchronization (cancelling the direction choice does nothing).
     app.navigate(1, root.join("right"), true);
     wait_listing(&mut app, &ctx);
     app.dispatch("synchronize", &ctx);
@@ -3814,10 +3590,7 @@ fn folder_compare_follows_original_tfcomparefolder() {
         "어느 쪽 파일로 다른 폴더를 갱신할까요? 동기화는 파일을 복사하고 대상에서 추가 파일을 삭제하지 않습니다."
     );
     frame(&mut app, &ctx, vec![key(egui::Key::Escape)]);
-    assert!(
-        app.original_dialogs.is_empty() && app.job.is_none(),
-        "Esc cancels the choice"
-    );
+    assert!(app.original_dialogs.is_empty() && app.job.is_none());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -3992,7 +3765,7 @@ fn folder_sync_follows_synchronizefoldersasync() {
     let run = super::compare_dialog::CompareRun {
         left: left.clone(),
         right: right.clone(),
-        source_is_left: Some(true),
+        source_is_left: true,
     };
     app.compare_done(run, Ok((vec![], vec!["X: denied".into()])), false);
     assert_eq!(
@@ -4910,41 +4683,6 @@ fn compact_advanced_rename_pages_preserve_rules_preview_and_commit() {
 }
 
 #[test]
-fn compact_folder_compare_clicks_compare_save_and_close() {
-    let (root, ctx, mut app) = compare_fixture("compact-compare", "ko");
-    let before = fs::read(root.join("left/beta.txt")).unwrap();
-    let other = fs::read(root.join("right/beta.txt")).unwrap();
-    app.dispatch("compare", &ctx);
-    let mut flow = CompactFlow::new(&ctx, 320.0, 250.0);
-    let caption = |app: &App, key: &str| {
-        app.language_pack
-            .text(&format!("formCompareFolder.Caption.{key}"), "?")
-            .replace('&', "")
-    };
-    let recursive = caption(&app, "chkRecursive");
-    flow.click(&mut app, &recursive);
-    assert!(folder_compare(&app).recursive);
-    let compare = caption(&app, "btnOk");
-    flow.click(&mut app, &compare);
-    wait_compare(&mut app, &ctx);
-    assert!(folder_compare(&app).compared && folder_compare(&app).rows.len() == 6);
-    app.save_dialog = pick_save_target;
-    SAVE_TARGET.with(|t| *t.borrow_mut() = Some(root.join("compact.html")));
-    let save = caption(&app, "btnSave");
-    flow.click(&mut app, &save);
-    let report = fs::read(root.join("compact.html")).unwrap();
-    assert!(report.starts_with(&[0xef, 0xbb, 0xbf]));
-    let report = String::from_utf8_lossy(&report);
-    assert!(report.contains("beta.txt") && report.contains("omega.txt"));
-    let close = caption(&app, "btnCancel");
-    flow.click(&mut app, &close);
-    assert!(app.original_dialogs.is_empty());
-    assert_eq!(fs::read(root.join("left/beta.txt")).unwrap(), before);
-    assert_eq!(fs::read(root.join("right/beta.txt")).unwrap(), other);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
 fn responsive_wide_rename_clicks_and_resize_preserve_rules() {
     let (root, ctx, mut app) = fixture("responsive-wide-rename", "de");
     app.panes[0].selected = [row(&app, 0, "alpha.txt"), row(&app, 0, "beta.txt")]
@@ -5449,7 +5187,7 @@ fn compact_sync_preview_selects_saves_and_copies_only_checked_items() {
     assert_eq!(comparison(&app).included().len(), 3);
     app.save_dialog = pick_save_target;
     SAVE_TARGET.with(|t| *t.borrow_mut() = Some(root.join("sync.tsv")));
-    let save = compact_caption(&app, "formCompareFolder.Caption.btnSave");
+    let save = compact_caption(&app, "formSyncPreview.Caption.btnSave");
     flow.click(&mut app, &save);
     let report = fs::read(root.join("sync.tsv")).unwrap();
     assert!(report.starts_with(&[0xef, 0xbb, 0xbf]));

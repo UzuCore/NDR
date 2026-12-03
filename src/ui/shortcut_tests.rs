@@ -659,6 +659,33 @@ fn shortcut_batch_native_clipboard_never_invents_delete_or_alt_paste() {
 }
 
 #[test]
+fn removed_compare_shortcut_does_not_shadow_existing_bindings() {
+    let keys = compat::ShortcutMap::parse(Some(
+        "NEXUSFILESHORTCUT1.0\r\nmiCompareFolder=Ctrl+K\r\nMICOMPAREFOLDER=Ctrl+Shift+Q\r\n",
+    ));
+    assert!(
+        !keys
+            .to_text()
+            .to_ascii_lowercase()
+            .contains("micomparefolder")
+    );
+    assert_eq!(
+        keys.resolve(compat::text_to_shortcut("Ctrl+K")).as_deref(),
+        Some("miNDRCreateVault")
+    );
+    assert!(
+        keys.resolve(compat::text_to_shortcut("Ctrl+Shift+Q"))
+            .is_none()
+    );
+    assert!(keys.effective_menu_text("miCompareFolder").is_empty());
+    assert!(
+        compat::default_shortcut_bindings()
+            .iter()
+            .all(|(name, _)| *name != "miCompareFolder")
+    );
+}
+
+#[test]
 fn shortcut_creation_keys_and_menu_accelerators_are_updated() {
     let keys = compat::ShortcutMap::parse(None);
     let resolved = |gesture: &str| keys.resolve(compat::text_to_shortcut(gesture));

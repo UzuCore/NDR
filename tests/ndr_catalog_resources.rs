@@ -37,8 +37,6 @@ fn visual_regression_labels_are_localized_in_all_catalogs() {
         "formmain.menu.miftpdisconnect",
         "formmain.menu.miftpget",
         "formmain.menu.miftpput",
-        "formcomparefolder.caption.chkcomparecontents",
-        "formcomparefolder.caption.chkrecursive",
         "res.func_recyclebin",
         "res.func_advrename",
         "formmain.menu.midropcopy",
@@ -257,7 +255,6 @@ fn every_locale_has_primary_dynamic_error_and_menu_captions() {
         "miArcExtractToCurr",
         "miClearDescriptions",
         "miCommandLine",
-        "miCompareFolder",
         "miControlPanel",
         "miCopyFilename",
         "miCopyFullPath",
@@ -319,7 +316,7 @@ fn every_locale_supplies_folder_comparison_and_synchronization_catalog() {
         .filter(|(key, _)| key.starts_with("UI_COMPARE_"))
         .map(|(key, _)| format!("NDR.{key}"))
         .collect();
-    assert_eq!(keys.len(), 94);
+    assert_eq!(keys.len(), 89);
     let tokens =
         regex::Regex::new(r"\{(?:[0-9]+|[A-Za-z_][A-Za-z_0-9]*)\}|\\[rn]|\*\.[A-Za-z0-9*]+")
             .unwrap();
@@ -371,10 +368,6 @@ fn every_locale_supplies_folder_comparison_and_synchronization_catalog() {
         assert!(accepted, "{code}: unexpected English text in {key}");
     }
     let ko = Language::load(catalogs(), "ko");
-    assert_eq!(
-        ko.primary_raw("NDR.UI_COMPARE_LOCAL_ONLY"),
-        Some("폴더 비교는 일반 폴더에서만 사용할 수 있습니다.")
-    );
     assert_eq!(
         ko.primary_raw("NDR.UI_COMPARE_SYNC_LOCAL_ONLY"),
         Some("폴더 동기화는 일반 폴더에서만 사용할 수 있습니다.")
@@ -1086,6 +1079,37 @@ fn file_list_export_captions_have_primary_language_text() {
                     "{code}: empty separator label"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn removed_folder_comparison_catalog_entries_are_absent() {
+    for &(code, _) in ndr::compat::BUILTIN_LANGUAGES {
+        let pack = Language::load(catalogs(), code);
+        for key in [
+            "formmain.menu.micomparefolder",
+            "formcomparefolder.form.caption",
+            "formcomparefolder.caption.chkrecursive",
+            "formcomparefolder.caption.chkcomparecontents",
+            "NDR.UI_COMPARE_LOCAL_ONLY",
+            "NDR.UI_COMPARE_CANCELLED",
+            "NDR.UI_COMPARE_COMPLETE",
+            "NDR.UI_COMPARE_COMPLETE_UNREADABLE",
+            "NDR.UI_COMPARE_TOTAL_STATUS",
+            "RES.FOLDERCOMPARE_RESULT",
+        ] {
+            assert!(pack.primary_raw(key).is_none(), "{code}: obsolete {key}");
+        }
+        for key in [
+            "formsyncpreview.caption.btnsave",
+            "formsyncpreview.caption.btnstop",
+            "RES.FOLDERSYNC_RESULT",
+        ] {
+            assert!(
+                pack.primary_raw(key).is_some_and(|s| !s.is_empty()),
+                "{code}: missing {key}"
+            );
         }
     }
 }

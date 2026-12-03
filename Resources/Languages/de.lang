@@ -93,7 +93,7 @@ PAUSE=Pause
 ALTFUNCTIONS=C=Kopieren\nM=Verschieben\nD=Löschen\nR=Umbenennen\nK=Neuer Ordner\nU=Alle auswählen\nV=Text lesen\nB=Text bearbeiten
 ARC_CHANGEVOL=%s\nSchließen Sie den Datenträger mit diesem Archivteil an und wählen Sie OK.
 CTRLFUNCTIONS=Z=Dateiattribute\nA=Komprimieren\nE=Entpacken\nD=Desktop\nG=Dokumente\nB=Papierkorb\n<-=Nach links kopieren\n->=Nach rechts kopieren
-FOLDERCOMPARE_RESULT=<c666666>Übereinstimmungen <b>%d</b></c> · <cFF0000>Unterschiede <b>%d</b></c> · <c008000>Nur links <b>%d</b></c> · <c0000FF>Nur rechts <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Übereinstimmungen <b>%d</b></c> · <cFF0000>Unterschiede <b>%d</b></c> · <c008000>Nur links <b>%d</b></c> · <c0000FF>Nur rechts <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Warten Sie vor dem Trennen, bis die aktive Übertragung abgeschlossen ist.
 FTP_GET=Dateien per FTP abrufen
 FTPGET=Über FTP herunterladen
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Dateiteile zusammenfügen…
 Menu.miDiskCopy=&D. Datenträger kopieren…
 Menu.miCleanupDisk=&X. Datenträger bereinigen…
 Menu.miSynchronizeFolder=&W. Ordner synchronisieren…
-Menu.miCompareFolder=&R. Ordner vergleichen…
 Menu.miOptions=&O. Einstellungen
 Menu.miHelp=&H. Hilfe
 Menu.miShortcut=&S. Tastenkürzel…
@@ -577,15 +576,9 @@ Caption.btnUp=Nach oben(&A)
 Caption.chkIsText=Teile enthalten Text(&T)
 Caption.lFileName=Zusammengeführter &Dateiname
 
-[formCompareFolder]
-Form.Caption=Ordner vergleichen
-ListViewCols.lvList=;;Unterschied;
-Caption.btnCancel=Abbrechen
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Speichern
 Caption.btnStop=Stoppen
-Caption.chkCompareContents=Dateiinhalte vergleichen(&C)
-Caption.chkRecursive=Unterordner einbeziehen(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Verfügbare Tasten
@@ -1551,7 +1544,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Vergleich zur Synchronisierung
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Einige Elemente konnten nicht gelesen werden. Der Vergleich ist daher unvollständig. Die Synchronisierung wurde nicht gestartet, um das Kopieren falscher Dateien zu vermeiden.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synchronisierung beendet · {0} nicht lesbare Elemente
 UI_COMPARE_SYNC_SUMMARY=Synchronisierung abgeschlossen · {0} Dateien kopiert · {1} Ordner erstellt · {2} übersprungen · {3} Fehler
-UI_COMPARE_TOTAL_STATUS={0} gesamt · {1} identisch · {2} unterschiedlich · {3} nicht lesbar
 UI_COMPARE_FILTER_ALL=Alle Dateien (*.*)
 UI_COMPARE_FILTER_HTML=HTML-Dateien (*.html)
 UI_COMPARE_FILTER_TEXT=Textdateien (*.txt)
@@ -1568,7 +1560,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Ordner nicht gefunden: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Quelldatei fehlt: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Quellordner fehlt: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Unsicherer relativer Pfad im Vergleichsergebnis: {0}
-UI_COMPARE_LOCAL_ONLY=Der Ordnervergleich ist nur für reguläre Ordner verfügbar.
 UI_COMPARE_SYNC_LOCAL_ONLY=Die Ordnersynchronisierung ist nur für reguläre Ordner verfügbar.
 UI_COMPARE_MOUNT_REQUIRED=Verbinden Sie zuerst den entsperrten verschlüsselten Ordner über WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Die zu vergleichenden oder zu synchronisierenden Ordner dürfen weder identisch noch ineinander verschachtelt sein.
@@ -1618,9 +1609,6 @@ UI_COMPARE_STATE_SAME=Identisch
 UI_COMPARE_TYPE_CONFLICT=Datei-/Ordnerkonflikt
 UI_COMPARE_CLEAR_ALL=Alles abwählen
 UI_COMPARE_COMPARING_PROGRESS=Dateien werden verglichen
-UI_COMPARE_CANCELLED=Ordnervergleich abgebrochen.
-UI_COMPARE_COMPLETE=Vergleich abgeschlossen · {0} geändert
-UI_COMPARE_COMPLETE_UNREADABLE=Vergleich abgeschlossen · {0} geändert · {1} nicht lesbar
 UI_COMPARE_PREPARING=Ordnervergleich wird vorbereitet…
 UI_COMPARE_STOPPING=Wird beendet…
 UI_COMPARE_STOPPING_DETAIL=Laufender Vorgang wird sicher beendet…

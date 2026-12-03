@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Copiar\nM=Mover\nD=Eliminar\nR=Mudar o nome\nK=Nova pasta\nU=Selecionar tudo\nV=Ler texto\nB=Editar texto
 ARC_CHANGEVOL=%s\nLigue o disco com esta parte do arquivo e selecione OK.
 CTRLFUNCTIONS=Z=Atributos do ficheiro\nA=Comprimir\nE=Extrair\nD=Ambiente de trabalho\nG=Documentos\nB=Reciclagem\n<-=Copiar para a esquerda\n->=Copiar para a direita
-FOLDERCOMPARE_RESULT=<c666666>Iguais <b>%d</b></c> · <cFF0000>Diferentes <b>%d</b></c> · <c008000>Só à esquerda <b>%d</b></c> · <c0000FF>Só à direita <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Iguais <b>%d</b></c> · <cFF0000>Diferentes <b>%d</b></c> · <c008000>Só à esquerda <b>%d</b></c> · <c0000FF>Só à direita <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Aguarde pela transferência ativa antes de desligar.
 FTP_GET=Obter ficheiros por FTP
 FTPGET=Transferir por FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Desselecionar por padrão…
 menu.miadvselect=&G. Selecionar por padrão…
 menu.micleardescriptions=&C. Apagar comentários de ficheiros
 menu.micommandline=&F. Executar um comando da shell…
-menu.micomparefolder=&R. Comparar pastas…
 menu.miemptytemp=&W. Limpar ficheiros temporários
 menu.mihelp=&H. Ajuda
 menu.miselectsameext=&T. Selecionar extensões correspondentes
@@ -1064,7 +1063,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Comparação para sincronização
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Não foi possível ler alguns itens, pelo que a comparação está incompleta. A sincronização não foi iniciada para evitar copiar ficheiros incorretos.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sincronização interrompida · {0} itens ilegíveis
 UI_COMPARE_SYNC_SUMMARY=Sincronização concluída · {0} ficheiros copiados · {1} pastas criadas · {2} ignorados · {3} erros
-UI_COMPARE_TOTAL_STATUS={0} no total · {1} iguais · {2} diferentes · {3} ilegíveis
 UI_COMPARE_FILTER_ALL=Todos os ficheiros (*.*)
 UI_COMPARE_FILTER_HTML=Ficheiros HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Ficheiros de texto (*.txt)
@@ -1081,7 +1079,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Pasta não encontrada: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Ficheiro de origem em falta: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Pasta de origem em falta: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Caminho relativo inseguro no resultado da comparação: {0}
-UI_COMPARE_LOCAL_ONLY=A comparação só está disponível para pastas normais.
 UI_COMPARE_SYNC_LOCAL_ONLY=A sincronização só está disponível para pastas normais.
 UI_COMPARE_MOUNT_REQUIRED=Ligue primeiro a pasta encriptada desbloqueada através do WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=As duas pastas a comparar ou sincronizar não podem ser iguais nem estar contidas uma na outra.
@@ -1132,9 +1129,6 @@ UI_COMPARE_TYPE_FILE=Ficheiro
 UI_COMPARE_TYPE_CONFLICT=Conflito de ficheiro/pasta
 UI_COMPARE_CLEAR_ALL=Desmarcar tudo
 UI_COMPARE_COMPARING_PROGRESS=A comparar ficheiros
-UI_COMPARE_CANCELLED=Comparação de pastas cancelada.
-UI_COMPARE_COMPLETE=Comparação concluída · {0} modificados
-UI_COMPARE_COMPLETE_UNREADABLE=Comparação concluída · {0} modificados · {1} ilegíveis
 UI_COMPARE_PREPARING=A preparar a comparação de pastas…
 UI_COMPARE_STOPPING=A parar…
 UI_COMPARE_STOPPING_DETAIL=A parar a tarefa atual em segurança…
@@ -1865,14 +1859,8 @@ Form.Caption=Atribuir uma tecla de função
 caption.btncancel=Cancelar
 caption.lname=Nome
 
-[formcomparefolder]
-caption.btnok=&OK
-Caption.chkCompareContents=Comparar conteúdo dos ficheiros(&C)
-Caption.chkRecursive=Incluir subpastas(&R)
+[formSyncPreview]
 Caption.btnSave=Guardar
-Form.Caption=Comparar pastas
-ListViewCols.lvList=;;Diferença;
-caption.btncancel=Cancelar
 caption.btnstop=Parar
 
 [formcleanup]

@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopírovat\nM=Přesunout\nD=Odstranit\nR=Přejmenovat\nK=Nová složka\nU=Vybrat vše\nV=Číst text\nB=Upravit text
 ARC_CHANGEVOL=%s\nPřipojte disk s touto částí archivu a zvolte OK.
 CTRLFUNCTIONS=Z=Atributy souboru\nA=Komprimovat\nE=Rozbalit\nD=Plocha\nG=Dokumenty\nB=Koš\n<-=Kopírovat vlevo\n->=Kopírovat vpravo
-FOLDERCOMPARE_RESULT=<c666666>Shody <b>%d</b></c> · <cFF0000>Neshody <b>%d</b></c> · <c008000>Jen vlevo <b>%d</b></c> · <c0000FF>Jen vpravo <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Shody <b>%d</b></c> · <cFF0000>Neshody <b>%d</b></c> · <c008000>Jen vlevo <b>%d</b></c> · <c0000FF>Jen vpravo <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Před odpojením počkejte na dokončení probíhajícího přenosu.
 FTP_GET=Stáhnout soubory z FTP
 FTPGET=Stáhnout přes FTP
@@ -413,7 +413,6 @@ Menu.miJoinFile=&A. Sloučit části souboru…
 Menu.miDiskCopy=&D. Kopírovat disk…
 Menu.miCleanupDisk=&X. Vyčistit disk…
 Menu.miSynchronizeFolder=&W. Synchronizovat složky…
-Menu.miCompareFolder=&R. Porovnat složky…
 Menu.miOptions=&O. Nastavení
 Menu.miHelp=&H. Nápověda
 Menu.miShortcut=&S. Klávesové zkratky…
@@ -577,15 +576,9 @@ Caption.btnUp=Posunout nahoru(&N)
 Caption.chkIsText=Části obsahují text(&T)
 Caption.lFileName=Název spojeného &souboru
 
-[formCompareFolder]
-Form.Caption=Porovnat složky
-ListViewCols.lvList=;;Rozdíl;
-Caption.btnCancel=Zrušit
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Uložit
 Caption.btnStop=Zastavit
-Caption.chkCompareContents=Porovnat obsah souborů(&C)
-Caption.chkRecursive=Zahrnout podsložky(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Dostupné klávesy
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Porovnání pro synchronizaci
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Některé položky nelze přečíst, proto je porovnání neúplné. Synchronizace nebyla spuštěna, aby se předešlo kopírování nesprávných souborů.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synchronizace zastavena · Nečitelné položky: {0}
 UI_COMPARE_SYNC_SUMMARY=Synchronizace dokončena · Zkopírované soubory: {0} · Vytvořené složky: {1} · Přeskočeno: {2} · Chyby: {3}
-UI_COMPARE_TOTAL_STATUS=Celkem: {0} · Shodné: {1} · Odlišné: {2} · Nečitelné: {3}
 UI_COMPARE_FILTER_ALL=Všechny soubory (*.*)
 UI_COMPARE_FILTER_HTML=Soubory HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Textové soubory (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Složka nebyla nalezena: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Chybí zdrojový soubor: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Chybí zdrojová složka: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nebezpečná relativní cesta ve výsledku porovnání: {0}
-UI_COMPARE_LOCAL_ONLY=Porovnávání je dostupné pouze pro běžné složky.
 UI_COMPARE_SYNC_LOCAL_ONLY=Synchronizace je dostupná pouze pro běžné složky.
 UI_COMPARE_MOUNT_REQUIRED=Nejprve připojte odemčenou šifrovanou složku přes WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Dvě porovnávané nebo synchronizované složky nesmějí být stejné ani jedna uvnitř druhé.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Soubor
 UI_COMPARE_TYPE_CONFLICT=Konflikt souboru a složky
 UI_COMPARE_CLEAR_ALL=Vymazat vše
 UI_COMPARE_COMPARING_PROGRESS=Porovnávání souborů
-UI_COMPARE_CANCELLED=Porovnání složek bylo zrušeno.
-UI_COMPARE_COMPLETE=Porovnání dokončeno · Změněno: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Porovnání dokončeno · Změněno: {0} · Nečitelné: {1}
 UI_COMPARE_PREPARING=Příprava porovnání složek…
 UI_COMPARE_STOPPING=Zastavování…
 UI_COMPARE_STOPPING_DETAIL=Bezpečné zastavování aktuální úlohy…

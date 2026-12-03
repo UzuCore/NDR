@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopēt\nM=Pārvietot\nD=Dzēst\nR=Pārdēvēt\nK=Jauna mape\nU=Atlasīt visu\nV=Lasīt tekstu\nB=Rediģēt tekstu
 ARC_CHANGEVOL=%s\nPievienojiet disku ar šo arhīva daļu, pēc tam izvēlieties Labi.
 CTRLFUNCTIONS=Z=Faila atribūti\nA=Saspiest\nE=Izvilkt\nD=Darbvirsma\nG=Dokumenti\nB=Atkritne\n<-=Kopēt pa kreisi\n->=Kopēt pa labi
-FOLDERCOMPARE_RESULT=<c666666>Atbilst <b>%d</b></c> · <cFF0000>Neatbilst <b>%d</b></c> · <c008000>Tikai kreisajā <b>%d</b></c> · <c0000FF>Tikai labajā <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Atbilst <b>%d</b></c> · <cFF0000>Neatbilst <b>%d</b></c> · <c008000>Tikai kreisajā <b>%d</b></c> · <c0000FF>Tikai labajā <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Pirms atvienošanās sagaidiet aktīvās pārsūtīšanas beigas.
 FTP_GET=Iegūt failus no FTP
 FTPGET=Lejupielādēt caur FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Izveidot arhīvu…
 menu.miarcextractauto=&X. Atspiest automātiski
 menu.micleardescriptions=&C. Notīrīt failu komentārus
 menu.micommandline=&F. Izpildīt čaulas komandu…
-menu.micomparefolder=&R. Salīdzināt mapes…
 menu.miemptytemp=&W. Notīrīt pagaidu failus
 menu.mifind=&D. Atrast šajā sarakstā…
 menu.miftpquickconnect=&Q. Ātrais FTP savienojums…
@@ -579,13 +578,7 @@ Caption.btnDelete=&Dzēst
 Caption.btnDown=Pārvietot lejup(&w)
 Caption.btnUp=Pārvietot a&ugšup
 
-[formCompareFolder]
-Caption.chkCompareContents=Salīdzināt failu saturu(&C)
-Caption.chkRecursive=Iekļaut apakšmapes(&R)
-Form.Caption=Salīdzināt mapes
-ListViewCols.lvList=;;Atšķirība;
-Caption.btnCancel=Atcelt
-Caption.btnOk=Labi
+[formSyncPreview]
 Caption.btnSave=Saglabāt
 Caption.btnStop=Apturēt
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Salīdzinājums sinhronizācijai
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Dažus vienumus neizdevās nolasīt, tāpēc salīdzinājums nav pilnīgs. Sinhronizācija netika sākta, lai izvairītos no nepareizu failu kopēšanas.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinhronizācija apturēta · Nelasāmi vienumi: {0}
 UI_COMPARE_SYNC_SUMMARY=Sinhronizācija pabeigta · Kopēti faili: {0} · Izveidotas mapes: {1} · Izlaisti: {2} · Kļūdas: {3}
-UI_COMPARE_TOTAL_STATUS=Kopā: {0} · Vienādi: {1} · Atšķirīgi: {2} · Nelasāmi: {3}
 UI_COMPARE_FILTER_ALL=Visi faili (*.*)
 UI_COMPARE_FILTER_HTML=HTML faili (*.html)
 UI_COMPARE_FILTER_TEXT=Teksta faili (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mape nav atrasta: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Trūkst avota faila: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Trūkst avota mapes: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nedrošs relatīvais ceļš salīdzinājuma rezultātā: {0}
-UI_COMPARE_LOCAL_ONLY=Mapju salīdzināšana ir pieejama tikai parastām mapēm.
 UI_COMPARE_SYNC_LOCAL_ONLY=Mapju sinhronizācija ir pieejama tikai parastām mapēm.
 UI_COMPARE_MOUNT_REQUIRED=Vispirms pievienojiet atbloķēto šifrēto mapi, izmantojot WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Abas salīdzināmās vai sinhronizējamās mapes nedrīkst būt viena un tā pati mape vai atrasties viena otrā.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Fails
 UI_COMPARE_TYPE_CONFLICT=Faila/mapes konflikts
 UI_COMPARE_CLEAR_ALL=Notīrīt visu atlasi
 UI_COMPARE_COMPARING_PROGRESS=Failu salīdzināšana
-UI_COMPARE_CANCELLED=Mapju salīdzināšana atcelta.
-UI_COMPARE_COMPLETE=Salīdzināšana pabeigta · Mainīti: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Salīdzināšana pabeigta · Mainīti: {0} · Nelasāmi: {1}
 UI_COMPARE_PREPARING=Sagatavo mapju salīdzināšanu…
 UI_COMPARE_STOPPING=Aptur…
 UI_COMPARE_STOPPING_DETAIL=Droši aptur pašreizējo uzdevumu…

@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopírovať\nM=Presunúť\nD=Odstrániť\nR=Premenovať\nK=Nový priečinok\nU=Vybrať všetko\nV=Čítať text\nB=Upraviť text
 ARC_CHANGEVOL=%s\nPripojte disk s touto časťou archívu a potom zvoľte OK.
 CTRLFUNCTIONS=Z=Atribúty súboru\nA=Komprimovať\nE=Rozbaliť\nD=Pracovná plocha\nG=Dokumenty\nB=Kôš\n<-=Kopírovať doľava\n->=Kopírovať doprava
-FOLDERCOMPARE_RESULT=<c666666>Zhody <b>%d</b></c> · <cFF0000>Nezhody <b>%d</b></c> · <c008000>Len vľavo <b>%d</b></c> · <c0000FF>Len vpravo <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Zhody <b>%d</b></c> · <cFF0000>Nezhody <b>%d</b></c> · <c008000>Len vľavo <b>%d</b></c> · <c0000FF>Len vpravo <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Pred odpojením počkajte na dokončenie aktívneho prenosu.
 FTP_GET=Získať súbory z FTP
 FTPGET=Stiahnuť cez FTP
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Zlúčiť časti súboru…
 Menu.miDiskCopy=&D. Kopírovať disk…
 Menu.miCleanupDisk=&X. Vyčistiť disk…
 Menu.miSynchronizeFolder=&W. Synchronizovať priečinky…
-Menu.miCompareFolder=&R. Porovnať priečinky…
 Menu.miOptions=&O. Nastavenia
 Menu.miHelp=&H. Pomocník
 Menu.miShortcut=&S. Klávesové skratky…
@@ -577,15 +576,9 @@ Caption.btnUp=Posunúť nahor(&h)
 Caption.chkIsText=Časti obsahujú text(&T)
 Caption.lFileName=Názov spojeného &súboru
 
-[formCompareFolder]
-Form.Caption=Porovnať priečinky
-ListViewCols.lvList=;;Rozdiel;
-Caption.btnCancel=Zrušiť
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Uložiť
 Caption.btnStop=Zastaviť
-Caption.chkCompareContents=Porovnať obsah súborov(&C)
-Caption.chkRecursive=Zahrnúť podpriečinky(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Dostupné klávesy
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Porovnanie pre synchronizáciu
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Niektoré položky sa nepodarilo prečítať, preto je porovnanie neúplné. Synchronizácia sa nespustila, aby sa zabránilo kopírovaniu nesprávnych súborov.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synchronizácia zastavená · Nečitateľné položky: {0}
 UI_COMPARE_SYNC_SUMMARY=Synchronizácia dokončená · Skopírované súbory: {0} · Vytvorené priečinky: {1} · Preskočené: {2} · Chyby: {3}
-UI_COMPARE_TOTAL_STATUS=Celkom: {0} · Rovnaké: {1} · Rozdielne: {2} · Nečitateľné: {3}
 UI_COMPARE_FILTER_ALL=Všetky súbory (*.*)
 UI_COMPARE_FILTER_HTML=Súbory HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Textové súbory (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Priečinok sa nenašiel: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Chýba zdrojový súbor: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Chýba zdrojový priečinok: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nebezpečná relatívna cesta vo výsledku porovnávania: {0}
-UI_COMPARE_LOCAL_ONLY=Porovnávanie je dostupné iba pre bežné priečinky.
 UI_COMPARE_SYNC_LOCAL_ONLY=Synchronizácia je dostupná iba pre bežné priečinky.
 UI_COMPARE_MOUNT_REQUIRED=Najskôr pripojte odomknutý šifrovaný priečinok cez WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Dva porovnávané alebo synchronizované priečinky nesmú byť rovnaké ani jeden v druhom.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Súbor
 UI_COMPARE_TYPE_CONFLICT=Konflikt súboru a priečinka
 UI_COMPARE_CLEAR_ALL=Zrušiť všetky výbery
 UI_COMPARE_COMPARING_PROGRESS=Porovnávanie súborov
-UI_COMPARE_CANCELLED=Porovnávanie priečinkov bolo zrušené.
-UI_COMPARE_COMPLETE=Porovnávanie dokončené · Zmenené: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Porovnávanie dokončené · Zmenené: {0} · Nečitateľné: {1}
 UI_COMPARE_PREPARING=Príprava porovnávania priečinkov…
 UI_COMPARE_STOPPING=Zastavovanie…
 UI_COMPARE_STOPPING_DETAIL=Bezpečné zastavovanie aktuálnej úlohy…

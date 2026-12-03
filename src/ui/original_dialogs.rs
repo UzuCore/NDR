@@ -68,8 +68,6 @@ pub(super) enum DialogKind {
     AdvancedRename(Box<super::rename_dialog::RenameForm>),
     Search(Box<super::search_dialog::SearchForm>),
     Choice(ChoiceForm),
-    /// Original TfCompareFolder (640×505), single window: compare, abort, save results, close.
-    FolderCompare(Box<super::compare_dialog::FolderCompareForm>),
     Comparison(Box<super::compare_dialog::ComparisonForm>),
     Favorites(Box<super::favorites_dialog::FavoritesForm>),
     /// Original TfFolderTree (folder selection, F10).
@@ -130,7 +128,6 @@ pub(super) enum DialogResult {
     /// Index of the chosen item (None on cancel).
     Choice(Option<usize>),
     /// (include subfolders, compare file contents).
-    FolderCompare,
     /// Differences whose "Copy" was enabled in the sync preview (original order). None if the comparison result window is closed.
     Comparison(Option<Vec<ndr::folder_compare::Difference>>),
     /// (files to delete, whether to also empty the recycle bin). None on cancel.
@@ -875,7 +872,6 @@ impl App {
         let mut outcome = Outcome::None;
         let mut search_action = None;
         let mut comparison_action = None;
-        let mut folder_compare_action = None;
         let mut favorites_action = None;
         let mut folder_tree_action = None;
         let mut folder_tree_changed = Vec::new();
@@ -1530,15 +1526,6 @@ impl App {
                     if enter {
                         outcome = Outcome::Ok;
                     }
-                }
-                DialogKind::FolderCompare(form) => {
-                    folder_compare_action = super::compare_dialog::folder_compare_ui(
-                        ui,
-                        form,
-                        &self.language_pack,
-                        text_color,
-                        enter,
-                    );
                 }
                 DialogKind::ArchiveCreate(form) => {
                     if let Some(choice) = super::archive_dialog::archive_create_ui(
@@ -2281,9 +2268,6 @@ impl App {
         if let Some(action) = comparison_action {
             return self.comparison_action(action, ctx);
         }
-        if let Some(action) = folder_compare_action {
-            return self.folder_compare_action(action, ctx);
-        }
         // The folder tree window handles Esc itself (cancels scanning if a scan is in progress).
         // Original TfDelConfirm has no button with Cancel = True (DFM btnAll/btnYes/btnNo), so Esc does nothing there.
         let escape = escape
@@ -2360,10 +2344,6 @@ impl App {
             (Outcome::Ok, DialogKind::Choice(form)) => DialogResult::Choice(Some(form.selected)),
             (_, DialogKind::Choice(_)) => DialogResult::Choice(None),
             // ×/Esc = close button (original btnCancel Cancel=True). If comparing, stop and close.
-            (_, DialogKind::FolderCompare(_)) => {
-                return self
-                    .folder_compare_action(super::compare_dialog::FolderCompareAction::Close, ctx);
-            }
             (_, DialogKind::Comparison(_)) => DialogResult::Comparison(None),
             (_, DialogKind::Favorites(_)) => DialogResult::Favorites(None),
             (_, DialogKind::FolderTree(_)) => {

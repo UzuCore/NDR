@@ -56,7 +56,7 @@ ERROR=Error
 ALTFUNCTIONS=C=Kopyahin\nM=Ilipat\nD=Tanggalin\nR=Palitan ang pangalan\nK=Bagong folder\nU=Piliin lahat\nV=Basahin ang teksto\nB=I-edit ang teksto
 ARC_CHANGEVOL=%s\nIkonekta ang disk na may bahaging ito ng archive, pagkatapos ay piliin ang Sige.
 CTRLFUNCTIONS=Z=Mga katangian ng file\nA=I-compress\nE=I-extract\nD=Desktop\nG=Mga dokumento\nB=Recycle Bin\n<-=Kopyahin sa kaliwa\n->=Kopyahin sa kanan
-FOLDERCOMPARE_RESULT=<c666666>Magkatugma <b>%d</b></c> · <cFF0000>Hindi tugma <b>%d</b></c> · <c008000>Kaliwa lang <b>%d</b></c> · <c0000FF>Kanan lang <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Magkatugma <b>%d</b></c> · <cFF0000>Hindi tugma <b>%d</b></c> · <c008000>Kaliwa lang <b>%d</b></c> · <c0000FF>Kanan lang <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Hintayin ang aktibong paglipat bago idiskonekta.
 FTP_GET=Kumuha ng mga file mula sa FTP
 FTPGET=I-download sa FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Alisin sa pagkapili ayon sa pattern…
 menu.miadvselect=&G. Piliin ayon sa pattern…
 menu.micleardescriptions=&C. Burahin ang mga komento sa file
 menu.micommandline=&F. Magpatakbo ng shell command…
-menu.micomparefolder=&R. Ihambing ang mga folder…
 menu.miemptytemp=&W. Linisin ang mga pansamantalang file
 menu.mihelp=&H. Tulong
 menu.miselectsameext=&T. Piliin ang magkatugmang extension
@@ -1064,7 +1063,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Paghahambing para sa pag-sync
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Hindi nabasa ang ilang item kaya hindi kumpleto ang paghahambing. Hindi sinimulan ang pag-sync upang maiwasan ang pagkopya ng maling file.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Itinigil ang pag-sync · {0} item na hindi mabasa
 UI_COMPARE_SYNC_SUMMARY=Tapos na ang pag-sync · {0} file nakopya · {1} folder ginawa · {2} nilaktawan · {3} error
-UI_COMPARE_TOTAL_STATUS={0} kabuuan · {1} pareho · {2} magkaiba · {3} hindi mabasa
 UI_COMPARE_FILTER_ALL=Lahat ng file (*.*)
 UI_COMPARE_FILTER_HTML=Mga HTML file (*.html)
 UI_COMPARE_FILTER_TEXT=Mga text file (*.txt)
@@ -1081,7 +1079,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Hindi makita ang folder: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Nawawala ang source file: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Nawawala ang source folder: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Hindi ligtas na relatibong path sa resulta ng paghahambing: {0}
-UI_COMPARE_LOCAL_ONLY=Para lamang sa mga regular na folder ang paghahambing.
 UI_COMPARE_SYNC_LOCAL_ONLY=Para lamang sa mga regular na folder ang pag-sync.
 UI_COMPARE_MOUNT_REQUIRED=Ikonekta muna ang naka-unlock na encrypted folder sa pamamagitan ng WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Hindi maaaring iisang folder o nasa loob ng isa't isa ang dalawang folder na ihahambing o isi-sync.
@@ -1132,9 +1129,6 @@ UI_COMPARE_TYPE_FILE=File
 UI_COMPARE_TYPE_CONFLICT=Salungatan ng file/folder
 UI_COMPARE_CLEAR_ALL=Alisin ang lahat ng pagpili
 UI_COMPARE_COMPARING_PROGRESS=Inihahambing ang mga file
-UI_COMPARE_CANCELLED=Kinansela ang paghahambing ng mga folder.
-UI_COMPARE_COMPLETE=Tapos na ang paghahambing · {0} binago
-UI_COMPARE_COMPLETE_UNREADABLE=Tapos na ang paghahambing · {0} binago · {1} hindi mabasa
 UI_COMPARE_PREPARING=Inihahanda ang paghahambing ng mga folder…
 UI_COMPARE_STOPPING=Ihinihinto…
 UI_COMPARE_STOPPING_DETAIL=Ligtas na inihihinto ang kasalukuyang gawain…
@@ -1865,14 +1859,8 @@ caption.btncancel=Kanselahin
 caption.btnok=Sige
 caption.lname=Pangalan
 
-[formcomparefolder]
-Caption.chkCompareContents=Ihambing ang nilalaman ng mga file(&C)
-Caption.chkRecursive=Isama ang mga subfolder(&R)
+[formSyncPreview]
 Caption.btnSave=I-save
-Form.Caption=Ihambing ang mga folder
-ListViewCols.lvList=;;Pagkakaiba;
-caption.btncancel=Kanselahin
-caption.btnok=Sige
 caption.btnstop=Ihinto
 
 [formcleanup]

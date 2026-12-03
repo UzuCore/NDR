@@ -1796,7 +1796,6 @@ impl App {
             "calculateFolderSize" => self.calculate_folder_size(),
             "checksum" => self.checksum_command(),
             "search" => self.search_command(),
-            "compare" => self.compare_command(),
             "synchronize" => self.synchronize_command(),
             "saveList" => self.save_list_command(),
             "split" => self.split_command(),

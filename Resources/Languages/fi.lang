@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopioi\nM=Siirrä\nD=Poista\nR=Nimeä uudelleen\nK=Uusi kansio\nU=Valitse kaikki\nV=Lue tekstiä\nB=Muokkaa tekstiä
 ARC_CHANGEVOL=%s\nLiitä levy, jolla tämä arkiston osa on, ja valitse OK.
 CTRLFUNCTIONS=Z=Tiedostomääritteet\nA=Pakkaa\nE=Pura\nD=Työpöytä\nG=Tiedostot\nB=Roskakori\n<-=Kopioi vasemmalle\n->=Kopioi oikealle
-FOLDERCOMPARE_RESULT=<c666666>Samanlaisia <b>%d</b></c> · <cFF0000>Eroavia <b>%d</b></c> · <c008000>Vain vasemmalla <b>%d</b></c> · <c0000FF>Vain oikealla <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Samanlaisia <b>%d</b></c> · <cFF0000>Eroavia <b>%d</b></c> · <c008000>Vain vasemmalla <b>%d</b></c> · <c0000FF>Vain oikealla <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Odota meneillään olevan siirron päättymistä ennen yhteyden katkaisemista.
 FTP_GET=Hae tiedostoja FTP:stä
 FTPGET=Lataa FTP:n kautta
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Yhdistä tiedoston osat…
 Menu.miDiskCopy=&D. Kopioi levy…
 Menu.miCleanupDisk=&X. Puhdista levy…
 Menu.miSynchronizeFolder=&W. Synkronoi kansiot…
-Menu.miCompareFolder=&R. Vertaa kansioita…
 Menu.miOptions=&O. Asetukset
 Menu.miHelp=&H. Ohje
 Menu.miShortcut=&S. Pikanäppäimet…
@@ -577,15 +576,9 @@ Caption.btnUp=Siirrä ylös(&Y)
 Caption.chkIsText=Osat sisältävät tekstiä(&T)
 Caption.lFileName=Yhdistetyn &tiedoston nimi
 
-[formCompareFolder]
-Form.Caption=Vertaa kansioita
-ListViewCols.lvList=;;Ero;
-Caption.btnCancel=Peruuta
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Tallenna
 Caption.btnStop=Pysäytä
-Caption.chkCompareContents=Vertaa tiedostojen sisältöä(&C)
-Caption.chkRecursive=Sisällytä alikansiot(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Käytettävissä olevat näppäimet
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Synkronoinnin vertailu
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Joitakin kohteita ei voitu lukea, joten vertailu on puutteellinen. Synkronointia ei aloitettu väärien tiedostojen kopioinnin välttämiseksi.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synkronointi pysäytetty · {0} lukukelvotonta kohdetta
 UI_COMPARE_SYNC_SUMMARY=Synkronointi valmis · {0} tiedostoa kopioitu · {1} kansiota luotu · {2} ohitettu · {3} virhettä
-UI_COMPARE_TOTAL_STATUS={0} yhteensä · {1} samaa · {2} erilaista · {3} lukukelvotonta
 UI_COMPARE_FILTER_ALL=Kaikki tiedostot (*.*)
 UI_COMPARE_FILTER_HTML=HTML-tiedostot (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstitiedostot (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Kansiota ei löydy: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Lähdetiedosto puuttuu: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Lähdekansio puuttuu: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Vertailutuloksessa on turvaton suhteellinen polku: {0}
-UI_COMPARE_LOCAL_ONLY=Kansiovertailu on käytettävissä vain tavallisille kansioille.
 UI_COMPARE_SYNC_LOCAL_ONLY=Kansioiden synkronointi on käytettävissä vain tavallisille kansioille.
 UI_COMPARE_MOUNT_REQUIRED=Liitä avattu salattu kansio ensin WinFsp:n kautta.
 UI_COMPARE_ROOTS_DISTINCT=Vertailtavat tai synkronoitavat kansiot eivät saa olla samoja tai sisäkkäisiä.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Tiedosto
 UI_COMPARE_TYPE_CONFLICT=Tiedosto-/kansioristiriita
 UI_COMPARE_CLEAR_ALL=Poista kaikki valinnat
 UI_COMPARE_COMPARING_PROGRESS=Verrataan tiedostoja
-UI_COMPARE_CANCELLED=Kansiovertailu peruutettiin.
-UI_COMPARE_COMPLETE=Vertailu valmis · {0} muuttunut
-UI_COMPARE_COMPLETE_UNREADABLE=Vertailu valmis · {0} muuttunut · {1} lukukelvotonta
 UI_COMPARE_PREPARING=Valmistellaan kansiovertailua…
 UI_COMPARE_STOPPING=Pysäytetään…
 UI_COMPARE_STOPPING_DETAIL=Pysäytetään nykyinen tehtävä turvallisesti…

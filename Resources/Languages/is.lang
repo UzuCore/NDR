@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Afrita\nM=Færa\nD=Eyða\nR=Endurnefna\nK=Ný mappa\nU=Velja allt\nV=Lesa texta\nB=Breyta texta
 ARC_CHANGEVOL=%s\nTengdu diskinn með þessum skjalasafnshluta og veldu síðan Í lagi.
 CTRLFUNCTIONS=Z=Skráareigindi\nA=Þjappa\nE=Afþjappa\nD=Skjáborð\nG=Skjöl\nB=Ruslafata\n<-=Afrita til vinstri\n->=Afrita til hægri
-FOLDERCOMPARE_RESULT=<c666666>Samsvörun <b>%d</b></c> · <cFF0000>Mismunur <b>%d</b></c> · <c008000>Aðeins vinstra megin <b>%d</b></c> · <c0000FF>Aðeins hægra megin <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Samsvörun <b>%d</b></c> · <cFF0000>Mismunur <b>%d</b></c> · <c008000>Aðeins vinstra megin <b>%d</b></c> · <c0000FF>Aðeins hægra megin <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Bíddu eftir virka flutningnum áður en þú aftengir.
 FTP_GET=Sækja skrár af FTP
 FTPGET=Sækja yfir FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Búa til safnskrá…
 menu.miarcextractauto=&X. Afþjappa sjálfvirkt
 menu.micleardescriptions=&C. Eyða athugasemdum við skrár
 menu.micommandline=&F. Keyra skeljarskipun…
-menu.micomparefolder=&R. Bera saman möppur…
 menu.miemptytemp=&W. Hreinsa tímabundnar skrár
 menu.mifind=&D. Finna í þessum lista…
 menu.miftpquickconnect=&Q. Flýtitenging við FTP…
@@ -579,13 +578,7 @@ Caption.btnDelete=Eyða(&D)
 Caption.btnDown=Færa niður(&w)
 Caption.btnUp=Færa &upp
 
-[formCompareFolder]
-Caption.chkCompareContents=Bera saman innihald skráa(&C)
-Caption.chkRecursive=Taka með undirmöppur(&R)
-Form.Caption=Bera saman möppur
-ListViewCols.lvList=;;Mismunur;
-Caption.btnCancel=Hætta við
-Caption.btnOk=Í lagi
+[formSyncPreview]
 Caption.btnSave=Vista
 Caption.btnStop=Stöðva
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Samanburður fyrir samstillingu
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Ekki tókst að lesa sum atriði og samanburðurinn er því ófullkominn. Samstilling var ekki hafin til að forðast að afrita rangar skrár.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Samstilling stöðvuð · {0} ólæsileg atriði
 UI_COMPARE_SYNC_SUMMARY=Samstillingu lokið · {0} skrár afritaðar · {1} möppur búnar til · {2} sleppt · {3} villur
-UI_COMPARE_TOTAL_STATUS={0} alls · {1} eins · {2} ólík · {3} ólæsileg
 UI_COMPARE_FILTER_ALL=Allar skrár (*.*)
 UI_COMPARE_FILTER_HTML=HTML-skrár (*.html)
 UI_COMPARE_FILTER_TEXT=Textaskrár (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mappa fannst ekki: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Upprunaskrá vantar: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Upprunamöppu vantar: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Óörugg afstæð slóð í niðurstöðu samanburðar: {0}
-UI_COMPARE_LOCAL_ONLY=Möppusamanburður er aðeins í boði fyrir venjulegar möppur.
 UI_COMPARE_SYNC_LOCAL_ONLY=Möppusamstilling er aðeins í boði fyrir venjulegar möppur.
 UI_COMPARE_MOUNT_REQUIRED=Tengdu fyrst aflæstu dulkóðuðu möppuna í gegnum WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Möppurnar tvær sem á að bera saman eða samstilla mega ekki vera eins eða innbyrðis hreiðraðar.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Skrá
 UI_COMPARE_TYPE_CONFLICT=Árekstur skráar og möppu
 UI_COMPARE_CLEAR_ALL=Hreinsa allt
 UI_COMPARE_COMPARING_PROGRESS=Ber saman skrár
-UI_COMPARE_CANCELLED=Hætt við samanburð mappa.
-UI_COMPARE_COMPLETE=Samanburði lokið · {0} breytt
-UI_COMPARE_COMPLETE_UNREADABLE=Samanburði lokið · {0} breytt · {1} ólæsileg
 UI_COMPARE_PREPARING=Undirbý samanburð mappa…
 UI_COMPARE_STOPPING=Stöðva…
 UI_COMPARE_STOPPING_DETAIL=Stöðva núverandi verk á öruggan hátt…

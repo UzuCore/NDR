@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Copia\nM=Sposta\nD=Elimina\nR=Rinomina\nK=Nuova cartella\nU=Seleziona tutto\nV=Leggi testo\nB=Modifica testo
 ARC_CHANGEVOL=%s\nCollega il disco contenente questa parte di archivio, quindi scegli OK.
 CTRLFUNCTIONS=Z=Attributi file\nA=Comprimi\nE=Estrai\nD=Desktop\nG=Documenti\nB=Cestino\n<-=Copia a sinistra\n->=Copia a destra
-FOLDERCOMPARE_RESULT=<c666666>Uguali <b>%d</b></c> · <cFF0000>Diversi <b>%d</b></c> · <c008000>Solo a sinistra <b>%d</b></c> · <c0000FF>Solo a destra <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Uguali <b>%d</b></c> · <cFF0000>Diversi <b>%d</b></c> · <c008000>Solo a sinistra <b>%d</b></c> · <c0000FF>Solo a destra <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Attendi il termine del trasferimento attivo prima di disconnetterti.
 FTP_GET=Scarica file da FTP
 FTPGET=Scarica tramite FTP
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Unisci le parti di un file…
 Menu.miDiskCopy=&D. Copia un disco…
 Menu.miCleanupDisk=&X. Pulisci disco…
 Menu.miSynchronizeFolder=&W. Sincronizza cartelle…
-Menu.miCompareFolder=&R. Confronta cartelle…
 Menu.miOptions=&O. Impostazioni
 Menu.miHelp=&H. Guida
 Menu.miShortcut=&S. Scorciatoie da tastiera…
@@ -577,15 +576,9 @@ Caption.btnUp=Sposta su(&S)
 Caption.chkIsText=Le parti contengono testo(&T)
 Caption.lFileName=Nome &file unito
 
-[formCompareFolder]
-Form.Caption=Confronta cartelle
-ListViewCols.lvList=;;Differenza;
-Caption.btnCancel=Annulla
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Salva
 Caption.btnStop=Arresta
-Caption.chkCompareContents=Confronta il contenuto dei file(&C)
-Caption.chkRecursive=Includi sottocartelle(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Tasti disponibili
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Confronto per la sincronizzazione
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Impossibile leggere alcuni elementi, quindi il confronto è incompleto. La sincronizzazione non è stata avviata per evitare di copiare file errati.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sincronizzazione arrestata · {0} elementi illeggibili
 UI_COMPARE_SYNC_SUMMARY=Sincronizzazione completata · {0} file copiati · {1} cartelle create · {2} ignorati · {3} errori
-UI_COMPARE_TOTAL_STATUS={0} totali · {1} uguali · {2} diversi · {3} illeggibili
 UI_COMPARE_FILTER_ALL=Tutti i file (*.*)
 UI_COMPARE_FILTER_HTML=File HTML (*.html)
 UI_COMPARE_FILTER_TEXT=File di testo (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Cartella non trovata: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=File di origine mancante: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Cartella di origine mancante: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Percorso relativo non sicuro nel risultato del confronto: {0}
-UI_COMPARE_LOCAL_ONLY=Il confronto è disponibile solo per le cartelle normali.
 UI_COMPARE_SYNC_LOCAL_ONLY=La sincronizzazione è disponibile solo per le cartelle normali.
 UI_COMPARE_MOUNT_REQUIRED=Collega prima la cartella crittografata sbloccata tramite WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Le due cartelle da confrontare o sincronizzare non possono coincidere né contenersi a vicenda.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=File
 UI_COMPARE_TYPE_CONFLICT=Conflitto file/cartella
 UI_COMPARE_CLEAR_ALL=Deseleziona tutto
 UI_COMPARE_COMPARING_PROGRESS=Confronto dei file
-UI_COMPARE_CANCELLED=Confronto delle cartelle annullato.
-UI_COMPARE_COMPLETE=Confronto completato · {0} modificati
-UI_COMPARE_COMPLETE_UNREADABLE=Confronto completato · {0} modificati · {1} illeggibili
 UI_COMPARE_PREPARING=Preparazione del confronto delle cartelle…
 UI_COMPARE_STOPPING=Arresto in corso…
 UI_COMPARE_STOPPING_DETAIL=Arresto sicuro dell'operazione in corso…

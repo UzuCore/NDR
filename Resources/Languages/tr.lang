@@ -93,7 +93,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopyala\nM=Taşı\nD=Sil\nR=Yeniden adlandır\nK=Yeni klasör\nU=Tümünü seç\nV=Metni oku\nB=Metni düzenle
 ARC_CHANGEVOL=%s\nBu arşiv parçasını içeren diski bağlayın ve Tamam’ı seçin.
 CTRLFUNCTIONS=Z=Dosya öznitelikleri\nA=Sıkıştır\nE=Çıkar\nD=Masaüstü\nG=Belgeler\nB=Geri Dönüşüm Kutusu\n<-=Sola kopyala\n->=Sağa kopyala
-FOLDERCOMPARE_RESULT=<c666666>Eşleşen <b>%d</b></c> · <cFF0000>Farklı <b>%d</b></c> · <c008000>Yalnızca sol <b>%d</b></c> · <c0000FF>Yalnızca sağ <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Eşleşen <b>%d</b></c> · <cFF0000>Farklı <b>%d</b></c> · <c008000>Yalnızca sol <b>%d</b></c> · <c0000FF>Yalnızca sağ <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Bağlantıyı kesmeden önce etkin aktarımın bitmesini bekleyin.
 FTP_GET=FTP’den dosya al
 FTPGET=FTP üzerinden indir
@@ -417,7 +417,6 @@ Menu.miJoinFile=&A. Dosya parçalarını birleştir…
 Menu.miDiskCopy=&D. Diski kopyala…
 Menu.miCleanupDisk=&X. Diski temizle…
 Menu.miSynchronizeFolder=&W. Klasörleri eşitle…
-Menu.miCompareFolder=&R. Klasörleri karşılaştır…
 Menu.miOptions=&O. Ayarlar
 Menu.miHelp=&H. Yardım
 Menu.miShortcut=&S. Klavye kısayolları…
@@ -577,15 +576,9 @@ Caption.btnDelete=&Sil
 Caption.btnUp=Yukarı taşı(&Y)
 Caption.lFileName=Birleştirilen &dosya adı
 
-[formCompareFolder]
-Caption.chkCompareContents=Dosya içeriklerini karşılaştır(&C)
-Form.Caption=Klasörleri karşılaştır
-ListViewCols.lvList=;;Fark;
-Caption.btnCancel=İptal
-Caption.btnOk=Tamam
+[formSyncPreview]
 Caption.btnSave=Kaydet
 Caption.btnStop=Durdur
-Caption.chkRecursive=Alt klasörleri dahil et(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Kullanılabilir tuşlar
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Eşitleme karşılaştırması
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Bazı öğeler okunamadığı için karşılaştırma eksik. Yanlış dosyaların kopyalanmasını önlemek amacıyla eşitleme başlatılmadı.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Eşitleme durduruldu · {0} okunamayan öğe
 UI_COMPARE_SYNC_SUMMARY=Eşitleme tamamlandı · {0} dosya kopyalandı · {1} klasör oluşturuldu · {2} atlandı · {3} hata
-UI_COMPARE_TOTAL_STATUS={0} toplam · {1} aynı · {2} farklı · {3} okunamadı
 UI_COMPARE_FILTER_ALL=Tüm dosyalar (*.*)
 UI_COMPARE_FILTER_HTML=HTML dosyaları (*.html)
 UI_COMPARE_FILTER_TEXT=Metin dosyaları (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Klasör bulunamadı: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Kaynak dosya eksik: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Kaynak klasör eksik: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Karşılaştırma sonucunda güvenli olmayan göreli yol: {0}
-UI_COMPARE_LOCAL_ONLY=Klasör karşılaştırması yalnızca normal klasörlerde kullanılabilir.
 UI_COMPARE_SYNC_LOCAL_ONLY=Klasör eşitlemesi yalnızca normal klasörlerde kullanılabilir.
 UI_COMPARE_MOUNT_REQUIRED=Önce kilidi açılmış şifreli klasörü WinFsp aracılığıyla bağlayın.
 UI_COMPARE_ROOTS_DISTINCT=Karşılaştırılacak veya eşitlenecek iki klasör aynı olamaz veya birbirini içeremez.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Dosya
 UI_COMPARE_TYPE_CONFLICT=Dosya/klasör çakışması
 UI_COMPARE_CLEAR_ALL=Tüm seçimleri kaldır
 UI_COMPARE_COMPARING_PROGRESS=Dosyalar karşılaştırılıyor
-UI_COMPARE_CANCELLED=Klasör karşılaştırması iptal edildi.
-UI_COMPARE_COMPLETE=Karşılaştırma tamamlandı · {0} değiştirildi
-UI_COMPARE_COMPLETE_UNREADABLE=Karşılaştırma tamamlandı · {0} değiştirildi · {1} okunamadı
 UI_COMPARE_PREPARING=Klasör karşılaştırması hazırlanıyor…
 UI_COMPARE_STOPPING=Durduruluyor…
 UI_COMPARE_STOPPING_DETAIL=Geçerli işlem güvenli biçimde durduruluyor…

@@ -2706,7 +2706,7 @@ impl ShortcutMap {
         // A complete imported legacy shortcut file can still mention
         // removed commands; discard them before editor/export/resolve.
         lines.retain(|line| {
-            !["miToTemp", "miEmptyTemp"]
+            !["miToTemp", "miEmptyTemp", "miCompareFolder"]
                 .iter()
                 .any(|name| shortcut_name(line).eq_ignore_ascii_case(name))
         });
@@ -3639,7 +3639,6 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miJoinFile", CTRL | ALT | b'J' as u16),
         ("miDiskCopy", 0),
         ("miCleanupDisk", 0),
-        ("miCompareFolder", 0),
         ("miOptions", CTRL | 0x7b),
         ("CopyToLeft", CTRL | 0x25),
         ("CopyToRight", CTRL | 0x27),
@@ -3869,7 +3868,6 @@ const MENU_SHORTCUTS: &[(&str, u16)] = &[
     ("miCleanupDisk", 0x0000),
     ("N169", 0x0000),
     ("miSynchronizeFolder", 0x0000),
-    ("miCompareFolder", 0x0000),
     ("N171", 0x0000),
     ("miOptions", 0x407b),
     ("miHelp", 0x0070),

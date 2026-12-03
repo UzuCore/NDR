@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Sao chép\nM=Di chuyển\nD=Xóa\nR=Đổi tên\nK=Thư mục mới\nU=Chọn tất cả\nV=Đọc văn bản\nB=Sửa văn bản
 ARC_CHANGEVOL=%s\nKết nối đĩa chứa phần tệp nén này rồi chọn Đồng ý.
 CTRLFUNCTIONS=Z=Thuộc tính tệp\nA=Nén\nE=Giải nén\nD=Màn hình nền\nG=Tài liệu\nB=Thùng rác\n<-=Chép sang trái\n->=Chép sang phải
-FOLDERCOMPARE_RESULT=<c666666>Khớp <b>%d</b></c> · <cFF0000>Khác nhau <b>%d</b></c> · <c008000>Chỉ bên trái <b>%d</b></c> · <c0000FF>Chỉ bên phải <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Khớp <b>%d</b></c> · <cFF0000>Khác nhau <b>%d</b></c> · <c008000>Chỉ bên trái <b>%d</b></c> · <c0000FF>Chỉ bên phải <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Chờ quá trình truyền đang hoạt động hoàn tất trước khi ngắt kết nối.
 FTP_GET=Lấy tệp từ FTP
 FTPGET=Tải xuống qua FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Bỏ chọn theo mẫu…
 menu.miadvselect=&G. Chọn theo mẫu…
 menu.micleardescriptions=&C. Xóa chú thích tệp
 menu.micommandline=&F. Chạy lệnh shell…
-menu.micomparefolder=&R. So sánh thư mục…
 menu.miemptytemp=&W. Dọn tệp tạm
 menu.mihelp=&H. Trợ giúp
 menu.miselectsameext=&T. Chọn phần mở rộng trùng khớp
@@ -1063,7 +1062,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=So sánh để đồng bộ
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Không đọc được một số mục nên kết quả so sánh không đầy đủ. Đồng bộ chưa bắt đầu để tránh sao chép nhầm tệp.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Đã dừng đồng bộ · {0} mục không đọc được
 UI_COMPARE_SYNC_SUMMARY=Đồng bộ hoàn tất · Đã sao chép {0} tệp · Đã tạo {1} thư mục · Bỏ qua {2} · {3} lỗi
-UI_COMPARE_TOTAL_STATUS={0} tổng cộng · {1} giống nhau · {2} khác nhau · {3} không đọc được
 UI_COMPARE_FILTER_ALL=Tất cả tệp (*.*)
 UI_COMPARE_FILTER_HTML=Tệp HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Tệp văn bản (*.txt)
@@ -1080,7 +1078,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Không tìm thấy thư mục: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Thiếu tệp nguồn: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Thiếu thư mục nguồn: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Đường dẫn tương đối không an toàn trong kết quả so sánh: {0}
-UI_COMPARE_LOCAL_ONLY=Chỉ có thể so sánh các thư mục thông thường.
 UI_COMPARE_SYNC_LOCAL_ONLY=Chỉ có thể đồng bộ các thư mục thông thường.
 UI_COMPARE_MOUNT_REQUIRED=Trước tiên hãy kết nối thư mục mã hóa đã mở khóa qua WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Hai thư mục để so sánh hoặc đồng bộ không được trùng nhau hoặc chứa nhau.
@@ -1131,9 +1128,6 @@ UI_COMPARE_TYPE_FILE=Tệp
 UI_COMPARE_TYPE_CONFLICT=Xung đột tệp/thư mục
 UI_COMPARE_CLEAR_ALL=Bỏ chọn tất cả
 UI_COMPARE_COMPARING_PROGRESS=Đang so sánh tệp
-UI_COMPARE_CANCELLED=Đã hủy so sánh thư mục.
-UI_COMPARE_COMPLETE=So sánh hoàn tất · {0} đã thay đổi
-UI_COMPARE_COMPLETE_UNREADABLE=So sánh hoàn tất · {0} đã thay đổi · {1} không đọc được
 UI_COMPARE_PREPARING=Đang chuẩn bị so sánh thư mục…
 UI_COMPARE_STOPPING=Đang dừng…
 UI_COMPARE_STOPPING_DETAIL=Đang dừng tác vụ hiện tại một cách an toàn…
@@ -1865,14 +1859,8 @@ caption.btncancel=Hủy
 caption.btnok=Đồng ý
 caption.lname=Tên
 
-[formcomparefolder]
-Caption.chkCompareContents=So sánh nội dung tệp(&C)
-Caption.chkRecursive=Bao gồm thư mục con(&R)
+[formSyncPreview]
 Caption.btnSave=Lưu
-Form.Caption=So sánh thư mục
-ListViewCols.lvList=;;Khác biệt;
-caption.btncancel=Hủy
-caption.btnok=Đồng ý
 caption.btnstop=Dừng
 
 [formcleanup]

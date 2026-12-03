@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopieer\nM=Skuif\nD=Vee uit\nR=Hernoem\nK=Nuwe gids\nU=Selekteer alles\nV=Lees teks\nB=Wysig teks
 ARC_CHANGEVOL=%s\nKoppel die skyf met hierdie argiefdeel en kies dan Reg so.
 CTRLFUNCTIONS=Z=Lêerkenmerke\nA=Komprimeer\nE=Pak uit\nD=Werkskerm\nG=Dokumente\nB=Asblik\n<-=Kopieer links\n->=Kopieer regs
-FOLDERCOMPARE_RESULT=<c666666>Ooreenkomste <b>%d</b></c> · <cFF0000>Verskille <b>%d</b></c> · <c008000>Slegs links <b>%d</b></c> · <c0000FF>Slegs regs <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Ooreenkomste <b>%d</b></c> · <cFF0000>Verskille <b>%d</b></c> · <c008000>Slegs links <b>%d</b></c> · <c0000FF>Slegs regs <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Wag vir die aktiewe oordrag voordat jy ontkoppel.
 FTP_GET=Kry lêers vanaf FTP
 FTPGET=Laai af oor FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Deselekteer volgens patroon…
 menu.miadvselect=&G. Selekteer volgens patroon…
 menu.micleardescriptions=&C. Vee lêerkommentaar uit
 menu.micommandline=&F. Voer 'n dopopdrag uit…
-menu.micomparefolder=&R. Vergelyk gidse…
 menu.miemptytemp=&W. Maak tydelike lêers skoon
 menu.mihelp=&H. Hulp
 menu.miselectsameext=&T. Kies ooreenstemmende uitbreidings
@@ -1063,7 +1062,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Sinchronisasievergelyking
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Sommige items kon nie gelees word nie, dus is die vergelyking onvolledig. Sinchronisasie het nie begin nie om te voorkom dat verkeerde lêers gekopieer word.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinchronisasie gestop · {0} onleesbare items
 UI_COMPARE_SYNC_SUMMARY=Sinchronisasie voltooi · {0} lêers gekopieer · {1} vouers geskep · {2} oorgeslaan · {3} foute
-UI_COMPARE_TOTAL_STATUS={0} totaal · {1} dieselfde · {2} verskillend · {3} onleesbaar
 UI_COMPARE_FILTER_ALL=Alle lêers (*.*)
 UI_COMPARE_FILTER_HTML=HTML-lêers (*.html)
 UI_COMPARE_FILTER_TEXT=Tekslêers (*.txt)
@@ -1080,7 +1078,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Vouer nie gevind nie: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Bronlêer ontbreek: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Bronvouer ontbreek: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Onveilige relatiewe pad in vergelykingsresultaat: {0}
-UI_COMPARE_LOCAL_ONLY=Vouervergelyking is slegs vir gewone vouers beskikbaar.
 UI_COMPARE_SYNC_LOCAL_ONLY=Vouersinchronisasie is slegs vir gewone vouers beskikbaar.
 UI_COMPARE_MOUNT_REQUIRED=Koppel eers die ontsluite geënkripteerde vouer via WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Die twee vouers wat vergelyk of gesinchroniseer word, mag nie dieselfde wees of mekaar bevat nie.
@@ -1131,9 +1128,6 @@ UI_COMPARE_TYPE_FILE=Lêer
 UI_COMPARE_TYPE_CONFLICT=Lêer-/vouerkonflik
 UI_COMPARE_CLEAR_ALL=Maak alles skoon
 UI_COMPARE_COMPARING_PROGRESS=Vergelyk lêers
-UI_COMPARE_CANCELLED=Vouervergelyking gekanselleer.
-UI_COMPARE_COMPLETE=Vergelyking voltooi · {0} gewysig
-UI_COMPARE_COMPLETE_UNREADABLE=Vergelyking voltooi · {0} gewysig · {1} onleesbaar
 UI_COMPARE_PREPARING=Berei vouervergelyking voor…
 UI_COMPARE_STOPPING=Stop tans…
 UI_COMPARE_STOPPING_DETAIL=Stop die huidige werk veilig…
@@ -1865,15 +1859,9 @@ caption.btncancel=Kanselleer
 caption.btnok=Reg so
 caption.lname=Naam
 
-[formcomparefolder]
-Caption.chkCompareContents=Vergelyk lêerinhoud(&C)
-Caption.chkRecursive=Sluit subvouers in(&R)
-Caption.btnStop=Stop
+[formSyncPreview]
 Caption.btnSave=Stoor
-Form.Caption=Vergelyk gidse
-ListViewCols.lvList=;;Verskil;
-caption.btncancel=Kanselleer
-caption.btnok=Reg so
+Caption.btnStop=Stop
 
 [formcleanup]
 caption.chkinternetcookie=Blaaierkoekies(&C)

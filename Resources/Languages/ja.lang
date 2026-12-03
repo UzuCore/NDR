@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=コピー\nM=移動\nD=削除\nR=名前変更\nK=新しいフォルダー\nU=すべて選択\nV=テキスト表示\nB=テキスト編集
 ARC_CHANGEVOL=%s\nこの書庫の分割ファイルが入ったディスクを接続してから、確認を選んでください。
 CTRLFUNCTIONS=Z=ファイル属性\nA=圧縮\nE=展開\nD=デスクトップ\nG=ドキュメント\nB=ごみ箱\n<-=左へコピー\n->=右へコピー
-FOLDERCOMPARE_RESULT=<c666666>一致 <b>%d</b></c> · <cFF0000>不一致 <b>%d</b></c> · <c008000>左のみ <b>%d</b></c> · <c0000FF>右のみ <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>一致 <b>%d</b></c> · <cFF0000>不一致 <b>%d</b></c> · <c008000>左のみ <b>%d</b></c> · <c0000FF>右のみ <b>%d</b></c>
 FTP_CANNOTDISCONNECT=切断する前に進行中の転送が終わるのを待ってください。
 FTP_GET=FTP からファイルを取得
 FTPGET=FTP でダウンロード
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. 分割ファイルを結合…
 Menu.miDiskCopy=&D. ディスクをコピー…
 Menu.miCleanupDisk=&X. ディスクのクリーンアップ…
 Menu.miSynchronizeFolder=&W. フォルダーを同期…
-Menu.miCompareFolder=&R. フォルダーの比較…
 Menu.miOptions=&O. 設定
 Menu.miHelp=&H. ヘルプ
 Menu.miShortcut=&S. キーボードショートカット…
@@ -577,15 +576,9 @@ Caption.btnUp=上へ(&u)
 Caption.chkIsText=パートはテキスト形式(&T)
 Caption.lFileName=結合後のファイル名(&F)
 
-[formCompareFolder]
-Form.Caption=フォルダーの比較
-ListViewCols.lvList=;;差異;
-Caption.btnCancel=キャンセル
-Caption.btnOk=確認
+[formSyncPreview]
 Caption.btnSave=保存
 Caption.btnStop=停止
-Caption.chkCompareContents=ファイル内容を比較(&C)
-Caption.chkRecursive=サブフォルダーを含める(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=使用可能なキー
@@ -1550,7 +1543,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=同期のための比較
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=一部の項目を読み取れなかったため、比較結果は不完全です。誤ったファイルのコピーを防ぐため、同期は開始されませんでした。\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=同期停止 · 読み取り不可 {0} 件
 UI_COMPARE_SYNC_SUMMARY=同期完了 · コピーしたファイル {0} 件 · 作成したフォルダー {1} 件 · スキップ {2} 件 · エラー {3} 件
-UI_COMPARE_TOTAL_STATUS=合計 {0} 件 · 一致 {1} 件 · 差分 {2} 件 · 読み取り不可 {3} 件
 UI_COMPARE_FILTER_ALL=すべてのファイル (*.*)
 UI_COMPARE_FILTER_HTML=HTML ファイル (*.html)
 UI_COMPARE_FILTER_TEXT=テキストファイル (*.txt)
@@ -1567,7 +1559,6 @@ UI_COMPARE_ROOT_NOT_FOUND=フォルダーが見つかりません: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=同期元ファイルがありません: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=同期元フォルダーがありません: {0}
 UI_COMPARE_UNSAFE_RELATIVE=比較結果に安全でない相対パスがあります: {0}
-UI_COMPARE_LOCAL_ONLY=フォルダー比較は通常のフォルダーでのみ利用できます。
 UI_COMPARE_SYNC_LOCAL_ONLY=フォルダー同期は通常のフォルダーでのみ利用できます。
 UI_COMPARE_MOUNT_REQUIRED=先にロック解除済みの暗号化フォルダーを WinFsp で接続してください。
 UI_COMPARE_ROOTS_DISTINCT=比較または同期する2つのフォルダーは、同一または互いに包含する関係にはできません。
@@ -1617,9 +1608,6 @@ UI_COMPARE_STATE_SAME=同じ
 UI_COMPARE_TYPE_CONFLICT=ファイル/フォルダーの競合
 UI_COMPARE_CLEAR_ALL=すべて選択解除
 UI_COMPARE_COMPARING_PROGRESS=ファイルを比較中
-UI_COMPARE_CANCELLED=フォルダー比較をキャンセルしました。
-UI_COMPARE_COMPLETE=比較完了 · 変更 {0} 件
-UI_COMPARE_COMPLETE_UNREADABLE=比較完了 · 変更 {0} 件 · 読み取り不可 {1} 件
 UI_COMPARE_PREPARING=フォルダー比較の準備中…
 UI_COMPARE_STOPPING=停止中…
 UI_COMPARE_STOPPING_DETAIL=実行中の処理を安全に停止しています…

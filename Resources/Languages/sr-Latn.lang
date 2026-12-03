@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiraj\nM=Premesti\nD=Izbriši\nR=Preimenuj\nK=Novi direktorijum\nU=Izaberi sve\nV=Čitaj tekst\nB=Uredi tekst
 ARC_CHANGEVOL=%s\nPovežite disk sa ovim delom arhive, a zatim izaberite U redu.
 CTRLFUNCTIONS=Z=Atributi datoteke\nA=Komprimuj\nE=Raspakuj\nD=Radna površina\nG=Dokumenti\nB=Korpa za otpatke\n<-=Kopiraj levo\n->=Kopiraj desno
-FOLDERCOMPARE_RESULT=<c666666>Poklapanja <b>%d</b></c> · <cFF0000>Razlike <b>%d</b></c> · <c008000>Samo levo <b>%d</b></c> · <c0000FF>Samo desno <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Poklapanja <b>%d</b></c> · <cFF0000>Razlike <b>%d</b></c> · <c008000>Samo levo <b>%d</b></c> · <c0000FF>Samo desno <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Sačekajte da se aktivni prenos završi pre prekida veze.
 FTP_GET=Preuzmi datoteke sa FTP-a
 FTPGET=Preuzmi putem FTP-a
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Poništi izbor po šablonu…
 menu.miadvselect=&G. Izaberi po šablonu…
 menu.micleardescriptions=&C. Izbriši komentare datoteka
 menu.micommandline=&F. Pokreni komandu ljuske…
-menu.micomparefolder=&R. Uporedi direktorijume…
 menu.miemptytemp=&W. Očisti privremene datoteke
 menu.mihelp=&H. Pomoć
 menu.miselectsameext=&T. Izaberi podudarne ekstenzije
@@ -1063,7 +1062,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Poređenje za sinhronizaciju
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Neke stavke nije moguće pročitati, pa je poređenje nepotpuno. Sinhronizacija nije pokrenuta da bi se izbeglo kopiranje pogrešnih datoteka.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinhronizacija zaustavljena · Nečitljive stavke: {0}
 UI_COMPARE_SYNC_SUMMARY=Sinhronizacija završena · Kopirane datoteke: {0} · Kreirane fascikle: {1} · Preskočeno: {2} · Greške: {3}
-UI_COMPARE_TOTAL_STATUS=Ukupno: {0} · Isto: {1} · Različito: {2} · Nečitljivo: {3}
 UI_COMPARE_FILTER_ALL=Sve datoteke (*.*)
 UI_COMPARE_FILTER_HTML=HTML datoteke (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstualne datoteke (*.txt)
@@ -1080,7 +1078,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Fascikla nije pronađena: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Nedostaje izvorna datoteka: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Nedostaje izvorna fascikla: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nebezbedna relativna putanja u rezultatu poređenja: {0}
-UI_COMPARE_LOCAL_ONLY=Poređenje je dostupno samo za obične fascikle.
 UI_COMPARE_SYNC_LOCAL_ONLY=Sinhronizacija je dostupna samo za obične fascikle.
 UI_COMPARE_MOUNT_REQUIRED=Najpre povežite otključanu šifrovanu fasciklu preko WinFsp-a.
 UI_COMPARE_ROOTS_DISTINCT=Dve fascikle za poređenje ili sinhronizaciju ne mogu biti iste ili sadržane jedna u drugoj.
@@ -1131,9 +1128,6 @@ UI_COMPARE_TYPE_FILE=Datoteka
 UI_COMPARE_TYPE_CONFLICT=Sukob datoteke i fascikle
 UI_COMPARE_CLEAR_ALL=Poništi sve izbore
 UI_COMPARE_COMPARING_PROGRESS=Poređenje datoteka
-UI_COMPARE_CANCELLED=Poređenje fascikli je otkazano.
-UI_COMPARE_COMPLETE=Poređenje završeno · Izmenjeno: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Poređenje završeno · Izmenjeno: {0} · Nečitljivo: {1}
 UI_COMPARE_PREPARING=Priprema poređenja fascikli…
 UI_COMPARE_STOPPING=Zaustavljanje…
 UI_COMPARE_STOPPING_DETAIL=Bezbedno zaustavljanje trenutnog zadatka…
@@ -1865,14 +1859,8 @@ caption.btncancel=Otkaži
 caption.btnok=U redu
 caption.lname=Ime
 
-[formcomparefolder]
-Caption.chkCompareContents=Uporedi sadržaj datoteka(&C)
-Caption.chkRecursive=Uključi poddirektorijume(&R)
+[formSyncPreview]
 Caption.btnSave=Sačuvaj
-Form.Caption=Uporedi direktorijume
-ListViewCols.lvList=;;Razlika;
-caption.btncancel=Otkaži
-caption.btnok=U redu
 caption.btnstop=Zaustavi
 
 [formcleanup]

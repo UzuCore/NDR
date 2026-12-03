@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiraj\nM=Premjesti\nD=Izbriši\nR=Preimenuj\nK=Nova mapa\nU=Odaberi sve\nV=Čitaj tekst\nB=Uredi tekst
 ARC_CHANGEVOL=%s\nPovežite disk s ovim dijelom arhive, a zatim odaberite U redu.
 CTRLFUNCTIONS=Z=Atributi datoteke\nA=Sažmi\nE=Raspakiraj\nD=Radna površina\nG=Dokumenti\nB=Koš za smeće\n<-=Kopiraj ulijevo\n->=Kopiraj udesno
-FOLDERCOMPARE_RESULT=<c666666>Podudaranja <b>%d</b></c> · <cFF0000>Razlike <b>%d</b></c> · <c008000>Samo lijevo <b>%d</b></c> · <c0000FF>Samo desno <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Podudaranja <b>%d</b></c> · <cFF0000>Razlike <b>%d</b></c> · <c008000>Samo lijevo <b>%d</b></c> · <c0000FF>Samo desno <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Pričekajte dovršetak aktivnog prijenosa prije prekida veze.
 FTP_GET=Preuzmi datoteke s FTP-a
 FTPGET=Preuzimanje putem FTP-a
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Stvori arhivu…
 menu.miarcextractauto=&X. Automatski raspakiraj
 menu.micleardescriptions=&C. Izbriši komentare datoteka
 menu.micommandline=&F. Pokreni naredbu ljuske…
-menu.micomparefolder=&R. Usporedi mape…
 menu.miemptytemp=&W. Očisti privremene datoteke
 menu.mifind=&D. Pronađi na ovom popisu…
 menu.miftpquickconnect=&Q. Brza FTP veza…
@@ -579,13 +578,7 @@ Caption.btnDelete=Izbriši(&D)
 Caption.btnDown=Pomakni dolje(&w)
 Caption.btnUp=Pomakni gore(&u)
 
-[formCompareFolder]
-Caption.chkCompareContents=Usporedi sadržaj datoteka(&C)
-Caption.chkRecursive=Uključi podmape(&R)
-Form.Caption=Usporedi mape
-ListViewCols.lvList=;;Razlika;
-Caption.btnCancel=Odustani
-Caption.btnOk=U redu
+[formSyncPreview]
 Caption.btnSave=Spremi
 Caption.btnStop=Zaustavi
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Usporedba za sinkronizaciju
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Neke stavke nije moguće pročitati pa je usporedba nepotpuna. Sinkronizacija nije pokrenuta kako bi se izbjeglo kopiranje pogrešnih datoteka.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinkronizacija zaustavljena · Nečitljive stavke: {0}
 UI_COMPARE_SYNC_SUMMARY=Sinkronizacija dovršena · Kopirane datoteke: {0} · Stvorene mape: {1} · Preskočeno: {2} · Pogreške: {3}
-UI_COMPARE_TOTAL_STATUS=Ukupno: {0} · Jednako: {1} · Različito: {2} · Nečitljivo: {3}
 UI_COMPARE_FILTER_ALL=Sve datoteke (*.*)
 UI_COMPARE_FILTER_HTML=HTML datoteke (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstualne datoteke (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mapa nije pronađena: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Nedostaje izvorna datoteka: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Nedostaje izvorna mapa: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nesigurna relativna putanja u rezultatu usporedbe: {0}
-UI_COMPARE_LOCAL_ONLY=Usporedba je dostupna samo za obične mape.
 UI_COMPARE_SYNC_LOCAL_ONLY=Sinkronizacija je dostupna samo za obične mape.
 UI_COMPARE_MOUNT_REQUIRED=Najprije povežite otključanu šifriranu mapu putem WinFsp-a.
 UI_COMPARE_ROOTS_DISTINCT=Dvije mape za usporedbu ili sinkronizaciju ne smiju biti iste ni sadržavati jedna drugu.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Datoteka
 UI_COMPARE_TYPE_CONFLICT=Sukob datoteke i mape
 UI_COMPARE_CLEAR_ALL=Poništi sve odabire
 UI_COMPARE_COMPARING_PROGRESS=Usporedba datoteka
-UI_COMPARE_CANCELLED=Usporedba mapa je otkazana.
-UI_COMPARE_COMPLETE=Usporedba dovršena · Izmijenjeno: {0}
-UI_COMPARE_COMPLETE_UNREADABLE=Usporedba dovršena · Izmijenjeno: {0} · Nečitljivo: {1}
 UI_COMPARE_PREPARING=Priprema usporedbe mapa…
 UI_COMPARE_STOPPING=Zaustavljanje…
 UI_COMPARE_STOPPING_DETAIL=Sigurno zaustavljanje trenutnog zadatka…

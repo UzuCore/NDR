@@ -92,7 +92,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Másolás\nM=Áthelyezés\nD=Törlés\nR=Átnevezés\nK=Új mappa\nU=Összes kijelölése\nV=Szöveg olvasása\nB=Szöveg szerkesztése
 ARC_CHANGEVOL=%s\nCsatlakoztassa az archívum e részét tartalmazó lemezt, majd válassza az OK gombot.
 CTRLFUNCTIONS=Z=Fájlattribútumok\nA=Tömörítés\nE=Kibontás\nD=Asztal\nG=Dokumentumok\nB=Lomtár\n<-=Másolás balra\n->=Másolás jobbra
-FOLDERCOMPARE_RESULT=<c666666>Egyező <b>%d</b></c> · <cFF0000>Eltérő <b>%d</b></c> · <c008000>Csak bal oldalon <b>%d</b></c> · <c0000FF>Csak jobb oldalon <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Egyező <b>%d</b></c> · <cFF0000>Eltérő <b>%d</b></c> · <c008000>Csak bal oldalon <b>%d</b></c> · <c0000FF>Csak jobb oldalon <b>%d</b></c>
 FTP_CANNOTDISCONNECT=A kapcsolat bontása előtt várja meg az aktív átvitel végét.
 FTP_GET=Fájlok letöltése FTP-ről
 FTPGET=Letöltés FTP-n keresztül
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Fájldarabok egyesítése…
 Menu.miDiskCopy=&D. Lemez másolása…
 Menu.miCleanupDisk=&X. Lemez tisztítása…
 Menu.miSynchronizeFolder=&W. Mappák szinkronizálása…
-Menu.miCompareFolder=&R. Mappák összehasonlítása…
 Menu.miOptions=&O. Beállítások
 Menu.miHelp=&H. Súgó
 Menu.miShortcut=&S. Billentyűparancsok…
@@ -577,15 +576,9 @@ Caption.btnUp=Fel(&F)
 Caption.chkIsText=A részek szöveget tartalmaznak(&T)
 Caption.lFileName=Egyesített &fájlnév
 
-[formCompareFolder]
-Form.Caption=Mappák összehasonlítása
-ListViewCols.lvList=;;Eltérés;
-Caption.btnCancel=Mégse
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Mentés
 Caption.btnStop=Leállítás
-Caption.chkCompareContents=Fájltartalom összehasonlítása(&C)
-Caption.chkRecursive=Almappák belefoglalása(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Elérhető billentyűk
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Szinkronizálási összehasonlítás
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Néhány elem nem olvasható, ezért az összehasonlítás hiányos. A szinkronizálás nem indult el, hogy elkerüljük a nem megfelelő fájlok másolását.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Szinkronizálás leállítva · {0} olvashatatlan elem
 UI_COMPARE_SYNC_SUMMARY=Szinkronizálás kész · {0} fájl másolva · {1} mappa létrehozva · {2} kihagyva · {3} hiba
-UI_COMPARE_TOTAL_STATUS={0} összesen · {1} azonos · {2} eltérő · {3} olvashatatlan
 UI_COMPARE_FILTER_ALL=Minden fájl (*.*)
 UI_COMPARE_FILTER_HTML=HTML-fájlok (*.html)
 UI_COMPARE_FILTER_TEXT=Szövegfájlok (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=A mappa nem található: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=A forrásfájl hiányzik: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=A forrásmappa hiányzik: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Nem biztonságos relatív elérési út az összehasonlítás eredményében: {0}
-UI_COMPARE_LOCAL_ONLY=A mappák összehasonlítása csak normál mappák esetén érhető el.
 UI_COMPARE_SYNC_LOCAL_ONLY=A mappák szinkronizálása csak normál mappák esetén érhető el.
 UI_COMPARE_MOUNT_REQUIRED=Először csatlakoztassa a feloldott titkosított mappát a WinFsp segítségével.
 UI_COMPARE_ROOTS_DISTINCT=A két összehasonlítandó vagy szinkronizálandó mappa nem lehet azonos vagy egymásba ágyazott.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Fájl
 UI_COMPARE_TYPE_CONFLICT=Fájl-/mappaütközés
 UI_COMPARE_CLEAR_ALL=Kijelölések törlése
 UI_COMPARE_COMPARING_PROGRESS=Fájlok összehasonlítása
-UI_COMPARE_CANCELLED=A mappák összehasonlítása megszakítva.
-UI_COMPARE_COMPLETE=Összehasonlítás kész · {0} módosult
-UI_COMPARE_COMPLETE_UNREADABLE=Összehasonlítás kész · {0} módosult · {1} olvashatatlan
 UI_COMPARE_PREPARING=Mappák összehasonlításának előkészítése…
 UI_COMPARE_STOPPING=Leállítás…
 UI_COMPARE_STOPPING_DETAIL=Az aktuális művelet biztonságos leállítása…

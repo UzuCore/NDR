@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Salin\nM=Pindah\nD=Hapus\nR=Ubah nama\nK=Folder baru\nU=Pilih semua\nV=Baca teks\nB=Edit teks
 ARC_CHANGEVOL=%s\nSambungkan disk yang berisi bagian arsip ini, lalu pilih Oke.
 CTRLFUNCTIONS=Z=Atribut berkas\nA=Kompres\nE=Ekstrak\nD=Desktop\nG=Dokumen\nB=Recycle Bin\n<-=Salin ke kiri\n->=Salin ke kanan
-FOLDERCOMPARE_RESULT=<c666666>Cocok <b>%d</b></c> · <cFF0000>Berbeda <b>%d</b></c> · <c008000>Hanya kiri <b>%d</b></c> · <c0000FF>Hanya kanan <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Cocok <b>%d</b></c> · <cFF0000>Berbeda <b>%d</b></c> · <c008000>Hanya kiri <b>%d</b></c> · <c0000FF>Hanya kanan <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Tunggu transfer aktif selesai sebelum memutuskan sambungan.
 FTP_GET=Ambil berkas dari FTP
 FTPGET=Unduh melalui FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Buat arsip…
 menu.miarcextractauto=&X. Ekstrak otomatis
 menu.micleardescriptions=&C. Hapus komentar file
 menu.micommandline=&F. Jalankan perintah shell…
-menu.micomparefolder=&R. Bandingkan folder…
 menu.miemptytemp=&W. Bersihkan berkas sementara
 menu.mifind=&D. Temukan di daftar ini…
 menu.miftpquickconnect=&Q. Koneksi FTP cepat…
@@ -579,13 +578,7 @@ Caption.btnDelete=Hapus(&D)
 Caption.btnDown=Turunkan(&w)
 Caption.btnUp=Naikkan(&u)
 
-[formCompareFolder]
-Caption.chkCompareContents=Bandingkan isi berkas(&C)
-Caption.chkRecursive=Sertakan subfolder(&R)
-Form.Caption=Bandingkan folder
-ListViewCols.lvList=;;Perbedaan;
-Caption.btnCancel=Batal
-Caption.btnOk=Oke
+[formSyncPreview]
 Caption.btnSave=Simpan
 Caption.btnStop=Hentikan
 
@@ -1622,7 +1615,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Perbandingan untuk sinkronisasi
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Beberapa item tidak dapat dibaca sehingga perbandingan tidak lengkap. Sinkronisasi tidak dimulai untuk menghindari penyalinan berkas yang salah.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinkronisasi dihentikan · {0} item tidak terbaca
 UI_COMPARE_SYNC_SUMMARY=Sinkronisasi selesai · {0} berkas disalin · {1} folder dibuat · {2} dilewati · {3} kesalahan
-UI_COMPARE_TOTAL_STATUS={0} total · {1} sama · {2} berbeda · {3} tidak terbaca
 UI_COMPARE_FILTER_ALL=Semua berkas (*.*)
 UI_COMPARE_FILTER_HTML=Berkas HTML (*.html)
 UI_COMPARE_FILTER_TEXT=Berkas teks (*.txt)
@@ -1639,7 +1631,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Folder tidak ditemukan: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Berkas sumber tidak ada: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Folder sumber tidak ada: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Jalur relatif tidak aman pada hasil perbandingan: {0}
-UI_COMPARE_LOCAL_ONLY=Perbandingan folder hanya tersedia untuk folder biasa.
 UI_COMPARE_SYNC_LOCAL_ONLY=Sinkronisasi folder hanya tersedia untuk folder biasa.
 UI_COMPARE_MOUNT_REQUIRED=Hubungkan dahulu folder terenkripsi yang telah dibuka kuncinya melalui WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Kedua folder yang dibandingkan atau disinkronkan tidak boleh sama atau berada di dalam satu sama lain.
@@ -1690,9 +1681,6 @@ UI_COMPARE_TYPE_FILE=Berkas
 UI_COMPARE_TYPE_CONFLICT=Konflik berkas/folder
 UI_COMPARE_CLEAR_ALL=Hapus semua pilihan
 UI_COMPARE_COMPARING_PROGRESS=Membandingkan berkas
-UI_COMPARE_CANCELLED=Perbandingan folder dibatalkan.
-UI_COMPARE_COMPLETE=Perbandingan selesai · {0} diubah
-UI_COMPARE_COMPLETE_UNREADABLE=Perbandingan selesai · {0} diubah · {1} tidak terbaca
 UI_COMPARE_PREPARING=Menyiapkan perbandingan folder…
 UI_COMPARE_STOPPING=Menghentikan…
 UI_COMPARE_STOPPING_DETAIL=Menghentikan tugas saat ini dengan aman…

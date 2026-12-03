@@ -5625,7 +5625,7 @@ fn main_menu_items_follow_the_tfmain_dfm() {
         "miArcAdd - miArcExtract miArcExtractToCurr miArcExtractAuto",
         "miFTPQuickConnect - miFTPConnect miFTPDisconnect - miFTPGet miFTPPut - miMapNetworkDrive miUnmapNetworkDrive",
         // User request: Disk Cleanup (miCleanupDisk) was removed.
-        "miTextViewer miTextEditor - miClearDescriptions - miSaveList - miSplitFile miJoinFile - miCompareFolder - miOptions",
+        "miTextViewer miTextEditor - miClearDescriptions - miSaveList - miSplitFile miJoinFile - miOptions",
         "miHelp miShortcut - miHomepage - miCheckUpdate - miAbout",
     ];
     let menus: Vec<String> = super::menu_data::MENUS

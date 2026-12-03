@@ -93,7 +93,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiera\nM=Flytta\nD=Ta bort\nR=Byt namn\nK=Ny mapp\nU=Markera alla\nV=Läs text\nB=Redigera text
 ARC_CHANGEVOL=%s\nAnslut disken med den här arkivdelen och välj sedan OK.
 CTRLFUNCTIONS=Z=Filattribut\nA=Komprimera\nE=Extrahera\nD=Skrivbord\nG=Dokument\nB=Papperskorg\n<-=Kopiera åt vänster\n->=Kopiera åt höger
-FOLDERCOMPARE_RESULT=<c666666>Matchar <b>%d</b></c> · <cFF0000>Skiljer sig <b>%d</b></c> · <c008000>Endast vänster <b>%d</b></c> · <c0000FF>Endast höger <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Matchar <b>%d</b></c> · <cFF0000>Skiljer sig <b>%d</b></c> · <c008000>Endast vänster <b>%d</b></c> · <c0000FF>Endast höger <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Vänta på den aktiva överföringen innan du kopplar från.
 FTP_GET=Hämta filer från FTP
 FTPGET=Ladda ned via FTP
@@ -415,7 +415,6 @@ Menu.miJoinFile=&A. Sammanfoga fildelar…
 Menu.miDiskCopy=&D. Kopiera en disk…
 Menu.miCleanupDisk=&X. Rensa disken…
 Menu.miSynchronizeFolder=&W. Synkronisera mappar…
-Menu.miCompareFolder=&R. Jämför mappar…
 Menu.miOptions=&O. Inställningar
 Menu.miHelp=&H. Hjälp
 Menu.miShortcut=&S. Kortkommandon…
@@ -577,15 +576,9 @@ Caption.btnUp=Flytta &upp
 Caption.chkIsText=Delarna innehåller text(&T)
 Caption.lFileName=Sammanfogat &filnamn
 
-[formCompareFolder]
-Form.Caption=Jämför mappar
-ListViewCols.lvList=;;Skillnad;
-Caption.btnCancel=Avbryt
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Spara
 Caption.btnStop=Stoppa
-Caption.chkCompareContents=Jämför filinnehåll(&C)
-Caption.chkRecursive=Inkludera undermappar(&R)
 
 [formEditShortCut]
 caption.lavailablekeys=Tillgängliga tangenter
@@ -1607,7 +1600,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Jämförelse för synkronisering
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Vissa objekt kunde inte läsas, så jämförelsen är ofullständig. Synkroniseringen startades inte för att undvika att fel filer kopieras.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synkronisering stoppad · {0} oläsbara objekt
 UI_COMPARE_SYNC_SUMMARY=Synkronisering slutförd · {0} filer kopierade · {1} mappar skapade · {2} överhoppade · {3} fel
-UI_COMPARE_TOTAL_STATUS={0} totalt · {1} identiska · {2} olika · {3} oläsbara
 UI_COMPARE_FILTER_ALL=Alla filer (*.*)
 UI_COMPARE_FILTER_HTML=HTML-filer (*.html)
 UI_COMPARE_FILTER_TEXT=Textfiler (*.txt)
@@ -1624,7 +1616,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mappen hittades inte: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Källfilen saknas: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Källmappen saknas: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Osäker relativ sökväg i jämförelseresultatet: {0}
-UI_COMPARE_LOCAL_ONLY=Mappjämförelse är endast tillgänglig för vanliga mappar.
 UI_COMPARE_SYNC_LOCAL_ONLY=Mappsynkronisering är endast tillgänglig för vanliga mappar.
 UI_COMPARE_MOUNT_REQUIRED=Anslut först den upplåsta krypterade mappen via WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=De två mapparna som jämförs eller synkroniseras får inte vara samma mapp eller ligga i varandra.
@@ -1675,9 +1666,6 @@ UI_COMPARE_TYPE_FILE=Fil
 UI_COMPARE_TYPE_CONFLICT=Fil-/mappkonflikt
 UI_COMPARE_CLEAR_ALL=Avmarkera alla
 UI_COMPARE_COMPARING_PROGRESS=Jämför filer
-UI_COMPARE_CANCELLED=Mappjämförelsen avbröts.
-UI_COMPARE_COMPLETE=Jämförelse klar · {0} ändrade
-UI_COMPARE_COMPLETE_UNREADABLE=Jämförelse klar · {0} ändrade · {1} oläsbara
 UI_COMPARE_PREPARING=Förbereder mappjämförelse…
 UI_COMPARE_STOPPING=Stoppar…
 UI_COMPARE_STOPPING_DETAIL=Stoppar den aktuella uppgiften säkert…

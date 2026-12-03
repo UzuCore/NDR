@@ -55,7 +55,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopiatu\nM=Mugitu\nD=Ezabatu\nR=Aldatu izena\nK=Karpeta berria\nU=Hautatu dena\nV=Irakurri testua\nB=Editatu testua
 ARC_CHANGEVOL=%s\nKonektatu artxibo-zati hau duen diskoa eta aukeratu Ados.
 CTRLFUNCTIONS=Z=Fitxategi-atributuak\nA=Konprimatu\nE=Erauzi\nD=Mahaigaina\nG=Dokumentuak\nB=Zakarrontzia\n<-=Kopiatu ezkerrera\n->=Kopiatu eskuinera
-FOLDERCOMPARE_RESULT=<c666666>Berdinak <b>%d</b></c> · <cFF0000>Desberdinak <b>%d</b></c> · <c008000>Ezkerrean bakarrik <b>%d</b></c> · <c0000FF>Eskuinean bakarrik <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Berdinak <b>%d</b></c> · <cFF0000>Desberdinak <b>%d</b></c> · <c008000>Ezkerrean bakarrik <b>%d</b></c> · <c0000FF>Eskuinean bakarrik <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Itxaron transferentzia aktiboa amaitu arte deskonektatu aurretik.
 FTP_GET=Eskuratu fitxategiak FTP bidez
 FTPGET=Deskargatu FTP bidez
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Desautatu ereduaren arabera…
 menu.miadvselect=&G. Hautatu ereduaren arabera…
 menu.micleardescriptions=&C. Ezabatu fitxategien iruzkinak
 menu.micommandline=&F. Exekutatu shell komandoa…
-menu.micomparefolder=&R. Konparatu karpetak…
 menu.miemptytemp=&W. Garbitu aldi baterako fitxategiak
 menu.mihelp=&H. Laguntza
 menu.miselectsameext=&T. Hautatu luzapen berdinak
@@ -1063,7 +1062,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Sinkronizaziorako alderaketa
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Ezin izan dira zenbait elementu irakurri; beraz, alderaketa osatu gabe dago. Sinkronizazioa ez da hasi, okerreko fitxategiak kopiatzea saihesteko.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sinkronizazioa gelditu da · {0} elementu irakurtezina
 UI_COMPARE_SYNC_SUMMARY=Sinkronizazioa amaitu da · {0} fitxategi kopiatuta · {1} karpeta sortuta · {2} saltatuta · {3} errore
-UI_COMPARE_TOTAL_STATUS={0} guztira · {1} berdin · {2} desberdin · {3} irakurtezina
 UI_COMPARE_FILTER_ALL=Fitxategi guztiak (*.*)
 UI_COMPARE_FILTER_HTML=HTML fitxategiak (*.html)
 UI_COMPARE_FILTER_TEXT=Testu-fitxategiak (*.txt)
@@ -1080,7 +1078,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Ez da karpeta aurkitu: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Jatorrizko fitxategia falta da: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Jatorrizko karpeta falta da: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Bide erlatibo ez-segurua alderaketaren emaitzan: {0}
-UI_COMPARE_LOCAL_ONLY=Karpeten alderaketa karpeta arruntetarako soilik dago erabilgarri.
 UI_COMPARE_SYNC_LOCAL_ONLY=Karpeten sinkronizazioa karpeta arruntetarako soilik dago erabilgarri.
 UI_COMPARE_MOUNT_REQUIRED=Konektatu lehenik desblokeatutako karpeta zifratua WinFsp bidez.
 UI_COMPARE_ROOTS_DISTINCT=Alderatu edo sinkronizatu beharreko bi karpetak ezin dira berdinak izan, ezta bata bestearen barruan egon ere.
@@ -1131,9 +1128,6 @@ UI_COMPARE_TYPE_FILE=Fitxategia
 UI_COMPARE_TYPE_CONFLICT=Fitxategi/karpeta gatazka
 UI_COMPARE_CLEAR_ALL=Desautatu dena
 UI_COMPARE_COMPARING_PROGRESS=Fitxategiak alderatzen
-UI_COMPARE_CANCELLED=Karpeten alderaketa bertan behera utzi da.
-UI_COMPARE_COMPLETE=Alderaketa amaitu da · {0} aldatuak
-UI_COMPARE_COMPLETE_UNREADABLE=Alderaketa amaitu da · {0} aldatuak · {1} irakurtezina
 UI_COMPARE_PREPARING=Karpeten alderaketa prestatzen…
 UI_COMPARE_STOPPING=Gelditzen…
 UI_COMPARE_STOPPING_DETAIL=Uneko lana segurtasunez gelditzen…
@@ -1865,14 +1859,8 @@ caption.btncancel=Utzi
 caption.btnok=Ados
 caption.lname=Izena
 
-[formcomparefolder]
-Caption.chkCompareContents=Alderatu fitxategien edukia(&C)
-Caption.chkRecursive=Sartu azpikarpetak(&R)
+[formSyncPreview]
 Caption.btnSave=Gorde
-Form.Caption=Konparatu karpetak
-ListViewCols.lvList=;;Aldea;
-caption.btncancel=Utzi
-caption.btnok=Ados
 caption.btnstop=Gelditu
 
 [formcleanup]

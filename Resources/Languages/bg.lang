@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Копиране\nM=Преместване\nD=Изтриване\nR=Преименуване\nK=Нова папка\nU=Избиране на всичко\nV=Четене на текст\nB=Редактиране на текст
 ARC_CHANGEVOL=%s\nСвържете диска с тази част от архива, след което изберете Потвърждаване.
 CTRLFUNCTIONS=Z=Атрибути на файла\nA=Архивиране\nE=Разархивиране\nD=Работен плот\nG=Документи\nB=Кошче\n<-=Копиране наляво\n->=Копиране надясно
-FOLDERCOMPARE_RESULT=<c666666>Съвпадения <b>%d</b></c> · <cFF0000>Различия <b>%d</b></c> · <c008000>Само вляво <b>%d</b></c> · <c0000FF>Само вдясно <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Съвпадения <b>%d</b></c> · <cFF0000>Различия <b>%d</b></c> · <c008000>Само вляво <b>%d</b></c> · <c0000FF>Само вдясно <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Изчакайте активното прехвърляне да приключи, преди да прекъснете връзката.
 FTP_GET=Получаване на файлове от FTP
 FTPGET=Изтегляне чрез FTP
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Създаване на архив…
 menu.miarcextractauto=&X. Автоматично разархивиране
 menu.micleardescriptions=&C. Изчистване на коментарите към файлове
 menu.micommandline=&F. Изпълни команда на обвивката…
-menu.micomparefolder=&R. Сравняване на папки…
 menu.miemptytemp=&W. Изчистване на временни файлове
 menu.mifind=&D. Търсене в този списък…
 menu.miftpquickconnect=&Q. Бърза FTP връзка…
@@ -579,13 +578,7 @@ Caption.btnDelete=Изтриване(&D)
 Caption.btnDown=Преместване надолу(&w)
 Caption.btnUp=Преместване нагоре(&u)
 
-[formCompareFolder]
-Caption.chkCompareContents=Сравняване на съдържанието на файловете(&C)
-Caption.chkRecursive=Включване на подпапки(&R)
-Form.Caption=Сравняване на папки
-ListViewCols.lvList=;;Разлика;
-Caption.btnCancel=Отказ
-Caption.btnOk=Потвърждаване
+[formSyncPreview]
 Caption.btnSave=Записване
 Caption.btnStop=Спиране
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Сравнение за синхронизиран
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Някои елементи не могат да бъдат прочетени, затова сравнението е непълно. Синхронизирането не стартира, за да се избегне копирането на грешни файлове.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Синхронизирането е спряно · {0} нечетими елемента
 UI_COMPARE_SYNC_SUMMARY=Синхронизирането приключи · {0} копирани файла · {1} създадени папки · {2} пропуснати · {3} грешки
-UI_COMPARE_TOTAL_STATUS={0} общо · {1} еднакви · {2} различни · {3} нечетими
 UI_COMPARE_FILTER_ALL=Всички файлове (*.*)
 UI_COMPARE_FILTER_HTML=HTML файлове (*.html)
 UI_COMPARE_FILTER_TEXT=Текстови файлове (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Папката не е намерена: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Липсва файл източник: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Липсва папка източник: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Небезопасен относителен път в резултата от сравнението: {0}
-UI_COMPARE_LOCAL_ONLY=Сравняването е достъпно само за обикновени папки.
 UI_COMPARE_SYNC_LOCAL_ONLY=Синхронизирането е достъпно само за обикновени папки.
 UI_COMPARE_MOUNT_REQUIRED=Първо свържете отключената шифрована папка чрез WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=Двете папки за сравняване или синхронизиране не могат да бъдат еднакви или да се съдържат една в друга.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Файл
 UI_COMPARE_TYPE_CONFLICT=Конфликт файл/папка
 UI_COMPARE_CLEAR_ALL=Изчисти всичко
 UI_COMPARE_COMPARING_PROGRESS=Сравняване на файлове
-UI_COMPARE_CANCELLED=Сравняването на папките е отменено.
-UI_COMPARE_COMPLETE=Сравняването приключи · {0} променени
-UI_COMPARE_COMPLETE_UNREADABLE=Сравняването приключи · {0} променени · {1} нечетими
 UI_COMPARE_PREPARING=Подготовка за сравняване на папките…
 UI_COMPARE_STOPPING=Спиране…
 UI_COMPARE_STOPPING_DETAIL=Безопасно спиране на текущата задача…

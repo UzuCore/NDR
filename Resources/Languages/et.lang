@@ -74,7 +74,7 @@ FTP=FTP
 ALTFUNCTIONS=C=Kopeeri\nM=Teisalda\nD=Kustuta\nR=Nimeta ümber\nK=Uus kaust\nU=Vali kõik\nV=Loe teksti\nB=Muuda teksti
 ARC_CHANGEVOL=%s\nÜhenda selle arhiiviosaga ketas ja vali OK.
 CTRLFUNCTIONS=Z=Faili atribuudid\nA=Paki kokku\nE=Paki lahti\nD=Töölaud\nG=Dokumendid\nB=Prügikast\n<-=Kopeeri vasakule\n->=Kopeeri paremale
-FOLDERCOMPARE_RESULT=<c666666>Vasted <b>%d</b></c> · <cFF0000>Erinevused <b>%d</b></c> · <c008000>Ainult vasakul <b>%d</b></c> · <c0000FF>Ainult paremal <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Vasted <b>%d</b></c> · <cFF0000>Erinevused <b>%d</b></c> · <c008000>Ainult vasakul <b>%d</b></c> · <c0000FF>Ainult paremal <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Enne ühenduse katkestamist oota aktiivse edastuse lõppu.
 FTP_GET=Hangi failid FTP-st
 FTPGET=Laadi alla FTP kaudu
@@ -299,7 +299,6 @@ menu.miarcadd=&A. Loo arhiiv…
 menu.miarcextractauto=&X. Paki automaatselt lahti
 menu.micleardescriptions=&C. Kustuta failikommentaarid
 menu.micommandline=&F. Käivita kestakäsk…
-menu.micomparefolder=&R. Võrdle kaustu…
 menu.miemptytemp=&W. Kustuta ajutised failid
 menu.mifind=&D. Otsi sellest loendist…
 menu.miftpquickconnect=&Q. Kiire FTP-ühendus…
@@ -579,13 +578,7 @@ Caption.btnDelete=Kustuta(&D)
 Caption.btnDown=Liiguta alla(&w)
 Caption.btnUp=Liig&uta üles
 
-[formCompareFolder]
-Caption.chkCompareContents=Võrdle failide sisu(&C)
-Caption.chkRecursive=Kaasa alamkaustad(&R)
-Form.Caption=Võrdle kaustu
-ListViewCols.lvList=;;Erinevus;
-Caption.btnCancel=Loobu
-Caption.btnOk=&OK
+[formSyncPreview]
 Caption.btnSave=Salvesta
 Caption.btnStop=Peata
 
@@ -1619,7 +1612,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Sünkroonimise võrdlus
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Mõnda üksust ei saanud lugeda, seega on võrdlus puudulik. Sünkroonimist ei alustatud, et vältida valede failide kopeerimist.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Sünkroonimine peatatud · {0} loetamatut üksust
 UI_COMPARE_SYNC_SUMMARY=Sünkroonimine lõpetatud · {0} faili kopeeritud · {1} kausta loodud · {2} vahele jäetud · {3} viga
-UI_COMPARE_TOTAL_STATUS={0} kokku · {1} sama · {2} erinevat · {3} loetamatut
 UI_COMPARE_FILTER_ALL=Kõik failid (*.*)
 UI_COMPARE_FILTER_HTML=HTML-failid (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstifailid (*.txt)
@@ -1636,7 +1628,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Kausta ei leitud: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Lähtefail puudub: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Lähtekaust puudub: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Võrdlustulemuses on ebaturvaline suhteline tee: {0}
-UI_COMPARE_LOCAL_ONLY=Kaustade võrdlus on saadaval ainult tavaliste kaustade jaoks.
 UI_COMPARE_SYNC_LOCAL_ONLY=Kaustade sünkroonimine on saadaval ainult tavaliste kaustade jaoks.
 UI_COMPARE_MOUNT_REQUIRED=Ühenda esmalt avatud krüptitud kaust WinFsp kaudu.
 UI_COMPARE_ROOTS_DISTINCT=Võrreldavad või sünkroonitavad kaustad ei tohi olla samad ega üksteise sees.
@@ -1687,9 +1678,6 @@ UI_COMPARE_TYPE_FILE=Fail
 UI_COMPARE_TYPE_CONFLICT=Faili/kausta konflikt
 UI_COMPARE_CLEAR_ALL=Tühista kõik valikud
 UI_COMPARE_COMPARING_PROGRESS=Failide võrdlemine
-UI_COMPARE_CANCELLED=Kaustade võrdlemine tühistati.
-UI_COMPARE_COMPLETE=Võrdlus lõpetatud · {0} muudetud
-UI_COMPARE_COMPLETE_UNREADABLE=Võrdlus lõpetatud · {0} muudetud · {1} loetamatut
 UI_COMPARE_PREPARING=Kaustade võrdluse ettevalmistamine…
 UI_COMPARE_STOPPING=Peatamine…
 UI_COMPARE_STOPPING_DETAIL=Praeguse töö ohutu peatamine…

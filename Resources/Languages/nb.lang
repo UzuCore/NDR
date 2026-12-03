@@ -56,7 +56,7 @@ PAUSE=Pause
 ALTFUNCTIONS=C=Kopier\nM=Flytt\nD=Slett\nR=Gi nytt navn\nK=Ny mappe\nU=Merk alt\nV=Les tekst\nB=Rediger tekst
 ARC_CHANGEVOL=%s\nKoble til disken med denne arkivdelen, og velg deretter OK.
 CTRLFUNCTIONS=Z=Filattributter\nA=Komprimer\nE=Pakk ut\nD=Skrivebord\nG=Dokumenter\nB=Papirkurv\n<-=Kopier til venstre\n->=Kopier til høyre
-FOLDERCOMPARE_RESULT=<c666666>Like <b>%d</b></c> · <cFF0000>Ulike <b>%d</b></c> · <c008000>Bare venstre <b>%d</b></c> · <c0000FF>Bare høyre <b>%d</b></c>
+FOLDERSYNC_RESULT=<c666666>Like <b>%d</b></c> · <cFF0000>Ulike <b>%d</b></c> · <c008000>Bare venstre <b>%d</b></c> · <c0000FF>Bare høyre <b>%d</b></c>
 FTP_CANNOTDISCONNECT=Vent til den aktive overføringen er ferdig før du kobler fra.
 FTP_GET=Hent filer fra FTP
 FTPGET=Last ned over FTP
@@ -285,7 +285,6 @@ menu.miadvdeselect=&W. Fjern merking etter mønster…
 menu.miadvselect=&G. Velg etter mønster…
 menu.micleardescriptions=&C. Fjern filkommentarer
 menu.micommandline=&F. Kjør en skallkommando…
-menu.micomparefolder=&R. Sammenlign mapper…
 menu.miemptytemp=&W. Tøm midlertidige filer
 menu.mihelp=&H. Hjelp
 menu.miselectsameext=&T. Merk samsvarende filendelser
@@ -1063,7 +1062,6 @@ UI_COMPARE_SYNC_COMPARE_TITLE=Sammenligning for synkronisering
 UI_COMPARE_SYNC_PARTIAL_CANNOT_START=Noen elementer kunne ikke leses, så sammenligningen er ufullstendig. Synkroniseringen ble ikke startet for å unngå kopiering av feil filer.\n\n
 UI_COMPARE_SYNC_STOPPED_COUNT=Synkronisering stoppet · {0} uleselige elementer
 UI_COMPARE_SYNC_SUMMARY=Synkronisering fullført · {0} filer kopiert · {1} mapper opprettet · {2} hoppet over · {3} feil
-UI_COMPARE_TOTAL_STATUS={0} totalt · {1} like · {2} ulike · {3} uleselige
 UI_COMPARE_FILTER_ALL=Alle filer (*.*)
 UI_COMPARE_FILTER_HTML=HTML-filer (*.html)
 UI_COMPARE_FILTER_TEXT=Tekstfiler (*.txt)
@@ -1080,7 +1078,6 @@ UI_COMPARE_ROOT_NOT_FOUND=Mappe ikke funnet: {0}
 UI_COMPARE_SOURCE_FILE_MISSING=Kildefilen mangler: {0}
 UI_COMPARE_SOURCE_FOLDER_MISSING=Kildemappen mangler: {0}
 UI_COMPARE_UNSAFE_RELATIVE=Usikker relativ bane i sammenligningsresultatet: {0}
-UI_COMPARE_LOCAL_ONLY=Mappesammenligning er bare tilgjengelig for vanlige mapper.
 UI_COMPARE_SYNC_LOCAL_ONLY=Mappesynkronisering er bare tilgjengelig for vanlige mapper.
 UI_COMPARE_MOUNT_REQUIRED=Koble først til den opplåste krypterte mappen via WinFsp.
 UI_COMPARE_ROOTS_DISTINCT=De to mappene som sammenlignes eller synkroniseres, kan ikke være samme mappe eller inneholde hverandre.
@@ -1131,9 +1128,6 @@ UI_COMPARE_TYPE_FILE=Fil
 UI_COMPARE_TYPE_CONFLICT=Fil-/mappekonflikt
 UI_COMPARE_CLEAR_ALL=Fjern alle valg
 UI_COMPARE_COMPARING_PROGRESS=Sammenligner filer
-UI_COMPARE_CANCELLED=Mappesammenligning avbrutt.
-UI_COMPARE_COMPLETE=Sammenligning fullført · {0} endret
-UI_COMPARE_COMPLETE_UNREADABLE=Sammenligning fullført · {0} endret · {1} uleselige
 UI_COMPARE_PREPARING=Forbereder mappesammenligning…
 UI_COMPARE_STOPPING=Stopper…
 UI_COMPARE_STOPPING_DETAIL=Stopper gjeldende oppgave på en sikker måte…
@@ -1865,14 +1859,8 @@ Form.Caption=Tilordne en funksjonstast
 caption.btncancel=Avbryt
 caption.lname=Navn
 
-[formcomparefolder]
-caption.btnok=&OK
-Caption.chkCompareContents=Sammenlign filinnhold(&C)
-Caption.chkRecursive=Ta med undermapper(&R)
+[formSyncPreview]
 Caption.btnSave=Lagre
-Form.Caption=Sammenlign mapper
-ListViewCols.lvList=;;Forskjell;
-caption.btncancel=Avbryt
 caption.btnstop=Stopp
 
 [formcleanup]
