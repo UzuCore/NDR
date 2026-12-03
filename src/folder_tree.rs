@@ -410,18 +410,17 @@ impl Tree {
 
     /// FUN_007e5230: next item in preorder (first child, next sibling, an ancestor's next sibling).
     pub fn next_any(&self, i: usize) -> Option<usize> {
-        if let Some(c) = self.items[i].child {
-            return Some(c);
+        let item = &self.items[i];
+        if let Some(next) = item.child.or(item.next) {
+            return Some(next);
         }
-        if let Some(n) = self.items[i].next {
-            return Some(n);
-        }
-        let mut at = self.items[i].parent;
+        let mut at = item.parent;
         while let Some(p) = at {
-            if let Some(n) = self.items[p].next {
-                return Some(n);
+            let parent = &self.items[p];
+            if parent.next.is_some() {
+                return parent.next;
             }
-            at = self.items[p].parent;
+            at = parent.parent;
         }
         None
     }

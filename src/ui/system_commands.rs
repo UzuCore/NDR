@@ -1,6 +1,6 @@
 //! Small system commands of C# MainWindow.CoreFeatures / ParityFeatures:
 //! OpenAllSelectedFilesAsync (original FUN_004459d0), opening archive items in OpenItemAsync, CreateOriginalShortcuts (original FUN_00441af4),
-//! PasteShortcutAsync (original 0x4340d4), GoToSystemFolderAsync/GoToDownloadsAsync, ShowProperties, ShowFileInformation
+//! GoToSystemFolderAsync/GoToDownloadsAsync, ShowProperties, ShowFileInformation
 //! (FileInformationService), SelectThemeAsync/ApplyTheme, SelectLanguageAsync, ShowAbout, OpenNexusFileHelp, OpenProgramHomepage.
 use super::*;
 use ndr::msgbox::{MB_ICONEXCLAMATION, MB_OK};
@@ -316,7 +316,6 @@ impl MenuCapabilities {
             }
             "shortcut" => self.ready && local && has,
             "explorerMenu" => self.ready && local && has,
-            "pasteShortcut" => self.ready && self.idle && local && self.system_paste,
             "copyFullPath" | "copyPathOnly" | "copyName" => {
                 self.ready && (has || t.focused_drive) && (self.filesystem || in_archive || remote)
             }
@@ -862,46 +861,6 @@ impl App {
                 &[&succeeded],
             ),
         );
-    }
-
-    /// C# PasteShortcutAsync (original miPasteAsShortcutClick 0x4340d4): on a local pane with an existing current folder, creates "name.ext.lnk" in clipboard file list
-    /// order (no target check, silently replaced), then relists. No notice.
-    pub(super) fn paste_shortcut_command(&mut self) {
-        let i = self.active;
-        let folder = self.command_directory(i);
-        if self.panes[i].archive.is_some() || !folder.is_dir() {
-            return;
-        }
-        let targets = (self.system.clipboard_files)();
-        if targets.is_empty() {
-            return;
-        }
-        let mut created = 0usize;
-        let mut failed = 0usize;
-        for target in &targets {
-            match (self.system.create_shortcut)(target, &folder) {
-                Ok(()) => created += 1,
-                Err(_) => failed += 1,
-            }
-        }
-        self.refresh(i);
-        if failed > 0 {
-            self.warning_notice(
-                "바로가기 일부 생성 실패",
-                "Some shortcuts could not be created",
-                format!("{created} succeeded · {failed} failed"),
-            );
-        } else if created > 0 {
-            self.completion_notice(
-                "바로가기 생성 완료",
-                "Shortcuts created",
-                if self.language == "ko" {
-                    format!("{created}개 바로가기 생성")
-                } else {
-                    format!("{created} shortcut(s) created")
-                },
-            );
-        }
     }
 
     /// C# GoToSystemFolderAsync/GoToDownloadsAsync: documents, pictures, music, videos and downloads use the SpecialFolderPaths setting (ExpandSetting)

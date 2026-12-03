@@ -325,7 +325,6 @@ Menu.miRefresh=&R. Frissítés
 Menu.miEditCopy=&C. Másolás
 Menu.miEditCut=&C. Kivágás
 Menu.miEditPaste=&V. Beillesztés
-Menu.miPasteAsShortcut=&S. Parancsikon beillesztése
 Menu.miCopyFullPath=&F. Teljes elérési út másolása
 Menu.miCopyFileName=&A. Fájlnév másolása
 Menu.miCopyPath=&R. Mappa elérési útjának másolása

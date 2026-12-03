@@ -306,7 +306,6 @@ Menu.miRefresh=&R. 새로 고침
 Menu.miEditCopy=&C. 복사
 Menu.miEditCut=&X. 잘라내기
 Menu.miEditPaste=&V. 붙여넣기
-Menu.miPasteAsShortcut=&S. 바로가기 붙여넣기
 Menu.miCopyFullPath=&F. 전체 경로 복사
 Menu.miCopyFileName=&A. 파일 이름 복사
 Menu.miCopyPath=&R. 폴더 경로 복사

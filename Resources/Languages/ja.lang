@@ -325,7 +325,6 @@ Menu.miRefresh=&R. 更新
 Menu.miEditCopy=&C. コピー
 Menu.miEditCut=&X. 切り取り
 Menu.miEditPaste=&V. 貼り付け
-Menu.miPasteAsShortcut=&S. ショートカットを貼り付け
 Menu.miCopyFullPath=&F. フルパスをコピー
 Menu.miCopyFileName=&A. ファイル名をコピー
 Menu.miCopyPath=&R. フォルダーパスをコピー

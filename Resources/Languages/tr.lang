@@ -327,7 +327,6 @@ Menu.miRefresh=&R. Yenile
 Menu.miEditCopy=&C. Kopyala
 Menu.miEditCut=&X. Kes
 Menu.miEditPaste=&V. Yapıştır
-Menu.miPasteAsShortcut=&S. Kısayolu yapıştır
 Menu.miCopyFullPath=&F. Tam yolu kopyala
 Menu.miCopyFileName=&A. Dosya adını kopyala
 Menu.miCopyPath=&R. Klasör yolunu kopyala

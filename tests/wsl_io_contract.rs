@@ -329,9 +329,14 @@ os.symlink(p/'outside',s/'link')"#,
         fsops::inspect_protected_delete_items(&[tree.clone(), base.join("outside")], &cancel)
             .unwrap();
     assert_eq!(
-        total, None,
-        "multiple roots must not publish an incomplete total"
+        total,
+        Some(2011),
+        "distinct sibling roots have disjoint complete counts"
     );
+    let (_, total) =
+        fsops::inspect_protected_delete_items(&[tree.clone(), tree.join("folder")], &cancel)
+            .unwrap();
+    assert_eq!(total, None, "overlapping roots must stay indeterminate");
     let (_, total) =
         fsops::inspect_protected_delete_items(&[base.join("missing-owned-path")], &cancel).unwrap();
     assert_eq!(total, None, "an incomplete scan must stay indeterminate");

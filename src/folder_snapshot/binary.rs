@@ -84,7 +84,40 @@ impl<W: Write> Encoder<W> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write(writer: impl Write, data: &DiskView<'_>, limit: usize) -> io::Result<()> {
+    write_iter(
+        writer,
+        data,
+        data.lines.len(),
+        data.lines.iter().copied(),
+        limit,
+    )
+}
+
+/// Stream the immutable preorder from existing copy-on-write pages.
+/// Retain the exact v4 byte format so unchanged v5 chunks remain reusable.
+pub(super) fn write_tree(
+    writer: impl Write,
+    data: &DiskView<'_>,
+    tree: &Tree,
+    count: usize,
+    limit: usize,
+) -> io::Result<()> {
+    let lines = std::iter::successors(tree.root, |&id| tree.next_any(id)).map(|id| {
+        let item = &tree.items[id];
+        (item.expanded, item.level, item.name.as_ref())
+    });
+    write_iter(writer, data, count, lines, limit)
+}
+
+fn write_iter<'a>(
+    writer: impl Write,
+    data: &DiskView<'_>,
+    line_count: usize,
+    lines: impl Iterator<Item = (bool, usize, &'a str)>,
+    limit: usize,
+) -> io::Result<()> {
     let mut out = Encoder {
         writer: io::BufWriter::with_capacity(
             64 * 1024,
@@ -118,13 +151,18 @@ pub(super) fn write(writer: impl Write, data: &DiskView<'_>, limit: usize) -> io
     out.byte(u8::from(data.complete))?;
     out.byte(u8::from(data.legacy_privileged_index))?;
     // The topology, coverage and proof sections are independently bounded.
-    out.count(data.lines.len(), MAX_NODES)?;
-    for &(expanded, level, name) in &data.lines {
-        if level > 99 {
+    out.count(line_count, MAX_NODES)?;
+    let mut written = 0;
+    for (expanded, level, name) in lines {
+        if level > 99 || written >= line_count {
             return Err(invalid());
         }
         out.byte(level as u8 | if expanded { 0x80 } else { 0 })?;
         out.text(name)?;
+        written += 1;
+    }
+    if written != line_count {
+        return Err(invalid());
     }
     out.count(data.known.len(), MAX_COVERED_PARENTS)?;
     for &id in &data.known {
@@ -675,4 +713,45 @@ mod tests {
             .collect();
         assert!(paths_for_proofs(&lines, &known, proofs, &cancel).is_none());
     }
+}
+
+#[test]
+fn streaming_topology_is_byte_identical_to_materialized_view() {
+    let root = PathBuf::from("D:\\");
+    let tree = Tree::from_owned_lines(vec![
+        (true, 0, root.to_string_lossy().into_owned()),
+        (true, 1, "alpha".into()),
+        (false, 2, "\u{d55c}\u{ae00}".into()),
+        (true, 1, "zulu".into()),
+    ])
+    .unwrap();
+    let lines = std::iter::successors(tree.root, |&id| tree.next_any(id))
+        .map(|id| {
+            let item = &tree.items[id];
+            (item.expanded, item.level, item.name.as_ref())
+        })
+        .collect::<Vec<_>>();
+    let count = lines.len();
+    let data = DiskView {
+        version: VERSION,
+        root: &root,
+        serial: None,
+        show_hidden: false,
+        excluded: vec![],
+        max_level: None,
+        root_identity: None,
+        cursor: None,
+        lines,
+        known: vec![0, 1, 3],
+        complete: false,
+        stamps: vec![],
+        legacy_privileged_index: false,
+    };
+    let mut reference = Vec::new();
+    write(&mut reference, &data, MAX_BYTES).unwrap();
+    let mut streamed = Vec::new();
+    write_tree(&mut streamed, &data, &tree, count, MAX_BYTES).unwrap();
+    assert_eq!(streamed, reference);
+    assert!(write_tree(Vec::new(), &data, &tree, count - 1, MAX_BYTES).is_err());
+    assert!(write_tree(Vec::new(), &data, &tree, count + 1, MAX_BYTES).is_err());
 }

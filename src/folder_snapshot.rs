@@ -679,6 +679,7 @@ struct DiskView<'a> {
     max_level: Option<usize>,
     root_identity: Option<folder_journal::Identity>,
     cursor: Option<&'a folder_journal::Cursor>,
+    #[cfg(test)]
     lines: Vec<(bool, usize, &'a str)>,
     known: Vec<usize>,
     complete: bool,
@@ -777,7 +778,7 @@ pub fn save(
         return Err("folder coverage exceeds limit".into());
     }
     let root = PathBuf::from(tree.items[tree.root.ok_or("missing root")?].name.as_ref());
-    let mut lines = Vec::with_capacity(tree.count());
+    let mut line_count = 0usize;
     let mut known = Vec::new();
     let mut stamps = Vec::new();
     let mut append_line = |i: usize, path: Option<&Path>| {
@@ -787,12 +788,12 @@ pub fn save(
             |set| set.contains(&i),
         );
         if covered {
-            known.push(lines.len());
+            known.push(line_count);
             if let Some(stamp) = path.and_then(|path| state.stamps.get(path)) {
-                stamps.push((lines.len(), stamp));
+                stamps.push((line_count, stamp));
             }
         }
-        lines.push((item.expanded, item.level, item.name.as_ref()));
+        line_count += 1;
     };
     if state.stamps.is_empty() {
         // Network snapshots without local proofs do not need full paths
@@ -820,7 +821,8 @@ pub fn save(
         max_level: options.max_level,
         root_identity: state.root_identity,
         cursor: state.cursor.as_ref(),
-        lines,
+        #[cfg(test)]
+        lines: Vec::new(),
         known,
         complete: partial.is_none(),
         stamps,
@@ -828,13 +830,16 @@ pub fn save(
     };
     let current = file(legacy);
     crate::cache::prepare(current.parent().ok_or("invalid cache path")?)?;
-    if data.lines.len() >= chunks::MIN_TREE_NODES || chunks::is_manifest(&current) {
+    if line_count >= chunks::MIN_TREE_NODES || chunks::is_manifest(&current) {
         let manifest = segmented_file(legacy);
-        chunks::save(&manifest, |writer| binary::write(writer, &data, MAX_BYTES)).map(|_| ())
+        chunks::save(&manifest, |writer| {
+            binary::write_tree(writer, &data, tree, line_count, MAX_BYTES)
+        })
+        .map(|_| ())
     } else {
         crate::fsops::ensure_plain_path(&current)?;
         crate::settings::atomic_write_with(&current, |writer| {
-            binary::write(writer, &data, MAX_BYTES)
+            binary::write_tree(writer, &data, tree, line_count, MAX_BYTES)
         })
     }
 }

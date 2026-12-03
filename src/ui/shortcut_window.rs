@@ -113,7 +113,7 @@ impl App {
                 return map.clone();
             }
         }
-        let map = Arc::new(compat::ShortcutMap::parse(custom));
+        let map = Arc::new(compat::ShortcutMap::parse_current(custom));
         *cache = Some((custom.map(str::to_owned), map.clone()));
         map
     }
@@ -122,12 +122,16 @@ impl App {
     }
 
     fn main_form_raw(language: &compat::Language) -> impl Fn(&str) -> Option<String> + '_ {
-        move |key: &str| {
-            if key == "Menu.miNDRCreateVault" {
-                language.raw("NDRVault.MenuCreate")
-            } else {
-                language.raw(&format!("formMain.{key}"))
-            }
+        move |key: &str| match key {
+            "Menu.miNDRCreateVault" => language.raw("NDRVault.MenuCreate"),
+            "Menu.miNDRVaultCompact" => language.raw("NDR.UI_VAULT_COMPACT_MENU"),
+            "Menu.miArcProperties" => language.raw("NDR.OP_ARCHIVE_ARCHIVE_PROPERTIES"),
+            "Menu.miArcInstall" => Some(language.text(
+                "NDR.UI_TOOLS_ARCHIVE_INSTALL_SELECT",
+                "Select an archive to install.",
+            )),
+            "Menu.miCRC" | "Menu.miMD5" | "Menu.miSHA1" => language.raw("formMain.Menu.miChecksum"),
+            _ => language.raw(&format!("formMain.{key}")),
         }
     }
 
@@ -458,6 +462,18 @@ impl App {
                                     key,
                                     key_color,
                                 );
+                                if state.cache_map.as_ref().is_some_and(|map| {
+                                    map.resolve(compat::text_to_shortcut(&row.key_text))
+                                        .is_none_or(|name| !name.eq_ignore_ascii_case(&row.name))
+                                }) {
+                                    painter.line_segment(
+                                        [
+                                            key_rect.left_center() + egui::vec2(3.0, 0.0),
+                                            key_rect.right_center() - egui::vec2(3.0, 0.0),
+                                        ],
+                                        egui::Stroke::new(1.0_f32, key_color),
+                                    );
+                                }
                             }
                             let response = response.on_hover_text(if row.key_text.is_empty() {
                                 row.caption.clone()

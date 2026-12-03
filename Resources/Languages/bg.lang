@@ -317,7 +317,6 @@ menu.micopyfilename=&A. Копирай името на файла
 menu.micopyfullpath=&F. Копирай пълния път
 menu.micopypath=&R. Копирай пътя на папката
 menu.miemptyrecyclebin=&E. Изпразни кошчето
-menu.mipasteasshortcut=&S. Постави пряк път
 menu.mirestorelastsel=&Q. Възстанови предишния избор
 menu.mishowdrivebuttons=&I. Показвай бутоните за устройства
 menu.mishowfolders=&O. Показвай папки в списъка

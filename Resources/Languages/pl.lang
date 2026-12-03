@@ -327,7 +327,6 @@ Menu.miRefresh=&R. Odśwież
 Menu.miEditCopy=&C. Kopiuj
 Menu.miEditCut=&X. Wytnij
 Menu.miEditPaste=&V. Wklej
-Menu.miPasteAsShortcut=&S. Wklej skrót
 Menu.miCopyFullPath=&F. Kopiuj pełną ścieżkę
 Menu.miCopyFileName=&A. Kopiuj nazwę pliku
 Menu.miCopyPath=&R. Kopiuj ścieżkę folderu

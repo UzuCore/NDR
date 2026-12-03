@@ -43,6 +43,10 @@ struct Postings {
     buckets: Vec<Option<Vec<u32>>>,
     bytes: usize,
     limit: usize,
+    // Leading grams already omitted for saturation can never become
+    // useful again in this build. Adjacent sorted names often share them.
+    saturated_prefix: [u8; 32],
+    prefix_len: usize,
 }
 impl Postings {
     fn new(bytes: usize, len: usize) -> Self {
@@ -50,6 +54,8 @@ impl Postings {
             buckets: (0..BUCKETS).map(|_| Some(Vec::new())).collect(),
             bytes,
             limit: (len / 8).clamp(4096, 32768),
+            saturated_prefix: [0; 32],
+            prefix_len: 0,
         }
     }
     fn add(&mut self, tree: &Tree, i: usize, lower: &mut String) -> Option<()> {
@@ -68,26 +74,64 @@ impl Postings {
             unicode = name.to_lowercase();
             unicode.as_str()
         };
-        let id = u32::try_from(i).ok()?;
-        for gram in name.as_bytes().windows(3) {
-            let slot = &mut self.buckets[bucket(gram)];
-            let Some(list) = slot.as_mut() else {
-                continue;
-            };
-            if list.last() == Some(&id) {
-                continue;
-            }
-            let old = list.capacity();
-            list.push(id);
+        self.add_name(name.as_bytes(), u32::try_from(i).ok()?)
+    }
+
+    /// Return whether this bucket has been deliberately omitted. Neither
+    /// collisions nor saturation may remove an ID from a retained list.
+    #[inline]
+    fn append_bucket(&mut self, b: usize, id: u32) -> Option<bool> {
+        let slot = &mut self.buckets[b];
+        let Some(list) = slot.as_mut() else {
+            return Some(true);
+        };
+        if list.last() == Some(&id) {
+            return Some(false);
+        }
+        let old = list.capacity();
+        list.push(id);
+        self.bytes = self
+            .bytes
+            .checked_add((list.capacity() - old) * std::mem::size_of::<u32>())?;
+        if list.len() > self.limit || self.bytes > MAX_BYTES {
             self.bytes = self
                 .bytes
-                .checked_add((list.capacity() - old) * std::mem::size_of::<u32>())?;
-            if list.len() > self.limit || self.bytes > MAX_BYTES {
-                self.bytes = self
-                    .bytes
-                    .saturating_sub(list.capacity() * std::mem::size_of::<u32>());
-                *slot = None;
+                .saturating_sub(list.capacity() * std::mem::size_of::<u32>());
+            *slot = None;
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    fn add_name(&mut self, bytes: &[u8], id: u32) -> Option<()> {
+        // A cached prefix is used ONLY for an exact byte match. Preserve
+        // the two-byte overlap so grams across its boundary are indexed.
+        let skip = if self.prefix_len >= 3
+            && bytes.starts_with(&self.saturated_prefix[..self.prefix_len])
+        {
+            self.prefix_len - 2
+        } else {
+            0
+        };
+        let mut grams = bytes[skip..].windows(3);
+        let mut omitted = skip;
+        for gram in grams.by_ref() {
+            if !self.append_bucket(bucket(gram), id)? {
+                break;
             }
+            omitted += 1;
+        }
+        if omitted > 0 {
+            let len = (omitted + 2)
+                .min(self.saturated_prefix.len())
+                .min(bytes.len());
+            if len > skip + 2 {
+                self.saturated_prefix[..len].copy_from_slice(&bytes[..len]);
+                self.prefix_len = len;
+            }
+        }
+        for gram in grams {
+            self.append_bucket(bucket(gram), id)?;
         }
         Some(())
     }
@@ -386,6 +430,33 @@ impl NameIndexJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saturated_prefix_reuse_matches_unoptimized_postings() {
+        let mut optimized = Postings::new(0, 8192);
+        let mut reference = Postings::new(0, 8192);
+        optimized.limit = 17;
+        reference.limit = 17;
+        for id in 0..4000u32 {
+            // Repeated prefixes, suffix boundary, Unicode and very short names.
+            let name = match id % 11 {
+                0 => format!("unrelated-{id:08}"),
+                1 => format!("folder-{}-suffix", id % 300),
+                2 => format!("folder-long-shared-prefix-{:08}", id),
+                3 => format!("folder-\u{d55c}\u{ae00}-{id}"),
+                4 => String::from(""),
+                5 => String::from("ab"),
+                _ => format!("folder-00000{:03}", id % 300),
+            };
+            optimized.add_name(name.as_bytes(), id).unwrap();
+            for gram in name.as_bytes().windows(3) {
+                reference.append_bucket(bucket(gram), id).unwrap();
+            }
+        }
+        assert_eq!(optimized.buckets, reference.buckets);
+        assert_eq!(optimized.bytes, reference.bytes);
+        assert!(optimized.prefix_len >= 3);
+    }
+
     #[test]
     #[ignore = "explicit million-folder index benchmark"]
     fn million_folder_index_candidate_benchmark() {

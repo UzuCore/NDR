@@ -179,13 +179,6 @@ const TABLE: &[(&str, &str, &str, &str, &str)] = &[
         "shortcut",
     ),
     (
-        "legacyPasteShortcut",
-        "바로 가기로 붙여넣기",
-        PANEL,
-        "Ctrl+Shift+V",
-        "pasteShortcut",
-    ),
-    (
         "legacyRestoreSelection",
         "마지막 선택 복구",
         PANEL,

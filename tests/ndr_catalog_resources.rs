@@ -265,7 +265,6 @@ fn every_locale_has_primary_dynamic_error_and_menu_captions() {
         "miHelp",
         "miHomePage",
         "miNetwork",
-        "miPasteAsShortcut",
         "miRestoreLastSel",
         "miSelectSameExt",
         "miSelectSameName",

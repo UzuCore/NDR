@@ -5618,8 +5618,8 @@ fn main_menu_items_follow_the_tfmain_dfm() {
     let expected = [
         "miOpen miParameterOpen miOpenAllSelectedFiles - miCopyTo miMoveTo - miDelete miShred - miRename miAdvRename miChangeAttributes - miCalculateSelectedFolderSize - miProperties miDescription - miCreateEmptyFile miShortcutOnDesktop - miChecksum - miExit",
         // The existing NDR-specific vault item now has an editable original-style ID.
-        "miFolderTree miFavorites - miNewFolder miNDRCreateVault - miHistoryBack miHistoryForward - miToParent miToRoot miToLastDest - miNetwork - miSetWorkFolder+miGoToWorkFolder - miRefresh",
-        "miEditCopy miEditCut miEditPaste miPasteAsShortcut - miCopyFullPath miCopyFileName miCopyPath - miSelect miSelectAll miInvertSelection miAdvSelect miAdvDeselect - miRestoreLastSel miSelectSameExt miSelectSameName - miFind miFindNext",
+        "miFolderTree miFavorites - miNewFolder miNDRCreateVault miNDRVaultCompact - miHistoryBack miHistoryForward - miToParent miToRoot miToLastDest - miNetwork - miSetWorkFolder+miGoToWorkFolder - miRefresh",
+        "miEditCopy miEditCut miEditPaste - miCopyFullPath miCopyFileName miCopyPath - miSelect miSelectAll miInvertSelection miAdvSelect miAdvDeselect - miRestoreLastSel miSelectSameExt miSelectSameName - miFind miFindNext",
         "miLanguage miSkin ndrToolbarDesign - miDualView miShowFolders - miViewToolbar miViewFindResult miViewVertBar miViewButtonBar - miShowDriveButtons miViewFolderInfoBar miViewFileInfoBar - miNewTab - miListStyle miColumn - miSortBy miFilter - miShowHidden",
         "miToDesktop miToDocuments miToPictures miToMusic miToVideos miToDownloads - miControlPanel miAddRemoveProg - miRecycleBin miEmptyRecycleBin - miCommandLine",
         "miArcAdd - miArcExtract miArcExtractToCurr miArcExtractAuto",

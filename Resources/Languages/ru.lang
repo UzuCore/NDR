@@ -330,7 +330,6 @@ Menu.miRefresh=&R. Обновить
 Menu.miEditCopy=&C. Копировать
 Menu.miEditCut=&X. Вырезать
 Menu.miEditPaste=&V. Вставить
-Menu.miPasteAsShortcut=&S. Вставить ярлык
 Menu.miCopyFullPath=&F. Копировать полный путь
 Menu.miCopyFileName=&A. Копировать имя файла
 Menu.miCopyPath=&R. Копировать путь к папке

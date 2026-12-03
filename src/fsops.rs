@@ -412,6 +412,7 @@ pub fn run_with_locale(
         skipped_count: 0,
         wsl_single_root_totals: false,
         inventory: None,
+        published_inventory: None,
     };
     let result = (|| -> Result<(), String> {
         check_cancel(&j.cancel)?;
@@ -1777,6 +1778,17 @@ mod tests {
         assert!(
             discovery.pending > 0,
             "the first transfer starts before the other branch is scanned"
+        );
+        let snapshots: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Inventory(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            snapshots.windows(2).all(|pair| pair[0] != pair[1]),
+            "duplicate inventory events"
         );
         let final_inventory = events
             .iter()
@@ -3717,6 +3729,7 @@ struct Job {
     // Native preflight counts are operation-wide only for a single selected root.
     wsl_single_root_totals: bool,
     inventory: Option<WorkInventory>,
+    published_inventory: Option<WorkInventory>,
     files: u64,
     bytes: u64,
     // One case-folded lookup per file instead of scanning every description
@@ -3943,9 +3956,12 @@ impl Job {
         }
     }
 
-    fn publish_inventory(&self) {
-        if let Some(inventory) = self.inventory {
+    fn publish_inventory(&mut self) {
+        if let Some(inventory) = self.inventory
+            && self.published_inventory != Some(inventory)
+        {
             let _ = self.events.send(Event::Inventory(inventory));
+            self.published_inventory = Some(inventory);
         }
     }
 
@@ -4222,6 +4238,7 @@ impl Job {
             // C# CopyDirectoryAsync: subfolders first, then files.
             let mut directories = Vec::new();
             let mut files = Vec::new();
+            let mut discovered = WorkInventory::default();
             for item in fs::read_dir(s).map_err(|e| e.to_string())? {
                 self.check()?;
                 let item = item.map_err(|e| e.to_string())?;
@@ -4237,6 +4254,9 @@ impl Job {
                     .as_ref()
                     .filter(|m| m.is_file() && !is_reparse(m))
                     .map_or(InventoryEntry::Unknown, |m| InventoryEntry::File(m.len()));
+                if self.inventory.is_some() {
+                    discovered.add(entry);
+                }
                 if directory {
                     directories.push((name, entry));
                 } else {
@@ -4249,9 +4269,9 @@ impl Job {
             self.resolve_inventory(ticket, 0, 0);
             if let Some(inventory) = self.inventory.as_mut() {
                 inventory.expanded = inventory.expanded.saturating_add(1);
-                for (_, entry) in directories.iter().chain(&files) {
-                    inventory.add(*entry);
-                }
+                inventory.files = inventory.files.saturating_add(discovered.files);
+                inventory.bytes = inventory.bytes.saturating_add(discovered.bytes);
+                inventory.pending = inventory.pending.saturating_add(discovered.pending);
             }
             let count = directories.len() + files.len();
             for (index, (name, entry)) in directories.into_iter().chain(files).enumerate() {
@@ -6216,6 +6236,7 @@ mod optimized_delete_tests {
                 skipped_count: 0,
                 wsl_single_root_totals: false,
                 inventory: None,
+                published_inventory: None,
             };
             let start = Instant::now();
             let result =
@@ -6420,6 +6441,7 @@ mod optimized_delete_tests {
             skipped_count: 0,
             wsl_single_root_totals: false,
             inventory: None,
+            published_inventory: None,
         };
         let start = Instant::now();
         assert!(

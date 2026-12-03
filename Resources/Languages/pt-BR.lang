@@ -325,7 +325,6 @@ Menu.miRefresh=&R. Atualizar
 Menu.miEditCopy=&C. Copiar
 Menu.miEditCut=&X. Recortar
 Menu.miEditPaste=&V. Colar
-Menu.miPasteAsShortcut=&S. Colar atalho
 Menu.miCopyFullPath=&F. Copiar caminho completo
 Menu.miCopyFileName=&A. Copiar nome do arquivo
 Menu.miCopyPath=&R. Copiar caminho da pasta

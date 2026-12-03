@@ -120,7 +120,7 @@ def regular_metadata(fd, info):
         raise Decline('Extended metadata requires compatibility path')
 
 
-def inspect(parent, name, chain, mount, depth, descriptions):
+def inspect(parent, name, chain, mount, depth, descriptions, listed=None):
     # Read-only preflight: reject special/reparse entries, cross-mount trees,
     # and metadata that the new fast path does not promise to reproduce.
     global compat_required, prepared_entries, preflight_at, prepared_files, prepared_bytes
@@ -132,9 +132,17 @@ def inspect(parent, name, chain, mount, depth, descriptions):
         send('preparing', entries=prepared_entries)
     if depth > 256:
         raise OSError('Directory nesting exceeds 256')
-    verify(chain)
-    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    # Directory entries come from the already-open, identity-checked
+    # directory descriptor. Only the read-only preflight may reuse their
+    # stat data. Every file is still opened no-follow and signature checked,
+    # and the directory ancestry is rechecked after enumeration.
+    info = listed
+    if info is None:
+        verify(chain)
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if stat.S_ISDIR(info.st_mode):
+        if listed is not None:
+            verify(chain)
         fd = open_dir(parent, name, info, mount)
         try:
             try:
@@ -147,7 +155,10 @@ def inspect(parent, name, chain, mount, depth, descriptions):
                     child = entry.name
                     if descriptions and child.lower() in ('descript.dat', 'descript.ion'):
                         compat_required = 'NDR description metadata requires compatibility path'
-                    inspect(fd, child, inside, mount, depth + 1, descriptions)
+                    check()
+                    inspect(fd, child, inside, mount, depth + 1, descriptions,
+                            entry.stat(follow_symlinks=False))
+            verify(inside)
             if signature(os.fstat(fd)) != signature(info):
                 raise OSError('Source directory changed during preparation')
         finally:

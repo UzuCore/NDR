@@ -102,6 +102,13 @@ pub(super) fn lock(folder: &Path, cancel: &AtomicBool) -> io::Result<fs::File> {
     unreachable!()
 }
 fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    read_bounded_into(path, limit, &mut data)?;
+    Ok(data)
+}
+/// Reuse a bounded buffer across chunks while retaining the same no-follow
+/// open, size checks, and full read. Never trust a filename hash alone.
+fn read_bounded_into(path: &Path, limit: usize, data: &mut Vec<u8>) -> io::Result<()> {
     plain(path)?;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -112,12 +119,13 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     if !meta.is_file() || meta.file_attributes() & 0x400 != 0 || len > limit {
         return Err(invalid());
     }
-    let mut data = Vec::with_capacity(len);
-    file.take((limit + 1) as u64).read_to_end(&mut data)?;
+    data.clear();
+    data.reserve(len);
+    file.take((limit + 1) as u64).read_to_end(data)?;
     if data.len() != len {
         return Err(invalid());
     }
-    Ok(data)
+    Ok(())
 }
 impl Manifest {
     fn encode(&self) -> Vec<u8> {
@@ -216,6 +224,7 @@ pub(super) struct Written {
 struct Writer<'a> {
     dir: &'a Path,
     buffer: Vec<u8>,
+    scratch: Vec<u8>,
     hash: u64,
     len: usize,
     parts: Vec<Part>,
@@ -231,8 +240,8 @@ impl Writer<'_> {
         }
         let d = digest(&self.buffer);
         let target = self.dir.join(hex_name(&d));
-        let same = match read_bounded(&target, MAX_PART) {
-            Ok(old) => old == self.buffer,
+        let same = match read_bounded_into(&target, MAX_PART, &mut self.scratch) {
+            Ok(()) => self.scratch == self.buffer,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 plain(&target)?;
@@ -343,6 +352,7 @@ pub(super) fn save(
     let mut writer = Writer {
         dir: &dir,
         buffer: Vec::with_capacity(MAX_PART),
+        scratch: Vec::new(),
         hash: 0,
         len: 0,
         parts: Vec::new(),
@@ -380,6 +390,7 @@ pub(super) struct PayloadReader<'a> {
     current: io::Cursor<Vec<u8>>,
     len: usize,
     loaded: usize,
+    failed: bool,
     crc: crc32fast::Hasher,
     cancel: &'a AtomicBool,
 }
@@ -396,6 +407,7 @@ impl<'a> PayloadReader<'a> {
             current: io::Cursor::new(Vec::new()),
             len: manifest.len,
             loaded: 0,
+            failed: false,
             crc: crc32fast::Hasher::new(),
             cancel,
         })
@@ -404,6 +416,14 @@ impl<'a> PayloadReader<'a> {
         self.len
     }
     pub(super) fn read_name(&mut self, len: usize) -> Option<Arc<str>> {
+        if self.failed {
+            return None;
+        }
+        // A name starting exactly on a chunk boundary is still contiguous
+        // in the next chunk. Avoid a temporary allocation in that case.
+        if len != 0 && self.current.position() == self.current.get_ref().len() as u64 {
+            self.load_next().ok()?;
+        }
         let start = usize::try_from(self.current.position()).ok()?;
         let end = start.checked_add(len)?;
         if let Some(bytes) = self.current.get_ref().get(start..end) {
@@ -419,7 +439,8 @@ impl<'a> PayloadReader<'a> {
     pub(super) fn finish_crc(mut self) -> Option<()> {
         let mut expected = [0; 4];
         self.read_exact(&mut expected).ok()?;
-        if self.loaded != self.len
+        if self.failed
+            || self.loaded != self.len
             || self.current.position() != self.current.get_ref().len() as u64
             || self.parts.len() != 0
             || self.cancel.load(Ordering::Relaxed)
@@ -429,30 +450,45 @@ impl<'a> PayloadReader<'a> {
         (self.crc.finalize() == u32::from_le_bytes(expected)).then_some(())
     }
 }
+impl PayloadReader<'_> {
+    fn load_next(&mut self) -> io::Result<bool> {
+        if self.failed {
+            return Err(invalid());
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::other("coverage cancelled"));
+        }
+        let Some(p) = self.parts.next() else {
+            return Ok(false);
+        };
+        self.failed = true;
+        let chunk = self.current.get_mut();
+        read_bounded_into(&self.dir.join(hex_name(&p.digest)), p.len as usize, chunk)?;
+        if chunk.len() != p.len as usize || digest(chunk) != p.digest {
+            return Err(invalid());
+        }
+        self.failed = false;
+        let body = self
+            .len
+            .saturating_sub(4)
+            .saturating_sub(self.loaded)
+            .min(chunk.len());
+        self.crc.update(&chunk[..body]);
+        self.loaded += chunk.len();
+        self.current.set_position(0);
+        Ok(true)
+    }
+}
 impl io::Read for PayloadReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.current.position() == self.current.get_ref().len() as u64 {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::other("coverage cancelled"));
-            }
-            let Some(p) = self.parts.next() else {
-                return Ok(0);
-            };
-            let chunk = read_bounded(&self.dir.join(hex_name(&p.digest)), p.len as usize)?;
-            if chunk.len() != p.len as usize || digest(&chunk) != p.digest {
-                return Err(invalid());
-            }
-            let body = self
-                .len
-                .saturating_sub(4)
-                .saturating_sub(self.loaded)
-                .min(chunk.len());
-            self.crc.update(&chunk[..body]);
-            self.loaded += chunk.len();
-            self.current = io::Cursor::new(chunk);
+        if self.failed {
+            return Err(invalid());
+        }
+        if self.current.position() == self.current.get_ref().len() as u64 && !self.load_next()? {
+            return Ok(0);
         }
         self.current.read(buf)
     }
@@ -464,11 +500,12 @@ pub(super) fn read(path: &Path, cancel: &AtomicBool) -> Option<Vec<u8>> {
     let dir = parts_dir(path);
     plain(&dir).ok()?;
     let mut bytes = Vec::with_capacity(manifest.len);
+    let mut chunk = Vec::new();
     for p in manifest.parts {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let chunk = read_bounded(&dir.join(hex_name(&p.digest)), p.len as usize).ok()?;
+        read_bounded_into(&dir.join(hex_name(&p.digest)), p.len as usize, &mut chunk).ok()?;
         if chunk.len() != p.len as usize || digest(&chunk) != p.digest {
             return None;
         }
@@ -631,6 +668,54 @@ mod tests {
         }
         fs::remove_dir_all(owned).unwrap();
     }
+    #[test]
+    fn streaming_reader_reuses_buffer_and_poisoned_parts_cannot_be_skipped() {
+        let owned = fixture();
+        let file = owned.join("tree.coverage-v5");
+        let cancel = AtomicBool::new(false);
+        // Repeated bytes form equal-size chunks. Supply a valid payload CRC.
+        let mut data = vec![b'a'; MAX_PART * 3];
+        let crc = crc32fast::hash(&data);
+        data.extend_from_slice(&crc.to_le_bytes());
+        save(&file, |w| w.write_all(&data)).unwrap();
+        let manifest = Manifest::decode(&fs::read(&file).unwrap()).unwrap();
+        assert!(manifest.parts.len() >= 2);
+        {
+            let mut reader = PayloadReader::open(&file, &cancel).unwrap();
+            let first = manifest.parts[0].len as usize;
+            let mut bytes = vec![0u8; first];
+            reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, data[..first]);
+            let buffer = reader.current.get_ref().as_ptr();
+            let capacity = reader.current.get_ref().capacity();
+            // Name starts at the chunk boundary; decode directly into Arc.
+            let name = reader.read_name(8).unwrap();
+            assert_eq!(&*name, "aaaaaaaa");
+            if manifest.parts[1].len as usize <= capacity {
+                assert_eq!(reader.current.get_ref().as_ptr(), buffer);
+            }
+            let mut rest = vec![0u8; data.len() - 4 - first - 8];
+            reader.read_exact(&mut rest).unwrap();
+            assert_eq!(rest, data[first + 8..data.len() - 4]);
+            reader.finish_crc().unwrap();
+        }
+        // Corruption must not advance to later parts even if the caller
+        // retries a read or asks for a directly borrowed name.
+        let part = &manifest.parts[0];
+        let path = parts_dir(&file).join(hex_name(&part.digest));
+        let mut corrupt = fs::read(&path).unwrap();
+        corrupt[0] ^= 1;
+        fs::write(&path, corrupt).unwrap();
+        {
+            let mut reader = PayloadReader::open(&file, &cancel).unwrap();
+            assert!(reader.read(&mut [0; 1]).is_err());
+            assert!(reader.read(&mut [0; 1]).is_err());
+            assert!(reader.read_name(1).is_none());
+            assert!(reader.finish_crc().is_none());
+        }
+        fs::remove_dir_all(owned).unwrap();
+    }
+
     #[test]
     fn changed_chunks_only_and_atomic_manifest_on_failed_save() {
         let owned = fixture();

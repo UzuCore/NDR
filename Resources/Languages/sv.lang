@@ -325,7 +325,6 @@ Menu.miRefresh=&R. Uppdatera
 Menu.miEditCopy=&C. Kopiera
 Menu.miEditCut=&X. Klipp ut
 Menu.miEditPaste=&V. Klistra in
-Menu.miPasteAsShortcut=&S. Klistra in genväg
 Menu.miCopyFullPath=&F. Kopiera fullständig sökväg
 Menu.miCopyFileName=&A. Kopiera filnamn
 Menu.miCopyPath=&R. Kopiera mappsökväg

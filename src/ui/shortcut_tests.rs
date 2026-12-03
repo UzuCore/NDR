@@ -686,6 +686,102 @@ fn removed_compare_shortcut_does_not_shadow_existing_bindings() {
 }
 
 #[test]
+fn removed_paste_shortcut_is_not_exported_or_resolved() {
+    let mut keys = compat::ShortcutMap::parse(Some(
+        "NEXUSFILESHORTCUT1.0\r\nmiPasteAsShortcut=Ctrl+V\r\nMIPASTEASSHORTCUT=Ctrl+Shift+V\r\nlegacyPasteShortcut=Ctrl+K\r\nmiEditPaste=Ctrl+V\r\n",
+    ));
+    let text = keys.to_text().to_ascii_lowercase();
+    assert!(!text.contains("mipasteasshortcut"));
+    assert!(!text.contains("legacypasteshortcut"));
+    assert_eq!(
+        keys.resolve(compat::text_to_shortcut("Ctrl+V")).as_deref(),
+        Some("miEditPaste")
+    );
+    assert!(
+        keys.resolve(compat::text_to_shortcut("Ctrl+Shift+V"))
+            .is_none()
+    );
+    assert!(
+        keys.set_binding("miPasteAsShortcut", "Ctrl+Shift+V")
+            .is_err()
+    );
+    assert!(
+        compat::ShortcutMap::parse(None)
+            .effective_menu_text("miPasteAsShortcut")
+            .is_empty()
+    );
+    assert!(
+        ndr::shortcut_bindings::definitions()
+            .iter()
+            .all(|d| d.action != "pasteShortcut")
+    );
+}
+
+#[test]
+fn current_f12_catalog_preserves_valid_keys_and_excludes_obsolete_commands() {
+    let (root, _ctx, mut app) = fixture("current-shortcut-catalog", "en");
+    app.settings.set_text("OriginalShortcutMapText",
+        "NEXUSFILESHORTCUT1.0\r\nmiCleanupDisk=Ctrl+Shift+Y\r\nmiEmail=Alt+F11\r\nmiPasteAsShortcut=Ctrl+V\r\nmiEditPaste=Ctrl+V\r\nmiOpen=F3\r\nMIOPEN=Ctrl+Shift+Y\r\nmiCRC=Ctrl+Shift+G\r\nDelete=Shift+Delete\r\nDelete=Shift+Alt+D\r\nQA_UNKNOWN=Ctrl+K\r\n");
+    let map = app.shortcut_map();
+    let rows = app.shortcut_rows("");
+    for name in [
+        "miCleanupDisk",
+        "miEmail",
+        "miPasteAsShortcut",
+        "QA_UNKNOWN",
+        "miMD5",
+        "miSHA1",
+    ] {
+        assert!(
+            rows.iter().all(|row| !row.name.eq_ignore_ascii_case(name)),
+            "{name}"
+        );
+    }
+    for name in [
+        "miChecksum",
+        "miShortcut",
+        "miHelp",
+        "miNDRCreateVault",
+        "miNDRVaultCompact",
+        "mipCompressEach",
+        "mipExtractEach",
+        "miSearchFile",
+        "miArcProperties",
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row.name == name && row.caption != name),
+            "{name}"
+        );
+    }
+    assert_eq!(rows.iter().filter(|row| row.name == "miOpen").count(), 1);
+    assert_eq!(map.effective_menu_text("miOpen"), "Ctrl+Shift+Y");
+    assert_eq!(
+        map.resolve(compat::text_to_shortcut("Ctrl+V")).as_deref(),
+        Some("miEditPaste")
+    );
+    assert_eq!(
+        map.resolve(compat::text_to_shortcut("Ctrl+Shift+Y"))
+            .as_deref(),
+        Some("miOpen")
+    );
+    assert_eq!(
+        map.resolve(compat::text_to_shortcut("Shift+Alt+D"))
+            .as_deref(),
+        Some("Delete")
+    );
+    assert_eq!(
+        rows.iter().find(|row| row.name == "miCRC").unwrap().caption,
+        rows.iter()
+            .find(|row| row.name == "miChecksum")
+            .unwrap()
+            .caption
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn shortcut_creation_keys_and_menu_accelerators_are_updated() {
     let keys = compat::ShortcutMap::parse(None);
     let resolved = |gesture: &str| keys.resolve(compat::text_to_shortcut(gesture));
@@ -905,7 +1001,6 @@ fn responsive_menu_inside_writable_and_readonly_archives() {
         "advancedRename",
         "archiveAdd",
         "calculateFolderSize",
-        "pasteShortcut",
         "newVault",
     ] {
         assert!(!enabled(&app, id), "ZIP cannot run {id}");

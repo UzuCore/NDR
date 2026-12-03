@@ -1352,6 +1352,22 @@ impl Client {
             }
         }
     }
+    /// Validate the remote directory immediately before enumerating it.
+    /// The SFTP timestamp query already performs the authoritative lstat;
+    /// asking remote_entry first would repeat the same network round trip.
+    fn checked_directory_times(&mut self, remote: &str) -> Result<Option<(i64, i64)>, String> {
+        if matches!(self.backend()?, Backend::Ftp(_)) {
+            let current = self
+                .remote_entry(remote)?
+                .ok_or("Remote directory disappeared during transfer")?;
+            if current.is_symlink || !current.is_dir {
+                return Err("Remote directory changed type during transfer".into());
+            }
+            Ok(None)
+        } else {
+            self.directory_times(remote)
+        }
+    }
     fn preserve_local_directory_times(
         &mut self,
         path: &Path,
@@ -1893,13 +1909,7 @@ impl Client {
         let (mut bytes, mut files) = (0u64, 0u64);
         while let Some((remote, destination)) = stack.pop() {
             check_cancel(cancel)?;
-            let current = self
-                .remote_entry(&remote)?
-                .ok_or("Remote directory disappeared during transfer")?;
-            if current.is_symlink || !current.is_dir {
-                return Err("Remote directory changed type during transfer".into());
-            }
-            if let Some(times) = self.directory_times(&remote)? {
+            if let Some(times) = self.checked_directory_times(&remote)? {
                 directory_times.push((destination.clone(), times));
             }
             for entry in self.list_nofollow(&remote)? {

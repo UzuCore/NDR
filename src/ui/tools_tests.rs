@@ -2064,7 +2064,6 @@ fn function_key_parameter_prompt_follows_csharp() {
 thread_local! {
     static SHORTCUT_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static LINKS: RefCell<Vec<(PathBuf, PathBuf)>> = const { RefCell::new(Vec::new()) };
-    static CLIP: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 fn shortcut_dir() -> Option<PathBuf> {
     SHORTCUT_DIR.with(|d| d.borrow().clone())
@@ -2082,10 +2081,6 @@ fn reject_link(_: &Path, _: &Path) -> Result<(), String> {
 fn links() -> Vec<(PathBuf, PathBuf)> {
     LINKS.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
-fn clip() -> Vec<PathBuf> {
-    CLIP.with(|c| c.borrow().clone())
-}
-
 #[test]
 fn desktop_shortcut_reports_failure_and_creates_real_link() {
     let (root, _ctx, mut app) = fixture("desktop-real-link", "ko");
@@ -2186,7 +2181,6 @@ fn system_commands_follow_csharp() {
     let (left, right) = (root.join("left"), root.join("right"));
     app.system.shortcut_folder = shortcut_dir;
     app.system.create_shortcut = record_link;
-    app.system.clipboard_files = clip;
     let index = |app: &App, name: &str| {
         app.panes[0]
             .entries
@@ -2228,21 +2222,6 @@ fn system_commands_follow_csharp() {
         "desktop shortcut completion must create a toast"
     );
     app.msgboxes.clear();
-    // PasteShortcutAsync: clipboard order, into the current folder.
-    CLIP.with(|c| *c.borrow_mut() = vec![right.clone(), left.join("gamma.log")]);
-    app.dispatch("pasteShortcut", &ctx);
-    assert_eq!(
-        app.completion_toasts.entries.len(),
-        2,
-        "shortcut paste must add its own toast"
-    );
-    assert_eq!(
-        links(),
-        vec![
-            (right.clone(), left.clone()),
-            (left.join("gamma.log"), left.clone())
-        ]
-    );
     // OpenAllSelectedFilesAsync: every marked item through the shell in the current folder; .exe goes to the history.
     fs::write(left.join("tool.exe"), b"MZ").unwrap();
     app.refresh(0);

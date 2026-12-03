@@ -327,7 +327,6 @@ Menu.miRefresh=&R. 重新整理
 Menu.miEditCopy=&C. 複製
 Menu.miEditCut=&X. 剪下
 Menu.miEditPaste=&V. 貼上
-Menu.miPasteAsShortcut=&S. 貼上捷徑
 Menu.miCopyFullPath=&F. 複製完整路徑
 Menu.miCopyFileName=&A. 複製檔案名稱
 Menu.miCopyPath=&R. 複製資料夾路徑

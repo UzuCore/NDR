@@ -325,7 +325,6 @@ Menu.miRefresh=&R. Vernieuwen
 Menu.miEditCopy=&C. Kopiëren
 Menu.miEditCut=&X. Knippen
 Menu.miEditPaste=&V. Plakken
-Menu.miPasteAsShortcut=&S. Snelkoppeling plakken
 Menu.miCopyFullPath=&F. Volledig pad kopiëren
 Menu.miCopyFileName=&A. Bestandsnaam kopiëren
 Menu.miCopyPath=&R. Mappad kopiëren

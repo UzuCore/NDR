@@ -327,7 +327,6 @@ Menu.miRefresh=&R. Obnovit
 Menu.miEditCopy=&C. Kopírovat
 Menu.miEditCut=&X. Vyjmout
 Menu.miEditPaste=&V. Vložit
-Menu.miPasteAsShortcut=&S. Vložit zástupce
 Menu.miCopyFullPath=&F. Kopírovat úplnou cestu
 Menu.miCopyFileName=&A. Kopírovat název souboru
 Menu.miCopyPath=&R. Kopírovat cestu složky

@@ -325,7 +325,6 @@ Menu.miRefresh=&R. Obnoviť
 Menu.miEditCopy=&C. Kopírovať
 Menu.miEditCut=&X. Vystrihnúť
 Menu.miEditPaste=&V. Prilepiť
-Menu.miPasteAsShortcut=&S. Prilepiť odkaz
 Menu.miCopyFullPath=&F. Kopírovať úplnú cestu
 Menu.miCopyFileName=&A. Kopírovať názov súboru
 Menu.miCopyPath=&R. Kopírovať cestu priečinka

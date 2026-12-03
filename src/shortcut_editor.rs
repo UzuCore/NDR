@@ -143,10 +143,12 @@ pub fn rows(lines: &[String], filter: &str, texts: &Texts<'_>) -> Vec<Row> {
 
 /// FUN_0047cc18: name of the first line whose value text equals the canonical text.
 pub fn assigned_name(lines: &[String], shortcut: u16) -> Option<String> {
-    let text = shortcut_to_text(shortcut);
+    if shortcut == 0 {
+        return None;
+    }
     lines
         .iter()
-        .find(|line| value_of(line) == text)
+        .find(|line| text_to_shortcut(value_of(line)) == shortcut)
         .map(|line| name_of(line).to_owned())
 }
 

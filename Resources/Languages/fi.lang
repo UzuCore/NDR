@@ -325,7 +325,6 @@ Menu.miRefresh=&R. Päivitä
 Menu.miEditCopy=&C. Kopioi
 Menu.miEditCut=&X. Leikkaa
 Menu.miEditPaste=&V. Liitä
-Menu.miPasteAsShortcut=&S. Liitä pikakuvake
 Menu.miCopyFullPath=&F. Kopioi koko polku
 Menu.miCopyFileName=&A. Kopioi tiedostonimi
 Menu.miCopyPath=&R. Kopioi kansion polku

@@ -2614,6 +2614,7 @@ pub struct ShortcutMap {
     pub lines: Vec<String>,
     pub menu_shortcuts: BTreeMap<String, u16>,
     menu_winners: BTreeMap<u16, &'static str>,
+    internal_winners: BTreeMap<u16, &'static str>,
 }
 impl ShortcutMap {
     /// Set one command binding while preserving unrelated lines and duplicate internal bindings.
@@ -2670,10 +2671,7 @@ impl ShortcutMap {
             .map(|&(action, chord)| {
                 let text = shortcut_to_text(chord);
                 // Keep the existing exported profile spelling for these menu actions.
-                if matches!(
-                    action,
-                    "miShred" | "miPasteAsShortcut" | "miFindNext" | "miEmptyRecycleBin"
-                ) {
+                if matches!(action, "miShred" | "miFindNext" | "miEmptyRecycleBin") {
                     let key = text.strip_prefix("Ctrl+Shift+").unwrap_or(&text);
                     format!("{action}=Shift+Ctrl+{key}")
                 } else {
@@ -2701,14 +2699,31 @@ impl ShortcutMap {
                         *line = found.clone();
                     }
                 }
+                for entry in supplied {
+                    let name = shortcut_name(&entry);
+                    if MENU_SHORTCUTS
+                        .iter()
+                        .any(|(known, _)| known.eq_ignore_ascii_case(name))
+                        && !lines
+                            .iter()
+                            .any(|line| shortcut_name(line).eq_ignore_ascii_case(name))
+                    {
+                        lines.push(entry);
+                    }
+                }
             }
         }
         // A complete imported legacy shortcut file can still mention
         // removed commands; discard them before editor/export/resolve.
         lines.retain(|line| {
-            !["miToTemp", "miEmptyTemp", "miCompareFolder"]
+            let name = shortcut_name(line);
+            MENU_SHORTCUTS
                 .iter()
-                .any(|name| shortcut_name(line).eq_ignore_ascii_case(name))
+                .any(|(known, _)| known.eq_ignore_ascii_case(name))
+                || INTERNAL_COMMANDS
+                    .iter()
+                    .skip(1)
+                    .any(|known| known.eq_ignore_ascii_case(name))
         });
         // Migrate older profiles without silently taking Ctrl+K from an
         // existing custom command. Explicit user removal is preserved.
@@ -2748,12 +2763,83 @@ impl ShortcutMap {
                 menu_winners.entry(code).or_insert(name);
             }
         }
+        let mut internal_winners = BTreeMap::new();
+        for line in &lines {
+            let code = text_to_shortcut(shortcut_value(line));
+            if code != 0
+                && let Some(&name) = INTERNAL_COMMANDS
+                    .iter()
+                    .skip(1)
+                    .find(|name| name.eq_ignore_ascii_case(shortcut_name(line)))
+            {
+                internal_winners.entry(code).or_insert(name);
+            }
+        }
         Self {
             lines,
             menu_shortcuts,
             menu_winners,
+            internal_winners,
         }
     }
+    /// Materialize the actual menu bindings, including those inherited
+    /// by older complete profiles. The last duplicate menu binding wins;
+    /// distinct internal bindings remain editable. Bound legacy checksum
+    /// aliases are retained because they now open the combined dialog.
+    pub fn parse_current(text: Option<&str>) -> Self {
+        let map = Self::parse(text);
+        let mut lines = Vec::with_capacity(map.lines.len() + MENU_SHORTCUTS.len());
+        let mut present = std::collections::HashSet::new();
+        let legacy_checksum = |name: &str| matches!(name, "miCRC" | "miMD5" | "miSHA1");
+        for (index, line) in map.lines.iter().enumerate() {
+            let name = shortcut_name(line);
+            if let Some(&(name, _)) = MENU_SHORTCUTS
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                if map.lines[index + 1..]
+                    .iter()
+                    .any(|later| shortcut_name(later).eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                let code = map.menu_shortcuts[name];
+                if legacy_checksum(name) && code == 0 {
+                    continue;
+                }
+                present.insert(name);
+                lines.push(format!("{name}={}", shortcut_to_text(code)));
+            } else if let Some(&name) = INTERNAL_COMMANDS
+                .iter()
+                .skip(1)
+                .find(|n| n.eq_ignore_ascii_case(name))
+            {
+                present.insert(name);
+                lines.push(format!(
+                    "{name}={}",
+                    shortcut_to_text(text_to_shortcut(shortcut_value(line)))
+                ));
+            }
+        }
+        for &(name, _) in MENU_SHORTCUTS {
+            if !legacy_checksum(name) && present.insert(name) {
+                lines.push(format!(
+                    "{name}={}",
+                    shortcut_to_text(map.menu_shortcuts[name])
+                ));
+            }
+        }
+        for &(name, _) in default_shortcut_bindings() {
+            if INTERNAL_COMMANDS.contains(&name) && present.insert(name) {
+                lines.push(format!("{name}="));
+            }
+        }
+        Self::parse(Some(&format!(
+            "NEXUSFILESHORTCUT1.0\r\n{}\r\n",
+            lines.join("\r\n")
+        )))
+    }
+
     /// Text of the binding that actually resolves to this menu action.
     /// Imported duplicate chords must not advertise a shadowed command.
     pub fn effective_menu_text(&self, name: &str) -> String {
@@ -2772,17 +2858,9 @@ impl ShortcutMap {
         if let Some(name) = self.menu_winners.get(&shortcut) {
             return Some((*name).into());
         }
-        let text = shortcut_to_text(shortcut);
-        let line = self
-            .lines
-            .iter()
-            .find(|line| shortcut_value(line) == text)?;
-        let name = shortcut_name(line);
-        INTERNAL_COMMANDS
-            .iter()
-            .skip(1)
-            .find(|command| command.eq_ignore_ascii_case(name))
-            .map(|s| (*s).into())
+        self.internal_winners
+            .get(&shortcut)
+            .map(|name| (*name).into())
     }
 }
 
@@ -3539,9 +3617,7 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miAdvRename", SHIFT | ALT | b'R' as u16),
         ("miChangeAttributes", CTRL | b'Z' as u16),
         ("miCalculateSelectedFolderSize", CTRL | SHIFT | b'R' as u16),
-        ("miCRC", 0),
-        ("miMD5", 0),
-        ("miSHA1", 0),
+        ("miChecksum", 0),
         ("miProperties", 0x78),
         ("miDescription", ALT | 0x0d),
         ("miCreateEmptyFile", CTRL | b'N' as u16),
@@ -3571,7 +3647,6 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miEditCopy", CTRL | b'C' as u16),
         ("miEditCut", CTRL | b'X' as u16),
         ("miEditPaste", CTRL | b'V' as u16),
-        ("miPasteAsShortcut", SHIFT | CTRL | b'V' as u16),
         ("miCopyFullPath", CTRL | ALT | b'F' as u16),
         ("miCopyFileName", CTRL | ALT | b'A' as u16),
         ("miCopyPath", CTRL | ALT | b'R' as u16),
@@ -3638,7 +3713,6 @@ pub fn default_shortcut_bindings() -> &'static [(&'static str, u16)] {
         ("miSplitFile", CTRL | ALT | b'L' as u16),
         ("miJoinFile", CTRL | ALT | b'J' as u16),
         ("miDiskCopy", 0),
-        ("miCleanupDisk", 0),
         ("miOptions", CTRL | 0x7b),
         ("CopyToLeft", CTRL | 0x25),
         ("CopyToRight", CTRL | 0x27),
@@ -3665,150 +3739,90 @@ const MENU_SHORTCUTS: &[(&str, u16)] = &[
     ("miOpen", 0x0000),
     ("miParameterOpen", 0x400d),
     ("miOpenAllSelectedFiles", 0x0000),
-    ("N26", 0x0000),
     ("miCopyTo", 0x8043),
     ("miMoveTo", 0x804d),
-    ("N8", 0x0000),
     ("miDelete", 0x8044),
     ("miShred", 0x6044),
-    ("N27", 0x0000),
     ("miRename", 0x8052),
     ("miAdvRename", 0xa052),
     ("miChangeAttributes", 0x405a),
-    ("N21", 0x0000),
     ("miCalculateSelectedFolderSize", 0x0000),
-    ("N31", 0x0000),
     ("miProperties", 0x0078),
     ("miDescription", 0x800d),
-    ("N1", 0x0000),
     ("miCreateEmptyFile", 0x404e),
     ("miShortcutOnDesktop", 0x6049),
-    ("N6", 0x0000),
     ("miChecksum", 0x0000),
     ("miCRC", 0x0000),
     ("miMD5", 0x0000),
     ("miSHA1", 0x0000),
-    ("N33", 0x0000),
     ("miExit", 0x8058),
     ("miFolderTree", 0x0079),
     ("miFavorites", 0x007a),
-    ("N37", 0x0000),
     ("miNewFolder", 0x804b),
-    ("N39", 0x0000),
     ("miHistoryBack", 0x8025),
     ("miHistoryForward", 0x8027),
-    ("N43", 0x0000),
     ("miToParent", 0x0000),
     ("miToRoot", 0x0000),
     ("miToLastDest", 0x4008),
-    ("N46", 0x0000),
     ("miNetwork", 0x0000),
-    ("N49", 0x0000),
-    ("miSetWorkFolder", 0x0000),
     ("miWorkFolder1", 0x4031),
     ("miWorkFolder2", 0x4032),
     ("miWorkFolder3", 0x4033),
     ("miWorkFolder4", 0x4034),
     ("miWorkFolder5", 0x4035),
-    ("miGoToWorkFolder", 0x0000),
     ("miGoToWorkFolder1", 0x8031),
     ("miGoToWorkFolder2", 0x8032),
     ("miGoToWorkFolder3", 0x8033),
     ("miGoToWorkFolder4", 0x8034),
     ("miGoToWorkFolder5", 0x8035),
-    ("N52", 0x0000),
     ("miRefresh", 0x4052),
     ("miEditCopy", 0x4043),
     ("miEditCut", 0x4058),
     ("miEditPaste", 0x4056),
-    ("miPasteAsShortcut", 0x6056),
-    ("miPasteFolderStructure", 0x0000),
-    ("N62", 0x0000),
     ("miCopyFullPath", 0xc046),
     ("miCopyFileName", 0xc041),
     ("miCopyPath", 0xc052),
-    ("N68", 0x0000),
     ("miSelect", 0x0000),
     ("miSelectAll", 0x8055),
     ("miInvertSelection", 0x0000),
     ("miAdvSelect", 0x0000),
     ("miAdvDeselect", 0x0000),
-    ("N50", 0x0000),
     ("miRestoreLastSel", 0x2008),
     ("miSelectSameExt", 0x0000),
     ("miSelectSameName", 0x0000),
-    ("N77", 0x0000),
     ("miFind", 0x4046),
     ("miFindNext", 0x6046),
-    ("N81", 0x0000),
     ("miSearchFile", 0x4048),
-    ("miLanguage", 0x0000),
-    ("N23", 0x0000),
-    ("miMoreLanguages", 0x0000),
-    ("miSkin", 0x0000),
-    ("N11", 0x0000),
     ("miDualView", 0x0000),
     ("miShowFolders", 0x0000),
-    ("miViewWorkWnd", 0x0000),
-    ("N4", 0x0000),
     ("miViewToolbar", 0x0000),
     ("miViewFindResult", 0x0000),
     ("miViewVertBar", 0x0000),
     ("miViewButtonBar", 0x0000),
-    ("N25", 0x0000),
     ("miShowDriveButtons", 0x0000),
     ("miViewFolderInfoBar", 0x0000),
     ("miViewFileInfoBar", 0x0000),
-    ("miViewExtensionInfo", 0x0000),
-    ("N20", 0x0000),
     ("miNewTab", 0x4054),
-    ("N98", 0x0000),
-    ("miListStyle", 0x0000),
     ("miListStyleAuto", 0x0000),
     ("miListStyleNames", 0x0000),
     ("miListStyleDetails", 0x0000),
     ("miListStyleThumbs", 0x0000),
-    ("miColumn", 0x0000),
     ("miColAuto", 0xc030),
-    ("N17", 0x0000),
     ("miCol1", 0xc031),
     ("miCol2", 0xc032),
     ("miCol3", 0xc033),
     ("miCol4", 0xc034),
     ("miCol5", 0xc035),
     ("miCol6", 0xc036),
-    ("N100", 0x0000),
-    ("miSortBy", 0x0000),
     ("miSortByNone", 0xc04f),
-    ("N3", 0x0000),
     ("miSortByName", 0xc04e),
     ("miSortByExt", 0xc045),
     ("miSortBySize", 0xc053),
     ("miSortByTime", 0xc054),
     ("miSortByAttr", 0xc042),
     ("miSortByColor", 0xc043),
-    ("N7", 0x0000),
-    ("N106", 0x0000),
     ("miSortDescend", 0xc0bd),
-    ("miGroupBy", 0x0000),
-    ("miUngroup", 0x0000),
-    ("N14", 0x0000),
-    ("miGroupByExt", 0x0000),
-    ("miGroupBySize", 0x0000),
-    ("miGroupByTime", 0x0000),
-    ("miGroupByCategory", 0x0000),
-    ("N119", 0x0000),
-    ("N12", 0x0000),
-    ("miGroupByDescend", 0x0000),
-    ("miShowGroupName", 0x0000),
-    ("miFilter", 0x0000),
-    ("N19", 0x0000),
     ("miFilterCustom", 0x4049),
-    ("miFolderCategory", 0x0000),
-    ("miAutoFolderCategory", 0x0000),
-    ("N30", 0x0000),
-    ("miCategoryNormal", 0x0000),
-    ("N126", 0x0000),
     ("miShowHidden", 0x805a),
     ("miToDesktop", 0x4044),
     ("miToDocuments", 0x4057),
@@ -3816,71 +3830,48 @@ const MENU_SHORTCUTS: &[(&str, u16)] = &[
     ("miToMusic", 0x4053),
     ("miToVideos", 0x404f),
     ("miToDownloads", 0x0000),
-    ("N128", 0x0000),
     ("miControlPanel", 0x807b),
     ("miAddRemoveProg", 0x807a),
-    ("N131", 0x0000),
     ("miRecycleBin", 0x4042),
     ("miEmptyRecycleBin", 0x6042),
-    ("N134", 0x0000),
-    ("N137", 0x0000),
     ("miCommandLine", 0x0000),
     ("miArcAdd", 0x4041),
     ("miArcMove", 0x6041),
-    ("N141", 0x0000),
     ("miArcExtract", 0x4045),
     ("miArcExtractToCurr", 0x6045),
     ("miArcExtractToFolder", 0x0000),
     ("miArcExtractAuto", 0x8051),
-    ("N144", 0x0000),
     ("miArcInstall", 0x4049),
-    ("N36", 0x0000),
     ("miArcProperties", 0x0000),
     ("miFTPQuickConnect", 0x0000),
-    ("N149", 0x0000),
-    ("miFTPConnect", 0x0000),
-    ("N18", 0x0000),
     ("miFTPManageSites", 0x0000),
     ("miFTPDisconnect", 0x0000),
-    ("N01", 0x0000),
-    ("N38", 0x0000),
-    ("N40", 0x0000),
-    ("N44", 0x0000),
-    ("N45", 0x0000),
-    ("N47", 0x0000),
     ("miFTPGet", 0x0000),
     ("miFTPPut", 0x0000),
-    ("N10", 0x0000),
     ("miMapNetworkDrive", 0x0000),
     ("miUnmapNetworkDrive", 0x0000),
     ("miTextViewer", 0x8056),
     ("miTextEditor", 0x8042),
-    ("N152", 0x0000),
     ("miClearDescriptions", 0x0000),
-    ("N154", 0x0000),
     ("miSaveList", 0x0000),
-    ("N156", 0x0000),
     ("miSplitFile", 0xc04c),
     ("miJoinFile", 0xc04a),
-    ("N162", 0x0000),
     ("miDiskCopy", 0x0000),
-    ("N164", 0x0000),
-    ("miCleanupDisk", 0x0000),
-    ("N169", 0x0000),
     ("miSynchronizeFolder", 0x0000),
-    ("N171", 0x0000),
     ("miOptions", 0x407b),
     ("miHelp", 0x0070),
     ("miShortcut", 0x007b),
-    ("N175", 0x0000),
     ("miHomepage", 0x0000),
-    ("miEmail", 0x0000),
-    ("N178", 0x0000),
     ("miCheckUpdate", 0x0000),
-    ("N13", 0x0000),
     ("miAbout", 0x0000),
-    ("miTest", 0x0000),
     ("miNDRCreateVault", 0x0000),
+    ("miNDRVaultCompact", 0x0000),
+    ("mipCompressEach", 0x0000),
+    ("mipExtractEach", 0x0000),
+    ("mipOpenInNewTab", 0x0000),
+    ("mipOpenWith", 0x0000),
+    ("miAddToFavorites", 0x0000),
+    ("miOrgFavorites", 0x0000),
 ];
 const INTERNAL_COMMANDS: &[&str] = &[
     "None",

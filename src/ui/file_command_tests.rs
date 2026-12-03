@@ -11,7 +11,6 @@ use std::{cell::RefCell, fs};
 thread_local! {
     static LAUNCHED: RefCell<Vec<(PathBuf, String, PathBuf)>> = const { RefCell::new(Vec::new()) };
     static PASTE_FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-    static PASTE_SHORTCUTS: RefCell<Vec<(PathBuf, PathBuf)>> = const { RefCell::new(Vec::new()) };
 }
 fn capture_launch(path: &Path, parameters: &str, directory: &Path) -> Result<(), String> {
     LAUNCHED.with(|l| {
@@ -280,81 +279,12 @@ fn archive_paste_waits_for_committed_local_destination() {
 }
 
 #[test]
-fn shortcut_paste_waits_for_committed_local_destination() {
-    let (root, ctx, mut app) = fixture("shortcut-paste-pending-destination", "en");
-    let source = root.join("shortcut-target.txt");
-    fs::write(&source, b"shortcut source").unwrap();
-    let previous = app.panes[0].path.clone();
-    let output = root.join("pending-output");
-    fs::create_dir(&output).unwrap();
-    PASTE_FILES.with(|paths| *paths.borrow_mut() = vec![source.clone()]);
-    PASTE_SHORTCUTS.with(|calls| calls.borrow_mut().clear());
-    app.system.clipboard_files = || panic!("pending shortcut paste read the clipboard");
-    app.system.create_shortcut = |target, folder| {
-        PASTE_SHORTCUTS.with(|calls| {
-            calls
-                .borrow_mut()
-                .push((target.to_path_buf(), folder.to_path_buf()))
-        });
-        Ok(())
-    };
-    app.active = 0;
-    app.shortcut_routing = true;
-    app.defer_test_new_tab(0, output.clone());
-    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_some());
-    assert_eq!(app.panes[0].path, previous);
-    let unchanged = |app: &App| {
-        assert!(
-            PASTE_SHORTCUTS.with(|calls| calls.borrow().is_empty()),
-            "pending destination cannot create a shortcut"
-        );
-        assert_eq!(
-            PASTE_FILES.with(|paths| paths.borrow().clone()),
-            vec![source.clone()]
-        );
-        assert_eq!(
-            app.status,
-            app.language_pack.text(
-                "NDR.OP_JOB_FINISH_FIRST",
-                "Finish the current operation first."
-            )
-        );
-    };
+fn removed_shortcut_paste_cannot_read_clipboard_or_create_links() {
+    let (root, ctx, mut app) = fixture("removed-shortcut-paste", "en");
+    app.system.clipboard_files = || panic!("retired command read the clipboard");
+    app.system.create_shortcut = |_, _| panic!("retired command created a link");
     app.dispatch("pasteShortcut", &ctx);
-    unchanged(&app);
-    let request = app.panes[0].pending_local_navigation.take().unwrap();
-    let generation = app.panes[0].generation;
-    app.panes[0].loading = false;
-    app.navigation_auth_pending.push((0, generation, request));
-    app.dispatch("pasteShortcut", &ctx);
-    unchanged(&app);
-    let (_, _, request) = app.navigation_auth_pending.pop().unwrap();
-    let stale_request = request.clone();
-    app.panes[0].pending_local_navigation = Some(request);
-    app.panes[0].loading = true;
-    wait_listing(&mut app, &ctx);
-    assert_eq!(app.panes[0].path, output);
-
-    app.refresh_after_startup(0);
-    assert!(app.panes[0].loading && app.panes[0].pending_local_navigation.is_none());
-    app.navigation_auth_pending
-        .push((0, app.panes[0].generation.wrapping_sub(1), stale_request));
-    app.system.clipboard_files = || PASTE_FILES.with(|paths| paths.borrow().clone());
-    app.dispatch("pasteShortcut", &ctx);
-    assert_eq!(
-        PASTE_SHORTCUTS.with(|calls| calls.borrow().clone()),
-        vec![(source.clone(), output)],
-        "same-folder refresh creates the shortcut only in the committed destination"
-    );
-    assert_eq!(
-        PASTE_FILES.with(|paths| paths.borrow().clone()),
-        vec![source.clone()]
-    );
-    app.navigation_auth_pending.clear();
-    wait_listing(&mut app, &ctx);
-    assert_eq!(fs::read(source).unwrap(), b"shortcut source");
-    PASTE_FILES.with(|paths| paths.borrow_mut().clear());
-    PASTE_SHORTCUTS.with(|calls| calls.borrow_mut().clear());
+    assert!(app.completion_toasts.entries.is_empty());
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
@@ -476,23 +406,28 @@ fn legacy_compatibility_catalogs_and_imported_toolbar_captions_are_complete() {
             after.push(serde_json::json!({"locale":locale,"key":key,"source":source,"input":caption,"winner":winner,"output":actual}));
             imported_count += 1;
         }
-        // An old shortcut map can still contain this key. Keep its original
-        // label available; the active tab menu uses Close other tabs.
+        // Preserve the legacy resource for imported toolbar captions,
+        // but do not advertise an unimplemented legacy tab action in F12.
         app.settings.set_text(
             "OriginalShortcutMapText",
             "NEXUSFILESHORTCUT1.0\r\npmiCloseAllTab=Ctrl+Shift+1\r\n",
         );
         let rows = app.shortcut_rows("");
-        assert_eq!(
-            rows.len(),
-            2,
-            "{locale}: legacy row plus migrated vault shortcut"
+        assert!(
+            rows.iter().all(|row| row.name != "pmiCloseAllTab"),
+            "{locale}"
         );
-        assert_eq!(rows[1].name, "miNDRCreateVault");
-        assert_ne!(rows[1].caption, rows[1].name);
-        assert_eq!(rows[0].name, "pmiCloseAllTab");
-        assert_ne!(rows[0].caption, "pmiCloseAllTab");
-        assert!(!rows[0].caption.is_empty());
+        assert!(
+            app.shortcut_map()
+                .resolve(compat::text_to_shortcut("Ctrl+Shift+1"))
+                .is_none()
+        );
+        let vault = rows
+            .iter()
+            .find(|row| row.name == "miNDRCreateVault")
+            .unwrap();
+        assert_ne!(vault.caption, vault.name);
+        assert!(!vault.caption.is_empty());
 
         if let (Some(dir), Some(evidence)) = (&audit, &baseline) {
             app.language_pack = compat::Language::load(&dir.join("batch64-original"), locale);
@@ -2123,11 +2058,13 @@ fn f12_shortcut_window_edits_the_double_clicked_line() {
 #[test]
 fn narrow_shortcut_window_remains_scrollable_after_resize() {
     let (root, ctx, mut app) = fixture("shortcuts-resize-scroll", "en");
-    let mut text = String::from("NEXUSFILESHORTCUT1.0\r\n");
-    for i in 0..100 {
-        text.push_str(&format!("QA_TEST_COMMAND_{i:03}=F2\r\n"));
-    }
-    app.settings.set_text("OriginalShortcutMapText", text);
+    let captions: Vec<_> = app
+        .shortcut_rows("")
+        .into_iter()
+        .map(|r| r.caption)
+        .collect();
+    assert!(captions.len() >= 100);
+    let first = &captions[0];
     app.show_shortcut_window();
     let mut time = 0.0;
     let mut run = |app: &mut App, width, height, events| {
@@ -2169,7 +2106,7 @@ fn narrow_shortcut_window_remains_scrollable_after_resize() {
     for _ in 0..4 {
         initial = run(&mut app, 320.0, 250.0, vec![]);
     }
-    assert!(initial.iter().any(|s| s == "QA_TEST_COMMAND_000"));
+    assert!(initial.iter().any(|s| s == first));
     let area = ctx
         .memory(|m| m.area_rect(egui::Id::new("ndr-shortcut-window")))
         .unwrap();
@@ -2199,11 +2136,11 @@ fn narrow_shortcut_window_remains_scrollable_after_resize() {
         scrolled = run(&mut app, 320.0, 250.0, vec![]);
     }
     assert!(
-        !scrolled.iter().any(|s| s == "QA_TEST_COMMAND_000"),
+        !scrolled.iter().any(|s| s == first),
         "scroll must advance the virtualized list"
     );
     assert!(
-        scrolled.iter().any(|s| s.starts_with("QA_TEST_COMMAND_")),
+        scrolled.iter().any(|s| captions.contains(s)),
         "the list still renders after scrolling"
     );
     fs::remove_dir_all(root).unwrap();
@@ -2263,7 +2200,7 @@ fn shortcut_table_selects_the_entire_row_and_keeps_geometry_when_filtered() {
     let (root, ctx, mut app) = fixture("shortcut-table", "en");
     app.settings.set_text(
         "OriginalShortcutMapText",
-        "NEXUSFILESHORTCUT1.0\r\nmiOpen=Enter\r\nmiCopy=F5\r\n",
+        "NEXUSFILESHORTCUT1.0\r\nmiOpen=Enter\r\nmiEditCopy=F5\r\n",
     );
     app.show_shortcut_window();
     let total = app.shortcut_rows("").len();
@@ -2392,7 +2329,7 @@ fn narrow_shortcut_editor_accepts_escape_and_button_clicks_without_closing_list(
     let (root, ctx, mut app) = fixture("compact-shortcut-editor", "de");
     app.settings.set_text(
         "OriginalShortcutMapText",
-        "NEXUSFILESHORTCUT1.0\r\nmiOpen=Enter\r\nmiCopy=F5\r\n",
+        "NEXUSFILESHORTCUT1.0\r\nmiOpen=Enter\r\nmiEditCopy=F5\r\n",
     );
     app.show_shortcut_window();
     let row = app.shortcut_rows("").into_iter().next().unwrap();

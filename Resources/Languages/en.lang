@@ -306,7 +306,6 @@ Menu.miRefresh=&R. Refresh
 Menu.miEditCopy=&C. Copy
 Menu.miEditCut=&X. Cut
 Menu.miEditPaste=&V. Paste
-Menu.miPasteAsShortcut=&S. Paste shortcut
 Menu.miCopyFullPath=&F. Copy full path
 Menu.miCopyFileName=&A. Copy file name
 Menu.miCopyPath=&R. Copy folder path

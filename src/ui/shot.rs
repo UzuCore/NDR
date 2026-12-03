@@ -1782,28 +1782,24 @@ fn all_locale_dialog_layout_sweep() {
             )
             .unwrap();
         }
-        // Imported profiles can contain legacy menu IDs that the default
-        // shortcut map no longer lists. Test captions without executing them.
+        // Imported retired commands must not reappear in the live catalog.
         let original_map = app.settings.values.get("OriginalShortcutMapText").cloned();
-        app.settings.set_text("OriginalShortcutMapText", "NEXUSFILESHORTCUT1.0\r\nmiViewWorkWnd=Alt+F9\r\nmiSynchronizeFolder=Alt+F10\r\nmiEmail=Alt+F11\r\nmiDropCopy=Ctrl+Shift+1\r\nmiDropMove=Ctrl+Shift+2\r\nmiDropShortcut=Ctrl+Shift+3\r\nmiDropCancel=Ctrl+Shift+4\r\n");
+        app.settings.set_text("OriginalShortcutMapText", "NEXUSFILESHORTCUT1.0\r\nmiViewWorkWnd=Alt+F9\r\nmiSynchronizeFolder=Alt+F10\r\nmiEmail=Alt+F11\r\nmiPasteAsShortcut=Ctrl+Shift+V\r\n");
         ndr::compat::begin_locale_lookup_audit();
         let imported = app.shortcut_rows("");
-        assert_eq!(imported.len(), 8, "{locale}: imported rows");
-        for row in &imported {
-            let key = if row.name == "miNDRCreateVault" {
-                "NDRVault.MenuCreate".to_owned()
-            } else {
-                format!("formMain.Menu.{}", row.name)
-            };
-            assert!(
-                app.language_pack.primary_raw(&key).is_some(),
-                "{locale}: {key}"
-            );
-            assert!(
-                !row.caption.is_empty() && row.caption != row.name,
-                "{locale}: {row:?}"
-            );
-        }
+        assert!(
+            imported.iter().all(|row| !matches!(
+                row.name.as_str(),
+                "miViewWorkWnd" | "miEmail" | "miPasteAsShortcut"
+            )),
+            "{locale}: retired rows"
+        );
+        let sync = imported
+            .iter()
+            .find(|row| row.name == "miSynchronizeFolder")
+            .expect("existing binding");
+        assert_eq!(sync.key_text, "Alt+F10");
+        assert_ne!(sync.caption, sync.name);
         app.open_shot_sample("shortcuts");
         for i in 0..4 {
             let _ = ctx.run(raw(1400.0, 850.0), |ctx| {

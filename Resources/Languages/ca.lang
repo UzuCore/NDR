@@ -327,7 +327,6 @@ Menu.miRefresh=&R. Actualitza
 Menu.miEditCopy=&C. Copia
 Menu.miEditCut=&X. Retalla
 Menu.miEditPaste=&V. Enganxa
-Menu.miPasteAsShortcut=&S. Enganxa la drecera
 Menu.miCopyFullPath=&F. Copia el camí complet
 Menu.miCopyFileName=&A. Copia el nom del fitxer
 Menu.miCopyPath=&R. Copia el camí de la carpeta

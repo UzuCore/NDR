@@ -1196,7 +1196,7 @@ impl App {
         // A pending navigation still exposes the old committed path. Check
         // before reading or clearing any clipboard state, including archive
         // and Vault clipboard routes. A same-folder refresh remains usable.
-        if matches!(id, "paste" | "contextPaste" | "pasteShortcut")
+        if matches!(id, "paste" | "contextPaste")
             && (self.panes[self.active].pending_local_navigation.is_some()
                 || self
                     .navigation_auth_pending
@@ -1361,8 +1361,7 @@ impl App {
                 | "openWith"
                 | "openWithParameters"
                 | "command"
-                | "shortcut"
-                | "pasteShortcut" => {
+                | "shortcut" => {
                     if !self.vault_has_filesystem(self.active) {
                         self.status = self.vault_status(
                             "암호화 파일 작업을 위해 WinFsp 가상 드라이브가 필요합니다. 드라이브 연결 상태를 확인해 주세요.",
@@ -1823,7 +1822,6 @@ impl App {
             "sites" => self.open_remote_sites(),
             "remoteCommand" => self.run_remote_command(),
             "shortcut" => self.shortcut_command(),
-            "pasteShortcut" => self.paste_shortcut_command(),
             "diskCopy" => self.open_disk_copy(),
             // User request: Disk Cleanup (original miCleanupDisk, TfCleanup) was removed.
             "desktop" | "documents" | "pictures" | "music" | "videos" | "downloads" => {

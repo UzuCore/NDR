@@ -327,7 +327,6 @@ Menu.miRefresh=&R. 刷新
 Menu.miEditCopy=&C. 复制
 Menu.miEditCut=&X. 剪切
 Menu.miEditPaste=&V. 粘贴
-Menu.miPasteAsShortcut=&S. 粘贴快捷方式
 Menu.miCopyFullPath=&F. 复制完整路径
 Menu.miCopyFileName=&A. 复制文件名
 Menu.miCopyPath=&R. 复制文件夹路径
