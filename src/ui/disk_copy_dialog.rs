@@ -759,10 +759,9 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
     ui.add_space(12.0);
     ui.add(egui::Label::new(form.status.as_str()).wrap());
     ui.add_space(12.0);
-    ui.add(
-        egui::ProgressBar::new(form.progress)
-            .desired_height(9.0)
-            .desired_width(574.0),
+    ui.add_sized(
+        [574.0, 9.0],
+        super::file_operation::file_progress_bar(Some(form.progress), 9.0, false),
     );
     ui.add_space(18.0);
     let can_start = form.can_start();

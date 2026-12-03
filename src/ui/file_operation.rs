@@ -755,23 +755,130 @@ fn indeterminate_segment(rect: egui::Rect, time: f64) -> egui::Rect {
         egui::vec2(span, inner.height().max(0.0)),
     )
 }
-fn operation_progress_bar(ui: &mut egui::Ui, rect: egui::Rect, fraction: Option<f64>) {
-    let response = ui.put(
-        rect,
-        egui::ProgressBar::new(fraction.unwrap_or(0.0) as f32).desired_height(rect.height()),
-    );
-    if fraction.is_none() {
-        paint_indeterminate_progress(ui, &response);
+/// Paint one track and at most one foreground. egui's stock rounded
+/// ProgressBar paints a minimum-width disc even at zero, so drawing a
+/// marquee on top of it leaves a stationary accent at the left.
+pub(super) fn file_progress_bar(
+    fraction: Option<f32>,
+    height: f32,
+    show_percentage: bool,
+) -> impl egui::Widget {
+    move |ui: &mut egui::Ui| {
+        let fraction = fraction
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(0.0, 1.0));
+        let width = ui.available_size_before_wrap().x.max(1.0);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        response.widget_info(|| {
+            let mut info = egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator);
+            info.value = fraction.map(|n| (n as f64 * 100.0).floor());
+            info
+        });
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.visuals();
+            let painter = ui.painter().with_clip_rect(rect);
+            let radius = |r: egui::Rect| (r.height().min(r.width()) / 2.0).clamp(0.0, 2.0);
+            painter.rect_filled(rect, radius(rect), visuals.extreme_bg_color);
+            let fill = match fraction {
+                Some(n) if n > 0.0 => Some(egui::Rect::from_min_size(
+                    rect.min,
+                    egui::vec2(rect.width() * n, rect.height()),
+                )),
+                Some(_) => None,
+                None => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    Some(indeterminate_segment(rect, ui.input(|i| i.time)))
+                }
+            };
+            if let Some(fill) = fill.filter(|r| r.is_positive()) {
+                painter.rect_filled(fill, radius(fill), visuals.selection.bg_fill);
+            }
+            if show_percentage && let Some(n) = fraction {
+                painter.text(
+                    rect.left_center() + egui::vec2(ui.spacing().item_spacing.x, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{}%", (n * 100.0) as usize),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    visuals
+                        .override_text_color
+                        .unwrap_or(visuals.selection.stroke.color),
+                );
+            }
+        }
+        response
     }
 }
-/// Keep unknown-total progress visible in every file operation dialog.
-pub(super) fn paint_indeterminate_progress(ui: &egui::Ui, response: &egui::Response) {
-    if ui.is_rect_visible(response.rect) {
-        let time = ui.input(|i| i.time);
-        let segment = indeterminate_segment(response.rect, time);
-        ui.painter()
-            .rect_filled(segment, 2.0, ui.visuals().selection.bg_fill);
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+
+fn operation_progress_bar(ui: &mut egui::Ui, rect: egui::Rect, fraction: Option<f64>) {
+    ui.put(
+        rect,
+        file_progress_bar(fraction.map(|n| n as f32), rect.height(), false),
+    );
+}
+
+#[test]
+fn progress_bar_paints_no_stationary_accent_at_zero_or_while_preparing() {
+    // Verify the actual painted shapes, not only the marquee coordinates.
+    fn collect(shape: &egui::Shape, color: egui::Color32, rects: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect(shape, color, rects);
+                }
+            }
+            egui::Shape::Rect(r) if r.fill == color => rects.push(r.rect),
+            _ => {}
+        }
+    }
+    let accent = egui::Color32::from_rgb(19, 181, 107);
+    let track = egui::Color32::from_rgb(71, 82, 93);
+    for fraction in [None, Some(0.0), Some(0.01), Some(0.5), Some(1.0)] {
+        let ctx = egui::Context::default();
+        let mut bar_rect = egui::Rect::NOTHING;
+        let output = ctx.run(
+            egui::RawInput {
+                time: Some(0.8),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 160.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.visuals_mut().selection.bg_fill = accent;
+                    ui.visuals_mut().extreme_bg_color = track;
+                    bar_rect = ui
+                        .add_sized([320.0, 14.0], file_progress_bar(fraction, 14.0, false))
+                        .rect;
+                });
+            },
+        );
+        let mut fills = vec![];
+        let mut tracks = vec![];
+        for shape in &output.shapes {
+            collect(&shape.shape, accent, &mut fills);
+            collect(&shape.shape, track, &mut tracks);
+        }
+        assert_eq!(
+            tracks,
+            vec![bar_rect],
+            "exactly one background: {fraction:?}"
+        );
+        match fraction {
+            None => {
+                assert_eq!(fills.len(), 1, "no fixed dot during marquee");
+                assert!(fills[0].left() > bar_rect.left() + 20.0);
+                assert!(bar_rect.contains_rect(fills[0]));
+            }
+            Some(0.0) => assert!(fills.is_empty(), "zero must be empty"),
+            Some(n) => {
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].left(), bar_rect.left());
+                assert!((fills[0].width() - bar_rect.width() * n).abs() < 0.01);
+            }
+        }
     }
 }
 #[test]
@@ -1006,14 +1113,10 @@ impl App {
                     ui.add_space(9.0);
                     ui.label(egui::RichText::new(&status).size(12.0));
                     ui.add_space(6.0);
-                    let bar = match fraction {
-                        Some(n) => egui::ProgressBar::new(n).show_percentage(),
-                        None => egui::ProgressBar::new(0.0),
-                    };
-                    let response = ui.add_sized([ui.available_width(), 15.0], bar);
-                    if fraction.is_none() {
-                        paint_indeterminate_progress(ui, &response);
-                    }
+                    ui.add_sized(
+                        [ui.available_width(), 15.0],
+                        file_progress_bar(fraction, 15.0, true),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(&count).weak().small());

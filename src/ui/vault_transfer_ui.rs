@@ -1285,7 +1285,7 @@ impl App {
             };
             ui.put(
                 at(18.0, 94.0, 327.0, 16.0),
-                egui::ProgressBar::new(ratio).desired_height(16.0),
+                super::file_operation::file_progress_bar(Some(ratio), 16.0, false),
             );
             if ui
                 .put(at(355.0, 90.0, 78.0, 25.0), egui::Button::new(cancel_text))

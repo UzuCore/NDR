@@ -1038,9 +1038,10 @@ impl App {
                     ui.set_max_width(width);
                     ui.add(egui::Label::new(message.as_str()).wrap());
                     ui.add_space(6.0);
-                    let response =
-                        ui.add_sized([ui.available_width(), 14.0], egui::ProgressBar::new(0.0));
-                    super::file_operation::paint_indeterminate_progress(ui, &response);
+                    ui.add_sized(
+                        [ui.available_width(), 14.0],
+                        super::file_operation::file_progress_bar(None, 14.0, false),
+                    );
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
