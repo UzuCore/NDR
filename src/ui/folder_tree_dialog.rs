@@ -453,7 +453,23 @@ fn write_tree_cache(
     folder: &Path,
     file: &Path,
 ) -> bool {
-    let coverage = folder_snapshot::save(tree, partial, persistent, options, file).is_ok();
+    write_tree_cache_inner(tree, partial, persistent, options, folder, file, None)
+}
+fn write_tree_cache_inner(
+    tree: &Tree,
+    partial: Option<&HashSet<usize>>,
+    persistent: &PersistentState,
+    options: &ScanOptions,
+    folder: &Path,
+    file: &Path,
+    encoder: Option<&mut folder_snapshot::SaveEncoder>,
+) -> bool {
+    let coverage = if let Some(encoder) = encoder {
+        folder_snapshot::save_reusing(tree, partial, persistent, options, file, encoder)
+    } else {
+        folder_snapshot::save(tree, partial, persistent, options, file)
+    }
+    .is_ok();
     // Large v5 snapshots contain the complete topology. Rewriting the
     // redundant UTF-16 .xcd file would defeat changed-block persistence.
     // Retain any old legacy snapshot for compatibility until cache pruning.
@@ -479,14 +495,16 @@ impl TreeWriter {
         thread::Builder::new()
             .name("ndr-f10-cache-writer".into())
             .spawn(move || {
+                let mut encoder = folder_snapshot::SaveEncoder::default();
                 while let Ok(job) = rx.recv() {
-                    if write_tree_cache(
+                    if write_tree_cache_inner(
                         &job.tree,
                         job.partial.as_ref(),
                         &job.persistent,
                         &job.options,
                         &job.folder,
                         &job.file,
+                        Some(&mut encoder),
                     ) {
                         job.saved.store(true, Ordering::Release);
                     }
@@ -1882,6 +1900,39 @@ impl FolderTreeForm {
                         ))
                     } else {
                         if load_cached {
+                            // A generation-bound offset index can render the
+                            // current path before decoding unrelated branches.
+                            // It has exactly the existing disk-hint safety
+                            // status; never persist or authorize I/O from it.
+                            if disk_first {
+                                let target =
+                                    refresh_path.as_deref().map(Path::new).unwrap_or(&root);
+                                if let Some(tree) = folder_snapshot::cached_path_preview(
+                                    &file, &root, target, &options, &flag,
+                                ) {
+                                    if tx
+                                        .send(TreeLoad {
+                                            tree,
+                                            refresh_unchanged: false,
+                                            file: None,
+                                            dirty: false,
+                                            cached: true,
+                                            preview: true,
+                                            observed: Observations::new(),
+                                            view: None,
+                                            parked: None,
+                                            partial: None,
+                                            persistent: PersistentState::default(),
+                                        })
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    if let Some(ctx) = &wake {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
                             // Publish the structurally checked local snapshot
                             // immediately. Only reconciled coverage is saved.
                             if let Some(restored) = folder_snapshot::load_with_hint_progress(

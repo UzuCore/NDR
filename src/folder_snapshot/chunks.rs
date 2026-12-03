@@ -339,9 +339,20 @@ fn remove_unused(dir: &Path, keep: &HashSet<String>) {
         }
     }
 }
+#[cfg(test)]
 pub(super) fn save(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<Written, String> {
+    save_indexed(path, |writer| {
+        write(writer)?;
+        Ok(None)
+    })
+}
+
+pub(super) fn save_indexed(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<Option<projection::Index>>,
 ) -> Result<Written, String> {
     let parent = path.parent().ok_or("invalid manifest parent")?;
     let dir = parts_dir(path);
@@ -358,7 +369,7 @@ pub(super) fn save(
         parts: Vec::new(),
         written: Written::default(),
     };
-    write(&mut writer).map_err(|e| e.to_string())?;
+    let index = write(&mut writer).map_err(|e| e.to_string())?;
     writer.seal().map_err(|e| e.to_string())?;
     if writer.len == 0 {
         return Err("empty folder coverage".into());
@@ -373,6 +384,24 @@ pub(super) fn save(
     if changed {
         atomic_part(path, &bytes)?;
     }
+    // Write immutable index bytes only when their topology/offsets change.
+    // Publish the small generation reference LAST. An interrupted update
+    // merely disables the preview, never the authoritative snapshot.
+    if let Some(index) = index {
+        let index_path = dir.join("topology.idx");
+        let reference_path = dir.join("topology.ref");
+        let encoded = index.encode();
+        let identical =
+            read_bounded(&index_path, projection::MAX_INDEX).is_ok_and(|old| old == encoded);
+        if identical || atomic_part(&index_path, &encoded).is_ok() {
+            let reference = projection::reference(&digest(&bytes), &digest(&encoded));
+            if !read_bounded(&reference_path, projection::REF_BYTES)
+                .is_ok_and(|old| old == reference)
+            {
+                let _ = atomic_part(&reference_path, &reference);
+            }
+        }
+    }
     // Only after the new manifest is durable may old chunks be collected.
     let keep = manifest.parts.iter().map(|p| hex_name(&p.digest)).collect();
     remove_unused(&dir, &keep);
@@ -380,6 +409,92 @@ pub(super) fn save(
     writer.written.manifest_changed = changed;
     Ok(writer.written)
 }
+/// Read a bounded subset of the current generation under the same lock
+/// as a full payload reader. Every touched part must pass its SHA-256.
+pub(super) struct ProjectionReader<'a> {
+    _guard: fs::File,
+    dir: PathBuf,
+    manifest: Manifest,
+    starts: Vec<usize>,
+    loaded: Option<usize>,
+    bytes: Vec<u8>,
+    budget: usize,
+    cancel: &'a AtomicBool,
+}
+impl<'a> ProjectionReader<'a> {
+    pub(super) fn open(path: &Path, cancel: &'a AtomicBool) -> Option<(projection::View, Self)> {
+        let guard = lock(path.parent()?, cancel).ok()?;
+        let dir = parts_dir(path);
+        plain(&dir).ok()?;
+        let bytes = read_bounded(path, MAX_MANIFEST).ok()?;
+        let manifest = Manifest::decode(&bytes)?;
+        let reference = read_bounded(&dir.join("topology.ref"), projection::REF_BYTES).ok()?;
+        let expected = projection::index_digest(&reference, &digest(&bytes))?;
+        let data = read_bounded(&dir.join("topology.idx"), projection::MAX_INDEX).ok()?;
+        if digest(&data) != expected {
+            return None;
+        }
+        let index = projection::View::open(data, manifest.len, cancel)?;
+        let mut starts = Vec::with_capacity(manifest.parts.len());
+        let mut start = 0usize;
+        for part in &manifest.parts {
+            starts.push(start);
+            start = start.checked_add(part.len as usize)?;
+        }
+        Some((
+            index,
+            Self {
+                _guard: guard,
+                dir,
+                manifest,
+                starts,
+                loaded: None,
+                bytes: Vec::new(),
+                budget: projection::MAX_PREVIEW_IO,
+                cancel,
+            },
+        ))
+    }
+    pub(super) fn read_at(&mut self, mut offset: usize, mut out: &mut [u8]) -> Option<()> {
+        if offset.checked_add(out.len())? > self.manifest.len.checked_sub(4)? {
+            return None;
+        }
+        while !out.is_empty() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let id = self
+                .starts
+                .partition_point(|&start| start <= offset)
+                .checked_sub(1)?;
+            if self.loaded != Some(id) {
+                let part = *self.manifest.parts.get(id)?;
+                self.budget = self.budget.checked_sub(part.len as usize)?;
+                self.loaded = None;
+                read_bounded_into(
+                    &self.dir.join(hex_name(&part.digest)),
+                    part.len as usize,
+                    &mut self.bytes,
+                )
+                .ok()?;
+                if self.bytes.len() != part.len as usize || digest(&self.bytes) != part.digest {
+                    return None;
+                }
+                self.loaded = Some(id);
+            }
+            let start = offset.checked_sub(self.starts[id])?;
+            let n = out.len().min(self.bytes.len().checked_sub(start)?);
+            if n == 0 {
+                return None;
+            }
+            out[..n].copy_from_slice(&self.bytes[start..start + n]);
+            offset += n;
+            out = &mut out[n..];
+        }
+        Some(())
+    }
+}
+
 /// A generation-pinned reader verifies only the parts it consumes. The
 /// topology can be decoded before reading the (usually much larger) proofs.
 /// Keep the folder lock until the payload is fully decoded or abandoned.
@@ -526,7 +641,9 @@ pub(super) fn disk_bytes(path: &Path) -> u64 {
         .flatten()
         .flatten()
         .filter_map(|e| {
-            if !is_part(e.file_name().to_str()?) {
+            let name = e.file_name();
+            let name = name.to_str()?;
+            if !is_part(name) && !matches!(name, "topology.idx" | "topology.ref") {
                 return None;
             }
             let m = fs::symlink_metadata(e.path()).ok()?;
@@ -538,6 +655,15 @@ pub(super) fn remove_parts(path: &Path) {
     let dir = parts_dir(path);
     remove_unused(&dir, &HashSet::new());
     if plain(&dir).is_ok() {
+        for name in ["topology.idx", "topology.ref"] {
+            let index = dir.join(name);
+            if fs::symlink_metadata(&index)
+                .is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0)
+                && plain(&index).is_ok()
+            {
+                let _ = fs::remove_file(index);
+            }
+        }
         let _ = fs::remove_dir(dir);
     }
 }

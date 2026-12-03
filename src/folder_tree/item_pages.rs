@@ -97,6 +97,17 @@ impl ItemPages {
     pub(super) fn page_versions(&self) -> &[Arc<()>] {
         &self.versions
     }
+    /// Read-only page identity for the bounded persistence encoder.
+    pub(crate) fn wire_page_at(&self, page: usize) -> Option<&Arc<Vec<Item>>> {
+        self.pages.get(page)
+    }
+    pub(crate) fn wire_page(&self, id: usize) -> Option<(usize, usize, &Arc<Vec<Item>>)> {
+        if id >= self.len {
+            return None;
+        }
+        let page = id / PAGE;
+        Some((page, id % PAGE, self.pages.get(page)?))
+    }
     pub(super) fn estimated_bytes(&self) -> usize {
         self.capacity()
             .saturating_mul(std::mem::size_of::<Item>())

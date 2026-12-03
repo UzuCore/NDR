@@ -21,6 +21,7 @@ use std::{
 // legacy JSON is accepted through the same structural and identity gates.
 mod binary;
 mod chunks;
+mod projection;
 mod proofs;
 pub use proofs::Proofs;
 const VERSION: u32 = 3;
@@ -539,6 +540,9 @@ impl State {
     // that cannot be present.
     fn record_new(&mut self, path: PathBuf, stamp: Stamp) -> bool {
         let bytes = stamp_bytes(&path, &stamp);
+        self.record_new_with_cost(path, stamp, bytes)
+    }
+    fn record_new_with_cost(&mut self, path: PathBuf, stamp: Stamp, bytes: usize) -> bool {
         // Missing proof forces revalidation on restart. Never retain an
         // older proof for a fresh observation that exceeded the budget.
         if self.stamps.len() < MAX_PARENTS
@@ -764,12 +768,39 @@ pub fn has_snapshot(legacy: &Path) -> bool {
     !matches!(fs::symlink_metadata(readable_file(legacy)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
+#[derive(Default)]
+pub struct SaveEncoder {
+    pages: binary::PageWireCache,
+}
+
 pub fn save(
     tree: &Tree,
     partial: Option<&HashSet<usize>>,
     state: &State,
     options: &ScanOptions,
     legacy: &Path,
+) -> Result<(), String> {
+    save_inner(tree, partial, state, options, legacy, None)
+}
+
+/// The ordered background writer retains a bounded encoding context.
+pub fn save_reusing(
+    tree: &Tree,
+    partial: Option<&HashSet<usize>>,
+    state: &State,
+    options: &ScanOptions,
+    legacy: &Path,
+    encoder: &mut SaveEncoder,
+) -> Result<(), String> {
+    save_inner(tree, partial, state, options, legacy, Some(encoder))
+}
+fn save_inner(
+    tree: &Tree,
+    partial: Option<&HashSet<usize>>,
+    state: &State,
+    options: &ScanOptions,
+    legacy: &Path,
+    encoder: Option<&mut SaveEncoder>,
 ) -> Result<(), String> {
     if partial.is_some_and(|known| known.is_empty()) {
         return Err("no verified folder coverage to save".into());
@@ -832,8 +863,15 @@ pub fn save(
     crate::cache::prepare(current.parent().ok_or("invalid cache path")?)?;
     if line_count >= chunks::MIN_TREE_NODES || chunks::is_manifest(&current) {
         let manifest = segmented_file(legacy);
-        chunks::save(&manifest, |writer| {
-            binary::write_tree(writer, &data, tree, line_count, MAX_BYTES)
+        chunks::save_indexed(&manifest, |writer| {
+            binary::write_tree_indexed(
+                writer,
+                &data,
+                tree,
+                line_count,
+                MAX_BYTES,
+                encoder.map(|e| &mut e.pages),
+            )
         })
         .map(|_| ())
     } else {
@@ -842,6 +880,22 @@ pub fn save(
             binary::write_tree(writer, &data, tree, line_count, MAX_BYTES)
         })
     }
+}
+
+/// Optional path-only UI preview. Always follow with load_with_hint_progress
+/// before treating any folder membership as verified.
+pub fn cached_path_preview(
+    legacy: &Path,
+    root: &Path,
+    target: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+) -> Option<Tree> {
+    let file = readable_file(legacy);
+    if !chunks::is_manifest(&file) {
+        return None;
+    }
+    binary::preview_segmented(&file, root, target, options, cancel)
 }
 
 pub struct Restored {
@@ -3593,6 +3647,232 @@ mod tests {
             state.record(path.clone(), None);
         }
         assert_eq!(state.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn seekable_preview_reads_selected_branch_and_rejects_stale_or_corrupt_index() {
+        let fixture = Fixture::new();
+        let root = &fixture.root;
+        let options = ScanOptions::default();
+        let cancel = AtomicBool::new(false);
+        let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+        for branch in 0..96 {
+            lines.push((true, 1, format!("branch-{branch:04}")));
+            for i in 0..700 {
+                lines.push((false, 2, format!("folder-{i:05}-{}", "x".repeat(24))));
+            }
+        }
+        lines.push((true, 1, "z-target".into()));
+        lines.push((true, 2, "nested".into()));
+        lines.push((true, 3, "alpha".into()));
+        lines.push((false, 3, "beta".into()));
+        let tree = Tree::from_cache_lines(lines).unwrap();
+        let state = State::begin(root, &cancel);
+        assert!(state.root_identity.is_some());
+        save(&tree, None, &state, &options, &fixture.legacy).unwrap();
+        let manifest = file(&fixture.legacy);
+        let index_path = manifest
+            .with_extension("coverage-v5.parts")
+            .join("topology.idx");
+        let reference_path = index_path.with_file_name("topology.ref");
+        let before = fs::read(&index_path).unwrap();
+        let old_reference = fs::read(&reference_path).unwrap();
+        let target = root.join("z-target").join("nested");
+        let preview =
+            cached_path_preview(&fixture.legacy, root, &target, &options, &cancel).unwrap();
+        assert_eq!(preview.count(), 5);
+        let selected = preview.find_path(&target.to_string_lossy()).unwrap();
+        assert_eq!(
+            preview
+                .children(selected)
+                .map(|id| preview.items[id].name.as_ref())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+        assert!(
+            preview
+                .find_path(&root.join("branch-0095").to_string_lossy())
+                .is_none()
+        );
+        let full = decode_snapshot(&fixture.legacy, root, &options, &cancel).unwrap();
+        assert_eq!(full.tree.to_lines(), tree.to_lines());
+        let modified = fs::metadata(&index_path).unwrap().modified().unwrap();
+        save(&tree, None, &state, &options, &fixture.legacy).unwrap();
+        assert_eq!(fs::read(&index_path).unwrap(), before);
+        assert_eq!(
+            fs::metadata(&index_path).unwrap().modified().unwrap(),
+            modified
+        );
+        let mut changed = tree.clone();
+        changed.items.set_expanded(changed.root.unwrap(), false);
+        save(&changed, None, &state, &options, &fixture.legacy).unwrap();
+        let current = fs::read(&index_path).unwrap();
+        let current_reference = fs::read(&reference_path).unwrap();
+        // Expansion-only changes preserve every topology record offset.
+        // Only the small generation reference is rewritten.
+        assert_eq!(current, before);
+        assert_eq!(
+            fs::metadata(&index_path).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_ne!(old_reference, current_reference);
+        fs::write(&reference_path, old_reference).unwrap();
+        assert!(cached_path_preview(&fixture.legacy, root, &target, &options, &cancel).is_none());
+        assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_some());
+        fs::write(&reference_path, current_reference).unwrap();
+        let mut corrupt = current.clone();
+        corrupt[60] ^= 1;
+        fs::write(&index_path, &corrupt).unwrap();
+        assert!(cached_path_preview(&fixture.legacy, root, &target, &options, &cancel).is_none());
+        fs::write(&index_path, current).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(cached_path_preview(&fixture.legacy, root, &target, &options, &cancel).is_none());
+        cancel.store(false, Ordering::Relaxed);
+        let bytes = fs::read(&manifest).unwrap();
+        let first_part = bytes[24..56]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            + ".part";
+        let first_path = manifest
+            .with_extension("coverage-v5.parts")
+            .join(first_part);
+        let mut bad_part = fs::read(&first_path).unwrap();
+        bad_part[0] ^= 1;
+        fs::write(first_path, bad_part).unwrap();
+        assert!(cached_path_preview(&fixture.legacy, root, &target, &options, &cancel).is_none());
+        assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
+    }
+
+    #[test]
+    #[ignore = "owned copy of an actual v3/v4 cache; NDR_F10_QA_COVERAGE points to the copy"]
+    fn selected_path_projection_actual_cache_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        let restored = decode_payload(fs::read(&old).unwrap(), &root, &options, &cancel).unwrap();
+        let file = old.with_extension("coverage-v5");
+        assert!(!file.exists());
+        let started = Instant::now();
+        save(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            &old,
+        )
+        .unwrap();
+        let save_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut encoder = SaveEncoder::default();
+        save_reusing(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            &old,
+            &mut encoder,
+        )
+        .unwrap();
+        let manifest_before = fs::read(&file).unwrap();
+        for round in 0..3 {
+            let plain = || {
+                let t = Instant::now();
+                save(
+                    &restored.tree,
+                    restored.partial.as_ref(),
+                    &restored.state,
+                    &options,
+                    &old,
+                )
+                .unwrap();
+                t.elapsed().as_secs_f64() * 1000.
+            };
+            let mut memo = || {
+                let t = Instant::now();
+                save_reusing(
+                    &restored.tree,
+                    restored.partial.as_ref(),
+                    &restored.state,
+                    &options,
+                    &old,
+                    &mut encoder,
+                )
+                .unwrap();
+                t.elapsed().as_secs_f64() * 1000.
+            };
+            let (plain_ms, memo_ms) = if round % 2 == 0 {
+                (plain(), memo())
+            } else {
+                let m = memo();
+                (plain(), m)
+            };
+            assert_eq!(fs::read(&file).unwrap(), manifest_before);
+            eprintln!(
+                "F10_WIRE_SAVE_AB round={round} reference_ms={plain_ms:.3} cached_ms={memo_ms:.3}"
+            );
+        }
+        let nodes = restored.tree.count();
+        let candidate = (0..restored.tree.items.len())
+            .rev()
+            .find(|&id| {
+                let item = &restored.tree.items[id];
+                item.level >= 2
+                    && item.child.is_some()
+                    && restored.tree.children(id).take(32).count() < 32
+            })
+            .unwrap();
+        let target = PathBuf::from(restored.tree.full_path(candidate));
+        let expected = restored
+            .tree
+            .children(candidate)
+            .map(|id| restored.tree.items[id].name.clone())
+            .collect::<Vec<_>>();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let preview = cached_path_preview(&old, &root, &target, &options, &cancel).unwrap();
+            let partial_ms = start.elapsed().as_secs_f64() * 1000.;
+            let selected = preview.find_path(&target.to_string_lossy()).unwrap();
+            assert_eq!(
+                preview
+                    .children(selected)
+                    .map(|id| preview.items[id].name.clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let start = Instant::now();
+            let mut hint_ms = 0.;
+            let full = binary::read_segmented(
+                &file,
+                &root,
+                &options,
+                &cancel,
+                Some(&mut |hint| {
+                    hint_ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(hint.count(), nodes);
+                }),
+            )
+            .unwrap();
+            assert_eq!(full.tree.count(), nodes);
+            eprintln!(
+                "F10_PATH_PROJECTION nodes={nodes} preview_nodes={} partial_ms={partial_ms:.3} full_hint_ms={hint_ms:.3} full_decode_ms={:.3} indexed_save_ms={save_ms:.3} index_bytes={}",
+                preview.count(),
+                start.elapsed().as_secs_f64() * 1000.,
+                fs::metadata(
+                    file.with_extension("coverage-v5.parts")
+                        .join("topology.idx")
+                )
+                .unwrap()
+                .len()
+            );
+        }
+        fs::remove_file(&file).unwrap();
+        chunks::remove_parts(&file);
     }
 
     #[test]

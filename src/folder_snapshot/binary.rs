@@ -32,10 +32,13 @@ impl<W: Write> Write for ChecksumWriter<W> {
 }
 struct Encoder<W: Write> {
     writer: io::BufWriter<ChecksumWriter<W>>,
+    position: usize,
 }
 impl<W: Write> Encoder<W> {
     fn bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)
+        self.writer.write_all(bytes)?;
+        self.position = self.position.checked_add(bytes.len()).ok_or_else(invalid)?;
+        Ok(())
     }
     fn byte(&mut self, value: u8) -> io::Result<()> {
         self.bytes(&[value])
@@ -92,6 +95,7 @@ pub(super) fn write(writer: impl Write, data: &DiskView<'_>, limit: usize) -> io
         data.lines.len(),
         data.lines.iter().copied(),
         limit,
+        None,
     )
 }
 
@@ -108,7 +112,186 @@ pub(super) fn write_tree(
         let item = &tree.items[id];
         (item.expanded, item.level, item.name.as_ref())
     });
-    write_iter(writer, data, count, lines, limit)
+    write_iter(writer, data, count, lines, limit, None)
+}
+
+/// Memoize only exact immutable item pages. A weak page reference never
+/// keeps an old tree alive, and expansion changes detach the actual page.
+/// The long-lived writer owns one bounded cache; no global retention.
+const MAX_WIRE_CACHE: usize = 4 * 1024 * 1024;
+struct WireData {
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    hashes: Vec<u32>,
+}
+impl WireData {
+    fn cost(&self) -> usize {
+        self.bytes.capacity() + (self.offsets.capacity() + self.hashes.capacity()) * 4
+    }
+    fn build(items: &[folder_tree::Item], budget: usize) -> Option<Self> {
+        let total = items.iter().try_fold(0usize, |total, item| {
+            if item.level > 99 || item.name.len() > MAX_STRING {
+                return None;
+            }
+            total.checked_add(5 + item.name.len())
+        })?;
+        let overhead = items.len().checked_mul(8)?.checked_add(4)?;
+        if total.checked_add(overhead)? > budget || total > 512 * 1024 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(total);
+        let mut offsets = Vec::with_capacity(items.len() + 1);
+        let mut hashes = Vec::with_capacity(items.len());
+        for item in items {
+            offsets.push(bytes.len() as u32);
+            bytes.push(item.level as u8 | if item.expanded { 0x80 } else { 0 });
+            bytes.extend_from_slice(&(item.name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(item.name.as_bytes());
+            hashes.push(projection::name_hash(&item.name));
+        }
+        offsets.push(bytes.len() as u32);
+        let data = Self {
+            bytes,
+            offsets,
+            hashes,
+        };
+        (data.cost() <= budget).then_some(data)
+    }
+    fn record(&self, slot: usize) -> Option<(&[u8], u32)> {
+        let a = *self.offsets.get(slot)? as usize;
+        let b = *self.offsets.get(slot + 1)? as usize;
+        Some((self.bytes.get(a..b)?, *self.hashes.get(slot)?))
+    }
+}
+struct WireEntry {
+    source: std::sync::Weak<Vec<folder_tree::Item>>,
+    data: Option<WireData>,
+}
+#[derive(Default)]
+pub(super) struct PageWireCache {
+    root: PathBuf,
+    entries: Vec<Option<WireEntry>>,
+    bytes: usize,
+    #[cfg(test)]
+    built_pages: usize,
+    #[cfg(test)]
+    reused_records: usize,
+}
+impl PageWireCache {
+    fn begin(&mut self, root: &Path, tree: &Tree) {
+        if self.root != root {
+            self.entries.clear();
+            self.root = root.to_owned();
+        }
+        for (page, entry) in self.entries.iter_mut().enumerate() {
+            if entry.as_ref().is_some_and(|e| {
+                // Skipped pages may now fit after old entries were retired.
+                e.data.is_none()
+                    || tree
+                        .items
+                        .wire_page_at(page)
+                        .is_none_or(|current| e.source.as_ptr() != Arc::as_ptr(current))
+            }) {
+                *entry = None;
+            }
+        }
+        self.bytes = self
+            .entries
+            .iter()
+            .flatten()
+            .filter_map(|e| e.data.as_ref())
+            .map(WireData::cost)
+            .sum();
+        #[cfg(test)]
+        {
+            self.built_pages = 0;
+            self.reused_records = 0;
+        }
+    }
+    fn record(&mut self, tree: &Tree, id: usize) -> Option<(&[u8], u32)> {
+        let (page, slot, current) = tree.items.wire_page(id)?;
+        if page >= self.entries.len() {
+            self.entries.resize_with(page + 1, || None);
+        }
+        let entry = &mut self.entries[page];
+        if entry
+            .as_ref()
+            .is_none_or(|e| e.source.as_ptr() != Arc::as_ptr(current))
+        {
+            if let Some(old) = entry.take().and_then(|e| e.data) {
+                self.bytes = self.bytes.saturating_sub(old.cost());
+            }
+            let data = WireData::build(current, MAX_WIRE_CACHE.saturating_sub(self.bytes));
+            if let Some(data) = &data {
+                self.bytes += data.cost();
+                #[cfg(test)]
+                {
+                    self.built_pages += 1;
+                }
+            }
+            *entry = Some(WireEntry {
+                source: Arc::downgrade(current),
+                data,
+            });
+        } else {
+            #[cfg(test)]
+            {
+                if entry.as_ref().is_some_and(|e| e.data.is_some()) {
+                    self.reused_records += 1;
+                }
+            }
+        }
+        entry.as_ref()?.data.as_ref()?.record(slot)
+    }
+}
+
+pub(super) fn write_tree_indexed(
+    writer: impl Write,
+    data: &DiskView<'_>,
+    tree: &Tree,
+    count: usize,
+    limit: usize,
+    cache: Option<&mut PageWireCache>,
+) -> io::Result<Option<projection::Index>> {
+    let mut index = (count >= projection::MIN_NODES).then(|| projection::Builder::new(count));
+    if let Some(cache) = cache {
+        cache.begin(data.root, tree);
+        write_payload(writer, data, count, limit, |out| {
+            let mut written = 0;
+            let mut at = tree.root;
+            while let Some(id) = at {
+                let item = &tree.items[id];
+                if item.level > 99 || written >= count {
+                    return Err(invalid());
+                }
+                if let Some((bytes, hash)) = cache.record(tree, id) {
+                    if let Some(index) = index.as_mut() {
+                        index.record_hash(item.level, hash, out.position);
+                    }
+                    out.bytes(bytes)?;
+                } else {
+                    if let Some(index) = index.as_mut() {
+                        index.record(item.level, &item.name, out.position);
+                    }
+                    out.byte(item.level as u8 | if item.expanded { 0x80 } else { 0 })?;
+                    out.text(&item.name)?;
+                }
+                written += 1;
+                at = tree.next_any(id);
+            }
+            if written != count {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+    } else {
+        let lines = std::iter::successors(tree.root, |&id| tree.next_any(id)).map(|id| {
+            let item = &tree.items[id];
+            (item.expanded, item.level, item.name.as_ref())
+        });
+        write_iter(writer, data, count, lines, limit, index.as_mut())?;
+    }
+    Ok(index.map(projection::Builder::finish))
 }
 
 fn write_iter<'a>(
@@ -117,8 +300,37 @@ fn write_iter<'a>(
     line_count: usize,
     lines: impl Iterator<Item = (bool, usize, &'a str)>,
     limit: usize,
+    mut index: Option<&mut projection::Builder>,
+) -> io::Result<()> {
+    write_payload(writer, data, line_count, limit, |out| {
+        let mut written = 0;
+        for (expanded, level, name) in lines {
+            if level > 99 || written >= line_count {
+                return Err(invalid());
+            }
+            if let Some(index) = index.as_deref_mut() {
+                index.record(level, name, out.position);
+            }
+            out.byte(level as u8 | if expanded { 0x80 } else { 0 })?;
+            out.text(name)?;
+            written += 1;
+        }
+        if written != line_count {
+            return Err(invalid());
+        }
+        Ok(())
+    })
+}
+
+fn write_payload<W: Write>(
+    writer: W,
+    data: &DiskView<'_>,
+    line_count: usize,
+    limit: usize,
+    records: impl FnOnce(&mut Encoder<LimitedWrite<W>>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut out = Encoder {
+        position: 0,
         writer: io::BufWriter::with_capacity(
             64 * 1024,
             ChecksumWriter {
@@ -152,18 +364,7 @@ fn write_iter<'a>(
     out.byte(u8::from(data.legacy_privileged_index))?;
     // The topology, coverage and proof sections are independently bounded.
     out.count(line_count, MAX_NODES)?;
-    let mut written = 0;
-    for (expanded, level, name) in lines {
-        if level > 99 || written >= line_count {
-            return Err(invalid());
-        }
-        out.byte(level as u8 | if expanded { 0x80 } else { 0 })?;
-        out.text(name)?;
-        written += 1;
-    }
-    if written != line_count {
-        return Err(invalid());
-    }
+    records(&mut out)?;
     out.count(data.known.len(), MAX_COVERED_PARENTS)?;
     for &id in &data.known {
         out.count(id, MAX_NODES)?;
@@ -373,33 +574,288 @@ fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
     data.known = known;
     Some(data)
 }
+fn read_proof(input: &mut Decoder<'_>, proof_budget: &mut usize) -> Option<(usize, Stamp)> {
+    let id = input.count(MAX_NODES, 0)?;
+    let parent = MetadataStamp {
+        identity: input.identity()?,
+        modified: input.u64()?,
+        attributes: input.u32()?,
+    };
+    let allowance = MAX_STAMP_BYTES.min(*proof_budget);
+    let mut child_budget = allowance;
+    let max_children = child_budget / std::mem::size_of::<(String, u32)>();
+    let children = input.vector(max_children, 8, |input| {
+        let name = input.text()?;
+        child_budget =
+            child_budget.checked_sub(std::mem::size_of::<(String, u32)>() + name.len())?;
+        Some((name, input.u32()?))
+    })?;
+    *proof_budget = proof_budget.checked_sub(allowance - child_budget + 128)?;
+    Some((
+        id,
+        Stamp {
+            parent,
+            children: shared_children::owned(children),
+        },
+    ))
+}
+
 fn read_proofs(input: &mut Decoder<'_>) -> Option<Vec<(usize, Stamp)>> {
     let mut proof_budget = MAX_PROOF_BYTES;
     input.vector(MAX_PARENTS, 40, |input| {
-        let id = input.count(MAX_NODES, 0)?;
-        let parent = MetadataStamp {
-            identity: input.identity()?,
-            modified: input.u64()?,
-            attributes: input.u32()?,
-        };
-        let mut child_budget = MAX_STAMP_BYTES.min(proof_budget);
-        let max_children = child_budget / std::mem::size_of::<(String, u32)>();
-        let children = input.vector(max_children, 8, |input| {
-            let name = input.text()?;
-            child_budget =
-                child_budget.checked_sub(std::mem::size_of::<(String, u32)>() + name.len())?;
-            Some((name, input.u32()?))
-        })?;
-        proof_budget =
-            proof_budget.checked_sub(MAX_STAMP_BYTES.min(proof_budget) - child_budget + 128)?;
-        Some((
-            id,
-            Stamp {
-                parent,
-                children: shared_children::owned(children),
-            },
-        ))
+        read_proof(input, &mut proof_budget)
     })
+}
+
+/// The v5 decoder already owns validated topology records. Reconstruct
+/// each proof path and insert into its final shard as the proof arrives,
+/// instead of retaining two proof vectors and hashing paths in a third pass.
+fn read_proof_state(
+    input: &mut Decoder<'_>,
+    data: &Disk,
+    tree: &Tree,
+    identity: Option<folder_journal::Identity>,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> Option<State> {
+    let count = input.count(MAX_PARENTS, 40)?;
+    let mut state = State {
+        root_identity: identity,
+        cursor: data.cursor.clone(),
+        ..Default::default()
+    };
+    if count == 0 {
+        return Some(state);
+    }
+    let mut proof_budget = MAX_PROOF_BYTES;
+    let mut path_budget = MAX_PROOF_BYTES;
+    let mut covered = data.known.iter().copied().peekable();
+    let mut items = tree.items.iter().enumerate();
+    let mut cursor = ProofPath::default();
+    let mut previous = None;
+    for n in 0..count {
+        if n & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (id, stamp) = read_proof(input, &mut proof_budget)?;
+        if previous.is_some_and(|old| id <= old) || id >= tree.items.len() {
+            return None;
+        }
+        previous = Some(id);
+        while covered.peek().is_some_and(|&candidate| candidate < id) {
+            covered.next();
+        }
+        if covered.next() != Some(id) {
+            return None;
+        }
+        loop {
+            let (node, item) = items.next()?;
+            if node & 255 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            cursor.advance(node, item.level, &item.name)?;
+            if node == id {
+                break;
+            }
+            if node > id {
+                return None;
+            }
+        }
+        if !cursor.path.starts_with(root)
+            || stamp
+                .children
+                .iter()
+                .any(|(name, _)| !valid_child_name(name))
+        {
+            return None;
+        }
+        let cost = stamp_bytes(&cursor.path, &stamp);
+        if cost > MAX_STAMP_BYTES {
+            return None;
+        }
+        path_budget = path_budget.checked_sub(cost)?;
+        if !state.record_new_with_cost(cursor.path.clone(), stamp, cost) {
+            return None;
+        }
+    }
+    // Preserve the original decoder's full path length/structure admission
+    // even when no proof is attached to the final topology records.
+    for (node, item) in items {
+        if node & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        cursor.advance(node, item.level, &item.name)?;
+    }
+    (!cancel.load(Ordering::Relaxed)).then_some(state)
+}
+
+fn valid_child_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':', '\0'])
+}
+#[derive(Default)]
+struct ProofPath {
+    path: PathBuf,
+    previous_level: usize,
+}
+impl ProofPath {
+    fn advance(&mut self, id: usize, level: usize, name: &str) -> Option<()> {
+        if id == 0 {
+            if level != 0 || name.is_empty() {
+                return None;
+            }
+            self.path = PathBuf::from(name);
+            if (name.contains(':') || name.starts_with(['/', '\\'])) && !name.ends_with('\\') {
+                self.path.as_mut_os_string().push("\\");
+            }
+        } else {
+            if level == 0 || level > self.previous_level + 1 || !valid_child_name(name) {
+                return None;
+            }
+            if level <= self.previous_level {
+                for _ in level..=self.previous_level {
+                    if !self.path.pop() {
+                        return None;
+                    }
+                }
+            }
+            self.path.push(name);
+            if self.path.as_os_str().len() > MAX_STRING {
+                return None;
+            }
+            self.previous_level = level;
+        }
+        Some(())
+    }
+}
+
+/// Read only the selected path and its immediate children from the current
+/// generation. This is a UI hint, never verified membership or coverage.
+/// The normal full decoder must still validate every part, CRC and proof.
+pub(super) fn preview_segmented(
+    path: &Path,
+    root: &Path,
+    target: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+) -> Option<Tree> {
+    let (index, mut reader) = chunks::ProjectionReader::open(path, cancel)?;
+    let first = index.row(0)?.offset as usize;
+    // Limit even pathological settings headers. Fall back to full decoding.
+    if first > 1024 * 1024 {
+        return None;
+    }
+    let mut header = vec![0; first];
+    reader.read_at(0, &mut header)?;
+    let bytes = header.strip_prefix(MAGIC)?;
+    let mut input = Decoder {
+        source: Source::Slice(bytes),
+        remaining: bytes.len(),
+        cancel,
+    };
+    let data = prefix_header(&mut input)?;
+    let identity = validate_header(&data, root, options, cancel)?;
+    if identity.is_none()
+        || data.root_identity != identity
+        || !crate::native::direct_disk_hint(root)
+    {
+        return None;
+    }
+    let count = input.u32()? as usize;
+    if count != index.count || input.remaining != 0 {
+        return None;
+    }
+    let mut records = Vec::new();
+    let mut parent = 0usize;
+    let root_record = projection_record(&index, &mut reader, root, 0, 0)?;
+    records.push((true, 0, root_record.2));
+    let components = target.strip_prefix(root).ok()?.components();
+    for component in components {
+        let std::path::Component::Normal(component) = component else {
+            return None;
+        };
+        let name = component.to_str()?;
+        let hash = projection::name_hash(name);
+        let depth = records.len();
+        let parent_row = index.row(parent)?;
+        let end = parent_row.end as usize;
+        let mut child = parent + 1;
+        let mut found = None;
+        let mut previous_offset = parent_row.offset;
+        while child < end {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let row = index.row(child)?;
+            if row.end as usize > end || row.offset <= previous_offset {
+                return None;
+            }
+            previous_offset = row.offset;
+            if row.name_hash == hash {
+                let record = projection_record(&index, &mut reader, root, child, depth)?;
+                if record.2.to_lowercase() == name.to_lowercase() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((child, record.2));
+                }
+            }
+            child = row.end as usize;
+        }
+        let (id, name) = found?;
+        records.push((true, depth, name));
+        parent = id;
+    }
+    let depth = records.len();
+    let parent_row = index.row(parent)?;
+    let end = parent_row.end as usize;
+    let mut child = parent + 1;
+    let mut previous_offset = parent_row.offset;
+    while child < end {
+        let row = index.row(child)?;
+        if row.end as usize > end || row.offset <= previous_offset {
+            return None;
+        }
+        previous_offset = row.offset;
+        if records.len() >= projection::MAX_PREVIEW_NODES {
+            return None;
+        }
+        let record = projection_record(&index, &mut reader, root, child, depth)?;
+        records.push(record);
+        child = row.end as usize;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let count = records.len();
+    Tree::from_cache_iter(records.into_iter().map(Some), count)
+}
+fn projection_record(
+    index: &projection::View,
+    reader: &mut chunks::ProjectionReader<'_>,
+    root: &Path,
+    id: usize,
+    depth: usize,
+) -> Option<(bool, usize, Arc<str>)> {
+    let row = index.row(id)?;
+    let mut prefix = [0u8; 5];
+    let offset = row.offset as usize;
+    reader.read_at(offset, &mut prefix)?;
+    let level = usize::from(prefix[0] & 0x7f);
+    let len = u32::from_le_bytes(prefix[1..].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_STRING || level != depth {
+        return None;
+    }
+    let end = offset.checked_add(5)?.checked_add(len)?;
+    if id + 1 < index.count && index.row(id + 1)?.offset as usize != end {
+        return None;
+    }
+    let mut bytes = vec![0; len];
+    reader.read_at(offset + 5, &mut bytes)?;
+    let name = std::str::from_utf8(&bytes).ok()?;
+    if !valid_cache_name(root, id, level, name) || projection::name_hash(name) != row.name_hash {
+        return None;
+    }
+    Some((prefix[0] & 0x80 != 0, level, Arc::from(name)))
 }
 
 /// Read and validate topology before allocating the proof table. The hint
@@ -449,7 +905,7 @@ pub(super) fn read_segmented(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let proofs = read_proofs(&mut input)?;
+    let state = read_proof_state(&mut input, &data, &tree, identity, root, cancel)?;
     if input.remaining != 0 {
         return None;
     }
@@ -457,16 +913,12 @@ pub(super) fn read_segmented(
         return None;
     };
     reader.finish_crc()?;
-    data.stamps = paths_for_proof_names(
-        tree.items.len(),
-        tree.items
-            .iter()
-            .map(|item| (item.level, item.name.as_ref())),
-        &data.known,
-        proofs,
-        cancel,
-    )?;
-    let restored = finish_decoded(data, tree, identity, root, true, cancel)?;
+    let partial = (!data.complete).then(|| data.known.into_iter().collect());
+    let restored = Restored {
+        tree,
+        partial,
+        state,
+    };
     if !can_hint {
         if let Some(hint) = hint.as_mut() {
             hint(&restored.tree);
@@ -494,7 +946,7 @@ fn paths_for_proofs(
 }
 fn paths_for_proof_names<'a>(
     line_count: usize,
-    mut lines: impl Iterator<Item = (usize, &'a str)>,
+    lines: impl Iterator<Item = (usize, &'a str)>,
     known: &[usize],
     proofs: Vec<(usize, Stamp)>,
     cancel: &AtomicBool,
@@ -516,53 +968,23 @@ fn paths_for_proof_names<'a>(
             return None;
         }
     }
-    let (level, name) = lines.next()?;
-    if level != 0 || name.is_empty() {
-        return None;
-    }
-    let mut path = PathBuf::from(name);
-    if (name.contains(':') || name.starts_with(['/', '\\'])) && !name.ends_with('\\') {
-        path.as_mut_os_string().push("\\");
-    }
-    let mut previous_level = 0;
+    let mut cursor = ProofPath::default();
     let mut proofs = proofs.into_iter().peekable();
     let mut stamps = Vec::with_capacity(proofs.len());
     let mut remaining = MAX_PROOF_BYTES;
-    for (id, (level, name)) in std::iter::once((level, name)).chain(lines).enumerate() {
+    for (id, (level, name)) in lines.enumerate() {
         if id & 255 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
-        if id != 0 {
-            if level == 0
-                || level > previous_level + 1
-                || name.is_empty()
-                || name == "."
-                || name == ".."
-                || name.contains(['\\', '/', ':', '\0'])
-            {
-                return None;
-            }
-            if level <= previous_level {
-                for _ in level..=previous_level {
-                    if !path.pop() {
-                        return None;
-                    }
-                }
-            }
-            path.push(name);
-            if path.as_os_str().len() > MAX_STRING {
-                return None;
-            }
-            previous_level = level;
-        }
+        cursor.advance(id, level, name)?;
         if proofs.peek().is_some_and(|(next, _)| *next == id) {
             let (_, stamp) = proofs.next()?;
-            let cost = stamp_bytes(&path, &stamp);
+            let cost = stamp_bytes(&cursor.path, &stamp);
             if cost > MAX_STAMP_BYTES {
                 return None;
             }
             remaining = remaining.checked_sub(cost)?;
-            stamps.push((path.clone(), stamp));
+            stamps.push((cursor.path.clone(), stamp));
             if proofs.peek().is_none() {
                 break;
             }
@@ -651,6 +1073,67 @@ mod tests {
             ],
             legacy_privileged_index: false,
         }
+    }
+
+    #[test]
+    fn cached_wire_pages_reuse_only_unchanged_item_storage() {
+        let root = PathBuf::from("D:\\");
+        let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+        for i in 0..4096 {
+            lines.push((true, 1, format!("folder-{i:06}")));
+        }
+        let mut tree = Tree::from_cache_lines(lines).unwrap();
+        let data = DiskView {
+            version: VERSION,
+            root: &root,
+            serial: None,
+            show_hidden: false,
+            excluded: vec![],
+            max_level: None,
+            root_identity: None,
+            cursor: None,
+            lines: vec![],
+            known: (0..tree.count()).collect(),
+            complete: true,
+            stamps: vec![],
+            legacy_privileged_index: false,
+        };
+        let mut cache = PageWireCache::default();
+        let check = |tree: &Tree, cache: &mut PageWireCache| {
+            let mut reference = Vec::new();
+            write_tree(&mut reference, &data, tree, tree.count(), MAX_BYTES).unwrap();
+            let mut actual = Vec::new();
+            write_tree_indexed(
+                &mut actual,
+                &data,
+                tree,
+                tree.count(),
+                MAX_BYTES,
+                Some(cache),
+            )
+            .unwrap();
+            assert_eq!(actual, reference);
+            assert!(cache.bytes <= MAX_WIRE_CACHE);
+        };
+        check(&tree, &mut cache);
+        assert!(cache.built_pages > 1);
+        check(&tree, &mut cache);
+        assert_eq!(cache.built_pages, 0);
+        assert_eq!(cache.reused_records, tree.count());
+        let previous = tree.clone();
+        assert!(tree.items.set_expanded(700, false));
+        check(&tree, &mut cache);
+        assert_eq!(cache.built_pages, 1);
+        check(&previous, &mut cache);
+        assert_eq!(
+            cache.built_pages, 1,
+            "old COW snapshot must not reuse changed bytes"
+        );
+        // A different tree with identical path and names still has its
+        // own exact page identity; no stale page survives replacement.
+        let rebuilt = Tree::from_cache_lines(tree.to_lines()).unwrap();
+        check(&rebuilt, &mut cache);
+        assert!(cache.built_pages > 1);
     }
 
     #[test]
