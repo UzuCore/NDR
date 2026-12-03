@@ -20,6 +20,9 @@ use std::{
 // Logical coverage schema remains v3. The v4 wire envelope is binary;
 // legacy JSON is accepted through the same structural and identity gates.
 mod binary;
+mod chunks;
+mod proofs;
+pub use proofs::Proofs;
 const VERSION: u32 = 3;
 // Separate coverage capacity from expensive native identity proofs.
 const MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -437,7 +440,7 @@ impl Stamp {
 #[derive(Default, Debug)]
 pub struct State {
     pub cursor: Option<folder_journal::Cursor>,
-    pub stamps: HashMap<PathBuf, Stamp>,
+    pub stamps: Proofs,
     root_identity: Option<folder_journal::Identity>,
     stamp_bytes: usize,
     pub stats: Revalidation,
@@ -710,8 +713,20 @@ fn rules(options: &ScanOptions) -> Vec<String> {
     result.dedup();
     result
 }
-pub fn file(legacy: &Path) -> PathBuf {
+fn binary_file(legacy: &Path) -> PathBuf {
     legacy.with_extension("coverage-v4")
+}
+fn segmented_file(legacy: &Path) -> PathBuf {
+    legacy.with_extension("coverage-v5")
+}
+// Preserve the active generation even when it is corrupt or inaccessible.
+// Only an absent v5 manifest permits the v4/v3 compatibility path.
+pub fn file(legacy: &Path) -> PathBuf {
+    let current = segmented_file(legacy);
+    match fs::symlink_metadata(&current) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => binary_file(legacy),
+        _ => current,
+    }
 }
 fn legacy_json_file(legacy: &Path) -> PathBuf {
     legacy.with_extension("coverage-v3")
@@ -724,6 +739,9 @@ fn readable_file(legacy: &Path) -> PathBuf {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy_json_file(legacy),
         _ => current,
     }
+}
+pub fn uses_segmented(legacy: &Path) -> bool {
+    chunks::is_manifest(&file(legacy))
 }
 pub fn has_file(legacy: &Path) -> bool {
     readable_file(legacy).is_file()
@@ -795,10 +813,17 @@ pub fn save(
         stamps,
         legacy_privileged_index: false,
     };
-    let file = file(legacy);
-    crate::cache::prepare(file.parent().ok_or("invalid cache path")?)?;
-    crate::fsops::ensure_plain_path(&file)?;
-    crate::settings::atomic_write_with(&file, |writer| binary::write(writer, &data, MAX_BYTES))
+    let current = file(legacy);
+    crate::cache::prepare(current.parent().ok_or("invalid cache path")?)?;
+    if data.lines.len() >= chunks::MIN_TREE_NODES || chunks::is_manifest(&current) {
+        let manifest = segmented_file(legacy);
+        chunks::save(&manifest, |writer| binary::write(writer, &data, MAX_BYTES)).map(|_| ())
+    } else {
+        crate::fsops::ensure_plain_path(&current)?;
+        crate::settings::atomic_write_with(&current, |writer| {
+            binary::write(writer, &data, MAX_BYTES)
+        })
+    }
 }
 
 pub struct Restored {
@@ -851,12 +876,18 @@ fn decode_snapshot(
     options: &ScanOptions,
     cancel: &AtomicBool,
 ) -> Option<Restored> {
-    let file = readable_file(legacy);
-    crate::fsops::ensure_plain_path(&file).ok()?;
+    let bytes = read_payload(&readable_file(legacy), cancel)?;
+    decode_payload(bytes, root, options, cancel)
+}
+fn read_payload(file: &Path, cancel: &AtomicBool) -> Option<Vec<u8>> {
+    crate::fsops::ensure_plain_path(file).ok()?;
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let input = fs::File::open(&file).ok()?;
+    if chunks::is_manifest(file) {
+        return chunks::read(file, cancel);
+    }
+    let input = fs::File::open(file).ok()?;
     let length = usize::try_from(input.metadata().ok()?.len()).ok()?;
     if length > MAX_BYTES {
         return None;
@@ -869,6 +900,14 @@ fn decode_snapshot(
     if bytes.len() > MAX_BYTES {
         return None;
     }
+    Some(bytes)
+}
+fn decode_payload(
+    bytes: Vec<u8>,
+    root: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+) -> Option<Restored> {
     let proof_ids_validated = bytes.starts_with(binary::MAGIC);
     let data = binary::read_compatible(&bytes, cancel)?;
     // Deserialization owns its strings. Do not retain the serialized file
@@ -983,7 +1022,6 @@ fn decode_snapshot(
         cursor: data.cursor,
         ..Default::default()
     };
-    state.stamps.reserve(data.stamps.len());
     for (path, stamp) in data.stamps {
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -2106,6 +2144,16 @@ pub fn prune(folder: &Path, keep: &Path) {
     if crate::fsops::ensure_plain_path(folder).is_err() {
         return;
     }
+    let cancel = AtomicBool::new(false);
+    let segmented_guard = if chunks::has_store(folder) {
+        let Ok(guard) = chunks::lock(folder, &cancel) else {
+            return;
+        };
+        chunks::clean_orphans(folder);
+        Some(guard)
+    } else {
+        None
+    };
     let Ok(read) = fs::read_dir(folder) else {
         return;
     };
@@ -2114,7 +2162,8 @@ pub fn prune(folder: &Path, keep: &Path) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some(key) = name.strip_prefix("tree-v2-").and_then(|s| {
-            s.strip_suffix(".coverage-v4")
+            s.strip_suffix(".coverage-v5")
+                .or_else(|| s.strip_suffix(".coverage-v4"))
                 .or_else(|| s.strip_suffix(".coverage-v3"))
         }) else {
             continue;
@@ -2128,7 +2177,16 @@ pub fn prune(folder: &Path, keep: &Path) {
         if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
             continue;
         }
-        files.push((meta.modified().ok(), meta.len(), entry.path()));
+        let path = entry.path();
+        let bytes = if chunks::is_manifest(&path) {
+            if segmented_guard.is_none() {
+                continue;
+            }
+            meta.len().saturating_add(chunks::disk_bytes(&path))
+        } else {
+            meta.len()
+        };
+        files.push((meta.modified().ok(), bytes, path));
     }
     files.sort_by_key(|f| f.0);
     let mut total = files.iter().map(|f| f.1).sum::<u64>();
@@ -2140,7 +2198,43 @@ pub fn prune(folder: &Path, keep: &Path) {
         if path == keep || crate::fsops::ensure_plain_path(&path).is_err() {
             continue;
         }
-        if fs::remove_file(path).is_ok() {
+        // Retire older generations before removing a v5 manifest, so
+        // quota pruning cannot revive an obsolete coverage hint.
+        if chunks::is_manifest(&path) {
+            if segmented_guard.is_none() {
+                continue;
+            }
+            let mut safe = true;
+            for ext in ["coverage-v4", "coverage-v3"] {
+                let old = path.with_extension(ext);
+                match fs::symlink_metadata(&old) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(m)
+                        if m.is_file()
+                            && m.file_attributes() & 0x400 == 0
+                            && crate::fsops::ensure_plain_path(&old).is_ok() =>
+                    {
+                        if fs::remove_file(&old).is_err() {
+                            safe = false;
+                            break;
+                        }
+                        total = total.saturating_sub(m.len());
+                        count = count.saturating_sub(1);
+                    }
+                    _ => {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+            if !safe {
+                continue;
+            }
+        }
+        if fs::remove_file(&path).is_ok() {
+            if chunks::is_manifest(&path) {
+                chunks::remove_parts(&path);
+            }
             total = total.saturating_sub(bytes);
             count -= 1;
         }
@@ -3395,13 +3489,75 @@ mod tests {
                 .sum::<usize>()
         );
         assert_eq!(clone.estimated_bytes(), state.estimated_bytes());
-        for (path, stamp) in &state.stamps {
-            assert!(Arc::ptr_eq(&stamp.children, &clone.stamps[path].children));
+        for (path, stamp) in state.stamps.iter() {
+            assert!(Arc::ptr_eq(
+                &stamp.children,
+                &clone.stamps.get(path).unwrap().children
+            ));
         }
         for path in &paths {
             state.record(path.clone(), None);
         }
         assert_eq!(state.estimated_bytes(), 0);
+    }
+
+    #[test]
+    #[ignore = "owned copy of an actual v3/v4 cache; NDR_F10_QA_COVERAGE points to the copy"]
+    fn segmented_actual_cache_delta_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        let nodes = data.lines.len();
+        let proofs = data.stamps.len();
+        let mut view = binary::view(&data);
+        let path = old.with_extension("coverage-v5");
+        assert!(!path.exists());
+        let t = Instant::now();
+        let first = chunks::save(&path, |w| binary::write(w, &view, MAX_BYTES)).unwrap();
+        let first_ms = t.elapsed().as_secs_f64() * 1000.;
+        let bytes = chunks::read(&path, &cancel).unwrap();
+        let decoded = decode_payload(bytes.clone(), &root, &options, &cancel).unwrap();
+        assert_eq!(decoded.tree.count(), nodes);
+        assert_eq!(decoded.state.stamps.len(), proofs);
+        let t = Instant::now();
+        let noop = chunks::save(&path, |w| binary::write(w, &view, MAX_BYTES)).unwrap();
+        let noop_ms = t.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(noop.bytes, 0);
+        assert!(!noop.manifest_changed);
+        assert_eq!(noop.reused, first.parts);
+        let middle = view.lines.len() / 2;
+        view.lines[middle].0 = !view.lines[middle].0;
+        let t = Instant::now();
+        let delta = chunks::save(&path, |w| binary::write(w, &view, MAX_BYTES)).unwrap();
+        let delta_ms = t.elapsed().as_secs_f64() * 1000.;
+        assert!(delta.bytes < first.bytes / 3, "{delta:?}");
+        let payload = chunks::read(&path, &cancel).unwrap();
+        let mut expected = Vec::new();
+        binary::write(&mut expected, &view, MAX_BYTES).unwrap();
+        assert_eq!(payload, expected);
+        let t = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(decoded.tree.clone());
+        }
+        let tree_us = t.elapsed().as_secs_f64() * 1000.;
+        let t = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(decoded.state.clone());
+        }
+        let proof_us = t.elapsed().as_secs_f64() * 1000.;
+        eprintln!(
+            "F10_SEGMENT_AB nodes={nodes} proofs={proofs} bytes={} first_ms={first_ms:.3} noop_ms={noop_ms:.3} delta_ms={delta_ms:.3} changed_bytes={} reused={}/{} tree_clone_us={tree_us:.3} proof_clone_us={proof_us:.3}",
+            first.bytes, delta.bytes, delta.reused, delta.parts
+        );
+        // All writes and cleanup stay under the explicitly supplied owned copy.
+        fs::remove_file(&path).unwrap();
+        chunks::remove_parts(&path);
     }
 
     #[test]
@@ -3563,10 +3719,11 @@ mod tests {
         let tree = Tree::from_owned_lines(lines).unwrap();
         save(&tree, None, &State::default(), &options, &fixture.legacy).unwrap();
         let parsed: Disk = binary::read_compatible(
-            &fs::read(file(&fixture.legacy)).unwrap(),
+            &read_payload(&file(&fixture.legacy), &AtomicBool::new(false)).unwrap(),
             &AtomicBool::new(false),
         )
         .unwrap();
+        assert!(chunks::is_manifest(&file(&fixture.legacy)));
         assert!(parsed.complete);
         assert_eq!(parsed.lines.len(), 70_001);
         assert_eq!(parsed.known.len(), 70_001);

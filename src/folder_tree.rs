@@ -14,6 +14,9 @@ use std::{
     },
 };
 
+mod name_index;
+pub use name_index::{NameIndex, NameIndexJob};
+
 /// FILE_ATTRIBUTE_HIDDEN (`local_290 & 2` of ScanDir).
 fn hidden(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & crate::listing::FILE_ATTRIBUTE_HIDDEN != 0
@@ -31,18 +34,59 @@ pub struct Item {
     pub row: usize,
 }
 
+/// A cheap immutable worker snapshot with copy-on-write mutation.
+/// The live UI and its refresh worker share row geometry and node storage
+/// until either side genuinely edits it. No unsafe aliases or new dependency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedVec<T: Clone>(Arc<Vec<T>>);
+impl<T: Clone> Default for SharedVec<T> {
+    fn default() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+}
+impl<T: Clone> std::ops::Deref for SharedVec<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for SharedVec<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+impl<'a, T: Clone> IntoIterator for &'a SharedVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a, T: Clone> IntoIterator for &'a mut SharedVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+impl<T: Clone> SharedVec<T> {
+    fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
-    pub items: Vec<Item>,
+    pub items: SharedVec<Item>,
     pub root: Option<usize>,
     /// Deepest visible level counted by ItemsChanged (+0x300).
     pub max_level: usize,
     /// Last visible item (+0x338).
     pub last: Option<usize>,
     /// Per row the leftmost (first in preorder) item of that row. Drawing and clicking follow the first-child chain from this item.
-    pub row_starts: Vec<usize>,
+    pub row_starts: SharedVec<usize>,
     /// Deleted items (their slots remain).
-    removed: Vec<bool>,
+    removed: SharedVec<bool>,
 }
 
 /// One tree file line (ScanDir 0x7e9634, FUN_007e5330 "%d%2d%s"): (expanded, level, name).
@@ -144,15 +188,16 @@ impl Tree {
     /// a worker to a displayed tree. Expansion/row geometry is UI-owned.
     pub fn same_membership(&self, other: &Self) -> bool {
         self.root == other.root
-            && self.removed == other.removed
-            && self.items.len() == other.items.len()
-            && self.items.iter().zip(&other.items).all(|(a, b)| {
-                a.name == b.name
-                    && a.level == b.level
-                    && a.parent == b.parent
-                    && a.child == b.child
-                    && a.next == b.next
-            })
+            && (self.removed.shares(&other.removed) || self.removed == other.removed)
+            && (self.items.shares(&other.items)
+                || (self.items.len() == other.items.len()
+                    && self.items.iter().zip(&other.items).all(|(a, b)| {
+                        a.name == b.name
+                            && a.level == b.level
+                            && a.parent == b.parent
+                            && a.child == b.child
+                            && a.next == b.next
+                    })))
     }
 
     /// Number of live items (TNXTreeItems +8).
@@ -597,20 +642,30 @@ impl Tree {
 
     /// Expand 0x7e4544 / Collapse 0x7e4498 (all descendants too with recurse). Recounts rows.
     pub fn set_expanded(&mut self, i: usize, expanded: bool, recurse: bool) {
-        self.set_expanded_inner(i, expanded, recurse);
-        self.assign_rows();
+        let geometry = self.is_visible(i) && self.items[i].child.is_some();
+        let changed = self.set_expanded_inner(i, expanded, recurse);
+        if (geometry && changed) || self.row_starts.first().copied() != self.root {
+            self.assign_rows();
+        }
     }
 
-    fn set_expanded_inner(&mut self, i: usize, expanded: bool, recurse: bool) {
-        self.items[i].expanded = expanded;
+    fn set_expanded_inner(&mut self, i: usize, expanded: bool, recurse: bool) -> bool {
+        let mut changed = self.items[i].expanded != expanded;
+        if changed {
+            self.items[i].expanded = expanded;
+        }
         if recurse {
             let level = self.items[i].level;
             let mut at = self.items[i].child;
             while let Some(c) = at {
-                self.items[c].expanded = expanded;
+                if self.items[c].expanded != expanded {
+                    self.items[c].expanded = expanded;
+                    changed = true;
+                }
                 at = self.next_any(c).filter(|&n| self.items[n].level > level);
             }
         }
+        changed
     }
 
     /// Expand the entire connected tree without a temporary DFS stack.
@@ -620,11 +675,16 @@ impl Tree {
         let Some(root) = self.root else {
             return false;
         };
-        let mut changed = false;
-        for (item, removed) in self.items.iter_mut().zip(&self.removed) {
-            if !*removed && !item.expanded {
-                item.expanded = true;
-                changed = true;
+        let changed = self
+            .items
+            .iter()
+            .zip(&self.removed)
+            .any(|(item, removed)| !removed && !item.expanded);
+        if changed {
+            for (item, removed) in self.items.iter_mut().zip(&self.removed) {
+                if !*removed && !item.expanded {
+                    item.expanded = true;
+                }
             }
         }
         if changed || self.row_starts.first() != Some(&root) {
@@ -634,11 +694,17 @@ impl Tree {
     }
 
     pub fn set_children_expanded(&mut self, parent: usize, expanded: bool) {
-        let children: Vec<_> = self.children(parent).collect();
-        for child in children {
-            self.set_expanded_inner(child, expanded, true);
+        let mut child = self.items[parent].child;
+        let mut changed = false;
+        while let Some(i) = child {
+            child = self.items[i].next;
+            changed |= self.set_expanded_inner(i, expanded, true);
         }
-        self.assign_rows();
+        if (changed && self.items[parent].expanded && self.is_visible(parent))
+            || self.row_starts.first().copied() != self.root
+        {
+            self.assign_rows();
+        }
     }
 
     /// MakeVisible 0x7e45c8: expands all ancestors.
@@ -646,8 +712,10 @@ impl Tree {
         let mut at = self.items[i].parent;
         let mut changed = false;
         while let Some(p) = at {
-            changed |= !self.items[p].expanded;
-            self.items[p].expanded = true;
+            if !self.items[p].expanded {
+                changed = true;
+                self.items[p].expanded = true;
+            }
             at = self.items[p].parent;
         }
         if changed {
@@ -2431,6 +2499,12 @@ mod tests {
         ])
         .unwrap();
         let previous = tree.clone();
+        assert!(tree.items.shares(&previous.items));
+        assert!(tree.row_starts.shares(&previous.row_starts));
+        assert!(tree.removed.shares(&previous.removed));
+        tree.set_expanded(tree.root.unwrap(), true, false);
+        assert!(tree.items.shares(&previous.items));
+        assert!(tree.row_starts.shares(&previous.row_starts));
         for (a, b) in tree.items.iter().zip(&previous.items) {
             assert!(Arc::ptr_eq(&a.name, &b.name));
         }
@@ -2515,7 +2589,10 @@ mod tests {
         );
         assert!(!tree.is_visible(id("c1")));
         assert_eq!(tree.last, Some(id("c")));
-        assert_eq!(tree.row_starts, [id("C:\\"), id("b"), id("b2"), id("c")]);
+        assert_eq!(
+            tree.row_starts.as_slice(),
+            &[id("C:\\"), id("b"), id("b2"), id("c")]
+        );
         assert_eq!(tree.next_visible(id("b2")), Some(id("c")));
         assert_eq!(tree.prev_visible(id("c")), Some(id("b2")));
         assert_eq!(tree.prev_visible(id("b")), Some(id("a")));

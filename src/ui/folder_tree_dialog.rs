@@ -453,8 +453,13 @@ fn write_tree_cache(
     folder: &Path,
     file: &Path,
 ) -> bool {
-    let complete = partial.is_some() || folder_tree::save_file(tree, file).is_ok();
     let coverage = folder_snapshot::save(tree, partial, persistent, options, file).is_ok();
+    // Large v5 snapshots contain the complete topology. Rewriting the
+    // redundant UTF-16 .xcd file would defeat changed-block persistence.
+    // Retain any old legacy snapshot for compatibility until cache pruning.
+    let complete = partial.is_some()
+        || (coverage && folder_snapshot::uses_segmented(file))
+        || (coverage && folder_tree::save_file(tree, file).is_ok());
     if complete && coverage {
         folder_tree::prune_cache(folder, file);
         folder_snapshot::prune(folder, &folder_snapshot::file(file));
@@ -954,7 +959,15 @@ pub(super) struct FolderTreeForm {
 #[derive(Clone, Debug)]
 enum SearchCandidates {
     Tree(Option<usize>),
-    Matches { ids: Vec<usize>, next: usize },
+    Matches {
+        ids: Vec<usize>,
+        next: usize,
+    },
+    Indexed {
+        index: Arc<folder_tree::NameIndex>,
+        bucket: usize,
+        next: usize,
+    },
 }
 impl SearchCandidates {
     fn take(&mut self, tree: &Tree) -> Option<usize> {
@@ -969,12 +982,26 @@ impl SearchCandidates {
                 *next += 1;
                 Some(i)
             }
+            Self::Indexed {
+                index,
+                bucket,
+                next,
+            } => {
+                let i = index.candidate(*bucket, *next)?;
+                *next += 1;
+                Some(i)
+            }
         }
     }
     fn exhausted(&self) -> bool {
         match self {
             Self::Tree(at) => at.is_none(),
             Self::Matches { ids, next } => *next >= ids.len(),
+            Self::Indexed {
+                index,
+                bucket,
+                next,
+            } => *next >= index.candidate_count(*bucket),
         }
     }
 }
@@ -1044,6 +1071,7 @@ pub(super) struct SearchFolder {
     matches: Vec<usize>,
     focus_when_ready: bool,
     model_changed: bool,
+    name_index: Option<Arc<folder_tree::NameIndexJob>>,
 }
 impl SearchFolder {
     pub(super) fn with_query(query: String) -> Self {
@@ -1090,13 +1118,31 @@ impl SearchFolder {
         } else {
             vec![self.active_query.clone()]
         };
+        let indexed = if path_mode || narrow {
+            None
+        } else {
+            self.name_index
+                .as_ref()
+                .and_then(|job| job.ready(tree))
+                .and_then(|index| {
+                    let bucket = index.candidate_bucket(&self.active_query)?;
+                    Some(SearchCandidates::Indexed {
+                        index,
+                        bucket,
+                        next: 0,
+                    })
+                })
+        };
+        if !path_mode && self.name_index.is_none() && self.active_query.len() >= 3 {
+            self.name_index = folder_tree::NameIndexJob::start(tree);
+        }
         let candidates = if narrow {
             SearchCandidates::Matches {
                 ids: old_matches,
                 next: 0,
             }
         } else {
-            SearchCandidates::Tree(tree.root)
+            indexed.unwrap_or(SearchCandidates::Tree(tree.root))
         };
         self.work = Some(SearchWork {
             candidates,
@@ -1191,6 +1237,7 @@ impl SearchFolder {
         // Node IDs and matches belong to the previous immutable model.
         // Keep the user's query, but never accept a stale row index.
         self.model_changed = true;
+        self.name_index = None;
         self.active_query.clear();
         self.work = None;
         self.due = None;
@@ -10101,7 +10148,6 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(form.disk_hint);
-        let pointer = form.tree.items.as_ptr();
         let b = form
             .tree
             .find_path(&drive.join("b").to_string_lossy())
@@ -10113,6 +10159,9 @@ mod tests {
             "restore already owns the branch audit"
         );
         form.expand(b, false, false);
+        // Expansion may detach the live copy from its shared worker
+        // snapshot. The unchanged audit must keep this current allocation.
+        let pointer = form.tree.items.as_ptr();
         wait_scan(&mut form);
         assert!(!form.disk_hint && !form.restoring_disk && form.partial.is_none());
         assert_eq!(form.tree.items.as_ptr(), pointer);
@@ -11120,7 +11169,23 @@ mod tests {
                     .cloned()
                     .collect::<Vec<_>>()
             );
+            // A ready name index may prove that a name has no candidates
+            // immediately. Check its exact result, then exercise cancellation
+            // using a path-mode query that necessarily scans the tree.
             search.query = "no-match-after-edit".into();
+            search.schedule(&tree, Instant::now(), true);
+            while search.pending() {
+                assert!(
+                    search.advance(
+                        &tree,
+                        Instant::now(),
+                        SEARCH_FRAME_NODES,
+                        SEARCH_FRAME_BUDGET
+                    ) <= SEARCH_FRAME_NODES
+                );
+            }
+            assert!(search.results.is_empty());
+            search.query = r"D:\no-match-after-edit".into();
             search.schedule(&tree, Instant::now(), true);
             assert_eq!(
                 search.advance(&tree, Instant::now(), 512, Duration::MAX),
