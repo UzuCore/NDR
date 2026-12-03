@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Priečinok sa nenašiel: {0}
 OP_JOB_FINISH_FIRST=Najskôr dokončite aktuálnu operáciu.
 OP_JOB_LIMIT=Súčasne môže prebiehať najviac 16 súborových operácií.
 OP_JOB_PATH_BUSY=Iná operácia používa tie isté cesty k súborom.
+UI_WAV_PLAYING=Prehrávanie
+UI_WAV_OPEN=Otvoriť
+UI_WAV_CLOSE=Zavrieť
+UI_WAV_FAILED=Súbor WAV sa nepodarilo prehrať
 [formndrdestination]
 browse.title=Vyberte cieľový priečinok
 button.browse=Prehľadávať iný priečinok…

@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Cartella non trovata: {0}
 OP_JOB_FINISH_FIRST=Completa prima l’operazione in corso.
 OP_JOB_LIMIT=Sono consentite al massimo 16 operazioni sui file contemporaneamente.
 OP_JOB_PATH_BUSY=Un’altra operazione usa gli stessi percorsi dei file.
+UI_WAV_PLAYING=Riproduzione in corso
+UI_WAV_OPEN=Apri
+UI_WAV_CLOSE=Chiudi
+UI_WAV_FAILED=Impossibile riprodurre il file WAV
 [formndrdestination]
 browse.title=Seleziona cartella di destinazione
 button.browse=Sfoglia un’altra cartella…

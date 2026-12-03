@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Složka nebyla nalezena: {0}
 OP_JOB_FINISH_FIRST=Nejprve dokončete aktuální operaci.
 OP_JOB_LIMIT=Současně může běžet nejvýše 16 souborových operací.
 OP_JOB_PATH_BUSY=Jiná operace používá stejné cesty k souborům.
+UI_WAV_PLAYING=Přehrávání
+UI_WAV_OPEN=Otevřít
+UI_WAV_CLOSE=Zavřít
+UI_WAV_FAILED=Soubor WAV nelze přehrát
 [formndrdestination]
 browse.title=Vyberte cílovou složku
 button.browse=Procházet jinou složku…

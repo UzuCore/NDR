@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Kansiota ei löytynyt: {0}
 OP_JOB_FINISH_FIRST=Viimeistele ensin nykyinen toiminto.
 OP_JOB_LIMIT=Samanaikaisia tiedostotoimintoja voi olla enintään 16.
 OP_JOB_PATH_BUSY=Toinen toiminto käyttää samoja tiedostopolkuja.
+UI_WAV_PLAYING=Toistetaan
+UI_WAV_OPEN=Avaa
+UI_WAV_CLOSE=Sulje
+UI_WAV_FAILED=WAV-tiedostoa ei voitu toistaa
 [formndrdestination]
 browse.title=Valitse kohdekansio
 button.browse=Selaa toista kansiota…

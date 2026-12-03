@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Dossier introuvable: {0}
 OP_JOB_FINISH_FIRST=Terminez d’abord l’opération en cours.
 OP_JOB_LIMIT=Au maximum 16 opérations sur des fichiers peuvent s’exécuter en même temps.
 OP_JOB_PATH_BUSY=Une autre opération utilise les mêmes chemins de fichiers.
+UI_WAV_PLAYING=Lecture en cours
+UI_WAV_OPEN=Ouvrir
+UI_WAV_CLOSE=Fermer
+UI_WAV_FAILED=Impossible de lire le fichier WAV
 [formndrdestination]
 browse.title=Sélectionner le dossier de destination
 button.browse=Parcourir un autre dossier…

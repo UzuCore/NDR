@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Pasta não encontrada: {0}
 OP_JOB_FINISH_FIRST=Conclua primeiro a operação atual.
 OP_JOB_LIMIT=São permitidas até 16 operações de arquivo simultâneas.
 OP_JOB_PATH_BUSY=Outra operação está usando os mesmos caminhos de arquivo.
+UI_WAV_PLAYING=Reproduzindo
+UI_WAV_OPEN=Abrir
+UI_WAV_CLOSE=Fechar
+UI_WAV_FAILED=Não foi possível reproduzir o arquivo WAV
 [formndrdestination]
 browse.title=Selecionar pasta de destino
 button.browse=Procurar outra pasta…

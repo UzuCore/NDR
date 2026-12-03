@@ -1113,3 +1113,20 @@ fn removed_folder_comparison_catalog_entries_are_absent() {
         }
     }
 }
+
+#[test]
+fn wav_preview_has_primary_labels_in_all_forty_languages() {
+    for &(code, _) in ndr::compat::BUILTIN_LANGUAGES {
+        let pack = Language::load(catalogs(), code);
+        for key in ["PLAYING", "OPEN", "CLOSE", "FAILED"] {
+            let name = format!("NDR.UI_WAV_{key}");
+            let value = pack
+                .primary_raw(&name)
+                .unwrap_or_else(|| panic!("{code}: missing {name}"));
+            assert!(
+                !value.trim().is_empty() && !value.contains('\u{fffd}'),
+                "{code}: {name}"
+            );
+        }
+    }
+}

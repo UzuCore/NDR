@@ -4134,9 +4134,12 @@ mod tests {
                 .unwrap(),
         );
         let latest = if a > b { 0 } else { 1 };
-        file.seek(SeekFrom::Start(32 + latest as u64 * SLOT_SIZE + 24))
-            .unwrap();
-        file.write_all(&[0x80]).unwrap();
+        let corrupt_at = 32 + latest as u64 * SLOT_SIZE + 24;
+        // Flip a bit in the authenticated slot tag. A fixed replacement
+        // byte can equal the original tag and leave the fixture unchanged.
+        let byte = header[corrupt_at as usize] ^ 0x80;
+        file.seek(SeekFrom::Start(corrupt_at)).unwrap();
+        file.write_all(&[byte]).unwrap();
         file.sync_all().unwrap();
         drop(file);
         assert!(Vault::unlock(&path, "correct secret".into()).is_err());

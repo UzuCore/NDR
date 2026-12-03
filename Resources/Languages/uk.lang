@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Теку не знайдено: {0}
 OP_JOB_FINISH_FIRST=Спочатку завершіть поточну операцію.
 OP_JOB_LIMIT=Дозволено не більше 16 одночасних файлових операцій.
 OP_JOB_PATH_BUSY=Інша операція використовує ті самі шляхи до файлів.
+UI_WAV_PLAYING=Відтворення
+UI_WAV_OPEN=Відкрити
+UI_WAV_CLOSE=Закрити
+UI_WAV_FAILED=Не вдалося відтворити файл WAV
 [formndrdestination]
 browse.title=Виберіть теку призначення
 button.browse=Огляд іншої теки…

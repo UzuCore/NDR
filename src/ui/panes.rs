@@ -3316,9 +3316,9 @@ impl App {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
         {
-            // Original 0x483c79 (playwav, initial value on 0x46f088): if the extension is wav, stop with PlaySoundW(NULL), then PlaySoundW(file, 0x22003). Not opened via the shell.
-            (self.system.play_wave)(None);
-            (self.system.play_wave)(Some(&entry.path));
+            // WAV preview owns its native playback device, so its layer
+            // follows actual completion and does not interrupt task chimes.
+            self.start_wave_preview(entry.path);
         } else if let Some(folder) = entry
             .path
             .extension()

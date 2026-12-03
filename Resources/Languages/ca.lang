@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=No s’ha trobat la carpeta: {0}
 OP_JOB_FINISH_FIRST=Acaba primer l’operació actual.
 OP_JOB_LIMIT=Es permeten fins a 16 operacions de fitxers simultànies.
 OP_JOB_PATH_BUSY=Una altra operació utilitza els mateixos camins.
+UI_WAV_PLAYING=Reproduint
+UI_WAV_OPEN=Obre
+UI_WAV_CLOSE=Tanca
+UI_WAV_FAILED=No s'ha pogut reproduir el fitxer WAV
 [formndrdestination]
 browse.title=Selecciona la carpeta de destinació
 button.browse=Cerca una altra carpeta…

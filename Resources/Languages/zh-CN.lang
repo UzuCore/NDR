@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=找不到文件夹: {0}
 OP_JOB_FINISH_FIRST=请先完成当前操作。
 OP_JOB_LIMIT=最多可同时运行 16 项文件操作。
 OP_JOB_PATH_BUSY=另一项操作正在使用相同的文件路径。
+UI_WAV_PLAYING=正在播放
+UI_WAV_OPEN=打开
+UI_WAV_CLOSE=关闭
+UI_WAV_FAILED=无法播放 WAV 文件
 [formndrdestination]
 browse.title=选择目标文件夹
 button.browse=浏览其他文件夹…

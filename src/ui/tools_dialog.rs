@@ -52,7 +52,7 @@ pub(super) struct SystemHooks {
     pub compact_path: fn(&str, i32) -> String,
     /// Delphi Mouse.WheelScrollLines (native::wheel_scroll_lines). 3 in tests.
     pub wheel_lines: fn() -> u32,
-    /// Original PlaySoundW(file, 0x22003) (native::play_wave). In tests it records to PLAYED instead of playing.
+    /// Completion chime only (native::play_wave). In tests it records to PLAYED instead of playing.
     pub play_wave: fn(Option<&Path>) -> bool,
     /// Roots of the folder tree window (drive roots "C:\"). Empty text in tests (real drives are not scanned); tree tests plug in fake roots.
     pub tree_root: fn(&str) -> String,

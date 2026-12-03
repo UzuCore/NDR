@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Nie znaleziono folderu: {0}
 OP_JOB_FINISH_FIRST=Najpierw zakończ bieżącą operację.
 OP_JOB_LIMIT=Jednocześnie może działać najwyżej 16 operacji na plikach.
 OP_JOB_PATH_BUSY=Inna operacja używa tych samych ścieżek plików.
+UI_WAV_PLAYING=Odtwarzanie
+UI_WAV_OPEN=Otwórz
+UI_WAV_CLOSE=Zamknij
+UI_WAV_FAILED=Nie można odtworzyć pliku WAV
 [formndrdestination]
 browse.title=Wybierz folder docelowy
 button.browse=Przeglądaj inny folder…

@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=フォルダーが見つかりません: {0}
 OP_JOB_FINISH_FIRST=現在の操作を先に完了してください。
 OP_JOB_LIMIT=同時に実行できるファイル操作は16件までです。
 OP_JOB_PATH_BUSY=別の操作が同じファイルパスを使用しています。
+UI_WAV_PLAYING=再生中
+UI_WAV_OPEN=開く
+UI_WAV_CLOSE=閉じる
+UI_WAV_FAILED=WAV ファイルを再生できません
 [formndrdestination]
 browse.title=宛先フォルダーを選択
 button.browse=別のフォルダーを参照…

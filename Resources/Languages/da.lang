@@ -1999,6 +1999,10 @@ OP_JOB_FINISH_FIRST=Afslut først den aktuelle handling.
 OP_JOB_LIMIT=Op til 16 filhandlinger kan køre samtidig.
 OP_JOB_PATH_BUSY=En anden handling bruger de samme filstier.
 
+UI_WAV_PLAYING=Afspiller
+UI_WAV_OPEN=Åbn
+UI_WAV_CLOSE=Luk
+UI_WAV_FAILED=WAV-filen kunne ikke afspilles
 [NDRRemoteSites]
 Advanced=Yderligere indstillinger
 QuickConnectSaved=FTP-sted gemt: {0}

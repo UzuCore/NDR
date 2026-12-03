@@ -1999,6 +1999,10 @@ OP_JOB_FINISH_FIRST=Ljúktu fyrst aðgerðinni sem er í gangi.
 OP_JOB_LIMIT=Í mesta lagi geta 16 skráaraðgerðir verið í gangi samtímis.
 OP_JOB_PATH_BUSY=Önnur aðgerð notar sömu skráarslóðir.
 
+UI_WAV_PLAYING=Í spilun
+UI_WAV_OPEN=Opna
+UI_WAV_CLOSE=Loka
+UI_WAV_FAILED=Ekki tókst að spila WAV-skrána
 [NDRRemoteSites]
 Advanced=Viðbótarstillingar
 QuickConnectSaved=FTP-svæði vistað: {0}

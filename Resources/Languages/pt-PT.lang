@@ -1449,6 +1449,10 @@ UI_PANE_FOLDER_NOT_FOUND=Pasta não encontrada: {0}
 OP_JOB_FINISH_FIRST=Conclua primeiro a operação atual.
 OP_JOB_LIMIT=São permitidas até 16 operações de ficheiros em simultâneo.
 OP_JOB_PATH_BUSY=Outra operação está a utilizar os mesmos caminhos de ficheiro.
+UI_WAV_PLAYING=A reproduzir
+UI_WAV_OPEN=Abrir
+UI_WAV_CLOSE=Fechar
+UI_WAV_FAILED=Não foi possível reproduzir o ficheiro WAV
 [formShortcut]
 Caption.lTip=Faça duplo clique numa ação para alterar o respetivo atalho.
 Form.Caption=Atalhos de teclado

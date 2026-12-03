@@ -36,6 +36,7 @@ pub mod styles;
 pub mod tools;
 pub mod update;
 pub mod vault;
+pub mod wave_preview;
 #[cfg(windows)]
 mod wsl_delete;
 #[cfg(windows)]

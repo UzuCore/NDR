@@ -1999,6 +1999,10 @@ OP_JOB_FINISH_FIRST=Vispirms pabeidziet pašreizējo darbību.
 OP_JOB_LIMIT=Vienlaikus var veikt ne vairāk kā 16 failu darbības.
 OP_JOB_PATH_BUSY=Cita darbība izmanto tos pašus failu ceļus.
 
+UI_WAV_PLAYING=Atskaņo
+UI_WAV_OPEN=Atvērt
+UI_WAV_CLOSE=Aizvērt
+UI_WAV_FAILED=Neizdevās atskaņot WAV failu
 [NDRRemoteSites]
 Advanced=Papildu iestatījumi
 QuickConnectSaved=FTP vietne saglabāta: {0}

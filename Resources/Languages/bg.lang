@@ -1999,6 +1999,10 @@ OP_JOB_FINISH_FIRST=Първо завършете текущата операц�
 OP_JOB_LIMIT=Допустими са до 16 едновременни файлови операции.
 OP_JOB_PATH_BUSY=Друга операция използва същите пътища.
 
+UI_WAV_PLAYING=Възпроизвеждане
+UI_WAV_OPEN=Отвори
+UI_WAV_CLOSE=Затвори
+UI_WAV_FAILED=WAV файлът не може да се възпроизведе
 [NDRRemoteSites]
 Advanced=Допълнителни настройки
 QuickConnectSaved=Запазен FTP сайт: {0}

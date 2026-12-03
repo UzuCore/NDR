@@ -1449,6 +1449,10 @@ UI_PANE_FOLDER_NOT_FOUND=Hindi natagpuan ang folder: {0}
 OP_JOB_FINISH_FIRST=Tapusin muna ang kasalukuyang operasyon.
 OP_JOB_LIMIT=Hanggang 16 na operasyon sa file ang maaaring tumakbo nang sabay.
 OP_JOB_PATH_BUSY=Ginagamit ng ibang operasyon ang parehong mga path ng file.
+UI_WAV_PLAYING=Nagpe-play
+UI_WAV_OPEN=Buksan
+UI_WAV_CLOSE=Isara
+UI_WAV_FAILED=Hindi ma-play ang WAV file
 [formShortcut]
 Caption.lTip=I-double-click ang isang pagkilos upang baguhin ang shortcut nito.
 Form.Caption=Mga keyboard shortcut

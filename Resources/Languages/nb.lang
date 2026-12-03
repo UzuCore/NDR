@@ -1449,6 +1449,10 @@ UI_PANE_FOLDER_NOT_FOUND=Mappen ble ikke funnet: {0}
 OP_JOB_FINISH_FIRST=Fullfør gjeldende operasjon først.
 OP_JOB_LIMIT=Maksimalt 16 filoperasjoner kan kjøre samtidig.
 OP_JOB_PATH_BUSY=En annen operasjon bruker de samme filbanene.
+UI_WAV_PLAYING=Spiller av
+UI_WAV_OPEN=Åpne
+UI_WAV_CLOSE=Lukk
+UI_WAV_FAILED=Kunne ikke spille av WAV-filen
 [formShortcut]
 Caption.lTip=Dobbeltklikk på en handling for å endre snarveien.
 Form.Caption=Tastatursnarveier

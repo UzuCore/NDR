@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Ordner nicht gefunden: {0}
 OP_JOB_FINISH_FIRST=Schließen Sie zuerst den laufenden Vorgang ab.
 OP_JOB_LIMIT=Höchstens 16 Dateivorgänge können gleichzeitig laufen.
 OP_JOB_PATH_BUSY=Ein anderer Vorgang verwendet dieselben Dateipfade.
+UI_WAV_PLAYING=Wiedergabe läuft
+UI_WAV_OPEN=Öffnen
+UI_WAV_CLOSE=Schließen
+UI_WAV_FAILED=WAV-Datei konnte nicht wiedergegeben werden
 [formndrdestination]
 browse.title=Zielordner auswählen
 button.browse=Anderen Ordner durchsuchen…

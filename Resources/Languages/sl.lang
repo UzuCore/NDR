@@ -1449,6 +1449,10 @@ UI_PANE_FOLDER_NOT_FOUND=Mapa ni bila najdena: {0}
 OP_JOB_FINISH_FIRST=Najprej dokončajte trenutno opravilo.
 OP_JOB_LIMIT=Hkrati lahko poteka največ 16 datotečnih opravil.
 OP_JOB_PATH_BUSY=Drugo opravilo uporablja iste poti datotek.
+UI_WAV_PLAYING=Predvajanje
+UI_WAV_OPEN=Odpri
+UI_WAV_CLOSE=Zapri
+UI_WAV_FAILED=Datoteke WAV ni bilo mogoče predvajati
 [formShortcut]
 Caption.lTip=Dvokliknite dejanje, da spremenite njegovo bližnjico.
 Form.Caption=Bližnjice na tipkovnici

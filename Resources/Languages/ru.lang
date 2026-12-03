@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Папка не найдена: {0}
 OP_JOB_FINISH_FIRST=Сначала завершите текущую операцию.
 OP_JOB_LIMIT=Одновременно допускается не более 16 файловых операций.
 OP_JOB_PATH_BUSY=Другая операция использует те же пути к файлам.
+UI_WAV_PLAYING=Воспроизведение
+UI_WAV_OPEN=Открыть
+UI_WAV_CLOSE=Закрыть
+UI_WAV_FAILED=Не удалось воспроизвести файл WAV
 [formndrdestination]
 browse.title=Выберите папку назначения
 button.browse=Обзор другой папки…

@@ -12,6 +12,10 @@ const TEXT_GAP: f32 = 3.0;
 const ICON_SIZE: f32 = 19.0;
 const GAP: f32 = 9.0;
 
+pub(super) fn notice_bottom(function_bar: bool) -> f32 {
+    27.0 + if function_bar { 20.0 } else { 0.0 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoticeKind {
     Success,
@@ -120,12 +124,8 @@ impl App {
         let mut next_repaint = Duration::from_secs(5);
         // Anchor above the function-key row and leave a little breathing
         // room. New notices stack upward using their actual painted height.
-        let mut bottom = 27.0
-            + if self.settings.flag("ShowFunctionBar", true) {
-                20.0
-            } else {
-                0.0
-            };
+        let mut bottom = notice_bottom(self.settings.flag("ShowFunctionBar", true))
+            + self.wave_preview.toast_offset();
         let width = WIDTH.min((ctx.content_rect().width() - 30.0).max(80.0));
         for position in (0..len).rev() {
             let notice = &self.completion_toasts.entries[position];

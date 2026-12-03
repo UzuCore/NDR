@@ -1999,6 +1999,10 @@ OP_JOB_FINISH_FIRST=Lõpeta esmalt praegune toiming.
 OP_JOB_LIMIT=Korraga saab käivitada kuni 16 failitoimingut.
 OP_JOB_PATH_BUSY=Teine toiming kasutab samu failiteid.
 
+UI_WAV_PLAYING=Esitamine
+UI_WAV_OPEN=Ava
+UI_WAV_CLOSE=Sulge
+UI_WAV_FAILED=WAV-faili ei saanud esitada
 [NDRRemoteSites]
 Advanced=Lisaseaded
 QuickConnectSaved=FTP-sait salvestatud: {0}

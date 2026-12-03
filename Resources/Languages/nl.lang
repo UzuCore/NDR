@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Map niet gevonden: {0}
 OP_JOB_FINISH_FIRST=Rond eerst de huidige bewerking af.
 OP_JOB_LIMIT=Er kunnen maximaal 16 bestandsbewerkingen tegelijk worden uitgevoerd.
 OP_JOB_PATH_BUSY=Een andere bewerking gebruikt dezelfde bestandspaden.
+UI_WAV_PLAYING=Wordt afgespeeld
+UI_WAV_OPEN=Openen
+UI_WAV_CLOSE=Sluiten
+UI_WAV_FAILED=Kan WAV-bestand niet afspelen
 [formndrdestination]
 browse.title=Selecteer de doelmap
 button.browse=Blader naar een andere map…

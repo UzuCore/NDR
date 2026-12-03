@@ -1999,6 +1999,10 @@ OP_JOB_FINISH_FIRST=Selesaikan operasi semasa dahulu.
 OP_JOB_LIMIT=Maksimum 16 operasi fail boleh berjalan serentak.
 OP_JOB_PATH_BUSY=Operasi lain sedang menggunakan laluan fail yang sama.
 
+UI_WAV_PLAYING=Sedang dimainkan
+UI_WAV_OPEN=Buka
+UI_WAV_CLOSE=Tutup
+UI_WAV_FAILED=Fail WAV tidak dapat dimainkan
 [NDRRemoteSites]
 Advanced=Tetapan tambahan
 QuickConnectSaved=Tapak FTP disimpan: {0}

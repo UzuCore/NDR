@@ -1986,6 +1986,10 @@ UI_PANE_FOLDER_NOT_FOUND=Klasör bulunamadı: {0}
 OP_JOB_FINISH_FIRST=Önce devam eden işlemi bitirin.
 OP_JOB_LIMIT=Aynı anda en fazla 16 dosya işlemi çalışabilir.
 OP_JOB_PATH_BUSY=Başka bir işlem aynı dosya yollarını kullanıyor.
+UI_WAV_PLAYING=Oynatılıyor
+UI_WAV_OPEN=Aç
+UI_WAV_CLOSE=Kapat
+UI_WAV_FAILED=WAV dosyası oynatılamadı
 [formndrdestination]
 browse.title=Hedef klasörü seç
 button.browse=Başka bir klasöre göz at…

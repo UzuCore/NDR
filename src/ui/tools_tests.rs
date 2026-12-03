@@ -2532,7 +2532,6 @@ fn encrypted_folder_creation_is_under_folder_menu_with_ctrl_k_and_k_access() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// Original 0x483c79: with playwav (default on), a .wav is not opened in the shell but played with PlaySoundW(NULL) then PlaySoundW(file).
 #[test]
 fn encrypted_compaction_is_visible_only_in_folder_menu_after_creation() {
     let folder = super::menu_data::MENUS
@@ -2576,9 +2575,10 @@ fn wave_files_play_inside_ndr_and_the_completion_sound_is_complete_wav() {
         .expect("the wav row");
     super::tools_dialog::PLAYED.with(|p| p.borrow_mut().clear());
     app.open_current();
-    assert_eq!(
-        super::tools_dialog::PLAYED.with(|p| p.borrow().clone()),
-        vec![None, Some(wave.clone())]
+    assert_eq!(app.wave_preview.path(), Some(wave.as_path()));
+    assert!(
+        super::tools_dialog::PLAYED.with(|p| p.borrow().is_empty()),
+        "file preview does not use the completion chime channel"
     );
     assert!(launched().is_empty(), "not handed to the shell");
     assert!(app.panes[0].archive.is_none());
@@ -2596,6 +2596,10 @@ fn wave_files_play_inside_ndr_and_the_completion_sound_is_complete_wav() {
         super::tools_dialog::PLAYED.with(|p| p.borrow().clone()),
         vec![Some(app.resources.join("complete.wav"))]
     );
+    assert_eq!(app.wave_preview.path(), Some(wave.as_path()));
+    app.wave_preview.finish_for_test();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| app.wave_preview_ui(ctx));
+    assert!(app.wave_preview.path().is_none());
     let _ = fs::remove_dir_all(root);
 }
 

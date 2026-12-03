@@ -2014,3 +2014,7 @@ UI_SETTINGS_WORK_FOLDER_NUMBER=작업 폴더 {0}
 OP_JOB_FINISH_FIRST=진행 중인 작업을 먼저 마치세요.
 OP_JOB_LIMIT=파일 작업은 최대 16개까지 동시에 실행할 수 있습니다.
 OP_JOB_PATH_BUSY=같은 파일 경로를 사용하는 다른 작업이 진행 중입니다.
+UI_WAV_PLAYING=재생 중
+UI_WAV_OPEN=열기
+UI_WAV_CLOSE=닫기
+UI_WAV_FAILED=WAV 파일을 재생할 수 없습니다
