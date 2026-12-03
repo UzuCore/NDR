@@ -176,8 +176,8 @@ pub struct OperationOptions {
     pub copy_conflict_policy: Option<Arc<Mutex<Option<ConflictChoice>>>>,
     /// Advisory total from a completed protected-item scan; never authorization.
     pub delete_files_hint: Option<u64>,
-    /// Complete, cancellable worker-side totals for the native UI.
-    pub precise_transfer_progress: bool,
+    /// Reuse the executing traversal instead of a separate full-tree scan.
+    pub incremental_progress: bool,
 }
 impl Default for OperationOptions {
     fn default() -> Self {
@@ -188,7 +188,7 @@ impl Default for OperationOptions {
             prompt_rename: false,
             copy_conflict_policy: None,
             delete_files_hint: None,
-            precise_transfer_progress: false,
+            incremental_progress: false,
         }
     }
 }
@@ -248,6 +248,62 @@ impl ConflictSnapshot {
         }
     }
 }
+/// Advisory discovery from the same traversal that performs the work.
+/// Pending entries may still expand into more work. Never authorization
+/// to modify a path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkInventory {
+    pub files: u64,
+    pub bytes: u64,
+    pub pending: u64,
+    pub expanded: u64,
+    pub resolved: u64,
+    pub uncertain: bool,
+}
+impl WorkInventory {
+    pub fn complete(self) -> bool {
+        self.pending == 0 && !self.uncertain
+    }
+
+    fn roots(count: usize) -> Self {
+        Self {
+            pending: count as u64,
+            ..Default::default()
+        }
+    }
+
+    fn add(&mut self, entry: InventoryEntry) {
+        match entry {
+            InventoryEntry::File(bytes) => {
+                self.files = self.files.saturating_add(1);
+                self.bytes = self.bytes.saturating_add(bytes);
+            }
+            InventoryEntry::Unknown => self.pending = self.pending.saturating_add(1),
+        }
+    }
+
+    fn resolve(&mut self, entry: InventoryEntry, files: u64, bytes: u64) {
+        match entry {
+            InventoryEntry::File(old) => {
+                self.files = self.files.saturating_sub(1);
+                self.bytes = self.bytes.saturating_sub(old);
+            }
+            InventoryEntry::Unknown => {
+                self.pending = self.pending.saturating_sub(1);
+                self.resolved = self.resolved.saturating_add(1);
+            }
+        }
+        self.files = self.files.saturating_add(files);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InventoryEntry {
+    File(u64),
+    Unknown,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Progress {
@@ -298,6 +354,8 @@ pub enum Event {
     SkippedCount {
         count: usize,
     },
+    /// Incremental discovery from the executing traversal.
+    Inventory(WorkInventory),
     /// Total counts and bytes learned during the job (extraction learns them after reading the listing). Used by the progress bar and lCount.
     Totals {
         files: Option<u64>,
@@ -353,6 +411,7 @@ pub fn run_with_locale(
         verify_buffer: Vec::new(),
         skipped_count: 0,
         wsl_single_root_totals: false,
+        inventory: None,
     };
     let result = (|| -> Result<(), String> {
         check_cancel(&j.cancel)?;
@@ -380,15 +439,9 @@ pub fn run_with_locale(
                 // count. Let the worker report actual work for WSL transfers.
                 let wsl = is_wsl_unc(&destination) || sources.iter().any(|p| is_wsl_unc(p));
                 j.wsl_single_root_totals = wsl && sources.len() == 1;
-                let totals = if j.options.precise_transfer_progress {
-                    transfer_tree_totals(
-                        &sources,
-                        &destination,
-                        move_files,
-                        j.options.use_descriptions,
-                        &j.cancel,
-                        None,
-                    )
+                let totals = if j.options.incremental_progress {
+                    j.inventory = Some(WorkInventory::roots(sources.len()));
+                    None
                 } else if wsl || !direct_progress_roots(&sources, Some(&destination)) {
                     flat_remote_progress_totals(&sources, &j.cancel)
                 } else {
@@ -412,6 +465,7 @@ pub fn run_with_locale(
                     j.check()?;
                     // C# CanContinueAfterError: asks "continue?" only when sources remain after this one.
                     let boundary = index + 1 < count;
+                    let mut ticket = Some(InventoryEntry::Unknown);
                     let result = (|| {
                         let name = s
                             .file_name()
@@ -466,8 +520,12 @@ pub fn run_with_locale(
                         if inside_absolute(&source_absolute, &target_absolute) {
                             return Err(Diag::RecursiveItem.render(j.language.as_ref()));
                         }
-                        j.copy(&s, &target, move_files, boundary).map(|_| ())
+                        j.copy_depth(&s, &target, move_files, 0, boundary, &mut ticket)
+                            .map(|_| ())
                     })();
+                    // No-op and same-folder conflict skips may return before
+                    // entering the recursive worker. Resolve exactly once.
+                    j.finish_inventory_entry(&mut ticket, result.is_err());
                     if let Err(message) = result {
                         if j.cancel.load(Ordering::Relaxed) {
                             return Err(message);
@@ -484,7 +542,16 @@ pub fn run_with_locale(
                 // Original GetFileListToWork (FUN_00413ac4, mode 2): the progress window knows the total before the work. NDR counts what it will
                 // report as done (chosen items for the Recycle Bin, every file, folder and link otherwise); the original counts files only.
                 let local_progress = direct_progress_roots(&sources, None);
-                let total = if use_bin {
+                let total = if j.options.incremental_progress {
+                    if use_bin {
+                        Some(sources.len() as u64)
+                    } else if let Some(files) = j.options.delete_files_hint {
+                        Some(files)
+                    } else {
+                        j.inventory = Some(WorkInventory::roots(sources.len()));
+                        None
+                    }
+                } else if use_bin {
                     // The real recycle loop still validates each source.
                     // Do not probe thousands of redirected paths twice.
                     (local_progress && sources.len() <= 128).then(|| {
@@ -549,10 +616,22 @@ pub fn run_with_locale(
                 }
             }
             Operation::DeleteSkipping { sources, skipped } => {
-                if let Some((files, _)) = direct_progress_roots(&sources, None)
-                    .then(|| delete_totals(&sources, &skipped, true, &j.cancel))
-                    .flatten()
-                {
+                let total = if j.options.incremental_progress {
+                    // The protected-item scan has already run. Avoid a
+                    // second traversal merely to count deletable items.
+                    if let Some(files) = j.options.delete_files_hint {
+                        Some(files)
+                    } else {
+                        j.inventory = Some(WorkInventory::roots(sources.len()));
+                        None
+                    }
+                } else {
+                    direct_progress_roots(&sources, None)
+                        .then(|| delete_totals(&sources, &skipped, true, &j.cancel))
+                        .flatten()
+                        .map(|(files, _)| files)
+                };
+                if let Some(files) = total {
                     let _ = j.events.send(Event::Totals {
                         files: Some(files),
                         bytes: None,
@@ -658,6 +737,7 @@ pub fn run_with_locale(
             count: j.skipped_count,
         });
     }
+    j.publish_inventory();
     let _ = j.events.send(Event::Finished {
         cancelled: j.cancel.load(Ordering::Relaxed),
         files: j.files,
@@ -1646,33 +1726,31 @@ mod tests {
     }
 
     #[test]
-    fn precise_transfer_progress_counts_large_trees_before_copying() {
+    fn incremental_inventory_executes_before_full_tree_discovery() {
         let root = fixture();
-        let source = root.join("precise-source");
-        let destination = root.join("precise-destination");
-        fs::create_dir(&source).unwrap();
+        let source = root.join("incremental-source");
+        let destination = root.join("incremental-destination");
+        fs::create_dir_all(source.join("a")).unwrap();
+        fs::create_dir_all(source.join("b")).unwrap();
         let count = PROGRESS_SCAN_LIMIT + 7;
         for index in 0..count {
-            fs::write(source.join(format!("{index}.txt")), b"data").unwrap();
+            fs::write(source.join("a").join(format!("{index}.txt")), b"data").unwrap();
         }
-        let cancel = AtomicBool::new(false);
+        fs::write(source.join("b/last.txt"), b"last").unwrap();
         assert_eq!(
-            transfer_tree_totals(&[source.clone()], &destination, false, false, &cancel, None),
-            Some((count as u64, count as u64 * 4))
-        );
-        assert_eq!(
-            tree_totals(&[source.clone()], &destination, false, false, &cancel),
-            None
-        );
-        cancel.store(true, Ordering::Relaxed);
-        assert_eq!(
-            transfer_tree_totals(&[source.clone()], &destination, false, false, &cancel, None),
+            tree_totals(
+                &[source.clone()],
+                &destination,
+                false,
+                false,
+                &AtomicBool::new(false)
+            ),
             None
         );
         let (tx, rx) = mpsc::channel();
         run_with_options(
             Operation::Copy {
-                sources: vec![source],
+                sources: vec![source.clone()],
                 destination: destination.clone(),
                 move_files: false,
             },
@@ -1680,22 +1758,157 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             OperationOptions {
                 use_descriptions: false,
-                precise_transfer_progress: true,
+                incremental_progress: true,
+                ..Default::default()
+            },
+        );
+        let events: Vec<_> = rx.into_iter().collect();
+        let first = events
+            .iter()
+            .position(|e| matches!(e, Event::Progress { .. }))
+            .unwrap();
+        let discovery = events[..first]
+            .iter()
+            .find_map(|e| match e {
+                Event::Inventory(inventory) => Some(*inventory),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            discovery.pending > 0,
+            "the first transfer starts before the other branch is scanned"
+        );
+        let final_inventory = events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Inventory(inventory) => Some(*inventory),
+                _ => None,
+            })
+            .unwrap();
+        assert!(final_inventory.complete());
+        assert_eq!(
+            (final_inventory.files, final_inventory.bytes),
+            ((count + 1) as u64, (count + 1) as u64 * 4)
+        );
+        assert!(
+            matches!(events.last(), Some(Event::Finished { cancelled: false, files, bytes }) if *files == (count + 1) as u64 && *bytes == (count + 1) as u64 * 4)
+        );
+        assert_eq!(
+            fs::read_dir(destination.join("incremental-source/a"))
+                .unwrap()
+                .count(),
+            count
+        );
+        assert_eq!(
+            fs::read(destination.join("incremental-source/b/last.txt")).unwrap(),
+            b"last"
+        );
+        assert_eq!(fs::read(source.join("a/0.txt")).unwrap(), b"data");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_atomic_move_resolves_roots_without_walking_their_contents() {
+        let root = fixture();
+        let source = root.join("source");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/keep.txt"), b"payload").unwrap();
+        let destination = root.join("dest");
+        let (tx, rx) = mpsc::channel();
+        run_with_options(
+            Operation::Copy {
+                sources: vec![source.clone()],
+                destination: destination.clone(),
+                move_files: true,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            OperationOptions {
+                incremental_progress: true,
+                ..Default::default()
+            },
+        );
+        let events: Vec<_> = rx.into_iter().collect();
+        let last = events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Inventory(i) => Some(*i),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last.complete());
+        assert_eq!((last.files, last.bytes, last.expanded), (1, 0, 0));
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(destination.join("source/nested/keep.txt")).unwrap(),
+            b"payload"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incremental_delete_inventory_keeps_skipped_subtrees_and_counts_only_removals() {
+        let root = fixture();
+        let source = root.join("delete");
+        fs::create_dir_all(source.join("remove")).unwrap();
+        fs::create_dir_all(source.join("keep")).unwrap();
+        fs::write(source.join("remove/a.txt"), b"a").unwrap();
+        fs::write(source.join("remove/b.txt"), b"b").unwrap();
+        fs::write(source.join("keep/untouched.txt"), b"untouched").unwrap();
+        // A second selected, skipped root keeps the frontier open until
+        // the first root finishes, independent of enumeration order.
+        let keep_root = root.join("keep-root");
+        fs::create_dir(&keep_root).unwrap();
+        fs::write(keep_root.join("untouched.txt"), b"separate").unwrap();
+        let (tx, rx) = mpsc::channel();
+        run_with_options(
+            Operation::DeleteSkipping {
+                sources: vec![source.clone(), keep_root.clone()],
+                skipped: vec![source.join("keep"), keep_root.clone()],
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            OperationOptions {
+                incremental_progress: true,
+                use_descriptions: false,
                 ..Default::default()
             },
         );
         let events: Vec<_> = rx.into_iter().collect();
         assert!(
-            matches!(events.first(), Some(Event::Totals { files: Some(n), bytes: Some(b) }) if *n == count as u64 && *b == count as u64 * 4)
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Inventory(i) if i.pending > 0))
         );
-        assert!(
-            matches!(events.last(), Some(Event::Finished { cancelled: false, files, bytes }) if *files == count as u64 && *bytes == count as u64 * 4)
+        assert!(!events.iter().any(|e| matches!(e, Event::Totals { .. })));
+        let last = events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::Inventory(i) => Some(*i),
+                _ => None,
+            })
+            .unwrap();
+        assert!(last.complete(), "{last:?}");
+        assert_eq!(last.files, 3);
+        assert!(matches!(
+            events.last(),
+            Some(Event::Finished {
+                cancelled: false,
+                files: 3,
+                ..
+            })
+        ));
+        assert!(!source.join("remove").exists());
+        assert_eq!(
+            fs::read(source.join("keep/untouched.txt")).unwrap(),
+            b"untouched"
         );
         assert_eq!(
-            fs::read_dir(destination.join("precise-source"))
-                .unwrap()
-                .count(),
-            count
+            fs::read(keep_root.join("untouched.txt")).unwrap(),
+            b"separate"
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -2558,38 +2771,12 @@ fn tree_totals_before(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<(u64, u64)> {
-    transfer_tree_totals(
-        sources,
-        destination,
-        moving,
-        descriptions,
-        cancel,
-        Some((PROGRESS_SCAN_LIMIT, deadline)),
-    )
-}
-
-/// Full preflight for interactive copy/move. Preserve the optional
-/// bounded scan for other callers, but never publish partial totals
-/// when a precise count is requested.
-fn transfer_tree_totals(
-    sources: &[PathBuf],
-    destination: &Path,
-    moving: bool,
-    descriptions: bool,
-    cancel: &AtomicBool,
-    mut budget: Option<(usize, Instant)>,
-) -> Option<(u64, u64)> {
-    let precise = budget.is_none();
+    let mut remaining = PROGRESS_SCAN_LIMIT;
     let mut count_entry = || {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || remaining == 0 || Instant::now() >= deadline {
             return None;
         }
-        if let Some((remaining, deadline)) = &mut budget {
-            if *remaining == 0 || Instant::now() >= *deadline {
-                return None;
-            }
-            *remaining -= 1;
-        }
+        remaining -= 1;
         Some(())
     };
     let root = |p: &Path| {
@@ -2602,11 +2789,7 @@ fn transfer_tree_totals(
     for source in sources {
         count_entry()?;
         let Ok(meta) = fs::symlink_metadata(source) else {
-            if precise {
-                return None;
-            }
-            files += 1;
-            continue;
+            return None;
         };
         if destination_root
             .as_ref()
@@ -2627,10 +2810,7 @@ fn transfer_tree_totals(
         // One directory iterator per nesting level bounds memory even
         // for a very wide tree. Do not intentionally traverse reparse points.
         let Ok(read) = fs::read_dir(source) else {
-            if precise {
-                return None;
-            }
-            continue;
+            return None;
         };
         let mut pending = vec![read];
         while let Some(read) = pending.last_mut() {
@@ -2640,16 +2820,10 @@ fn transfer_tree_totals(
                 continue;
             };
             let Ok(item) = item else {
-                if precise {
-                    return None;
-                }
-                continue;
+                return None;
             };
             let Ok(m) = item.metadata() else {
-                if precise {
-                    return None;
-                }
-                continue;
+                return None;
             };
             if is_reparse(&m)
                 || (descriptions
@@ -2660,24 +2834,17 @@ fn transfer_tree_totals(
             if m.is_dir() {
                 let child = item.path();
                 let Ok(meta) = fs::symlink_metadata(&child) else {
-                    if precise {
-                        return None;
-                    }
-                    continue;
+                    return None;
                 };
                 if !meta.is_dir() || is_reparse(&meta) {
-                    if precise {
-                        return None;
-                    }
-                    continue;
+                    return None;
                 }
                 if pending.len() >= 256 {
                     return None;
                 }
                 match fs::read_dir(child) {
                     Ok(read) => pending.push(read),
-                    Err(_) if precise => return None,
-                    Err(_) => {}
+                    Err(_) => return None,
                 }
             } else {
                 files += 1;
@@ -3549,6 +3716,7 @@ struct Job {
     skipped_count: usize,
     // Native preflight counts are operation-wide only for a single selected root.
     wsl_single_root_totals: bool,
+    inventory: Option<WorkInventory>,
     files: u64,
     bytes: u64,
     // One case-folded lookup per file instead of scanning every description
@@ -3760,6 +3928,27 @@ impl Job {
         len
     }
 
+    fn resolve_inventory(&mut self, ticket: &mut Option<InventoryEntry>, files: u64, bytes: u64) {
+        if let Some(entry) = ticket.take()
+            && let Some(inventory) = self.inventory.as_mut()
+        {
+            inventory.resolve(entry, files, bytes);
+        }
+    }
+
+    fn finish_inventory_entry(&mut self, ticket: &mut Option<InventoryEntry>, failed: bool) {
+        self.resolve_inventory(ticket, 0, 0);
+        if failed && let Some(inventory) = self.inventory.as_mut() {
+            inventory.uncertain = true;
+        }
+    }
+
+    fn publish_inventory(&self) {
+        if let Some(inventory) = self.inventory {
+            let _ = self.events.send(Event::Inventory(inventory));
+        }
+    }
+
     fn copy_progress(&mut self, source: &Path, destination: &Path) {
         let now = Instant::now();
         if self
@@ -3769,6 +3958,7 @@ impl Job {
             return;
         }
         self.last_copy_progress = Some(now);
+        self.publish_inventory();
         let _ = self.events.send(Event::Target {
             source: source.to_path_buf(),
             destination: destination.to_path_buf(),
@@ -3785,6 +3975,7 @@ impl Job {
             return;
         }
         self.last_progress = Some(now);
+        self.publish_inventory();
         self.progress(p);
     }
 
@@ -3898,9 +4089,6 @@ impl Job {
             }
         }
     }
-    fn copy(&mut self, s: &Path, d: &Path, moving: bool, boundary: bool) -> Result<bool, String> {
-        self.copy_depth(s, d, moving, 0, boundary)
-    }
     /// `boundary`: true when work remains after this item (at any level) (C# CanContinueAfterError).
     /// Original FUN_00412b00 (file) asks MSG_WANTTOCONTINUE when top-level items remain after it; FUN_00412fbc (folder item) also asks when the
     /// last item's folder still has files after the failed one. Together that is "work remains after", as here. FUN_00412fbc first asks
@@ -3913,8 +4101,11 @@ impl Job {
         moving: bool,
         depth: usize,
         boundary: bool,
+        ticket: &mut Option<InventoryEntry>,
     ) -> Result<bool, String> {
-        self.copy_depth_impl(s, d, moving, depth, boundary, true)
+        let result = self.copy_depth_impl(s, d, moving, depth, boundary, true, ticket);
+        self.finish_inventory_entry(ticket, result.is_err());
+        result
     }
     fn copy_depth_impl(
         &mut self,
@@ -3924,6 +4115,7 @@ impl Job {
         depth: usize,
         boundary: bool,
         native_wsl: bool,
+        ticket: &mut Option<InventoryEntry>,
     ) -> Result<bool, String> {
         if depth > 256 {
             return Err(Diag::CopyDepth.render(self.language.as_ref()));
@@ -3975,6 +4167,7 @@ impl Job {
                     if !m.is_file() || !existing.is_file() {
                         return Err("Only two ordinary files can resume a partial copy".into());
                     }
+                    self.resolve_inventory(ticket, 1, m.len());
                     return self.resume_file(s, &d, &m, moving, description);
                 }
                 ConflictChoice::Overwrite => overwrite = true,
@@ -3982,7 +4175,15 @@ impl Job {
                     if !m.is_dir() || !d.is_dir() {
                         return Err("ReplaceFolder requires two ordinary directories".into());
                     }
-                    return self.replace_folder(s, &d, moving, description, depth, boundary);
+                    return self.replace_folder(
+                        s,
+                        &d,
+                        moving,
+                        description,
+                        depth,
+                        boundary,
+                        ticket,
+                    );
                 }
                 ConflictChoice::Cancel => unreachable!(),
             }
@@ -3990,6 +4191,7 @@ impl Job {
             // A merge can rename its ordinary files on the same volume,
             // even though the two directories themselves cannot be renamed.
             if rename_new(s, &d).is_ok() {
+                self.resolve_inventory(ticket, 1, if depth == 0 { 0 } else { m.len() });
                 self.files += 1;
                 if depth != 0 {
                     self.bytes += m.len();
@@ -4007,7 +4209,7 @@ impl Job {
             && fresh
             && depth == 0
             && (moving || m.is_dir() || m.len() >= 8 * 1024 * 1024)
-            && let Some(result) = self.copy_wsl_native(s, &d, moving, description.clone())
+            && let Some(result) = self.copy_wsl_native(s, &d, moving, description.clone(), ticket)
         {
             return result;
         }
@@ -4029,20 +4231,31 @@ impl Job {
                 {
                     continue;
                 }
-                let directory = item
-                    .metadata()
-                    .map(|m| attribute_directory(&m))
-                    .unwrap_or(false);
+                let metadata = item.metadata().ok();
+                let directory = metadata.as_ref().is_some_and(attribute_directory);
+                let entry = metadata
+                    .as_ref()
+                    .filter(|m| m.is_file() && !is_reparse(m))
+                    .map_or(InventoryEntry::Unknown, |m| InventoryEntry::File(m.len()));
                 if directory {
-                    directories.push(name);
+                    directories.push((name, entry));
                 } else {
-                    files.push(name);
+                    files.push((name, entry));
                 }
             }
-            // Stable, linear partition: preserve the original enumeration
-            // order within folders and files, without sorting name records.
+            // Discover just this directory, then execute its children.
+            // Snapshot names before mutating a source directory on move.
+            // Preserve the original subfolders-first order.
+            self.resolve_inventory(ticket, 0, 0);
+            if let Some(inventory) = self.inventory.as_mut() {
+                inventory.expanded = inventory.expanded.saturating_add(1);
+                for (_, entry) in directories.iter().chain(&files) {
+                    inventory.add(*entry);
+                }
+            }
             let count = directories.len() + files.len();
-            for (index, name) in directories.into_iter().chain(files).enumerate() {
+            for (index, (name, entry)) in directories.into_iter().chain(files).enumerate() {
+                let mut child_ticket = Some(entry);
                 let child_boundary = boundary || index + 1 < count;
                 let path = listing_child_path(s, &name);
                 match self.copy_depth(
@@ -4051,6 +4264,7 @@ impl Job {
                     moving,
                     depth + 1,
                     child_boundary,
+                    &mut child_ticket,
                 ) {
                     Ok(done) => all &= done,
                     Err(e) => {
@@ -4104,6 +4318,7 @@ impl Job {
         if overwrite && d.is_dir() {
             return Err(Diag::FileToFolder.render(self.language.as_ref()));
         }
+        self.resolve_inventory(ticket, 1, m.len());
         self.copy_progress(s, &d);
         let (mut input, delete_right) = open_transfer_source(s, m.len(), moving)?;
         let (stage, mut out) = create_copy_stage(d.parent().ok_or("No destination parent")?)?;
@@ -4213,6 +4428,7 @@ impl Job {
         target: &Path,
         moving: bool,
         description: Option<String>,
+        ticket: &mut Option<InventoryEntry>,
     ) -> Option<Result<bool, String>> {
         use crate::wsl_delete::Notice;
         let cancel = self.cancel.clone();
@@ -4226,7 +4442,12 @@ impl Job {
             &cancel,
             |notice| match notice {
                 Notice::Totals { files, bytes } => {
-                    if self.wsl_single_root_totals {
+                    if self.inventory.is_some() {
+                        if let Some(n) = files {
+                            self.resolve_inventory(ticket, n, bytes.unwrap_or(0));
+                            self.publish_inventory();
+                        }
+                    } else if self.wsl_single_root_totals {
                         let _ = self.events.send(Event::Totals { files, bytes });
                     }
                     Ok(())
@@ -4252,6 +4473,7 @@ impl Job {
         )?;
         Some(match result {
             Ok(out) => {
+                self.resolve_inventory(ticket, out.files, out.bytes);
                 self.files = files.saturating_add(out.files);
                 self.bytes = bytes.saturating_add(out.bytes);
                 self.copy_progress(source, target);
@@ -4294,6 +4516,9 @@ impl Job {
             return Err("The WSL distribution root cannot be deleted".into());
         }
         if skipped.iter().any(|root| delete_path_contains(p, root)) {
+            if let Some(inventory) = self.inventory.as_mut() {
+                inventory.resolve(InventoryEntry::Unknown, 0, 0);
+            }
             return Ok(Disposition::Skipped);
         }
         #[cfg(windows)]
@@ -4321,10 +4546,20 @@ impl Job {
         }
         let before_files = self.files;
         #[cfg(windows)]
+        let inventory_before = self.inventory;
+        #[cfg(windows)]
         let listed = initial.clone();
         #[cfg(not(windows))]
         let listed = None;
-        let result = self.delete_filtered_listed(p, skipped, depth, boundary, listed, wsl);
+        let result = self.delete_filtered_listed(
+            p,
+            skipped,
+            depth,
+            boundary,
+            listed,
+            wsl,
+            InventoryEntry::Unknown,
+        );
         #[cfg(windows)]
         if initial
             .as_ref()
@@ -4336,9 +4571,12 @@ impl Job {
         {
             // Some Linux symlinks look like regular files to the 9P client.
             // The failed single-leaf delete can safely use the Linux unlink.
+            let attempted_inventory = self.inventory;
+            self.inventory = inventory_before;
             if let Some(result) = self.delete_wsl_native(p, skipped, boundary) {
                 return result;
             }
+            self.inventory = attempted_inventory;
         }
         result
     }
@@ -4353,7 +4591,7 @@ impl Job {
         let cancel = self.cancel.clone();
         let (files, bytes) = (self.files, self.bytes);
         self.delete_progress(p);
-        crate::wsl_delete::try_delete(p, skipped, &cancel, |notice| match notice {
+        let result = crate::wsl_delete::try_delete(p, skipped, &cancel, |notice| match notice {
             Notice::Totals { .. } => Ok(()),
             Notice::Progress {
                 path,
@@ -4377,9 +4615,53 @@ impl Job {
                 State::Skipped => Disposition::Skipped,
                 State::Failed => Disposition::Failed,
             })
-        })
+        });
+        if let Some(result) = &result
+            && let Some(inventory) = self.inventory.as_mut()
+        {
+            inventory.resolve(InventoryEntry::Unknown, self.files.saturating_sub(files), 0);
+            if result.is_err() || matches!(result, Ok(Disposition::Failed)) {
+                inventory.uncertain = true;
+            }
+        }
+        result
     }
+
     fn delete_filtered_listed(
+        &mut self,
+        p: &Path,
+        skipped: &[PathBuf],
+        depth: usize,
+        boundary: bool,
+        listed: Option<fs::Metadata>,
+        wsl: bool,
+        entry: InventoryEntry,
+    ) -> Result<Disposition, String> {
+        // Each listed child is recorded before mutation. A directory's
+        // immediate children expand the frontier only once.
+        if let Some(inventory) = self.inventory.as_mut() {
+            inventory.resolve(entry, 1, 0);
+        }
+        let before = self.files;
+        let result = self.delete_filtered_listed_impl(p, skipped, depth, boundary, listed, wsl);
+        if let Some(inventory) = self.inventory.as_mut() {
+            match &result {
+                Ok(Disposition::Deleted) if self.files == before => {
+                    // A missing leaf counts as handled, not as deleted.
+                    inventory.files = inventory.files.saturating_sub(1);
+                }
+                Ok(Disposition::Skipped) => {
+                    // The skipped node or retained parent won't be deleted.
+                    inventory.files = inventory.files.saturating_sub(1);
+                }
+                Ok(Disposition::Failed) | Err(_) => inventory.uncertain = true,
+                _ => {}
+            }
+        }
+        result
+    }
+
+    fn delete_filtered_listed_impl(
         &mut self,
         p: &Path,
         skipped: &[PathBuf],
@@ -4459,10 +4741,25 @@ impl Job {
                 self.check()?;
                 let item = item.map_err(|e| e.to_string())?;
                 let listed = if wsl { item.metadata().ok() } else { None };
-                children.push((item.file_name(), listed));
+                // DirEntry::file_type is supplied by Windows enumeration.
+                // Count known leaves now, but leave directories unresolved.
+                let entry = if self.inventory.is_some()
+                    && item.file_type().is_ok_and(|kind| !kind.is_dir())
+                {
+                    InventoryEntry::File(0)
+                } else {
+                    InventoryEntry::Unknown
+                };
+                children.push((item.file_name(), listed, entry));
             }
             let count = children.len();
-            for (index, (name, listed)) in children.into_iter().enumerate() {
+            if let Some(inventory) = self.inventory.as_mut() {
+                inventory.expanded = inventory.expanded.saturating_add(1);
+                for (_, _, entry) in &children {
+                    inventory.add(*entry);
+                }
+            }
+            for (index, (name, listed, entry)) in children.into_iter().enumerate() {
                 let child = p.join(name);
                 let child_boundary = boundary || index + 1 < count;
                 match self.delete_filtered_listed(
@@ -4472,6 +4769,7 @@ impl Job {
                     child_boundary,
                     listed,
                     wsl,
+                    entry,
                 ) {
                     Ok(Disposition::Deleted) => {}
                     Ok(other) => {
@@ -4693,6 +4991,7 @@ impl Job {
         description: Option<String>,
         depth: usize,
         boundary: bool,
+        ticket: &mut Option<InventoryEntry>,
     ) -> Result<bool, String> {
         let parent = target
             .parent()
@@ -4702,7 +5001,7 @@ impl Job {
         let backup = unique_path(parent, "replace-backup");
         let checkpoint = self.transfers.len();
         let files_before = self.files;
-        let copied = self.copy_depth(source, &stage, false, depth + 1, boundary);
+        let copied = self.copy_depth(source, &stage, false, depth + 1, boundary, ticket);
         let staged_transfers = self.transfers.split_off(checkpoint);
         let staged_transfers: Vec<_> = staged_transfers
             .into_iter()
@@ -5916,9 +6215,11 @@ mod optimized_delete_tests {
                 verify_buffer: vec![],
                 skipped_count: 0,
                 wsl_single_root_totals: false,
+                inventory: None,
             };
             let start = Instant::now();
-            let result = j.delete_filtered_listed(&path, &[], 0, false, None, wsl);
+            let result =
+                j.delete_filtered_listed(&path, &[], 0, false, None, wsl, InventoryEntry::Unknown);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "DELETE {name} optimized={wsl} ms={ms:.3} files={} bytes={} result={result:?}",
@@ -6118,10 +6419,11 @@ mod optimized_delete_tests {
             verify_buffer: vec![],
             skipped_count: 0,
             wsl_single_root_totals: false,
+            inventory: None,
         };
         let start = Instant::now();
         assert!(
-            j.copy_depth_impl(&source, &old, false, 0, false, false)
+            j.copy_depth_impl(&source, &old, false, 0, false, false, &mut None)
                 .unwrap()
         );
         let old_ms = start.elapsed().as_secs_f64() * 1000.0;

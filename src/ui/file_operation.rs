@@ -1041,6 +1041,69 @@ fn transfer_display_fraction(previous: f64, info: &ProgressInfo, files: u64, byt
     previous.max(candidate.unwrap_or(0.0).clamp(0.0, 0.999))
 }
 
+/// A conservative estimate driven by real work, not elapsed time. Unknown
+/// branches reserve work proportional to the observed directory cost.
+fn inventory_display_fraction(
+    previous: f64,
+    inventory: fsops::WorkInventory,
+    files: u64,
+    bytes: u64,
+    deleting: bool,
+) -> f64 {
+    // Small-file overhead matters alongside transferred bytes. Deletion
+    // and atomic same-volume moves are naturally item-count driven.
+    let overhead = if deleting { 1.0 } else { 64.0 * 1024.0 };
+    let work = |files: u64, bytes: u64| {
+        files as f64 * overhead + if deleting { 0.0 } else { bytes as f64 }
+    };
+    let done = work(files, bytes);
+    let known = work(inventory.files, inventory.bytes);
+    let stale = done > known;
+    let exact = inventory.complete() && !stale;
+    let total = if exact {
+        known
+    } else {
+        let average = (known / (inventory.resolved.max(1) as f64)).max(overhead);
+        known.max(done) + (inventory.pending.max(1) as f64 * average)
+    };
+    let estimate = if total > 0.0 { done / total } else { 0.0 };
+    previous.max(estimate.clamp(0.0, if exact { 0.999 } else { 0.85 }))
+}
+
+#[test]
+fn incremental_inventory_progress_is_weighted_and_never_reverses() {
+    let mut inventory = fsops::WorkInventory {
+        files: 64,
+        bytes: 8 * 1024 * 1024,
+        pending: 2,
+        expanded: 1,
+        resolved: 2,
+        uncertain: false,
+    };
+    let first = inventory_display_fraction(0.0, inventory, 5, 1024 * 1024, false);
+    assert!(first > 0.0 && first < 0.5);
+    inventory.files = 1024;
+    inventory.bytes *= 8;
+    let second = inventory_display_fraction(first, inventory, 5, 1024 * 1024, false);
+    assert_eq!(
+        first, second,
+        "newly found work cannot send the bar backwards"
+    );
+    inventory.pending = 0;
+    assert!(inventory.complete());
+    assert!(
+        inventory_display_fraction(second, inventory, 512, inventory.bytes / 2, false) > second
+    );
+    assert!(
+        inventory_display_fraction(second, inventory, inventory.files, inventory.bytes, false)
+            < 1.0
+    );
+    assert_eq!(
+        inventory_display_fraction(0.0, inventory, 512, u64::MAX, true),
+        0.5
+    );
+}
+
 #[test]
 fn transfer_progress_is_determinate_monotonic_and_uses_move_bytes() {
     let mut info = ProgressInfo::default();
@@ -1820,18 +1883,25 @@ impl App {
                 &job.path,
                 job.target.as_ref(),
             );
-            let fraction = if deleting {
-                info.fraction(job.files, job.bytes)
-            } else {
-                job.transfer_progress_shown = transfer_display_fraction(
-                    job.transfer_progress_shown,
-                    info,
-                    job.files,
-                    job.bytes,
-                );
-                Some(job.transfer_progress_shown)
-            };
             let (total_files, total_bytes) = info.effective_totals(job.files, job.bytes);
+            let mut estimated = job.inventory.is_some_and(|i| {
+                !i.complete() || i.files < job.files || (!deleting && i.bytes < job.bytes)
+            }) || (total_files.is_none()
+                && (deleting || total_bytes.is_none()));
+            let measured_fraction = if let Some(inventory) = job.inventory {
+                inventory_display_fraction(0.0, inventory, job.files, job.bytes, deleting)
+            } else if deleting {
+                info.fraction(job.files, job.bytes)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 0.999)
+            } else {
+                transfer_display_fraction(0.0, info, job.files, job.bytes)
+            };
+            // If expanding the inventory lowered the computed fraction,
+            // the held display remains visibly approximate until it catches up.
+            estimated |= job.transfer_progress_shown > measured_fraction + 0.005;
+            job.transfer_progress_shown = job.transfer_progress_shown.max(measured_fraction);
+            let fraction = Some(job.transfer_progress_shown);
             let remaining = match total_bytes.filter(|n| *n > 0) {
                 Some(total) if info.prefer_bytes => {
                     localized_byte_size(&self.language_pack, total.saturating_sub(job.bytes))
@@ -1840,6 +1910,16 @@ impl App {
                     localized_byte_size(&self.language_pack, job.bytes)
                 }
                 _ => String::new(),
+            };
+            let percentage = format!(
+                "{}{}%",
+                if estimated { "~" } else { "" },
+                (job.transfer_progress_shown * 100.0).floor() as u32
+            );
+            let remaining = if remaining.is_empty() {
+                percentage
+            } else {
+                format!("{percentage}  {remaining}")
             };
             let count = match total_files {
                 Some(total) => format!("({})", n0(total.saturating_sub(job.files) as usize)),

@@ -969,8 +969,8 @@ impl App {
             }
             return;
         }
-        // Keep a cancellable modal visible throughout the no-follow scan,
-        // including local disks. The result must still own that modal.
+        // Keep a cancellable, non-modal preparation visible during the
+        // protected-item scan. Preserve approval before permanent deletion.
         let tx = self.async_tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -1058,8 +1058,9 @@ impl App {
         }
         let skipped = run.skipped.len();
         let mut progress = super::file_operation::delete_progress(&run.paths, false);
-        // Skipped subtrees invalidate the all-items denominator. In that
-        // case retain the honest indeterminate indicator and actual count.
+        // Skipped subtrees invalidate the all-items denominator. The
+        // worker discovers the remaining work as it deletes, without
+        // another progress-only scan of the protected tree.
         if skipped == 0 {
             progress.total_files = run.total_items;
         }

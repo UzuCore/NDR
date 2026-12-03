@@ -180,8 +180,16 @@ impl App {
                     | Operation::DeleteSkipping { .. }
             ),
             prompt_rename: matches!(operation, Operation::Copy { .. }),
-            precise_transfer_progress: matches!(&operation, Operation::Copy { .. }),
-            delete_files_hint: if matches!(&operation, Operation::Delete { recycle: false, .. }) {
+            incremental_progress: matches!(
+                &operation,
+                Operation::Copy { .. }
+                    | Operation::Delete { .. }
+                    | Operation::DeleteSkipping { .. }
+            ),
+            delete_files_hint: if matches!(
+                &operation,
+                Operation::Delete { recycle: false, .. } | Operation::DeleteSkipping { .. }
+            ) {
                 progress.as_ref().and_then(|p| p.total_files)
             } else {
                 None
@@ -269,6 +277,14 @@ impl App {
                 }
                 Event::Skipped { .. } => job.skipped += 1,
                 Event::SkippedCount { count } => job.skipped += count,
+                Event::Inventory(inventory) => {
+                    job.inventory = Some(inventory);
+                    if let Some(progress) = job.progress.as_mut() {
+                        progress.total_files = inventory.complete().then_some(inventory.files);
+                        progress.total_bytes = (inventory.complete() && progress.prefer_bytes)
+                            .then_some(inventory.bytes);
+                    }
+                }
                 Event::Totals { files, bytes } => {
                     if let Some(progress) = job.progress.as_mut() {
                         if files.is_some() {
