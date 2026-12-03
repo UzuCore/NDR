@@ -3,7 +3,7 @@
 use super::*;
 
 const POLL: Duration = Duration::from_millis(200);
-const GAP: f32 = 9.0;
+use super::notice_layer::{Action, GAP};
 const LAYER_ID: &str = "ndr-wave-preview";
 
 #[cfg(not(test))]
@@ -63,12 +63,6 @@ impl Preview {
             s.next_poll = Instant::now();
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Action {
-    Open,
-    Close,
 }
 
 impl App {
@@ -142,70 +136,13 @@ impl App {
         // Keep modal input exclusive: preview remains visible, but its
         // buttons cannot bypass a dialog or an update confirmation.
         let enabled = !self.keyboard_blocked(ctx) && self.update_progress.is_none();
-        let bottom =
-            super::completion_toast::notice_bottom(self.settings.flag("ShowFunctionBar", true));
+        let bottom = super::notice_layer::bottom(self.settings.flag("ShowFunctionBar", true));
         let (height, action) = render(ctx, &path, &title, &open, &close, bottom, enabled);
         self.audio_preview.layer_height = height;
         if let Some(action) = action {
             self.audio_preview_action(action);
         }
     }
-}
-
-impl Action {
-    fn id(self) -> egui::Id {
-        egui::Id::new((
-            LAYER_ID,
-            match self {
-                Self::Open => "open",
-                Self::Close => "close",
-            },
-        ))
-    }
-}
-
-/// Vector icon, no button frame/fill. A full 24px hit target and localized
-/// tooltip/accessibility label remain, regardless of visible glyph size.
-fn icon_button(ui: &mut egui::Ui, action: Action, label: &str, enabled: bool) -> bool {
-    ui.add_enabled_ui(enabled, |ui| {
-        let (_, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
-        let response = ui.interact(rect, action.id(), egui::Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
-        });
-        let stroke = egui::Stroke::new(1.6, ui.style().interact(&response).fg_stroke.color);
-        let center = rect.center();
-        let p = |x: f32, y: f32| center + egui::vec2(x, y);
-        let painter = ui.painter();
-        match action {
-            Action::Open => {
-                painter.add(egui::Shape::line(
-                    vec![
-                        p(-1.0, -6.0),
-                        p(-6.0, -6.0),
-                        p(-6.0, 6.0),
-                        p(6.0, 6.0),
-                        p(6.0, 1.0),
-                    ],
-                    stroke,
-                ));
-                painter.line_segment([p(-0.5, 0.5), p(7.0, -7.0)], stroke);
-                painter.add(egui::Shape::line(
-                    vec![p(0.8, -7.0), p(7.0, -7.0), p(7.0, -0.8)],
-                    stroke,
-                ));
-            }
-            Action::Close => {
-                painter.line_segment([p(-5.5, -5.5), p(5.5, 5.5)], stroke);
-                painter.line_segment([p(5.5, -5.5), p(-5.5, 5.5)], stroke);
-            }
-        }
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(label)
-            .clicked()
-    })
-    .inner
 }
 
 fn render(
@@ -217,94 +154,24 @@ fn render(
     bottom: f32,
     enabled: bool,
 ) -> (f32, Option<Action>) {
-    let font = egui::FontId::proportional(13.0);
-    let label_width = ctx.fonts_mut(|f| {
-        f.layout_no_wrap(title.to_owned(), font.clone(), Color32::WHITE)
-            .size()
-            .x
-    });
-    let action_width = 54.0;
-    let available = (ctx.content_rect().width() - 30.0).max(80.0);
-    let width = (label_width + action_width + 48.0)
-        .max(274.0)
-        .min(available);
-    let id = egui::Id::new(LAYER_ID);
-    super::keep_opaque(ctx, id);
-    let response = egui::Area::new(id)
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-15.0, -bottom))
-        .interactable(enabled)
-        .movable(false)
-        .show(ctx, |ui| {
-            let mut action = None;
-            // Keep the same popup frame, margins and theme as the existing notice.
-            egui::Frame::popup(ui.style())
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    let inner_width = (width - 20.0).max(1.0);
-                    ui.set_width(inner_width);
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                    let status = |ui: &mut egui::Ui| {
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
-                        let c = ui.visuals().selection.stroke.color;
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            vec![
-                                r.left_top() + egui::vec2(2.0, 3.0),
-                                r.left_bottom() + egui::vec2(2.0, -3.0),
-                                r.right_center(),
-                            ],
-                            c,
-                            egui::Stroke::NONE,
-                        ));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(title).font(font.clone()).strong(),
-                            )
-                            .truncate(),
-                        );
-                    };
-                    let mut controls = |ui: &mut egui::Ui| {
-                        if icon_button(ui, Action::Close, close, enabled) {
-                            action = Some(Action::Close);
-                        }
-                        if icon_button(ui, Action::Open, open, enabled) {
-                            action = Some(Action::Open);
-                        }
-                    };
-                    if inner_width >= label_width + action_width + 24.0 {
-                        ui.horizontal(|ui| {
-                            status(ui);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                &mut controls,
-                            );
-                        });
-                    } else {
-                        ui.horizontal(status);
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            &mut controls,
-                        );
-                    }
-                    let name = path
-                        .file_name()
-                        .unwrap_or(path.as_os_str())
-                        .to_string_lossy();
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(name.as_ref())
-                                .font(egui::FontId::proportional(12.0))
-                                .weak(),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(path.to_string_lossy());
-                });
-            action
-        });
-    (response.response.rect.height(), response.inner)
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    super::notice_layer::Layer {
+        id: egui::Id::new(LAYER_ID),
+        status: super::notice_layer::Status::Playing,
+        title,
+        detail: name.as_ref(),
+        detail_tooltip: &path.to_string_lossy(),
+        open: Some(open),
+        close,
+        bottom,
+        enabled,
+        opacity: 1.0,
+        dismiss_on_body: false,
+    }
+    .show(ctx)
 }
 
 #[cfg(test)]
@@ -362,7 +229,7 @@ mod tests {
             let _ = frame(app, ctx, vec![]);
         }
         let at = ctx
-            .read_response(action.id())
+            .read_response(action.id(egui::Id::new(LAYER_ID)))
             .expect("icon hit region")
             .rect
             .center();
@@ -489,8 +356,14 @@ mod tests {
                         .any(|(text, _)| text == open || text == close),
                     "icon buttons must not paint text labels"
                 );
-                let open_rect = ctx.read_response(Action::Open.id()).unwrap().rect;
-                let close_rect = ctx.read_response(Action::Close.id()).unwrap().rect;
+                let open_rect = ctx
+                    .read_response(Action::Open.id(egui::Id::new(LAYER_ID)))
+                    .unwrap()
+                    .rect;
+                let close_rect = ctx
+                    .read_response(Action::Close.id(egui::Id::new(LAYER_ID)))
+                    .unwrap()
+                    .rect;
                 assert!(
                     area.contains_rect(open_rect)
                         && area.contains_rect(close_rect)

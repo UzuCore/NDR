@@ -30,6 +30,7 @@ mod list_view;
 mod main_window;
 mod menu_data;
 mod msgbox;
+mod notice_layer;
 mod numeric_stepper;
 mod original_dialogs;
 mod pane_chrome;

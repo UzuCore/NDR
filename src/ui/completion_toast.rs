@@ -5,16 +5,7 @@ use super::*;
 const MAX_TOASTS: usize = 5;
 const VISIBLE: Duration = Duration::from_secs(4);
 const FADE: Duration = Duration::from_millis(250);
-const WIDTH: f32 = 270.0;
-const PAD_X: f32 = 12.0;
-const PAD_Y: f32 = 9.0;
-const TEXT_GAP: f32 = 3.0;
-const ICON_SIZE: f32 = 19.0;
-const GAP: f32 = 9.0;
-
-pub(super) fn notice_bottom(function_bar: bool) -> f32 {
-    27.0 + if function_bar { 20.0 } else { 0.0 }
-}
+use super::notice_layer::{self, Action, Layer, Status};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NoticeKind {
@@ -124,9 +115,10 @@ impl App {
         let mut next_repaint = Duration::from_secs(5);
         // Anchor above the function-key row and leave a little breathing
         // room. New notices stack upward using their actual painted height.
-        let mut bottom = notice_bottom(self.settings.flag("ShowFunctionBar", true))
+        let mut bottom = notice_layer::bottom(self.settings.flag("ShowFunctionBar", true))
             + self.audio_preview.toast_offset();
-        let width = WIDTH.min((ctx.content_rect().width() - 30.0).max(80.0));
+        let close = self.catalog("NDR.UI_AUDIO_CLOSE", "\u{b2eb}\u{ae30}", "Close");
+        let enabled = !self.keyboard_blocked(ctx) && self.update_progress.is_none();
         for position in (0..len).rev() {
             let notice = &self.completion_toasts.entries[position];
             let elapsed = now.saturating_duration_since(notice.since);
@@ -136,83 +128,29 @@ impl App {
             } else {
                 next_repaint = next_repaint.min(VISIBLE - elapsed);
             }
-            let (symbol, accent) = match notice.kind {
-                NoticeKind::Success => ("✓", Color32::from_rgb(75, 190, 128)),
-                NoticeKind::Warning => ("!", Color32::from_rgb(240, 181, 76)),
-                NoticeKind::Error => ("×", Color32::from_rgb(231, 100, 100)),
+            let status = match notice.kind {
+                NoticeKind::Success => Status::Success,
+                NoticeKind::Warning => Status::Warning,
+                NoticeKind::Error => Status::Error,
             };
-            let foreground = Color32::from_white_alpha((248.0 * opacity) as u8);
-            let secondary = Color32::from_white_alpha((205.0 * opacity) as u8);
-            let fill = Color32::from_rgba_unmultiplied(33, 37, 44, (222.0 * opacity) as u8);
-            let stroke = Color32::from_rgba_unmultiplied(126, 136, 152, (135.0 * opacity) as u8);
-            let layer_id = egui::Id::new(("ndr_completion_toast", position));
-            super::keep_opaque(ctx, layer_id);
-            let text_x = PAD_X + ICON_SIZE + 9.0;
-            let text_width = (width - text_x - PAD_X).max(1.0);
-            let (symbol, title, detail) = ctx.fonts_mut(|fonts| {
-                let one_line = |text: &str, font: egui::FontId, color| {
-                    let mut job =
-                        egui::text::LayoutJob::simple(text.to_owned(), font, color, text_width);
-                    job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
-                    job
-                };
-                let symbol = fonts.layout_no_wrap(
-                    symbol.to_owned(),
-                    egui::FontId::proportional(ICON_SIZE),
-                    accent.gamma_multiply(opacity),
-                );
-                let title = fonts.layout_job(one_line(
-                    &notice.title,
-                    egui::FontId::new(13.0, egui::FontFamily::Name(super::BOLD_FONT_FAMILY.into())),
-                    foreground,
-                ));
-                let detail = (!notice.detail.is_empty()).then(|| {
-                    fonts.layout_job(one_line(
-                        &notice.detail,
-                        egui::FontId::proportional(11.0),
-                        secondary,
-                    ))
-                });
-                (symbol, title, detail)
-            });
-            let text_height =
-                title.size().y + detail.as_ref().map_or(0.0, |g| TEXT_GAP + g.size().y);
-            let height = (text_height.max(symbol.size().y) + 2.0 * PAD_Y).ceil();
-            let area = egui::Area::new(layer_id)
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-15.0, -bottom))
-                .order(egui::Order::Foreground)
-                .interactable(true);
-            let response = area.show(ctx, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect(
-                    rect,
-                    9.0,
-                    fill,
-                    egui::Stroke::new(1.0_f32, stroke),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(
-                    egui::pos2(
-                        rect.left() + PAD_X + (ICON_SIZE - symbol.size().x) * 0.5,
-                        rect.center().y - symbol.size().y * 0.5,
-                    ),
-                    symbol,
-                    accent,
-                );
-                let top = rect.center().y - text_height * 0.5;
-                let y = top + title.size().y + TEXT_GAP;
-                painter.galley(egui::pos2(rect.left() + text_x, top), title, foreground);
-                if let Some(detail) = detail {
-                    painter.galley(egui::pos2(rect.left() + text_x, y), detail, secondary);
-                }
-            });
-            if response.response.interact(egui::Sense::click()).clicked() {
+            let (height, action) = Layer {
+                id: egui::Id::new(("ndr_completion_toast", position)),
+                status,
+                title: &notice.title,
+                detail: &notice.detail,
+                detail_tooltip: &notice.detail,
+                open: None,
+                close: &close,
+                bottom,
+                enabled,
+                opacity,
+                dismiss_on_body: true,
+            }
+            .show(ctx);
+            if action == Some(Action::Close) {
                 dismiss = Some(position);
             }
-            bottom += height + GAP;
+            bottom += height + notice_layer::GAP;
         }
         if let Some(index) = dismiss {
             self.completion_toasts.entries.remove(index);
@@ -268,5 +206,116 @@ mod tests {
         );
         assert_eq!(queue.entries[0].title.chars().count(), 64);
         assert_eq!(queue.entries[0].detail.chars().count(), 180);
+    }
+}
+
+#[cfg(test)]
+mod shared_layer_tests {
+    use super::*;
+    fn raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        ctx.run(raw(events), |ctx| {
+            app.audio_preview_ui(ctx);
+            app.completion_toasts_ui(ctx);
+        })
+    }
+    fn click(app: &mut App, ctx: &egui::Context, at: egui::Pos2) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(app, ctx, vec![egui::Event::PointerMoved(at), button(true)]);
+        let _ = frame(app, ctx, vec![button(false)]);
+    }
+    #[test]
+    fn notification_icons_dismiss_only_target_and_match_playback_geometry() {
+        let (root, ctx, mut app) =
+            super::super::tools_tests::fixture("shared-notice-controls", "en");
+        let audio = root.join("left/sample.mp3");
+        std::fs::write(&audio, b"fixture").unwrap();
+        app.settings.set_flag("ShowCompletionToast", true);
+        app.settings.set_flag("ShowFunctionBar", true);
+        app.start_audio_preview(audio.clone());
+        let now = Instant::now();
+        app.completion_toasts
+            .push_at("Copied", "4 files", NoticeKind::Success, now);
+        app.completion_toasts.push_at(
+            "Warning",
+            "A long path with Unicode: \u{d55c}\u{ae00}/".repeat(10),
+            NoticeKind::Warning,
+            now,
+        );
+        app.completion_toasts
+            .push_at("Error", "Could not open file", NoticeKind::Error, now);
+        let preview_id = egui::Id::new("ndr-wave-preview");
+        let id = |n: usize| egui::Id::new(("ndr_completion_toast", n));
+        for _ in 0..4 {
+            let _ = frame(&mut app, &ctx, vec![]);
+        }
+        let preview = ctx.memory(|m| m.area_rect(preview_id)).unwrap();
+        let rects = (0..3)
+            .map(|i| ctx.memory(|m| m.area_rect(id(i))).unwrap())
+            .collect::<Vec<_>>();
+        let playback_x = ctx
+            .read_response(Action::Close.id(preview_id))
+            .unwrap()
+            .rect;
+        for (i, rect) in rects.iter().enumerate() {
+            assert!(
+                (rect.width() - preview.width()).abs() <= 1.0,
+                "{rect:?} {preview:?}"
+            );
+            assert!(
+                (rect.height() - preview.height()).abs() <= 1.0,
+                "{rect:?} {preview:?}"
+            );
+            assert!((rect.right() - preview.right()).abs() <= 1.0);
+            let close = ctx.read_response(Action::Close.id(id(i))).unwrap().rect;
+            assert!(
+                (close.center().x - playback_x.center().x).abs() <= 1.0
+                    && rect.contains_rect(close)
+            );
+            assert_eq!(close.size(), egui::vec2(24.0, 24.0));
+            assert!(ctx.read_response(Action::Open.id(id(i))).is_none());
+        }
+        let close = ctx
+            .read_response(Action::Close.id(id(1)))
+            .unwrap()
+            .rect
+            .center();
+        click(&mut app, &ctx, close);
+        assert_eq!(
+            app.completion_toasts
+                .entries
+                .iter()
+                .map(|n| n.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Copied", "Error"]
+        );
+        assert_eq!(app.audio_preview.path(), Some(audio.as_path()));
+        for _ in 0..4 {
+            let _ = frame(&mut app, &ctx, vec![]);
+        }
+        let r = ctx.memory(|m| m.area_rect(id(1))).unwrap();
+        click(&mut app, &ctx, r.left_bottom() + egui::vec2(5.0, -5.0));
+        assert_eq!(
+            app.completion_toasts.entries.len(),
+            1,
+            "body click still dismisses the notice"
+        );
+        assert_eq!(app.audio_preview.path(), Some(audio.as_path()));
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
