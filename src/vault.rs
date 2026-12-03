@@ -8,7 +8,7 @@ use openssl::{
     pkey::PKey,
     rand::rand_bytes,
     sign::Signer,
-    symm::{Cipher, Crypter, Mode, encrypt_aead},
+    symm::{Cipher, Crypter, Mode},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -363,6 +363,9 @@ pub struct Vault {
     // Exact authenticated header bytes and the file length they were
     // checked against. A reload still reads the backing file every time.
     verified_header: Option<([u8; 128], u64)>,
+    // Ciphertext only; bounded to one data record, never retained by an
+    // idle pane or cloned mount. Release before publishing the index.
+    write_buffer: RecordWriteBuffer,
 }
 /// Windows FILETIME (100 ns ticks from 1601-01-01 UTC).
 fn current_filetime() -> u64 {
@@ -549,62 +552,106 @@ fn put_record(
     plaintext: &[u8],
 ) -> Result<Block, String> {
     let offset = handle.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-    put_record_at_offset(handle, key, kind, plaintext, offset)
+    RecordWriteBuffer::default().put_at(handle, key, kind, plaintext, offset)
 }
-/// Caller owns the writer lock and positioned the file at offset.
-fn put_record_at_offset(
-    handle: &mut File,
-    key: &[u8; 32],
-    kind: u8,
-    plaintext: &[u8],
-    offset: u64,
-) -> Result<Block, String> {
-    let limit = if kind == KIND_META {
-        MAX_META
-    } else if kind == KIND_DATA {
-        STREAM_CHUNK_SIZE
-    } else {
-        return Err("Invalid encrypted record type".into());
-    };
-    if plaintext.len() > limit {
-        return Err("Encrypted record exceeds size limit".into());
+#[derive(Default)]
+struct RecordWriteBuffer {
+    // A complete authenticated header followed by ciphertext. OpenSSL
+    // writes directly into the initialized tail; no plaintext is stored here.
+    bytes: Vec<u8>,
+}
+impl RecordWriteBuffer {
+    fn clear(&mut self) {
+        self.bytes = Vec::new();
     }
-    let length = u32::try_from(plaintext.len()).map_err(|_| "Encrypted record is too large")?;
-    let mut nonce = [0u8; 12];
-    rand_bytes(&mut nonce).map_err(|e| e.to_string())?;
-    let mut aad = [0u8; 5];
-    aad[0] = kind;
-    aad[1..5].copy_from_slice(&length.to_le_bytes());
-    // Bind authenticated ciphertext to its immutable physical record offset.
-    // In-vault references may share the record, but swapping record bytes
-    // between offsets cannot substitute an authenticated plaintext chunk.
-    let mut record_aad = [0u8; 13];
-    record_aad[..5].copy_from_slice(&aad);
-    record_aad[5..].copy_from_slice(&offset.to_le_bytes());
-    let mut tag = [0u8; 16];
-    let cipher = encrypt_aead(
-        Cipher::aes_256_gcm(),
-        key,
-        Some(&nonce),
-        &record_aad,
-        plaintext,
-        &mut tag,
-    )
-    .map_err(|e| format!("Encryption failed: {e}"))?;
-    // The wire format is unchanged. Reduce three small header writes
-    // to a single write, especially useful on high-latency media.
-    let mut header = [0u8; RECORD_HEADER];
-    header[..5].copy_from_slice(&aad);
-    header[5..17].copy_from_slice(&nonce);
-    header[17..].copy_from_slice(&tag);
-    handle
-        .write_all(&header)
-        .and_then(|_| handle.write_all(&cipher))
-        .map_err(|e| e.to_string())?;
-    Ok(Block {
-        offset,
-        size: length,
-    })
+
+    fn put(
+        &mut self,
+        handle: &mut File,
+        key: &[u8; 32],
+        kind: u8,
+        plaintext: &[u8],
+    ) -> Result<Block, String> {
+        let offset = handle.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        self.put_at(handle, key, kind, plaintext, offset)
+    }
+
+    /// Caller owns the writer lock and positioned the file at offset.
+    /// Each record still gets a fresh nonce and independent GCM context.
+
+    fn put_at(
+        &mut self,
+        handle: &mut File,
+        key: &[u8; 32],
+        kind: u8,
+        plaintext: &[u8],
+        offset: u64,
+    ) -> Result<Block, String> {
+        let limit = if kind == KIND_META {
+            MAX_META
+        } else if kind == KIND_DATA {
+            STREAM_CHUNK_SIZE
+        } else {
+            return Err("Invalid encrypted record type".into());
+        };
+        if plaintext.len() > limit {
+            return Err("Encrypted record exceeds size limit".into());
+        }
+        let length = u32::try_from(plaintext.len()).map_err(|_| "Encrypted record is too large")?;
+        let mut nonce = [0u8; 12];
+        rand_bytes(&mut nonce).map_err(|e| e.to_string())?;
+        let mut aad = [0u8; 5];
+        aad[0] = kind;
+        aad[1..5].copy_from_slice(&length.to_le_bytes());
+        // Bind authenticated ciphertext to its immutable physical record offset.
+        // In-vault references may share the record, but swapping record bytes
+        // between offsets cannot substitute an authenticated plaintext chunk.
+        let mut record_aad = [0u8; 13];
+        record_aad[..5].copy_from_slice(&aad);
+        record_aad[5..].copy_from_slice(&offset.to_le_bytes());
+        let mut tag = [0u8; 16];
+        let algorithm = Cipher::aes_256_gcm();
+        let needed = RECORD_HEADER
+            .checked_add(plaintext.len())
+            .and_then(|n| n.checked_add(algorithm.block_size()))
+            .ok_or("Encrypted record length overflow")?;
+        // Keep the previous initialized length while subsequent records are
+        // smaller. Do not repeatedly zero the tail before OpenSSL overwrites it.
+        if self.bytes.len() < needed {
+            // Never double an existing multi-megabyte allocation merely
+            // to accommodate a slightly larger final data page.
+            if needed > self.bytes.capacity() {
+                self.bytes = vec![0; needed];
+            } else {
+                self.bytes.resize(needed, 0);
+            }
+        }
+        let ciphertext = &mut self.bytes[RECORD_HEADER..needed];
+        let encrypted = (|| -> Result<usize, openssl::error::ErrorStack> {
+            let mut crypter = Crypter::new(algorithm, Mode::Encrypt, key, Some(&nonce))?;
+            crypter.aad_update(&record_aad)?;
+            let count = crypter.update(plaintext, ciphertext)?;
+            let rest = crypter.finalize(&mut ciphertext[count..])?;
+            crypter.get_tag(&mut tag)?;
+            Ok(count + rest)
+        })()
+        .map_err(|e| format!("Encryption failed: {e}"))?;
+        if encrypted != plaintext.len() {
+            return Err("Encrypted record length mismatch".into());
+        }
+        // Assemble only after successful authentication/tag generation.
+        // The exact original wire format is retained, now in one write.
+        self.bytes[..5].copy_from_slice(&aad);
+        self.bytes[5..17].copy_from_slice(&nonce);
+        self.bytes[17..RECORD_HEADER].copy_from_slice(&tag);
+        handle
+            .write_all(&self.bytes[..RECORD_HEADER + encrypted])
+            .map_err(|e| e.to_string())?;
+        Ok(Block {
+            offset,
+            size: length,
+        })
+    }
 }
 /// Reads authenticated records through a separately opened read-only file
 /// object. Windows synchronous HANDLEs share a cursor across try_clone(),
@@ -859,6 +906,7 @@ impl Vault {
             gate: None,
             writer_io: self.writer_io.clone(),
             verified_header: self.verified_header,
+            write_buffer: RecordWriteBuffer::default(),
         })
     }
 
@@ -968,6 +1016,7 @@ impl Vault {
                 gate: Some(gate),
                 writer_io: Default::default(),
                 verified_header: None,
+                write_buffer: RecordWriteBuffer::default(),
             };
             result.commit_index()?;
             Ok::<_, String>(result)
@@ -1055,6 +1104,7 @@ impl Vault {
             gate: Some(gate),
             writer_io: Default::default(),
             verified_header: Some((header, len)),
+            write_buffer: RecordWriteBuffer::default(),
         })
     }
     fn commit_index(&mut self) -> Result<(), String> {
@@ -1107,7 +1157,8 @@ impl Vault {
     fn append_data(&mut self, bytes: &[u8]) -> Result<Block, String> {
         let io = self.writer_io.clone();
         let _io = io.lock().map_err(|_| "Encrypted writer lock poisoned")?;
-        put_record(&mut self.handle, &self.key, KIND_DATA, bytes)
+        self.write_buffer
+            .put(&mut self.handle, &self.key, KIND_DATA, bytes)
     }
 
     fn append_blocks(&mut self, bytes: &[u8]) -> Result<Vec<Block>, String> {
@@ -1125,7 +1176,7 @@ impl Vault {
             let next = offset
                 .checked_add(record_size(chunk.len())?)
                 .ok_or("Encrypted record offset overflow")?;
-            blocks.push(put_record_at_offset(
+            blocks.push(self.write_buffer.put_at(
                 &mut self.handle,
                 &self.key,
                 KIND_DATA,
@@ -1143,7 +1194,11 @@ impl Vault {
         if self.pending.is_some() {
             return Err("Cannot stage data during this encrypted stream".into());
         }
-        let block = self.append_data(bytes)?;
+        // Unpublished mount staging may run outside a transaction; don't
+        // hold a large scratch allocation until the next unrelated call.
+        let result = self.append_data(bytes);
+        self.write_buffer.clear();
+        let block = result?;
         Ok(StagedVaultChunk {
             block,
             owner: self.writer_io.clone(),
@@ -1167,7 +1222,9 @@ impl Vault {
             return Err("Encrypted file stream is in progress".into());
         }
         let old = self.index.clone();
-        match operation(self).and_then(|value| {
+        let result = operation(self);
+        self.write_buffer.clear();
+        match result.and_then(|value| {
             self.commit_index()?;
             Ok(value)
         }) {
@@ -2010,6 +2067,7 @@ impl Vault {
     }
     pub fn commit_stream_file(&mut self) -> Result<(), String> {
         let before = self.pending.take().ok_or("No encrypted stream open")?;
+        self.write_buffer.clear();
         if let Err(error) = self.commit_index() {
             self.index = before;
             return Err(error);
@@ -2018,6 +2076,7 @@ impl Vault {
     }
     pub fn rollback_stream_file(&mut self) -> Result<(), String> {
         self.index = self.pending.take().ok_or("No encrypted stream open")?;
+        self.write_buffer.clear();
         self.touch();
         Ok(())
     }
@@ -2436,7 +2495,6 @@ impl Vault {
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
         let stage = parent.join(format!(".ndr-compaction-{suffix}.tmp"));
-        let _clean = TemporaryEncryptedFile(stage.clone());
         let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
         // Keep the verified temp file open and deny any other writer until
@@ -2448,6 +2506,8 @@ impl Vault {
             options.share_mode(0x1 | 0x4);
         }
         let mut temp = options.open(&stage).map_err(|e| e.to_string())?;
+        // Exclusive creation must succeed before cleanup owns this name.
+        let _clean = TemporaryEncryptedFile(stage.clone());
         let mut header = [0u8; HEADER_SIZE as usize];
         read_exact_at(&self.read_handle, &mut header, 0)?;
         // Preserve the password-derived key and salt. All new AES-GCM nonces
@@ -2468,6 +2528,7 @@ impl Vault {
             gate: None,
             writer_io: Default::default(),
             verified_header: None,
+            write_buffer: RecordWriteBuffer::default(),
         };
         // Several internal copies can share the same authenticated ciphertext
         // block. Keep that relationship while re-encrypting each LIVE block once.
@@ -2483,13 +2544,19 @@ impl Vault {
                     existing.clone()
                 } else {
                     let plain = reader.read(block, KIND_DATA)?;
-                    let new = put_record(&mut rebuilt.handle, &rebuilt.key, KIND_DATA, plain)?;
+                    let new = rebuilt.write_buffer.put(
+                        &mut rebuilt.handle,
+                        &rebuilt.key,
+                        KIND_DATA,
+                        plain,
+                    )?;
                     mapping.insert(key, new.clone());
                     new
                 };
                 *block = new;
             }
         }
+        rebuilt.write_buffer.clear();
         rebuilt.commit_index()?;
         rebuilt.verify_integrity()?;
         preserve_original_acl(&original, &stage)?;
@@ -2520,13 +2587,25 @@ impl Vault {
     pub fn verify_integrity(&self) -> Result<(), String> {
         self.index.check()?;
         let mut reader = RecordReader::new(&self.read_handle, &self.key)?;
+        // A clone references the same immutable authenticated record.
+        // Authenticate an exact (offset, size) once per verification,
+        // never across calls or across containers. Bound the optional
+        // set; after saturation, new records still get verified normally.
+        const MAX_VERIFIED_RECORDS: usize = 65_536;
+        let mut verified = HashSet::new();
         for item in self.index.items.values() {
             if item.folder {
                 continue;
             }
             let mut sum = 0u64;
             for block in &item.blocks {
-                reader.read(block, KIND_DATA)?;
+                let identity = (block.offset, block.size);
+                if !verified.contains(&identity) {
+                    reader.read(block, KIND_DATA)?;
+                    if verified.len() < MAX_VERIFIED_RECORDS {
+                        verified.insert(identity);
+                    }
+                }
                 sum = sum
                     .checked_add(block.size as u64)
                     .ok_or("Encrypted size overflow")?;
@@ -2806,6 +2885,297 @@ mod tests {
                 names.len()
             );
         }
+    }
+
+    #[test]
+    fn write_buffer_preserves_gcm_wire_format_and_releases_on_stream_end() {
+        let root = fixture("buffered-write");
+        let mut vault = Vault::create(&root.join("data.ndr"), "test password".into()).unwrap();
+        let id = vault.begin_stream_file(1, "file.bin", false).unwrap();
+        let page = vec![0x5a; STREAM_CHUNK_SIZE];
+        vault.stream_write_chunk(id, 0, &page).unwrap();
+        let ptr = vault.write_buffer.bytes.as_ptr();
+        vault.stream_write_chunk(id, 1, &page).unwrap();
+        assert_eq!(ptr, vault.write_buffer.bytes.as_ptr());
+        vault.stream_write_chunk(id, 2, b"tail").unwrap();
+        assert_eq!(ptr, vault.write_buffer.bytes.as_ptr());
+        let blocks = vault.item(id).unwrap().blocks.clone();
+        for (i, block) in blocks.iter().enumerate() {
+            let mut raw = vec![0; RECORD_HEADER + block.size as usize];
+            read_exact_at(&vault.read_handle, &mut raw, block.offset).unwrap();
+            let mut aad = [0u8; 13];
+            aad[..5].copy_from_slice(&raw[..5]);
+            aad[5..].copy_from_slice(&block.offset.to_le_bytes());
+            let plain = if i < 2 { page.as_slice() } else { b"tail" };
+            let mut tag = [0; 16];
+            let reference = openssl::symm::encrypt_aead(
+                Cipher::aes_256_gcm(),
+                &vault.key[..],
+                Some(&raw[5..17]),
+                &aad,
+                plain,
+                &mut tag,
+            )
+            .unwrap();
+            assert_eq!(&raw[17..RECORD_HEADER], &tag);
+            assert_eq!(&raw[RECORD_HEADER..], reference);
+        }
+        vault.commit_stream_file().unwrap();
+        assert_eq!(vault.write_buffer.bytes.capacity(), 0);
+        vault.verify_integrity().unwrap();
+        let id = vault.begin_stream_file(1, "cancel.bin", false).unwrap();
+        vault.stream_write_chunk(id, 0, &page).unwrap();
+        vault.rollback_stream_file().unwrap();
+        assert_eq!(vault.write_buffer.bytes.capacity(), 0);
+        assert!(vault.child(1, "cancel.bin").is_none());
+        let staged = vault.stage_chunk(&page).unwrap();
+        assert_eq!(staged.len(), page.len());
+        assert_eq!(vault.write_buffer.bytes.capacity(), 0);
+        vault.add_file(1, "ordinary.bin", &page).unwrap();
+        assert_eq!(vault.write_buffer.bytes.capacity(), 0);
+        drop(vault);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "owned 128 MiB import, shared-block verify, compact, reopen and export integrity"]
+    fn large_vault_shared_block_compaction_contract() {
+        let root = fixture("large-contract");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("large.ndr");
+        let source = root.join("source.bin");
+        let dest = root.join("out");
+        fs::create_dir(&dest).unwrap();
+        let mut file = File::create(&source).unwrap();
+        let mut page: Vec<u8> = (0..1024 * 1024u32)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 10)) % 251) as u8)
+            .collect();
+        for i in 0..128u32 {
+            page[..4].copy_from_slice(&i.to_le_bytes());
+            file.write_all(&page).unwrap();
+        }
+        drop(file);
+        fn digest(path: &Path) -> Vec<u8> {
+            let mut f = File::open(path).unwrap();
+            let mut hash = openssl::hash::Hasher::new(MessageDigest::sha256()).unwrap();
+            let mut page = vec![0; 1024 * 1024];
+            loop {
+                let n = f.read(&mut page).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hash.update(&page[..n]).unwrap();
+            }
+            hash.finish().unwrap().to_vec()
+        }
+        let expected = digest(&source);
+        let mut vault = Vault::create(&path, "large fixture password".into()).unwrap();
+        let start = Instant::now();
+        assert_eq!(vault.import_one(1, &source, "keep.bin", false).unwrap(), 1);
+        let import_ms = start.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(vault.write_buffer.bytes.capacity(), 0);
+        vault
+            .transfer_one(1, "keep.bin", 1, "clone.bin", false, false)
+            .unwrap();
+        let keep = vault.child(1, "keep.bin").unwrap().id;
+        let copy = vault.child(1, "clone.bin").unwrap().id;
+        assert_eq!(
+            vault
+                .item(keep)
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.offset, b.size))
+                .collect::<Vec<_>>(),
+            vault
+                .item(copy)
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.offset, b.size))
+                .collect::<Vec<_>>()
+        );
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..3 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                if mode == 0 {
+                    vault.index.check().unwrap();
+                    let mut reader = RecordReader::new(&vault.read_handle, &vault.key).unwrap();
+                    for item in vault.index.items.values() {
+                        let mut sum = 0u64;
+                        for block in &item.blocks {
+                            reader.read(block, KIND_DATA).unwrap();
+                            sum += block.size as u64;
+                        }
+                        assert_eq!(sum, item.size);
+                    }
+                } else {
+                    vault.verify_integrity().unwrap();
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "VAULT_SHARED_VERIFY round={round} mode={mode} logical_mib=256 physical_mib=128 ms={ms:.3}"
+                );
+            }
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        // An unpublished data record must be reclaimed; both live
+        // references must continue sharing exactly the same blocks.
+        vault.stage_chunk(&vec![0x19; STREAM_CHUNK_SIZE]).unwrap();
+        let before = fs::metadata(&path).unwrap().len();
+        let start = Instant::now();
+        vault = vault.compact().unwrap();
+        let compact_ms = start.elapsed().as_secs_f64() * 1000.;
+        let after = fs::metadata(&path).unwrap().len();
+        assert!(before - after >= STREAM_CHUNK_SIZE as u64);
+        assert_eq!(
+            vault
+                .item(keep)
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.offset, b.size))
+                .collect::<Vec<_>>(),
+            vault
+                .item(copy)
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.offset, b.size))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(vault.write_buffer.bytes.capacity(), 0);
+        drop(vault);
+        let mut vault = Vault::unlock(&path, "large fixture password".into()).unwrap();
+        let start = Instant::now();
+        vault
+            .export_one(1, "keep.bin", &dest, "keep.bin", false)
+            .unwrap();
+        let export_ms = start.elapsed().as_secs_f64() * 1000.;
+        vault
+            .export_one(1, "clone.bin", &dest, "clone.bin", false)
+            .unwrap();
+        assert_eq!(digest(&dest.join("keep.bin")), expected);
+        assert_eq!(digest(&dest.join("clone.bin")), expected);
+        assert_eq!(digest(&source), expected);
+        vault.verify_integrity().unwrap();
+        // Even a shared record must reject tampering on every new call.
+        let offset = vault.item(keep).unwrap().blocks[0].offset + 17;
+        vault.handle.seek(SeekFrom::Start(offset)).unwrap();
+        let mut byte = [0u8; 1];
+        vault.handle.read_exact(&mut byte).unwrap();
+        byte[0] ^= 1;
+        vault.handle.seek(SeekFrom::Start(offset)).unwrap();
+        vault.handle.write_all(&byte).unwrap();
+        vault.handle.sync_all().unwrap();
+        assert!(vault.verify_integrity().is_err());
+        drop(vault);
+        println!(
+            "VAULT_LARGE_CONTRACT bytes=134217728 import_ms={import_ms:.3} export_ms={export_ms:.3} compact_ms={compact_ms:.3} reclaimed={} sha256=match tamper=rejected verify_old_ms={:.3} verify_new_ms={:.3}",
+            before - after,
+            times[0][1],
+            times[1][1]
+        );
+    }
+
+    #[test]
+    #[ignore = "owned file 128 MiB write A/B; compares old per-record encryption allocation with reusable ciphertext storage"]
+    fn buffered_vault_write_real_ab_benchmark() {
+        let root = fixture("buffered-write-bench");
+        let page = vec![0x71; STREAM_CHUNK_SIZE];
+        let key = [0x59; 32];
+        fn reference(file: &mut File, key: &[u8; 32], page: &[u8], offset: u64) {
+            let mut nonce = [0; 12];
+            rand_bytes(&mut nonce).unwrap();
+            let mut aad = [0; 13];
+            aad[0] = KIND_DATA;
+            aad[1..5].copy_from_slice(&(page.len() as u32).to_le_bytes());
+            aad[5..].copy_from_slice(&offset.to_le_bytes());
+            let mut tag = [0; 16];
+            let cipher = openssl::symm::encrypt_aead(
+                Cipher::aes_256_gcm(),
+                key,
+                Some(&nonce),
+                &aad,
+                page,
+                &mut tag,
+            )
+            .unwrap();
+            let mut header = [0; RECORD_HEADER];
+            header[..5].copy_from_slice(&aad[..5]);
+            header[5..17].copy_from_slice(&nonce);
+            header[17..].copy_from_slice(&tag);
+            file.write_all(&header).unwrap();
+            file.write_all(&cipher).unwrap();
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..3 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let path = root.join(format!("round-{round}-{mode}.ndr"));
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                file.write_all(&[0; HEADER_SIZE as usize]).unwrap();
+                let mut scratch = RecordWriteBuffer::default();
+                let start = Instant::now();
+                let mut blocks = Vec::new();
+                let mut offset = HEADER_SIZE;
+                for _ in 0..16 {
+                    if mode == 0 {
+                        reference(&mut file, &key, &page, offset);
+                    } else {
+                        scratch
+                            .put_at(&mut file, &key, KIND_DATA, &page, offset)
+                            .unwrap();
+                    }
+                    blocks.push(Block {
+                        offset,
+                        size: page.len() as u32,
+                    });
+                    offset += record_size(page.len()).unwrap();
+                }
+                file.sync_all().unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(file.metadata().unwrap().len(), offset);
+                drop(file);
+                let read = File::open(&path).unwrap();
+                let mut scratch_read = VaultReadBuffer::default();
+                for block in &blocks {
+                    assert_eq!(
+                        scratch_read
+                            .read(&read, &key, offset, block, KIND_DATA)
+                            .unwrap(),
+                        page
+                    );
+                }
+                drop(read);
+                fs::remove_file(path).unwrap();
+                times[mode].push(ms);
+                println!(
+                    "VAULT_WRITE_AB round={round} mode={mode} bytes=134217728 ms={ms:.3} authenticated=all"
+                );
+            }
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "VAULT_WRITE_MEDIAN old_ms={:.3} buffered_ms={:.3}",
+            times[0][1], times[1][1]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

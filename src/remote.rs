@@ -248,6 +248,9 @@ fn local_seconds(meta: &fs::Metadata) -> Option<i64> {
 }
 
 trait TransferStream: Read + Write {
+    /// A failed transfer must close the actual data socket, not merely
+    /// drop a TLS wrapper which may begin a graceful close handshake.
+    fn abort(&mut self);
     fn finish_write(&mut self) -> std::io::Result<()> {
         self.flush()
     }
@@ -255,6 +258,7 @@ trait TransferStream: Read + Write {
 struct SdkData<T> {
     stream: Option<T>,
     finish: fn(T) -> std::io::Result<()>,
+    abort: fn(T),
 }
 impl<T: Read> Read for SdkData<T> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
@@ -270,6 +274,11 @@ impl<T: Write> Write for SdkData<T> {
     }
 }
 impl<T: Read + Write> TransferStream for SdkData<T> {
+    fn abort(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            (self.abort)(stream);
+        }
+    }
     fn finish_write(&mut self) -> std::io::Result<()> {
         self.flush()?;
         (self.finish)(self.stream.take().expect("live FTP data stream"))
@@ -358,6 +367,9 @@ impl Write for Wire {
     }
 }
 impl TransferStream for Wire {
+    fn abort(&mut self) {
+        let _ = self.tcp().shutdown(Shutdown::Both);
+    }
     fn finish_write(&mut self) -> std::io::Result<()> {
         self.flush()?;
         if let Self::Secure(stream) = self {
@@ -871,6 +883,10 @@ impl FtpControl {
                 set_timeout(data.get_ref())?;
                 Ok(Box::new(SdkData {
                     stream: Some(data),
+                    abort: |data: suppaftp::DataStream<_>| {
+                        let _ = data.get_ref().shutdown(Shutdown::Both);
+                        drop(data);
+                    },
                     finish: |data: suppaftp::DataStream<_>| {
                         if matches!(&data, suppaftp::DataStream::Ssl(_)) {
                             // The SDK's TLS wrapper sends close_notify in Drop.
@@ -901,7 +917,10 @@ impl FtpControl {
         }
     }
     fn finalize_put_stream(&mut self, mut data: Box<dyn TransferStream>) -> FtpResult<()> {
-        data.finish_write().map_err(FtpError::ConnectionError)?;
+        if let Err(error) = data.finish_write() {
+            data.abort();
+            return Err(FtpError::ConnectionError(error));
+        }
         drop(data);
         match self {
             Self::Utf8(ftp) => ftp.finalize_put_stream(std::io::sink()),
@@ -1199,12 +1218,22 @@ fn copy_cancel_reporting(
     // size hint controls the buffer only; we still read to EOF.
     check_cancel(cancel)?;
     let capacity = size_hint.unwrap_or(128 * 1024).clamp(4096, 128 * 1024) as usize;
-    let mut buffer = vec![0u8; capacity];
+    // Ordinary small files fit inline, while large/unknown transfers keep
+    // the existing 128 KiB bound. No allocation or retained plaintext
+    // buffer is added to idle sessions.
+    let mut inline = [0u8; 4096];
+    let mut heap;
+    let buffer = if capacity <= inline.len() {
+        &mut inline[..capacity]
+    } else {
+        heap = vec![0u8; capacity];
+        heap.as_mut_slice()
+    };
     let mut total = 0u64;
     let mut last_report = None::<Instant>;
     loop {
         check_cancel(cancel)?;
-        let count = match reader.read(&mut buffer) {
+        let count = match reader.read(buffer) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             other => other.map_err(err)?,
         };
@@ -1225,8 +1254,20 @@ fn copy_cancel_reporting(
             last_report = Some(Instant::now());
         }
     }
+    // A transient interrupted flush is not a failed data transfer.
+    // Retry only Interrupted; preserve all other I/O errors, and check
+    // cancellation between attempts and before protocol completion.
+    loop {
+        check_cancel(cancel)?;
+        match writer.flush() {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => {
+                other.map_err(err)?;
+                break;
+            }
+        }
+    }
     check_cancel(cancel)?;
-    writer.flush().map_err(err)?;
     Ok(total)
 }
 
@@ -1261,6 +1302,72 @@ fn batch418_transfer_reports_before_commit_and_honors_cancel() {
     .unwrap_err();
     assert!(error.contains("cancelled"));
     assert!(!partial.is_empty() && partial.len() < source.len());
+}
+
+#[test]
+fn transfer_retries_interrupted_flush_and_small_hint_does_not_truncate() {
+    struct InterruptingWriter {
+        output: Vec<u8>,
+        flushes: usize,
+        cancel_on_flush: Option<std::sync::Arc<AtomicBool>>,
+    }
+    impl Write for InterruptingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            // Exercise legal short writes as well.
+            let count = data.len().min(137);
+            self.output.extend_from_slice(&data[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            if let Some(cancel) = &self.cancel_on_flush {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if self.flushes == 1 {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let input: Vec<u8> = (0..25_000).map(|i| (i % 251) as u8).collect();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    for hint in [Some(1), Some(100_000), None] {
+        let mut writer = InterruptingWriter {
+            output: vec![],
+            flushes: 0,
+            cancel_on_flush: None,
+        };
+        let n = copy_cancel_reporting(
+            &mut input.as_slice(),
+            &mut writer,
+            &stop,
+            0,
+            hint,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(n, input.len() as u64);
+        assert_eq!(writer.output, input);
+        assert_eq!(writer.flushes, 2);
+    }
+    let mut writer = InterruptingWriter {
+        output: vec![],
+        flushes: 0,
+        cancel_on_flush: Some(stop.clone()),
+    };
+    assert!(
+        copy_cancel_reporting(
+            &mut input.as_slice(),
+            &mut writer,
+            &stop,
+            0,
+            Some(1),
+            &mut |_| {}
+        )
+        .is_err()
+    );
+    assert_eq!(writer.flushes, 1);
 }
 
 #[cfg(test)]
@@ -2545,7 +2652,11 @@ impl Client {
                     offset,
                     size.map(|n| n.saturating_sub(offset)),
                     report,
-                )?;
+                )
+                .map_err(|error| {
+                    data.abort();
+                    error
+                })?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream.finalize_retr_stream(data).map_err(err)?;
                 if size.is_some_and(|size| size != offset + copied) {
@@ -2660,7 +2771,11 @@ impl Client {
                     offset,
                     Some(meta.len().saturating_sub(offset)),
                     report,
-                )?;
+                )
+                .map_err(|error| {
+                    data.abort();
+                    error
+                })?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream
                     .finalize_put_stream(data)
@@ -2780,8 +2895,11 @@ impl Client {
                     Err(error) => return Err(err(error)),
                 }
                 let mut data = ftp.data("RETR", remote)?;
-                let copied =
-                    copy_cancel_reporting(&mut data, &mut output, cancel, 0, size, report)?;
+                let copied = copy_cancel_reporting(&mut data, &mut output, cancel, 0, size, report)
+                    .map_err(|error| {
+                        data.abort();
+                        error
+                    })?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream.finalize_retr_stream(data).map_err(err)?;
                 if size.is_some_and(|size| size != copied) {
@@ -2893,7 +3011,11 @@ impl Client {
                     0,
                     Some(meta.len()),
                     report,
-                )?;
+                )
+                .map_err(|error| {
+                    data.abort();
+                    error
+                })?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream
                     .finalize_put_stream(data)
@@ -4861,10 +4983,27 @@ else:
     #[ignore = "owned localhost FTP/FTPS/SFTP two-session large transfer soak"]
     fn owned_two_session_large_transfer_soak() {
         let cancel = AtomicBool::new(false);
-        let payload: Vec<u8> = (0..8 * 1024 * 1024u32)
+        let mib = std::env::var("NDR_REMOTE_SOAK_MIB")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(8)
+            .clamp(1, 64);
+        let rounds = std::env::var("NDR_REMOTE_SOAK_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(3)
+            .clamp(1, 16);
+        let payload: Vec<u8> = (0..mib * 1024 * 1024u32)
             .map(|i| ((i.wrapping_mul(31) ^ (i >> 12)) % 251) as u8)
             .collect();
+        let only = std::env::var("NDR_REMOTE_SOAK_PROTOCOL").ok();
+        if let Some(value) = &only {
+            assert!(["ftp", "ftps", "sftp"].contains(&value.as_str()));
+        }
         for protocol in ["ftp", "ftps", "sftp"] {
+            if only.as_deref().is_some_and(|p| p != protocol) {
+                continue;
+            }
             let fixture = Fixture::start(protocol);
             let mut config = fixture.config(protocol);
             let tls = if protocol == "ftps" {
@@ -4908,14 +5047,20 @@ else:
             let home = first.pwd().unwrap();
             assert_eq!(home, second.pwd().unwrap());
             let source = fixture.root.join("soak-source");
-            let output = fixture.root.join("soak-output");
+            let output_a = fixture.root.join("soak-output-a");
+            let output_b = fixture.root.join("soak-output-b");
             fs::write(&source, &payload).unwrap();
             let start = Instant::now();
-            for round in 0..3 {
+            for round in 0..rounds {
                 let a = format!("/session-a-{round}");
                 let b = format!("/session-b-{round}");
-                first.upload(&source, &a, &cancel).unwrap();
-                second.upload(&source, &b, &cancel).unwrap();
+                // Independent real protocol sessions execute at the same
+                // time, rather than alternating on one test thread.
+                std::thread::scope(|scope| {
+                    let pending = scope.spawn(|| first.upload(&source, &a, &cancel));
+                    second.upload(&source, &b, &cancel).unwrap();
+                    pending.join().unwrap().unwrap();
+                });
                 assert!(
                     first
                         .list(&home)
@@ -4923,23 +5068,82 @@ else:
                         .iter()
                         .any(|r| r.name == b.trim_start_matches('/'))
                 );
-                second.download(&a, &output, &cancel).unwrap();
-                assert_eq!(fs::read(&output).unwrap(), payload);
-                fs::remove_file(&output).unwrap();
-                first.download(&b, &output, &cancel).unwrap();
-                assert_eq!(fs::read(&output).unwrap(), payload);
-                fs::remove_file(&output).unwrap();
+                std::thread::scope(|scope| {
+                    let pending = scope.spawn(|| second.download(&a, &output_a, &cancel));
+                    first.download(&b, &output_b, &cancel).unwrap();
+                    pending.join().unwrap().unwrap();
+                });
+                assert_eq!(fs::read(&output_a).unwrap(), payload);
+                assert_eq!(fs::read(&output_b).unwrap(), payload);
+                fs::remove_file(&output_a).unwrap();
+                fs::remove_file(&output_b).unwrap();
                 first.delete(&a, false).unwrap();
                 second.delete(&b, false).unwrap();
             }
+            // Abort a real download after its first reported bytes.
+            // A pre-existing destination must remain exactly unchanged.
+            let interrupted = "/interrupted-download";
+            first.upload(&source, interrupted, &cancel).unwrap();
+            fs::write(&output_a, b"existing local destination").unwrap();
+            let abort = AtomicBool::new(false);
+            let failure = second.download_reporting(interrupted, &output_a, &abort, &mut |_| {
+                abort.store(true, Ordering::Relaxed);
+            });
+            assert!(failure.is_err());
+            assert_eq!(fs::read(&output_a).unwrap(), b"existing local destination");
+            assert_eq!(
+                first.pwd().unwrap(),
+                home,
+                "one failed session must not affect the other"
+            );
+            // FTP cancellation invalidates its command channel. Use a
+            // new session for retry; also exercise a new SSH session.
+            let _ = second.close();
+            second = connect();
+            second.download(interrupted, &output_a, &cancel).unwrap();
+            assert_eq!(fs::read(&output_a).unwrap(), payload);
+            fs::remove_file(&output_a).unwrap();
+            // An abruptly closed TLS data connection can leave a Windows
+            // server holding the read handle during its shutdown. This
+            // does not invalidate the successful retry or permit us to
+            // ignore a failed remote deletion. Report that separately,
+            // and remove only this owned fixture after stopping its server.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let deferred = loop {
+                match first.delete(interrupted, false) {
+                    Ok(()) => break false,
+                    Err(e)
+                        if protocol == "ftps"
+                            && e.contains("550")
+                            && e.contains("Permission denied") =>
+                    {
+                        if Instant::now() >= deadline {
+                            assert_eq!(
+                                fs::read(fixture.root.join("interrupted-download")).unwrap(),
+                                payload
+                            );
+                            eprintln!("FTPS_CANCEL_CLEANUP_DEFERRED server={e}");
+                            break true;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    Err(error) => panic!("Unexpected post-cancel delete failure: {error}"),
+                }
+            };
             first.close().unwrap();
             assert_eq!(second.pwd().unwrap(), home);
             second.close().unwrap();
             assert_eq!(fs::read(&source).unwrap(), payload);
             println!(
-                "TWO_SESSION_SOAK {protocol}: 96 MiB total uploaded/downloaded, elapsed_ms={:.3}",
+                "TWO_SESSION_SOAK {protocol}: rounds={rounds} file_mib={mib} completed_mib={} cancelled_download=preserved retry=verified deferred_cleanup={deferred} elapsed_ms={:.3}",
+                (4 * rounds + 2) * mib,
                 start.elapsed().as_secs_f64() * 1000.0
             );
+            let owned_root = fixture.root.clone();
+            drop(first);
+            drop(second);
+            drop(fixture);
+            assert!(!owned_root.exists(), "Owned network fixture cleanup failed");
         }
     }
 

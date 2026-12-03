@@ -909,32 +909,56 @@ fn password_arg(command: &mut Command, password: Option<&str>) -> Result<(), Str
     }
     Ok(())
 }
+/// Each prefix is checked before any descendant is admitted. Keep
+/// malformed syntax distinct from a reserved device: a reserved parent
+/// must never hide a malformed later component in an archive listing.
+fn valid_member_component(component: &str) -> bool {
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && !component.ends_with(['.', ' '])
+        && !component
+            .bytes()
+            .any(|b| b < b' ' || b"<>\"|?*:".contains(&b))
+}
 fn validate_key(key: &str) -> Result<(), String> {
-    if key.split(['/', '\\']).count() > 256
-        || key.is_empty()
-        || key.starts_with(['/', '\\'])
-        || key.contains([':', '\0', '\r', '\n'])
-    {
-        return Err(format!("Unsafe archive entry: {key:?}"));
-    }
     let mut reserved_device = false;
-    for component in key.split(['/', '\\']) {
-        if component.is_empty()
-            || component == "."
-            || component == ".."
-            || component.ends_with(['.', ' '])
-            || component.chars().any(|c| c < ' ' || "<>\"|?*".contains(c))
-        {
+    for (depth, component) in key.split(['/', '\\']).enumerate() {
+        if depth >= 256 || !valid_member_component(component) {
             return Err(format!("Unsafe archive entry: {key:?}"));
         }
         reserved_device |= crate::names::is_reserved_device_name(component);
     }
-    // Browsing may skip reserved devices, but it must still reject an
-    // otherwise malformed path even when a prior component was reserved.
     if reserved_device {
         return Err(format!("Reserved device entry: {key}"));
     }
     Ok(())
+}
+/// A decoded filesystem child is a single component, not an archive
+/// pathname. Its already-admitted parent does not need validation again.
+fn validate_decoded_child(relative: &str, name: &str, depth: usize) -> Result<(), String> {
+    if depth > 256 || name.contains(['/', '\\']) || !valid_member_component(name) {
+        return Err(format!("Unsafe archive entry: {relative:?}"));
+    }
+    if crate::names::is_reserved_device_name(name) {
+        return Err(format!("Reserved device entry: {relative}"));
+    }
+    Ok(())
+}
+/// The common ASCII path needs no Unicode allocation. For Unicode keep
+/// the full original lowercase operation, including contextual casing.
+fn folded_manifest_key<'a>(relative: &'a str, scratch: &'a mut String) -> &'a str {
+    if relative.is_ascii() {
+        if !relative.bytes().any(|b| b.is_ascii_uppercase()) {
+            return relative;
+        }
+        scratch.clear();
+        scratch.push_str(relative);
+        scratch.make_ascii_lowercase();
+    } else {
+        *scratch = relative.to_lowercase();
+    }
+    scratch
 }
 /// The bundled engine can list archives created on Unix that contain Windows
 /// reserved device names (`NUL`, `CON`, `COM1`, etc.). These names must never
@@ -3459,34 +3483,38 @@ fn verify_extracted_manifest(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     ensure_plain_path(root)?;
-    let mut pending = vec![(root.to_owned(), String::new())];
-    while let Some((dir, prefix)) = pending.pop() {
+    let mut pending = vec![(root.to_owned(), String::new(), 0usize)];
+    let mut folded = String::new();
+    while let Some((dir, mut relative, depth)) = pending.pop() {
         check_cancel(cancel)?;
         ensure_plain_path(&dir)?;
+        // Reuse the admitted prefix allocation for sibling files. Only
+        // child directories retain their own path for later traversal.
+        let prefix_len = relative.len();
         for child in fs::read_dir(&dir).map_err(|e| e.to_string())? {
             check_cancel(cancel)?;
             let child = child.map_err(|e| e.to_string())?;
             let name = child.file_name();
             let name = name.to_str().ok_or("Non-Unicode decoded archive entry")?;
-            let relative = if prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            validate_key(&relative)?;
+            relative.truncate(prefix_len);
+            if prefix_len != 0 {
+                relative.push('/');
+            }
+            relative.push_str(name);
+            validate_decoded_child(&relative, name, depth + 1)?;
             let path = child.path();
             let m = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if is_reparse(&m) || (!m.is_file() && !m.is_dir()) {
                 return Err(format!("Unsafe decoded archive entry: {relative}"));
             }
             let (is_dir, size) = expected
-                .remove(&relative.to_lowercase())
+                .remove(folded_manifest_key(&relative, &mut folded))
                 .ok_or_else(|| format!("Unexpected decoded archive entry: {relative}"))?;
             if m.is_dir() != is_dir || size.is_some_and(|n| n != m.len()) {
                 return Err(format!("Extracted entry mismatch: {relative}"));
             }
             if is_dir {
-                pending.push((path, relative));
+                pending.push((path, relative.clone(), depth + 1));
             }
         }
     }
@@ -5192,6 +5220,208 @@ mod tests {
         assert_eq!(fs::read(dest.join("sub/foreign")).unwrap(), b"foreign");
         assert!(!dest.join("sub/ours").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn decoded_manifest_prefix_validation_and_folding_match_full_reference() {
+        fn prior(key: &str) -> Result<(), String> {
+            if key.split(['/', '\\']).count() > 256
+                || key.is_empty()
+                || key.starts_with(['/', '\\'])
+                || key.contains([':', '\0', '\r', '\n'])
+            {
+                return Err(format!("Unsafe archive entry: {key:?}"));
+            }
+            let mut reserved = false;
+            for c in key.split(['/', '\\']) {
+                if c.is_empty()
+                    || c == "."
+                    || c == ".."
+                    || c.ends_with(['.', ' '])
+                    || c.chars().any(|c| c < ' ' || "<>\"|?*".contains(c))
+                {
+                    return Err(format!("Unsafe archive entry: {key:?}"));
+                }
+                reserved |= crate::names::is_reserved_device_name(c);
+            }
+            if reserved {
+                return Err(format!("Reserved device entry: {key}"));
+            }
+            Ok(())
+        }
+        let mut scratch = String::new();
+        for a in [
+            "",
+            "ok",
+            "A",
+            "CON",
+            "sub.",
+            "a ",
+            "..",
+            ".",
+            "a:b",
+            "a\0b",
+            "\u{d55c}\u{ae00}",
+            "\u{039f}\u{03a3}",
+            "\u{0130}",
+            "COM\u{00b9}",
+            "a\tb",
+            "?",
+        ] {
+            for b in [
+                "", "ok", "A.TXT", "..", "NUL.txt", "\u{212a}", "\u{0130}", "bad:", "a<b",
+            ] {
+                for separator in ["/", "\\"] {
+                    let path = format!("{a}{separator}{b}");
+                    assert_eq!(validate_key(&path), prior(&path), "{path:?}");
+                    assert_eq!(
+                        folded_manifest_key(&path, &mut scratch),
+                        path.to_lowercase()
+                    );
+                    if separator == "/" && prior(a).is_ok() {
+                        assert_eq!(validate_decoded_child(&path, b, 2), prior(&path));
+                    }
+                }
+            }
+        }
+        let prefix = vec!["dir"; 255].join("/");
+        let allowed = format!("{prefix}/file");
+        let too_deep = format!("{allowed}/leaf");
+        assert_eq!(validate_key(&allowed), Ok(()));
+        assert_eq!(validate_decoded_child(&allowed, "file", 256), Ok(()));
+        assert_eq!(validate_key(&too_deep), prior(&too_deep));
+        assert!(validate_decoded_child(&too_deep, "leaf", 257).is_err());
+        assert!(validate_decoded_child("a/b\\c", "b\\c", 2).is_err());
+    }
+
+    #[test]
+    #[ignore = "owned 128 MiB actual ZIP/7z create and extract integrity"]
+    fn large_archive_nested_roundtrip_contract() {
+        use std::io::Write;
+        use std::time::Instant;
+        let root = fixture();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("payload");
+        let branch = source
+            .join("MixedCase")
+            .join("\u{039f}\u{03a3}")
+            .join("Nested");
+        fs::create_dir_all(&branch).unwrap();
+        fs::write(branch.join("Empty.bin"), []).unwrap();
+        fs::write(branch.join("a.txt"), b"a").unwrap();
+        let payload = branch.join("Payload.bin");
+        let mut file = fs::File::create(&payload).unwrap();
+        let mut bytes: Vec<u8> = (0..1024 * 1024u32)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 11)) % 251) as u8)
+            .collect();
+        for i in 0..128u32 {
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            file.write_all(&bytes).unwrap();
+        }
+        drop(file);
+        fn digest(path: &Path) -> Vec<u8> {
+            let mut f = fs::File::open(path).unwrap();
+            let mut hash =
+                openssl::hash::Hasher::new(openssl::hash::MessageDigest::sha256()).unwrap();
+            let mut bytes = vec![0; 1024 * 1024];
+            loop {
+                let n = f.read(&mut bytes).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hash.update(&bytes[..n]).unwrap();
+            }
+            hash.finish().unwrap().to_vec()
+        }
+        let expected = digest(&payload);
+        let cancel = AtomicBool::new(false);
+        for format in ["zip", "7z"] {
+            let archive = root.join(format!("large.{format}"));
+            let out = root.join(format!("out-{format}"));
+            let start = Instant::now();
+            create(std::slice::from_ref(&source), &archive, None, &cancel).unwrap();
+            let create_ms = start.elapsed().as_secs_f64() * 1000.;
+            let archive_digest = digest(&archive);
+            let start = Instant::now();
+            extract(&archive, &out, None, &cancel).unwrap();
+            let extract_ms = start.elapsed().as_secs_f64() * 1000.;
+            let restored = out
+                .join("payload")
+                .join("MixedCase")
+                .join("\u{039f}\u{03a3}")
+                .join("Nested");
+            assert_eq!(digest(&restored.join("Payload.bin")), expected);
+            assert_eq!(fs::read(restored.join("a.txt")).unwrap(), b"a");
+            assert_eq!(fs::metadata(restored.join("Empty.bin")).unwrap().len(), 0);
+            assert_eq!(digest(&archive), archive_digest);
+            assert_eq!(digest(&payload), expected);
+            println!(
+                "ARCHIVE_LARGE format={format} source_bytes=134217728 archive_bytes={} create_ms={create_ms:.3} extract_ms={extract_ms:.3} sha256=match",
+                fs::metadata(&archive).unwrap().len()
+            );
+            fs::remove_dir_all(out).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit 100k deep-member manifest admission and normalization A/B"]
+    fn decoded_manifest_member_validation_ab_benchmark() {
+        use std::time::Instant;
+        let prefix = "archive/folder/path/very-long-parent/another-level/level-six/level-seven";
+        let names: Vec<_> = (0..100_000)
+            .map(|i| {
+                if i % 3 == 0 {
+                    format!("FILE-{i:07}.TXT")
+                } else if i % 17 == 0 {
+                    format!("\u{039f}\u{03a3}-\u{0130}-{i:07}.bin")
+                } else {
+                    format!("file-{i:07}.bin")
+                }
+            })
+            .collect();
+        let mut relative = prefix.to_owned();
+        let mut scratch = String::new();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                let mut checksum = 0usize;
+                for name in &names {
+                    if mode == 0 {
+                        let path = format!("{prefix}/{name}");
+                        validate_key(&path).unwrap();
+                        let key = path.to_lowercase();
+                        checksum = checksum.wrapping_add(std::hint::black_box(key.as_str()).len());
+                    } else {
+                        relative.truncate(prefix.len());
+                        relative.push('/');
+                        relative.push_str(name);
+                        validate_decoded_child(&relative, name, 8).unwrap();
+                        let key = folded_manifest_key(&relative, &mut scratch);
+                        checksum = checksum.wrapping_add(std::hint::black_box(key).len());
+                    }
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "ARCHIVE_ADMISSION_AB round={round} mode={mode} entries={} checksum={checksum} ms={ms:.3}",
+                    names.len()
+                );
+            }
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "ARCHIVE_ADMISSION_MEDIAN old_ms={:.3} new_ms={:.3}",
+            times[0][2], times[1][2]
+        );
     }
 
     #[test]
