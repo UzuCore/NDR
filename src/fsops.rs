@@ -176,6 +176,8 @@ pub struct OperationOptions {
     pub copy_conflict_policy: Option<Arc<Mutex<Option<ConflictChoice>>>>,
     /// Advisory total from a completed protected-item scan; never authorization.
     pub delete_files_hint: Option<u64>,
+    /// Complete, cancellable worker-side totals for the native UI.
+    pub precise_transfer_progress: bool,
 }
 impl Default for OperationOptions {
     fn default() -> Self {
@@ -186,6 +188,7 @@ impl Default for OperationOptions {
             prompt_rename: false,
             copy_conflict_policy: None,
             delete_files_hint: None,
+            precise_transfer_progress: false,
         }
     }
 }
@@ -377,7 +380,16 @@ pub fn run_with_locale(
                 // count. Let the worker report actual work for WSL transfers.
                 let wsl = is_wsl_unc(&destination) || sources.iter().any(|p| is_wsl_unc(p));
                 j.wsl_single_root_totals = wsl && sources.len() == 1;
-                let totals = if wsl || !direct_progress_roots(&sources, Some(&destination)) {
+                let totals = if j.options.precise_transfer_progress {
+                    transfer_tree_totals(
+                        &sources,
+                        &destination,
+                        move_files,
+                        j.options.use_descriptions,
+                        &j.cancel,
+                        None,
+                    )
+                } else if wsl || !direct_progress_roots(&sources, Some(&destination)) {
                     flat_remote_progress_totals(&sources, &j.cancel)
                 } else {
                     tree_totals(
@@ -394,6 +406,7 @@ pub fn run_with_locale(
                         bytes: Some(bytes),
                     });
                 }
+                j.check()?;
                 let count = sources.len();
                 for (index, s) in sources.into_iter().enumerate() {
                     j.check()?;
@@ -1633,6 +1646,61 @@ mod tests {
     }
 
     #[test]
+    fn precise_transfer_progress_counts_large_trees_before_copying() {
+        let root = fixture();
+        let source = root.join("precise-source");
+        let destination = root.join("precise-destination");
+        fs::create_dir(&source).unwrap();
+        let count = PROGRESS_SCAN_LIMIT + 7;
+        for index in 0..count {
+            fs::write(source.join(format!("{index}.txt")), b"data").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            transfer_tree_totals(&[source.clone()], &destination, false, false, &cancel, None),
+            Some((count as u64, count as u64 * 4))
+        );
+        assert_eq!(
+            tree_totals(&[source.clone()], &destination, false, false, &cancel),
+            None
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(
+            transfer_tree_totals(&[source.clone()], &destination, false, false, &cancel, None),
+            None
+        );
+        let (tx, rx) = mpsc::channel();
+        run_with_options(
+            Operation::Copy {
+                sources: vec![source],
+                destination: destination.clone(),
+                move_files: false,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            OperationOptions {
+                use_descriptions: false,
+                precise_transfer_progress: true,
+                ..Default::default()
+            },
+        );
+        let events: Vec<_> = rx.into_iter().collect();
+        assert!(
+            matches!(events.first(), Some(Event::Totals { files: Some(n), bytes: Some(b) }) if *n == count as u64 && *b == count as u64 * 4)
+        );
+        assert!(
+            matches!(events.last(), Some(Event::Finished { cancelled: false, files, bytes }) if *files == count as u64 && *bytes == count as u64 * 4)
+        );
+        assert_eq!(
+            fs::read_dir(destination.join("precise-source"))
+                .unwrap()
+                .count(),
+            count
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn same_volume_merge_moves_unconflicted_files_without_copying_them() {
         let root = fixture();
         fs::create_dir_all(root.join("in/a")).unwrap();
@@ -2490,12 +2558,38 @@ fn tree_totals_before(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<(u64, u64)> {
-    let mut remaining = PROGRESS_SCAN_LIMIT;
+    transfer_tree_totals(
+        sources,
+        destination,
+        moving,
+        descriptions,
+        cancel,
+        Some((PROGRESS_SCAN_LIMIT, deadline)),
+    )
+}
+
+/// Full preflight for interactive copy/move. Preserve the optional
+/// bounded scan for other callers, but never publish partial totals
+/// when a precise count is requested.
+fn transfer_tree_totals(
+    sources: &[PathBuf],
+    destination: &Path,
+    moving: bool,
+    descriptions: bool,
+    cancel: &AtomicBool,
+    mut budget: Option<(usize, Instant)>,
+) -> Option<(u64, u64)> {
+    let precise = budget.is_none();
     let mut count_entry = || {
-        if remaining == 0 || cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        remaining -= 1;
+        if let Some((remaining, deadline)) = &mut budget {
+            if *remaining == 0 || Instant::now() >= *deadline {
+                return None;
+            }
+            *remaining -= 1;
+        }
         Some(())
     };
     let root = |p: &Path| {
@@ -2508,15 +2602,19 @@ fn tree_totals_before(
     for source in sources {
         count_entry()?;
         let Ok(meta) = fs::symlink_metadata(source) else {
+            if precise {
+                return None;
+            }
             files += 1;
             continue;
         };
         if destination_root
             .as_ref()
             .is_some_and(|dst| *dst == root(source))
-            && source
-                .file_name()
-                .is_some_and(|name| fs::symlink_metadata(destination.join(name)).is_err())
+            && source.file_name().is_some_and(|name| {
+                fs::symlink_metadata(destination.join(name))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
         {
             files += 1;
             continue;
@@ -2526,29 +2624,64 @@ fn tree_totals_before(
             bytes = bytes.saturating_add(meta.len());
             continue;
         }
-        let mut pending = vec![source.clone()];
-        while let Some(directory) = pending.pop() {
+        // One directory iterator per nesting level bounds memory even
+        // for a very wide tree. Do not intentionally traverse reparse points.
+        let Ok(read) = fs::read_dir(source) else {
+            if precise {
+                return None;
+            }
+            continue;
+        };
+        let mut pending = vec![read];
+        while let Some(read) = pending.last_mut() {
             count_entry()?;
-            let Ok(read) = fs::read_dir(&directory) else {
+            let Some(item) = read.next() else {
+                pending.pop();
                 continue;
             };
-            for item in read {
-                count_entry()?;
-                let Ok(item) = item else { continue };
-                // DirEntry::metadata on Windows does not follow links (FindNextFileW values).
-                let Ok(m) = item.metadata() else { continue };
-                if is_reparse(&m)
-                    || (descriptions
-                        && compat::is_description_file(&item.file_name().to_string_lossy()))
-                {
+            let Ok(item) = item else {
+                if precise {
+                    return None;
+                }
+                continue;
+            };
+            let Ok(m) = item.metadata() else {
+                if precise {
+                    return None;
+                }
+                continue;
+            };
+            if is_reparse(&m)
+                || (descriptions
+                    && compat::is_description_file(&item.file_name().to_string_lossy()))
+            {
+                continue;
+            }
+            if m.is_dir() {
+                let child = item.path();
+                let Ok(meta) = fs::symlink_metadata(&child) else {
+                    if precise {
+                        return None;
+                    }
+                    continue;
+                };
+                if !meta.is_dir() || is_reparse(&meta) {
+                    if precise {
+                        return None;
+                    }
                     continue;
                 }
-                if m.is_dir() {
-                    pending.push(item.path());
-                } else {
-                    files += 1;
-                    bytes = bytes.saturating_add(m.len());
+                if pending.len() >= 256 {
+                    return None;
                 }
+                match fs::read_dir(child) {
+                    Ok(read) => pending.push(read),
+                    Err(_) if precise => return None,
+                    Err(_) => {}
+                }
+            } else {
+                files += 1;
+                bytes = bytes.saturating_add(m.len());
             }
         }
     }

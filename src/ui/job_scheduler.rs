@@ -180,6 +180,7 @@ impl App {
                     | Operation::DeleteSkipping { .. }
             ),
             prompt_rename: matches!(operation, Operation::Copy { .. }),
+            precise_transfer_progress: matches!(&operation, Operation::Copy { .. }),
             delete_files_hint: if matches!(&operation, Operation::Delete { recycle: false, .. }) {
                 progress.as_ref().and_then(|p| p.total_files)
             } else {

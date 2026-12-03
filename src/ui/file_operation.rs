@@ -1023,6 +1023,44 @@ impl ProgressInfo {
             .map(|n| files as f64 / n as f64)
     }
 }
+/// Copy/move never switches back to a marquee. Use actual transferred
+/// bytes plus completed items; same-volume atomic renames have a zero
+/// byte denominator and count only completed items. Stale totals or
+/// rollback must not make the bar run backwards. Completion stays tied
+/// to the worker's terminal event, not to an advisory byte count.
+fn transfer_display_fraction(previous: f64, info: &ProgressInfo, files: u64, bytes: u64) -> f64 {
+    let (total_files, total_bytes) = info.effective_totals(files, bytes);
+    let candidate = match (total_files, total_bytes) {
+        (Some(f), Some(b)) if f > 0 || b > 0 => {
+            Some((files as f64 + bytes as f64) / (f as f64 + b as f64))
+        }
+        (Some(f), _) if f > 0 => Some(files as f64 / f as f64),
+        (_, Some(b)) if b > 0 => Some(bytes as f64 / b as f64),
+        _ => None,
+    };
+    previous.max(candidate.unwrap_or(0.0).clamp(0.0, 0.999))
+}
+
+#[test]
+fn transfer_progress_is_determinate_monotonic_and_uses_move_bytes() {
+    let mut info = ProgressInfo::default();
+    assert_eq!(transfer_display_fraction(0.0, &info, 0, 0), 0.0);
+    info.total_files = Some(1);
+    info.total_bytes = Some(1000);
+    let first = transfer_display_fraction(0.0, &info, 0, 250);
+    let second = transfer_display_fraction(first, &info, 0, 600);
+    assert!(first > 0.24 && first < 0.26);
+    assert!(second > first && second < 0.61);
+    assert_eq!(transfer_display_fraction(second, &info, 0, 100), second);
+    info.total_files = None;
+    info.total_bytes = None;
+    assert_eq!(transfer_display_fraction(second, &info, 0, 700), second);
+    info.total_files = Some(4);
+    info.total_bytes = Some(0);
+    assert_eq!(transfer_display_fraction(0.0, &info, 2, 0), 0.5);
+    assert!(transfer_display_fraction(0.5, &info, 4, 0) < 1.0);
+}
+
 #[test]
 fn batch7082_stale_progress_totals_never_claim_completion() {
     let info = ProgressInfo {
@@ -1388,7 +1426,7 @@ impl App {
             to: Some(destination.to_string_lossy().into_owned()),
             total_files: totals.map(|t| t.0),
             total_bytes: totals.map(|t| t.1),
-            prefer_bytes: !moving,
+            prefer_bytes: true,
             caption: None,
         };
         let report = JobReport::Transfer {
@@ -1749,8 +1787,8 @@ impl App {
         .0;
         let jobs = self
             .job
-            .iter()
-            .chain(self.background_jobs.iter())
+            .iter_mut()
+            .chain(self.background_jobs.iter_mut())
             .filter(|job| !job.finished && job.reservation.is_some());
         for job in jobs {
             let id = egui::Id::new(("ndr-transfer-progress", job.serial));
@@ -1782,7 +1820,17 @@ impl App {
                 &job.path,
                 job.target.as_ref(),
             );
-            let fraction = info.fraction(job.files, job.bytes);
+            let fraction = if deleting {
+                info.fraction(job.files, job.bytes)
+            } else {
+                job.transfer_progress_shown = transfer_display_fraction(
+                    job.transfer_progress_shown,
+                    info,
+                    job.files,
+                    job.bytes,
+                );
+                Some(job.transfer_progress_shown)
+            };
             let (total_files, total_bytes) = info.effective_totals(job.files, job.bytes);
             let remaining = match total_bytes.filter(|n| *n > 0) {
                 Some(total) if info.prefer_bytes => {

@@ -909,6 +909,8 @@ struct Job {
     report: file_operation::JobReport,
     /// Some = C# FileOperationProgressWindow (delete/wipe are None; C# also has no window).
     progress: Option<file_operation::ProgressInfo>,
+    /// The most recent determinate ratio displayed for this active transfer.
+    transfer_progress_shown: f64,
     /// Number of errors already shown in an error box (C# InteractiveErrorCount).
     interactive: usize,
     /// Number of items skipped in conflicts (C# SkippedItems).
@@ -944,6 +946,7 @@ impl Job {
             custom_status: false,
             report: file_operation::JobReport::Generic,
             progress: Some(file_operation::ProgressInfo::default()),
+            transfer_progress_shown: 0.0,
 
             interactive: 0,
             skipped: 0,
