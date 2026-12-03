@@ -124,18 +124,32 @@ pub(super) fn write(writer: impl Write, data: &DiskView<'_>, limit: usize) -> io
     out.finish()
 }
 
+enum Source<'a> {
+    Slice(&'a [u8]),
+    Segmented(chunks::PayloadReader<'a>),
+}
 struct Decoder<'a> {
-    bytes: &'a [u8],
+    source: Source<'a>,
+    remaining: usize,
     cancel: &'a AtomicBool,
 }
 impl<'a> Decoder<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.bytes.split_at_checked(len)?;
-        self.bytes = tail;
-        Some(head)
+    fn read_exact(&mut self, buf: &mut [u8]) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(buf.len())?;
+        match &mut self.source {
+            Source::Slice(bytes) => {
+                let (head, tail) = bytes.split_at_checked(buf.len())?;
+                buf.copy_from_slice(head);
+                *bytes = tail;
+            }
+            Source::Segmented(reader) => reader.read_exact(buf).ok()?,
+        }
+        Some(())
     }
     fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        self.take(N)?.try_into().ok()
+        let mut buf = [0; N];
+        self.read_exact(&mut buf)?;
+        Some(buf)
     }
     fn byte(&mut self) -> Option<u8> {
         Some(self.array::<1>()?[0])
@@ -155,11 +169,23 @@ impl<'a> Decoder<'a> {
     }
     fn count(&mut self, max: usize, min_bytes: usize) -> Option<usize> {
         let n = self.u32()? as usize;
-        (n <= max && n.checked_mul(min_bytes)? <= self.bytes.len()).then_some(n)
+        (n <= max && n.checked_mul(min_bytes)? <= self.remaining).then_some(n)
     }
     fn text(&mut self) -> Option<String> {
         let len = self.count(MAX_STRING, 1)?;
-        Some(std::str::from_utf8(self.take(len)?).ok()?.to_owned())
+        match &mut self.source {
+            Source::Slice(bytes) => {
+                let (head, tail) = bytes.split_at_checked(len)?;
+                self.remaining = self.remaining.checked_sub(len)?;
+                *bytes = tail;
+                Some(std::str::from_utf8(head).ok()?.to_owned())
+            }
+            Source::Segmented(_) => {
+                let mut bytes = vec![0; len];
+                self.read_exact(&mut bytes)?;
+                String::from_utf8(bytes).ok()
+            }
+        }
     }
     fn path(&mut self) -> Option<PathBuf> {
         Some(PathBuf::from(self.text()?))
@@ -208,10 +234,22 @@ pub(super) fn read_compatible(bytes: &[u8], cancel: &AtomicBool) -> Option<Disk>
     if crc32fast::hash(body) != u32::from_le_bytes(checksum.try_into().ok()?) {
         return None;
     }
+    let body = body.strip_prefix(MAGIC)?;
     let mut input = Decoder {
-        bytes: body.strip_prefix(MAGIC)?,
+        source: Source::Slice(body),
+        remaining: body.len(),
         cancel,
     };
+    let mut disk = prefix(&mut input)?;
+    let proofs = read_proofs(&mut input)?;
+    if input.remaining != 0 || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    disk.stamps = paths_for_proofs(&disk.lines, &disk.known, proofs, cancel)?;
+    Some(disk)
+}
+
+fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
     let version = input.u32()?;
     if version != VERSION {
         return None;
@@ -242,8 +280,25 @@ pub(super) fn read_compatible(bytes: &[u8], cancel: &AtomicBool) -> Option<Disk>
         Some((flags & 0x80 != 0, level, input.text()?))
     })?;
     let known = input.vector(MAX_COVERED_PARENTS, 4, |input| Some(input.u32()? as usize))?;
+    Some(Disk {
+        version,
+        root,
+        serial,
+        show_hidden,
+        excluded,
+        max_level,
+        root_identity,
+        cursor,
+        lines,
+        known,
+        complete,
+        stamps: Vec::new(),
+        legacy_privileged_index,
+    })
+}
+fn read_proofs(input: &mut Decoder<'_>) -> Option<Vec<(usize, Stamp)>> {
     let mut proof_budget = MAX_PROOF_BYTES;
-    let proofs = input.vector(MAX_PARENTS, 40, |input| {
+    input.vector(MAX_PARENTS, 40, |input| {
         let id = input.count(MAX_NODES, 0)?;
         let parent = MetadataStamp {
             identity: input.identity()?,
@@ -267,26 +322,64 @@ pub(super) fn read_compatible(bytes: &[u8], cancel: &AtomicBool) -> Option<Disk>
                 children: shared_children::owned(children),
             },
         ))
-    })?;
-    if !input.bytes.is_empty() || cancel.load(Ordering::Relaxed) {
+    })
+}
+
+/// Read and validate topology before allocating the proof table. The hint
+/// is UI-only and must never authorize I/O. Tail corruption still rejects
+/// the entire persisted generation and forces the ordinary fresh scan.
+pub(super) fn read_segmented(
+    path: &Path,
+    root: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    mut hint: Option<&mut dyn FnMut(&Tree)>,
+) -> Option<Restored> {
+    let reader = chunks::PayloadReader::open(path, cancel)?;
+    let remaining = reader.len().checked_sub(4)?;
+    let mut input = Decoder {
+        source: Source::Segmented(reader),
+        remaining,
+        cancel,
+    };
+    if input.array::<8>()? != *MAGIC {
         return None;
     }
-    let stamps = paths_for_proofs(&lines, &known, proofs, cancel)?;
-    Some(Disk {
-        version,
-        root,
-        serial,
-        show_hidden,
-        excluded,
-        max_level,
-        root_identity,
-        cursor,
-        lines,
-        known,
-        complete,
-        stamps,
-        legacy_privileged_index,
-    })
+    let mut data = prefix(&mut input)?;
+    let (tree, identity) = validate_topology(&mut data, root, options, cancel)?;
+    let can_hint = data.root_identity.is_some() && crate::native::direct_disk_hint(root);
+    if can_hint {
+        if let Some(hint) = hint.as_mut() {
+            hint(&tree);
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let proofs = read_proofs(&mut input)?;
+    if input.remaining != 0 {
+        return None;
+    }
+    let Source::Segmented(reader) = input.source else {
+        return None;
+    };
+    reader.finish_crc()?;
+    data.stamps = paths_for_proof_names(
+        tree.items.len(),
+        tree.items
+            .iter()
+            .map(|item| (item.level, item.name.as_ref())),
+        &data.known,
+        proofs,
+        cancel,
+    )?;
+    let restored = finish_decoded(data, tree, identity, root, true, cancel)?;
+    if !can_hint {
+        if let Some(hint) = hint.as_mut() {
+            hint(&restored.tree);
+        }
+    }
+    Some(restored)
 }
 
 // Proof keys are encoded as topology IDs rather than repeating every
@@ -294,6 +387,21 @@ pub(super) fn read_compatible(bytes: &[u8], cancel: &AtomicBool) -> Option<Disk>
 // before rebuilding the paths used by the existing identity audit.
 fn paths_for_proofs(
     lines: &[folder_tree::Line],
+    known: &[usize],
+    proofs: Vec<(usize, Stamp)>,
+    cancel: &AtomicBool,
+) -> Option<Vec<(PathBuf, Stamp)>> {
+    paths_for_proof_names(
+        lines.len(),
+        lines.iter().map(|(_, level, name)| (*level, name.as_str())),
+        known,
+        proofs,
+        cancel,
+    )
+}
+fn paths_for_proof_names<'a>(
+    line_count: usize,
+    mut lines: impl Iterator<Item = (usize, &'a str)>,
     known: &[usize],
     proofs: Vec<(usize, Stamp)>,
     cancel: &AtomicBool,
@@ -311,12 +419,12 @@ fn paths_for_proofs(
         while covered.peek().is_some_and(|&&candidate| candidate < *id) {
             covered.next();
         }
-        if *id >= lines.len() || covered.next().copied() != Some(*id) {
+        if *id >= line_count || covered.next().copied() != Some(*id) {
             return None;
         }
     }
-    let (_, level, name) = lines.first()?;
-    if *level != 0 || name.is_empty() {
+    let (level, name) = lines.next()?;
+    if level != 0 || name.is_empty() {
         return None;
     }
     let mut path = PathBuf::from(name);
@@ -327,13 +435,13 @@ fn paths_for_proofs(
     let mut proofs = proofs.into_iter().peekable();
     let mut stamps = Vec::with_capacity(proofs.len());
     let mut remaining = MAX_PROOF_BYTES;
-    for (id, (_, level, name)) in lines.iter().enumerate() {
+    for (id, (level, name)) in std::iter::once((level, name)).chain(lines).enumerate() {
         if id & 255 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
         if id != 0 {
-            if *level == 0
-                || *level > previous_level + 1
+            if level == 0
+                || level > previous_level + 1
                 || name.is_empty()
                 || name == "."
                 || name == ".."
@@ -341,8 +449,8 @@ fn paths_for_proofs(
             {
                 return None;
             }
-            if *level <= previous_level {
-                for _ in *level..=previous_level {
+            if level <= previous_level {
+                for _ in level..=previous_level {
                     if !path.pop() {
                         return None;
                     }
@@ -352,7 +460,7 @@ fn paths_for_proofs(
             if path.as_os_str().len() > MAX_STRING {
                 return None;
             }
-            previous_level = *level;
+            previous_level = level;
         }
         if proofs.peek().is_some_and(|(next, _)| *next == id) {
             let (_, stamp) = proofs.next()?;

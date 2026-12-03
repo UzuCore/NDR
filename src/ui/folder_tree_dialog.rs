@@ -1118,6 +1118,13 @@ impl SearchFolder {
         } else {
             vec![self.active_query.clone()]
         };
+        if self
+            .name_index
+            .as_ref()
+            .is_some_and(|job| !job.matches_model(tree))
+        {
+            self.name_index = None;
+        }
         let indexed = if path_mode || narrow {
             None
         } else {
@@ -3521,17 +3528,25 @@ impl FolderTreeForm {
         let selected = self.focused.map(|i| self.tree.full_path(i));
         let anchor = self.tree.row_starts.get(self.top_row).copied();
         let mut changed = false;
+        let mut geometry_from: Option<usize> = None;
         for observation in observations {
             if let Some(parent) = self.tree.find_path(&observation.path.to_string_lossy()) {
+                let affected_row = (self.tree.items[parent].expanded
+                    && self.tree.is_visible(parent))
+                .then_some(self.tree.items[parent].row);
                 if let Some((updated, discovered)) =
                     self.reconcile_observed(parent, observation.names)
                 {
                     observe(&mut self.observed, observation.path.clone(), observation.at);
-                    self.persistent
+                    let proof_changed = self
+                        .persistent
                         .record(observation.path.clone(), observation.stamp);
-                    self.dirty = true;
+                    self.dirty |= proof_changed || updated || discovered;
                     changed |= updated || discovered;
                     if updated {
+                        if let Some(row) = affected_row {
+                            geometry_from = Some(geometry_from.map_or(row, |old| old.min(row)));
+                        }
                         self.changed_branches.push(observation.path);
                     }
                 }
@@ -3539,7 +3554,9 @@ impl FolderTreeForm {
         }
         if changed {
             self.dirty = true;
-            self.tree.assign_rows();
+            if let Some(row) = geometry_from {
+                self.tree.assign_rows_from(row);
+            }
             if let Some(anchor) =
                 anchor.filter(|&i| self.tree.is_live(i) && self.tree.is_visible(i))
             {
@@ -3633,6 +3650,7 @@ impl FolderTreeForm {
         let follows_selection = selected_path.as_ref().is_some_and(|p| p == &self.address);
         let anchor = self.tree.row_starts.get(self.top_row).copied();
         let mut changed = false;
+        let mut geometry_from: Option<usize> = None;
         for observation in observations {
             if self
                 .observed
@@ -3644,6 +3662,8 @@ impl FolderTreeForm {
             let Some(parent) = self.auto_parent(&observation.path) else {
                 continue;
             };
+            let affected_row = (self.tree.items[parent].expanded && self.tree.is_visible(parent))
+                .then_some(self.tree.items[parent].row);
             let before = self.tree.items.len();
             let was_complete = self.partial.is_none();
             let queued_recursive = self.auto.recursive.remove(&observation.path);
@@ -3656,11 +3676,15 @@ impl FolderTreeForm {
                 self.auto.finishing_complete = true;
             }
             observe(&mut self.observed, observation.path.clone(), observation.at);
-            self.persistent
+            let proof_changed = self
+                .persistent
                 .record(observation.path.clone(), observation.stamp);
-            self.dirty = true;
+            self.dirty |= proof_changed || updated || discovered;
             changed |= updated || discovered;
             if updated {
+                if let Some(row) = affected_row {
+                    geometry_from = Some(geometry_from.map_or(row, |old| old.min(row)));
+                }
                 self.changed_branches.push(observation.path);
                 // A moved-in directory can already contain descendants.
                 // Discover just those new branches, in bounded batches,
@@ -3688,7 +3712,9 @@ impl FolderTreeForm {
                 search.invalidate_model();
             }
             self.dirty = true;
-            self.tree.assign_rows();
+            if let Some(row) = geometry_from {
+                self.tree.assign_rows_from(row);
+            }
             self.auto.invalidate_view();
             if let Some(anchor) =
                 anchor.filter(|&i| self.tree.is_live(i) && self.tree.is_visible(i))

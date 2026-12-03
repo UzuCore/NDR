@@ -343,6 +343,81 @@ pub(super) fn save(
     writer.written.manifest_changed = changed;
     Ok(writer.written)
 }
+/// A generation-pinned reader verifies only the parts it consumes. The
+/// topology can be decoded before reading the (usually much larger) proofs.
+/// Keep the folder lock until the payload is fully decoded or abandoned.
+pub(super) struct PayloadReader<'a> {
+    _guard: fs::File,
+    dir: PathBuf,
+    parts: std::vec::IntoIter<Part>,
+    current: io::Cursor<Vec<u8>>,
+    len: usize,
+    loaded: usize,
+    crc: crc32fast::Hasher,
+    cancel: &'a AtomicBool,
+}
+impl<'a> PayloadReader<'a> {
+    pub(super) fn open(path: &Path, cancel: &'a AtomicBool) -> Option<Self> {
+        let guard = lock(path.parent()?, cancel).ok()?;
+        let manifest = Manifest::decode(&read_bounded(path, MAX_MANIFEST).ok()?)?;
+        let dir = parts_dir(path);
+        plain(&dir).ok()?;
+        Some(Self {
+            _guard: guard,
+            dir,
+            parts: manifest.parts.into_iter(),
+            current: io::Cursor::new(Vec::new()),
+            len: manifest.len,
+            loaded: 0,
+            crc: crc32fast::Hasher::new(),
+            cancel,
+        })
+    }
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+    pub(super) fn finish_crc(mut self) -> Option<()> {
+        let mut expected = [0; 4];
+        self.read_exact(&mut expected).ok()?;
+        if self.loaded != self.len
+            || self.current.position() != self.current.get_ref().len() as u64
+            || self.parts.len() != 0
+            || self.cancel.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        (self.crc.finalize() == u32::from_le_bytes(expected)).then_some(())
+    }
+}
+impl io::Read for PayloadReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.current.position() == self.current.get_ref().len() as u64 {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::other("coverage cancelled"));
+            }
+            let Some(p) = self.parts.next() else {
+                return Ok(0);
+            };
+            let chunk = read_bounded(&self.dir.join(hex_name(&p.digest)), p.len as usize)?;
+            if chunk.len() != p.len as usize || digest(&chunk) != p.digest {
+                return Err(invalid());
+            }
+            let body = self
+                .len
+                .saturating_sub(4)
+                .saturating_sub(self.loaded)
+                .min(chunk.len());
+            self.crc.update(&chunk[..body]);
+            self.loaded += chunk.len();
+            self.current = io::Cursor::new(chunk);
+        }
+        self.current.read(buf)
+    }
+}
+
 pub(super) fn read(path: &Path, cancel: &AtomicBool) -> Option<Vec<u8>> {
     let _guard = lock(path.parent()?, cancel).ok()?;
     let manifest = Manifest::decode(&read_bounded(path, MAX_MANIFEST).ok()?)?;

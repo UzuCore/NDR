@@ -85,6 +85,9 @@ pub struct Tree {
     pub last: Option<usize>,
     /// Per row the leftmost (first in preorder) item of that row. Drawing and clicking follow the first-child chain from this item.
     pub row_starts: SharedVec<usize>,
+    // Maximum visible level for each 256-row block. A suffix rebuild can
+    // preserve complete prefix blocks without visiting their nodes.
+    row_depth_blocks: SharedVec<usize>,
     /// Deleted items (their slots remain).
     removed: SharedVec<bool>,
 }
@@ -504,29 +507,63 @@ impl Tree {
 
     /// ItemsChanged 0x7e8fcc: the root on row 0. Walks visible items from the root's first child; a level at or below the previous item's level starts the next row.
     pub fn assign_rows(&mut self) {
-        let Some(root) = self.root else { return };
-        self.items[root].row = 0;
-        self.max_level = 0;
-        self.row_starts.clear();
-        self.row_starts.push(root);
-        let (mut row, mut previous_level, mut last) = (0, 0, root);
-        let mut at = if self.items[root].expanded {
-            self.items[root].child
-        } else {
-            None
+        self.assign_rows_from(0);
+    }
+
+    /// Rebuild geometry from the block containing the first changed row.
+    /// Callers must guarantee that rows before that row are unchanged.
+    /// The block boundary also preserves the exact maximum visible depth.
+    pub fn assign_rows_from(&mut self, first_changed_row: usize) {
+        const BLOCK: usize = 256;
+        let Some(root) = self.root else {
+            self.row_starts.clear();
+            self.row_depth_blocks.clear();
+            self.max_level = 0;
+            self.last = None;
+            return;
         };
+        let mut row = (first_changed_row / BLOCK) * BLOCK;
+        let mut start = self.row_starts.get(row).copied();
+        if row == 0
+            || self.row_starts.first().copied() != Some(root)
+            || self.row_depth_blocks.len() != self.row_starts.len().div_ceil(BLOCK)
+            || start
+                .is_none_or(|i| !self.is_live(i) || !self.is_visible(i) || self.items[i].row != row)
+        {
+            row = 0;
+            start = Some(root);
+        }
+        self.row_starts.truncate(row);
+        self.row_depth_blocks.truncate(row / BLOCK);
+        let mut at = start;
+        let mut previous_level = None;
+        let mut last = root;
+        let mut block_depth = 0usize;
         while let Some(i) = at {
-            if self.items[i].level <= previous_level {
-                row += 1;
+            let level = self.items[i].level;
+            if previous_level.is_none() || previous_level.is_some_and(|old| level <= old) {
+                if previous_level.is_some() {
+                    row += 1;
+                }
                 self.row_starts.push(i);
+                if row % BLOCK == 0 && previous_level.is_some() {
+                    self.row_depth_blocks.push(block_depth);
+                    block_depth = 0;
+                }
             }
-            self.items[i].row = row;
-            previous_level = self.items[i].level;
-            self.max_level = self.max_level.max(previous_level);
+            if self.items[i].row != row {
+                self.items[i].row = row;
+            }
+            if i != root {
+                block_depth = block_depth.max(level);
+            }
+            previous_level = Some(level);
             last = i;
             at = self.next_from_visible(i);
         }
+        self.row_depth_blocks.push(block_depth);
         self.last = Some(last);
+        self.max_level = self.row_depth_blocks.iter().copied().max().unwrap_or(0);
     }
 
     /// GetFullPath 0x7e42bc: the root is its name (with a trailing '\' when it has ':' or starts with '/' or '\'), otherwise PathCombine of the ancestor names.
@@ -645,7 +682,7 @@ impl Tree {
         let geometry = self.is_visible(i) && self.items[i].child.is_some();
         let changed = self.set_expanded_inner(i, expanded, recurse);
         if (geometry && changed) || self.row_starts.first().copied() != self.root {
-            self.assign_rows();
+            self.assign_rows_from(self.items[i].row);
         }
     }
 
@@ -703,7 +740,7 @@ impl Tree {
         if (changed && self.items[parent].expanded && self.is_visible(parent))
             || self.row_starts.first().copied() != self.root
         {
-            self.assign_rows();
+            self.assign_rows_from(self.items[parent].row);
         }
     }
 
@@ -779,6 +816,11 @@ impl Tree {
             )
             .saturating_add(
                 self.row_starts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+            .saturating_add(
+                self.row_depth_blocks
                     .capacity()
                     .saturating_mul(std::mem::size_of::<usize>()),
             )
@@ -2487,6 +2529,101 @@ mod tests {
                 after.1
             );
         }
+    }
+
+    #[test]
+    #[ignore = "explicit visible-row suffix performance comparison"]
+    fn row_suffix_geometry_benchmark() {
+        let mut lines = vec![(true, 0, "D:\\".into())];
+        for i in 0..100_000 {
+            lines.push((true, 1, format!("branch-{i:06}")));
+            lines.push((true, 2, "child-a".into()));
+            lines.push((true, 2, "child-b".into()));
+        }
+        let mut a = Tree::from_owned_lines(lines).unwrap();
+        let mut b = a.clone();
+        let target = a.find_path("D:\\branch-099000").unwrap();
+        let row = a.items[target].row;
+        // Detach both before timing so this compares geometry, not COW.
+        let _ = std::ops::DerefMut::deref_mut(&mut a.items);
+        let _ = std::ops::DerefMut::deref_mut(&mut a.row_starts);
+        let _ = std::ops::DerefMut::deref_mut(&mut a.row_depth_blocks);
+        let _ = std::ops::DerefMut::deref_mut(&mut b.items);
+        let _ = std::ops::DerefMut::deref_mut(&mut b.row_starts);
+        let _ = std::ops::DerefMut::deref_mut(&mut b.row_depth_blocks);
+        let mut full = std::time::Duration::ZERO;
+        let mut suffix = std::time::Duration::ZERO;
+        for i in 0..10 {
+            let expanded = i % 2 == 1;
+            let t = std::time::Instant::now();
+            a.set_expanded_inner(target, expanded, false);
+            a.assign_rows();
+            full += t.elapsed();
+            let t = std::time::Instant::now();
+            b.set_expanded(target, expanded, false);
+            suffix += t.elapsed();
+            assert_eq!(a.row_starts, b.row_starts);
+            assert_eq!(a.max_level, b.max_level);
+            assert_eq!(a.last, b.last);
+        }
+        eprintln!(
+            "F10_ROW_SUFFIX nodes={} initial_row={row} full_mean_ms={:.3} suffix_mean_ms={:.3}",
+            a.count(),
+            full.as_secs_f64() * 100.,
+            suffix.as_secs_f64() * 100.
+        );
+    }
+
+    #[test]
+    fn row_suffix_rebuild_matches_full_geometry_for_expansion_and_membership() {
+        let mut lines = vec![(true, 0, "C:\\".into())];
+        for i in 0..1600 {
+            lines.push((true, 1, format!("branch-{i:04}")));
+            lines.push((true, 2, "child".into()));
+            if i == 1300 {
+                lines.push((true, 3, "deep".into()));
+            }
+        }
+        let mut tree = Tree::from_owned_lines(lines).unwrap();
+        let assert_geometry = |t: &Tree| {
+            let mut full = t.clone();
+            full.assign_rows();
+            assert_eq!(t.row_starts, full.row_starts);
+            assert_eq!(t.last, full.last);
+            assert_eq!(t.max_level, full.max_level);
+            for &i in t.row_starts.iter() {
+                let mut next = Some(i);
+                while let Some(n) = next {
+                    if !t.is_visible(n) || t.items[n].row != t.items[i].row {
+                        break;
+                    }
+                    assert_eq!(t.items[n].row, full.items[n].row);
+                    next = t.next_from_visible(n);
+                }
+            }
+        };
+        let branch = tree.find_path("C:\\branch-1300").unwrap();
+        let prefix = tree.row_starts[..1024].to_vec();
+        tree.set_expanded(branch, false, false);
+        assert_geometry(&tree);
+        assert_eq!(tree.max_level, 2);
+        assert_eq!(&tree.row_starts[..1024], prefix.as_slice());
+        tree.set_expanded(branch, true, false);
+        assert_geometry(&tree);
+        assert_eq!(tree.max_level, 3);
+        let row = tree.items[branch].row;
+        tree.reconcile_children(branch, vec!["added".into(), "child".into()])
+            .unwrap();
+        tree.assign_rows_from(row);
+        assert_geometry(&tree);
+        tree.reconcile_children(branch, vec!["added".into()])
+            .unwrap();
+        tree.assign_rows_from(row);
+        assert_geometry(&tree);
+        assert_eq!(tree.max_level, 2);
+        let mut reference = tree.clone();
+        reference.assign_rows();
+        assert_eq!(tree.row_starts, reference.row_starts);
     }
 
     #[test]

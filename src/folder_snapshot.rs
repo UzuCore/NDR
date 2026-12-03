@@ -337,7 +337,7 @@ fn branch_stamp(path: &Path, local: bool) -> Option<Option<MetadataStamp>> {
     let meta = crate::fsops::plain_metadata(path).ok()??;
     (meta.is_dir() && meta.file_attributes() & 0x400 == 0).then_some(None)
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stamp {
     parent: MetadataStamp,
     // Include hidden/reparse directories too: an attribute change on a
@@ -518,16 +518,26 @@ impl State {
             ..Default::default()
         }
     }
-    pub fn record(&mut self, path: PathBuf, stamp: Option<Stamp>) {
-        self.forget(&path);
-        if let Some(stamp) = stamp {
-            self.record_new(path, stamp);
+    /// True only if the persisted proof changed. Clean polling must not
+    /// detach a shared shard or schedule another full cache encoding.
+    pub fn record(&mut self, path: PathBuf, stamp: Option<Stamp>) -> bool {
+        let old = self.stamps.get(&path);
+        if old == stamp.as_ref()
+            && old
+                .zip(stamp.as_ref())
+                .is_none_or(|(a, b)| stamp_bytes(&path, a) == stamp_bytes(&path, b))
+        {
+            return false;
         }
+        let had = old.is_some();
+        self.forget(&path);
+        let retained = stamp.is_some_and(|stamp| self.record_new(path, stamp));
+        had || retained
     }
     // The disk loader has already rejected duplicate proof keys. Reuse
     // the same retention budget without looking up and removing a key
     // that cannot be present.
-    fn record_new(&mut self, path: PathBuf, stamp: Stamp) {
+    fn record_new(&mut self, path: PathBuf, stamp: Stamp) -> bool {
         let bytes = stamp_bytes(&path, &stamp);
         // Missing proof forces revalidation on restart. Never retain an
         // older proof for a fresh observation that exceeded the budget.
@@ -537,6 +547,9 @@ impl State {
         {
             self.stamp_bytes += bytes;
             self.stamps.insert(path, stamp);
+            true
+        } else {
+            false
         }
     }
     fn forget(&mut self, path: &Path) {
@@ -856,8 +869,14 @@ pub fn load_with_hint_progress(
     hint: &mut dyn FnMut(&Tree),
     progress: &mut dyn FnMut(&Path),
 ) -> Option<Restored> {
-    let mut restored = decode_snapshot(legacy, root, options, cancel)?;
-    hint(&restored.tree);
+    let file = readable_file(legacy);
+    let mut restored = if chunks::is_manifest(&file) {
+        binary::read_segmented(&file, root, options, cancel, Some(hint))?
+    } else {
+        let restored = decode_snapshot(legacy, root, options, cancel)?;
+        hint(&restored.tree);
+        restored
+    };
     reconcile_with_progress(
         &mut restored.tree,
         &mut restored.partial,
@@ -876,7 +895,11 @@ fn decode_snapshot(
     options: &ScanOptions,
     cancel: &AtomicBool,
 ) -> Option<Restored> {
-    let bytes = read_payload(&readable_file(legacy), cancel)?;
+    let file = readable_file(legacy);
+    if chunks::is_manifest(&file) {
+        return binary::read_segmented(&file, root, options, cancel, None);
+    }
+    let bytes = read_payload(&file, cancel)?;
     decode_payload(bytes, root, options, cancel)
 }
 fn read_payload(file: &Path, cancel: &AtomicBool) -> Option<Vec<u8>> {
@@ -909,11 +932,20 @@ fn decode_payload(
     cancel: &AtomicBool,
 ) -> Option<Restored> {
     let proof_ids_validated = bytes.starts_with(binary::MAGIC);
-    let data = binary::read_compatible(&bytes, cancel)?;
+    let mut data = binary::read_compatible(&bytes, cancel)?;
     // Deserialization owns its strings. Do not retain the serialized file
     // alongside the reconstructed tree and proof tables.
     drop(bytes);
-    if data.legacy_privileged_index {
+    let (tree, identity) = validate_topology(&mut data, root, options, cancel)?;
+    finish_decoded(data, tree, identity, root, proof_ids_validated, cancel)
+}
+fn validate_topology(
+    data: &mut Disk,
+    root: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+) -> Option<(Tree, Option<folder_journal::Identity>)> {
+    if data.legacy_privileged_index || cancel.load(Ordering::Relaxed) {
         return None;
     }
     if data.version != VERSION
@@ -952,7 +984,7 @@ fn decode_payload(
     {
         return None;
     }
-    let tree = Tree::from_cache_lines(data.lines)?;
+    let tree = Tree::from_cache_lines(std::mem::take(&mut data.lines))?;
     if data.complete {
         // The coverage IDs were already checked for strict increasing
         // order. Compare the two streams exactly, without allocating a
@@ -967,6 +999,19 @@ fn decode_payload(
             return None;
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some((tree, identity))
+}
+fn finish_decoded(
+    data: Disk,
+    tree: Tree,
+    identity: Option<folder_journal::Identity>,
+    root: &Path,
+    proof_ids_validated: bool,
+    cancel: &AtomicBool,
+) -> Option<Restored> {
     // Borrow existing disk proof keys. Reconstruct paths in original node
     // order and consume matching keys; no duplicate path strings are needed.
     if !data.stamps.is_empty() {
@@ -3447,6 +3492,32 @@ mod tests {
     }
 
     #[test]
+    fn equal_proof_observation_keeps_shared_payload_and_budget() {
+        let mut state = State::default();
+        let path = PathBuf::from(r"C:\fixture");
+        let proof = || Stamp {
+            parent: MetadataStamp {
+                identity: (1, 2, 3),
+                modified: 4,
+                attributes: 16,
+            },
+            children: shared_children::owned(vec![("child".into(), 16)]),
+        };
+        assert!(state.record(path.clone(), Some(proof())));
+        let snapshot = state.clone();
+        let bytes = state.estimated_bytes();
+        assert!(!state.record(path.clone(), Some(proof())));
+        assert!(Arc::ptr_eq(
+            &state.stamps.get(&path).unwrap().children,
+            &snapshot.stamps.get(&path).unwrap().children
+        ));
+        assert_eq!(state.estimated_bytes(), bytes);
+        assert!(state.record(path.clone(), None));
+        assert!(!state.record(path.clone(), None));
+        assert_eq!(state.estimated_bytes(), 0);
+    }
+
+    #[test]
     fn proof_memory_caps_drop_old_proof_and_recover_accounting_on_removal() {
         let proof = |capacity| {
             let mut name = String::with_capacity(capacity);
@@ -3499,6 +3570,156 @@ mod tests {
             state.record(path.clone(), None);
         }
         assert_eq!(state.estimated_bytes(), 0);
+    }
+
+    #[test]
+    fn segmented_stream_hint_is_unverified_until_complete_tail_admission() {
+        let fixture = Fixture::new();
+        let root = &fixture.root;
+        let cancel = AtomicBool::new(false);
+        let options = ScanOptions::default();
+        let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+        for i in 0..17_000 {
+            lines.push((true, 1, format!("folder-{i:06}")));
+        }
+        let tree = Tree::from_owned_lines(lines).unwrap();
+        let mut state = State::begin(root, &cancel);
+        assert!(state.root_identity.is_some());
+        // A large proof tail makes this a true split read, without creating
+        // thousands of physical directories. This is an admission-only test.
+        for i in 0..16_000 {
+            state.record(
+                root.join(format!("folder-{i:06}")),
+                Some(Stamp {
+                    parent: MetadataStamp {
+                        identity: (1, i, 3),
+                        modified: 4,
+                        attributes: 16,
+                    },
+                    children: shared_children::owned(vec![(
+                        format!("child-{i:06}-{}", "x".repeat(96)),
+                        16,
+                    )]),
+                }),
+            );
+        }
+        save(&tree, None, &state, &options, &fixture.legacy).unwrap();
+        let file = file(&fixture.legacy);
+        assert!(chunks::is_manifest(&file));
+        let mut hinted = 0;
+        let restored = binary::read_segmented(
+            &file,
+            root,
+            &options,
+            &cancel,
+            Some(&mut |hint| {
+                hinted += 1;
+                assert_eq!(hint.count(), 17_001);
+            }),
+        )
+        .unwrap();
+        assert_eq!(hinted, 1);
+        assert_eq!(restored.tree.to_lines(), tree.to_lines());
+        assert_eq!(restored.state.stamps.len(), state.stamps.len());
+        let mut part_paths = fs::read_dir(file.with_extension("coverage-v5.parts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "part"))
+            .collect::<Vec<_>>();
+        assert!(part_paths.len() > 2);
+        // Corrupt the final manifest-listed part, not an arbitrary chunk.
+        let manifest = fs::read(&file).unwrap();
+        let last = manifest.len() - 4 - 32;
+        let name = manifest[last..last + 32]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            + ".part";
+        let tail = file.with_extension("coverage-v5.parts").join(name);
+        assert!(part_paths.contains(&tail));
+        let mut bytes = fs::read(&tail).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&tail, bytes).unwrap();
+        hinted = 0;
+        assert!(
+            binary::read_segmented(
+                &file,
+                root,
+                &options,
+                &cancel,
+                Some(&mut |_| { hinted += 1 })
+            )
+            .is_none()
+        );
+        assert_eq!(hinted, 1, "valid topology must precede damaged proof tail");
+        assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
+        part_paths.clear();
+    }
+
+    #[test]
+    #[ignore = "owned copy of an actual v3/v4 cache; NDR_F10_QA_COVERAGE points to the copy"]
+    fn segmented_stream_actual_cache_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        let nodes = data.lines.len();
+        let proofs = data.stamps.len();
+        let file = old.with_extension("coverage-v5");
+        assert!(!file.exists());
+        chunks::save(&file, |w| binary::write(w, &binary::view(&data), MAX_BYTES)).unwrap();
+        drop(data);
+        for i in 0..3 {
+            let reference = || {
+                let t = Instant::now();
+                let data = decode_payload(
+                    chunks::read(&file, &cancel).unwrap(),
+                    &root,
+                    &options,
+                    &cancel,
+                )
+                .unwrap();
+                (data, t.elapsed().as_secs_f64() * 1000.)
+            };
+            let streaming = || {
+                let t = Instant::now();
+                let mut hint_ms = 0.;
+                let data = binary::read_segmented(
+                    &file,
+                    &root,
+                    &options,
+                    &cancel,
+                    Some(&mut |hint| {
+                        hint_ms = t.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(hint.count(), nodes);
+                    }),
+                )
+                .unwrap();
+                (data, t.elapsed().as_secs_f64() * 1000., hint_ms)
+            };
+            let (a, b) = if i % 2 == 0 {
+                (reference(), streaming())
+            } else {
+                let b = streaming();
+                (reference(), b)
+            };
+            assert_eq!(a.0.tree.to_lines(), b.0.tree.to_lines());
+            assert_eq!(a.0.partial, b.0.partial);
+            assert_eq!(a.0.state.stamps.len(), proofs);
+            assert_eq!(b.0.state.stamps.len(), proofs);
+            eprintln!(
+                "F10_STREAM_AB nodes={nodes} proofs={proofs} reference_ms={:.3} stream_total_ms={:.3} hint_ms={:.3}",
+                a.1, b.1, b.2
+            );
+        }
+        fs::remove_file(&file).unwrap();
+        chunks::remove_parts(&file);
     }
 
     #[test]
