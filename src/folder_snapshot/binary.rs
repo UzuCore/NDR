@@ -187,6 +187,18 @@ impl<'a> Decoder<'a> {
             }
         }
     }
+    fn name(&mut self) -> Option<Arc<str>> {
+        let len = self.count(MAX_STRING, 1)?;
+        self.remaining = self.remaining.checked_sub(len)?;
+        match &mut self.source {
+            Source::Slice(bytes) => {
+                let (head, tail) = bytes.split_at_checked(len)?;
+                *bytes = tail;
+                Some(Arc::from(std::str::from_utf8(head).ok()?))
+            }
+            Source::Segmented(reader) => reader.read_name(len),
+        }
+    }
     fn path(&mut self) -> Option<PathBuf> {
         Some(PathBuf::from(self.text()?))
     }
@@ -249,7 +261,7 @@ pub(super) fn read_compatible(bytes: &[u8], cancel: &AtomicBool) -> Option<Disk>
     Some(disk)
 }
 
-fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
+fn prefix_header(input: &mut Decoder<'_>) -> Option<Disk> {
     let version = input.u32()?;
     if version != VERSION {
         return None;
@@ -271,15 +283,6 @@ fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
     })?;
     let complete = input.flag()?;
     let legacy_privileged_index = input.flag()?;
-    let lines = input.vector(MAX_NODES, 5, |input| {
-        let flags = input.byte()?;
-        let level = usize::from(flags & 0x7f);
-        if level > 99 {
-            return None;
-        }
-        Some((flags & 0x80 != 0, level, input.text()?))
-    })?;
-    let known = input.vector(MAX_COVERED_PARENTS, 4, |input| Some(input.u32()? as usize))?;
     Some(Disk {
         version,
         root,
@@ -289,12 +292,27 @@ fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
         max_level,
         root_identity,
         cursor,
-        lines,
-        known,
+        lines: Vec::new(),
+        known: Vec::new(),
         complete,
         stamps: Vec::new(),
         legacy_privileged_index,
     })
+}
+fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
+    let mut data = prefix_header(input)?;
+    let lines = input.vector(MAX_NODES, 5, |input| {
+        let flags = input.byte()?;
+        let level = usize::from(flags & 0x7f);
+        if level > 99 {
+            return None;
+        }
+        Some((flags & 0x80 != 0, level, input.text()?))
+    })?;
+    let known = input.vector(MAX_COVERED_PARENTS, 4, |input| Some(input.u32()? as usize))?;
+    data.lines = lines;
+    data.known = known;
+    Some(data)
 }
 fn read_proofs(input: &mut Decoder<'_>) -> Option<Vec<(usize, Stamp)>> {
     let mut proof_budget = MAX_PROOF_BYTES;
@@ -345,8 +363,24 @@ pub(super) fn read_segmented(
     if input.array::<8>()? != *MAGIC {
         return None;
     }
-    let mut data = prefix(&mut input)?;
-    let (tree, identity) = validate_topology(&mut data, root, options, cancel)?;
+    let mut data = prefix_header(&mut input)?;
+    let identity = validate_header(&data, root, options, cancel)?;
+    let count = input.count(MAX_NODES, 5)?;
+    let records = (0..count).map(|i| {
+        if i & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let flags = input.byte()?;
+        let level = usize::from(flags & 0x7f);
+        let name = input.name()?;
+        if !valid_cache_name(root, i, level, &name) {
+            return None;
+        }
+        Some((flags & 0x80 != 0, level, name))
+    });
+    let tree = Tree::from_cache_iter(records, count)?;
+    data.known = input.vector(MAX_COVERED_PARENTS, 4, |input| Some(input.u32()? as usize))?;
+    validate_coverage(&data, &tree, options, cancel)?;
     let can_hint = data.root_identity.is_some() && crate::native::direct_disk_hint(root);
     if can_hint {
         if let Some(hint) = hint.as_mut() {

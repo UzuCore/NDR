@@ -14,7 +14,9 @@ use std::{
     },
 };
 
+mod item_pages;
 mod name_index;
+pub use item_pages::ItemPages;
 pub use name_index::{NameIndex, NameIndexJob};
 
 /// FILE_ATTRIBUTE_HIDDEN (`local_290 & 2` of ScanDir).
@@ -77,7 +79,7 @@ impl<T: Clone> SharedVec<T> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
-    pub items: SharedVec<Item>,
+    pub items: ItemPages,
     pub root: Option<usize>,
     /// Deepest visible level counted by ItemsChanged (+0x300).
     pub max_level: usize,
@@ -192,7 +194,7 @@ impl Tree {
     pub fn same_membership(&self, other: &Self) -> bool {
         self.root == other.root
             && (self.removed.shares(&other.removed) || self.removed == other.removed)
-            && (self.items.shares(&other.items)
+            && (self.items.same_topology(&other.items)
                 || (self.items.len() == other.items.len()
                     && self.items.iter().zip(&other.items).all(|(a, b)| {
                         a.name == b.name
@@ -293,25 +295,58 @@ impl Tree {
     }
 
     fn build_owned_lines(lines: Vec<Line>, reject_duplicates: bool) -> Option<Tree> {
+        let count = lines.len();
+        Self::build_line_iter(
+            lines
+                .into_iter()
+                .map(|(expanded, level, name)| Some((expanded, level, Arc::from(name)))),
+            count,
+            reject_duplicates,
+        )
+    }
+    /// Consume verified binary records directly into shared pages. The
+    /// decoder can cancel or reject a malformed record without retaining
+    /// a second Vec of owned names and levels.
+    pub(crate) fn from_cache_iter(
+        lines: impl Iterator<Item = Option<(bool, usize, Arc<str>)>>,
+        count: usize,
+    ) -> Option<Tree> {
+        Self::build_line_iter(lines, count, true)
+    }
+    fn build_line_iter(
+        mut lines: impl Iterator<Item = Option<(bool, usize, Arc<str>)>>,
+        count: usize,
+        reject_duplicates: bool,
+    ) -> Option<Tree> {
         let mut tree = Tree::default();
-        let base = lines.first()?.1;
-        // Link siblings in input order, then sort each sibling set once.
-        // Sorted cache files no longer incur quadratic insertion costs.
-        // Only the current ancestor chain needs last-child cursors.
-        let mut parents: Vec<(usize, Option<usize>)> = Vec::new();
-        tree.items.reserve(lines.len());
-        tree.removed.reserve(lines.len());
-        for (expanded, level, name) in lines {
+        let first = lines.next()??;
+        let base = first.1;
+        // Record unsorted sibling sets during linking, so the usual
+        // preorder cache never needs a second full order-check pass.
+        let mut parents: Vec<(usize, Option<usize>, bool)> = Vec::new();
+        let mut unsorted = Vec::new();
+        tree.items.reserve(count);
+        tree.removed.reserve(count);
+        for record in std::iter::once(Some(first)).chain(lines) {
+            let (expanded, level, name) = record?;
             let relative = level.checked_sub(base)?;
-            if relative > parents.len() || (relative == 0 && tree.root.is_some()) {
+            if relative > parents.len()
+                || (relative == 0 && tree.root.is_some())
+                || tree.items.len() >= count
+            {
                 return None;
             }
             let item = tree.items.len();
+            let parent = if relative == 0 {
+                None
+            } else {
+                Some(parents[relative - 1].0)
+            };
             tree.items.push(Item {
-                name: name.into(),
+                name,
                 level,
                 expanded,
-                parent: None,
+                parent,
                 child: None,
                 next: None,
                 row: 0,
@@ -320,33 +355,27 @@ impl Tree {
             if relative == 0 {
                 tree.root = Some(item);
             } else {
-                let (parent, tail) = &mut parents[relative - 1];
-                let parent = *parent;
-                tree.items[item].parent = Some(parent);
-                if let Some(tail) = *tail {
-                    tree.items[tail].next = Some(item);
+                let (parent, tail, needs_sort) = &mut parents[relative - 1];
+                if let Some(t) = *tail {
+                    if !*needs_sort
+                        && !name_order(&tree.items[t].name, &tree.items[item].name).is_lt()
+                    {
+                        *needs_sort = true;
+                        unsorted.push(*parent);
+                    }
+                    tree.items[t].next = Some(item);
                 } else {
-                    tree.items[parent].child = Some(item);
+                    tree.items[*parent].child = Some(item);
                 }
                 *tail = Some(item);
             }
             parents.truncate(relative);
-            parents.push((item, None));
+            parents.push((item, None, false));
         }
-        for parent in 0..tree.items.len() {
-            let Some(first) = tree.items[parent].child else {
-                continue;
-            };
-            if tree.items[first].next.is_none() {
-                continue;
-            }
-            if tree.children(parent).all(|i| {
-                tree.items[i]
-                    .next
-                    .is_none_or(|n| name_order(&tree.items[i].name, &tree.items[n].name).is_lt())
-            }) {
-                continue;
-            }
+        if tree.items.len() != count {
+            return None;
+        }
+        for parent in unsorted {
             let mut children: Vec<_> = tree.children(parent).collect();
             children
                 .sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
@@ -551,9 +580,7 @@ impl Tree {
                     block_depth = 0;
                 }
             }
-            if self.items[i].row != row {
-                self.items[i].row = row;
-            }
+            self.items.set_row(i, row);
             if i != root {
                 block_depth = block_depth.max(level);
             }
@@ -689,14 +716,14 @@ impl Tree {
     fn set_expanded_inner(&mut self, i: usize, expanded: bool, recurse: bool) -> bool {
         let mut changed = self.items[i].expanded != expanded;
         if changed {
-            self.items[i].expanded = expanded;
+            self.items.set_expanded(i, expanded);
         }
         if recurse {
             let level = self.items[i].level;
             let mut at = self.items[i].child;
             while let Some(c) = at {
                 if self.items[c].expanded != expanded {
-                    self.items[c].expanded = expanded;
+                    self.items.set_expanded(c, expanded);
                     changed = true;
                 }
                 at = self.next_any(c).filter(|&n| self.items[n].level > level);
@@ -718,9 +745,9 @@ impl Tree {
             .zip(&self.removed)
             .any(|(item, removed)| !removed && !item.expanded);
         if changed {
-            for (item, removed) in self.items.iter_mut().zip(&self.removed) {
-                if !*removed && !item.expanded {
-                    item.expanded = true;
+            for i in 0..self.items.len() {
+                if !self.removed[i] {
+                    self.items.set_expanded(i, true);
                 }
             }
         }
@@ -751,7 +778,7 @@ impl Tree {
         while let Some(p) = at {
             if !self.items[p].expanded {
                 changed = true;
-                self.items[p].expanded = true;
+                self.items.set_expanded(p, true);
             }
             at = self.items[p].parent;
         }
@@ -771,7 +798,8 @@ impl Tree {
             return;
         }
         let mut changed = self.items[root].expanded != previous.items[old_root].expanded;
-        self.items[root].expanded = previous.items[old_root].expanded;
+        self.items
+            .set_expanded(root, previous.items[old_root].expanded);
         // Retain only the two sibling cursors per ancestor. A directory
         // with 100k children no longer queues 100k matched pairs at once.
         let mut stack = vec![(self.items[root].child, previous.items[old_root].child)];
@@ -787,7 +815,7 @@ impl Tree {
                     *child = self.items[c].next;
                     *old = previous.items[o].next;
                     changed |= self.items[c].expanded != previous.items[o].expanded;
-                    self.items[c].expanded = previous.items[o].expanded;
+                    self.items.set_expanded(c, previous.items[o].expanded);
                     let children = (self.items[c].child, previous.items[o].child);
                     if children.0.is_some() && children.1.is_some() {
                         stack.push(children);
@@ -803,8 +831,7 @@ impl Tree {
     /// Bounded estimate including tombstones, for the warm cache.
     pub fn estimated_bytes(&self) -> usize {
         self.items
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Item>())
+            .estimated_bytes()
             // Count shared string payloads conservatively, including the
             // allocation header of nonempty names, in each warm snapshot.
             .saturating_add(
@@ -824,7 +851,11 @@ impl Tree {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<usize>()),
             )
-            .saturating_add(self.removed.capacity().div_ceil(8))
+            .saturating_add(
+                self.removed
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<bool>()),
+            )
     }
 
     /// Reconcile only the directly enumerated children. Never erase cached
@@ -907,9 +938,15 @@ impl Tree {
         if existing != ordered {
             changed = true;
             self.retire_subtrees(by_name.into_values().collect());
-            self.items[parent].child = ordered.first().copied();
+            let first = ordered.first().copied();
+            if self.items[parent].child != first {
+                self.items[parent].child = first;
+            }
             for (n, &i) in ordered.iter().enumerate() {
-                self.items[i].next = ordered.get(n + 1).copied();
+                let next = ordered.get(n + 1).copied();
+                if self.items[i].next != next {
+                    self.items[i].next = next;
+                }
             }
         }
         Some((changed, renamed))
@@ -964,9 +1001,15 @@ impl Tree {
         if !retired.is_empty() || existing != ordered {
             changed = true;
             self.retire_subtrees(retired);
-            self.items[parent].child = ordered.first().copied();
+            let first = ordered.first().copied();
+            if self.items[parent].child != first {
+                self.items[parent].child = first;
+            }
             for (n, &i) in ordered.iter().enumerate() {
-                self.items[i].next = ordered.get(n + 1).copied();
+                let next = ordered.get(n + 1).copied();
+                if self.items[i].next != next {
+                    self.items[i].next = next;
+                }
             }
         }
         Some((changed, renamed))
@@ -1087,7 +1130,8 @@ impl Tree {
     pub fn graft(&mut self, parent: usize, other: &Tree) -> Option<usize> {
         let other_root = other.root?;
         let top = self.add_child(parent, &other.items[other_root].name)?;
-        self.items[top].expanded = other.items[other_root].expanded;
+        self.items
+            .set_expanded(top, other.items[other_root].expanded);
         let mut stack = vec![(other_root, top)];
         while let Some((from, to)) = stack.pop() {
             let mut tail: Option<usize> = None;
@@ -1713,8 +1757,9 @@ pub fn preview_with_reader(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    for (i, item) in tree.items.iter_mut().enumerate() {
-        item.expanded = known.contains(&i) && item.level <= 3;
+    for i in 0..tree.items.len() {
+        let expanded = known.contains(&i) && tree.items[i].level <= 3;
+        tree.items.set_expanded(i, expanded);
     }
     tree.assign_rows();
     Some((tree, known))
@@ -2545,10 +2590,10 @@ mod tests {
         let target = a.find_path("D:\\branch-099000").unwrap();
         let row = a.items[target].row;
         // Detach both before timing so this compares geometry, not COW.
-        let _ = std::ops::DerefMut::deref_mut(&mut a.items);
+        a.items.detach_pages();
         let _ = std::ops::DerefMut::deref_mut(&mut a.row_starts);
         let _ = std::ops::DerefMut::deref_mut(&mut a.row_depth_blocks);
-        let _ = std::ops::DerefMut::deref_mut(&mut b.items);
+        b.items.detach_pages();
         let _ = std::ops::DerefMut::deref_mut(&mut b.row_starts);
         let _ = std::ops::DerefMut::deref_mut(&mut b.row_depth_blocks);
         let mut full = std::time::Duration::ZERO;
@@ -2624,6 +2669,37 @@ mod tests {
         let mut reference = tree.clone();
         reference.assign_rows();
         assert_eq!(tree.row_starts, reference.row_starts);
+    }
+
+    #[test]
+    fn page_cow_reconciles_large_sibling_set_without_detaching_unrelated_pages() {
+        let mut lines = vec![(true, 0, "D:\\".into())];
+        for i in 0..40_000 {
+            lines.push((true, 1, format!("branch-{i:05}")));
+        }
+        let mut tree = Tree::from_owned_lines(lines).unwrap();
+        let original = tree.clone();
+        let root = tree.root.unwrap();
+        let target = tree.find_path("D:\\branch-20000").unwrap();
+        tree.items.set_expanded(target, false);
+        assert!(tree.same_membership(&original));
+        assert!(tree.items.same_topology(&original.items));
+        assert_eq!(
+            tree.items.shared_pages(&original.items) + 1,
+            tree.items.page_count()
+        );
+        let mut names = (0..40_000)
+            .filter(|&i| i != 20000)
+            .map(|i| format!("branch-{i:05}"))
+            .collect::<Vec<_>>();
+        names.insert(20000, "branch-20000-new".into());
+        assert!(tree.reconcile_children(root, names).unwrap());
+        assert!(!tree.same_membership(&original));
+        assert!(tree.items.shared_pages(&original.items) >= original.items.page_count() - 4);
+        assert!(original.is_live(target));
+        assert!(!tree.is_live(target));
+        assert!(tree.find_path("D:\\branch-20000-new").is_some());
+        assert!(original.find_path("D:\\branch-20000-new").is_none());
     }
 
     #[test]

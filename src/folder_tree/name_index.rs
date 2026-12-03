@@ -1,6 +1,6 @@
 //! Optional bounded substring candidate index. Exact matching remains the
 //! caller's existing Unicode-aware search; hash collisions only add work.
-use super::{Item, Tree};
+use super::Tree;
 use std::{
     sync::{
         Arc, Mutex, Weak,
@@ -15,7 +15,8 @@ const MAX_BYTES: usize = 24 * 1024 * 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug)]
 pub struct NameIndex {
-    items: Weak<Vec<Item>>,
+    items: Weak<()>,
+    root: Option<usize>,
     removed: Weak<Vec<bool>>,
     // None means deliberately omitted: never interpret a saturated gram as empty.
     buckets: Vec<Option<Vec<u32>>>,
@@ -48,10 +49,14 @@ impl NameIndex {
             let name = tree.items[i].name.as_ref();
             let unicode;
             let name = if name.is_ascii() {
-                lower.clear();
-                lower.push_str(name);
-                lower.make_ascii_lowercase();
-                lower.as_str()
+                if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lower.clear();
+                    lower.push_str(name);
+                    lower.make_ascii_lowercase();
+                    lower.as_str()
+                } else {
+                    name
+                }
             } else {
                 unicode = name.to_lowercase();
                 unicode.as_str()
@@ -78,13 +83,15 @@ impl NameIndex {
             return None;
         }
         Some(Self {
-            items: Arc::downgrade(&tree.items.0),
+            items: Arc::downgrade(&tree.items.topology),
+            root: tree.root,
             removed: Arc::downgrade(&tree.removed.0),
             buckets,
         })
     }
     pub fn matches_model(&self, tree: &Tree) -> bool {
-        self.items.as_ptr() == Arc::as_ptr(&tree.items.0)
+        self.root == tree.root
+            && self.items.as_ptr() == Arc::as_ptr(&tree.items.topology)
             && self.removed.as_ptr() == Arc::as_ptr(&tree.removed.0)
             && self.items.strong_count() > 0
             && self.removed.strong_count() > 0
@@ -111,7 +118,8 @@ impl NameIndex {
 pub struct NameIndexJob {
     cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Arc<NameIndex>>>>,
-    items: Weak<Vec<Item>>,
+    items: Weak<()>,
+    root: Option<usize>,
     removed: Weak<Vec<bool>>,
 }
 impl Drop for NameIndexJob {
@@ -135,7 +143,8 @@ impl NameIndexJob {
         let job = Arc::new(Self {
             cancel: cancel.clone(),
             result: result.clone(),
-            items: Arc::downgrade(&tree.items.0),
+            items: Arc::downgrade(&tree.items.topology),
+            root: tree.root,
             removed: Arc::downgrade(&tree.removed.0),
         });
         let snapshot = tree.clone();
@@ -163,7 +172,8 @@ impl NameIndexJob {
         Some(job)
     }
     pub fn matches_model(&self, tree: &Tree) -> bool {
-        self.items.as_ptr() == Arc::as_ptr(&tree.items.0)
+        self.root == tree.root
+            && self.items.as_ptr() == Arc::as_ptr(&tree.items.topology)
             && self.removed.as_ptr() == Arc::as_ptr(&tree.removed.0)
     }
     pub fn ready(&self, tree: &Tree) -> Option<Arc<NameIndex>> {
@@ -307,6 +317,12 @@ mod tests {
             assert_eq!(found, expected, "{query}");
         }
         let root = tree.root.unwrap();
+        let snapshot = tree.clone();
+        tree.set_expanded(root, false, false);
+        assert!(index.matches_model(&tree));
+        assert!(tree.same_membership(&snapshot));
+        tree.set_expanded(root, true, false);
+        assert!(index.matches_model(&tree));
         tree.add_child(root, "new needle");
         assert!(!index.matches_model(&tree));
         cancel.store(true, Ordering::Relaxed);

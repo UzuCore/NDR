@@ -939,23 +939,20 @@ fn decode_payload(
     let (tree, identity) = validate_topology(&mut data, root, options, cancel)?;
     finish_decoded(data, tree, identity, root, proof_ids_validated, cancel)
 }
-fn validate_topology(
-    data: &mut Disk,
+fn validate_header(
+    data: &Disk,
     root: &Path,
     options: &ScanOptions,
     cancel: &AtomicBool,
-) -> Option<(Tree, Option<folder_journal::Identity>)> {
-    if data.legacy_privileged_index || cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    if data.version != VERSION
+) -> Option<Option<folder_journal::Identity>> {
+    if data.legacy_privileged_index
+        || cancel.load(Ordering::Relaxed)
+        || data.version != VERSION
         || data.root != root
         || data.serial != crate::native::volume_serial(root)
         || data.show_hidden != options.show_hidden
         || data.excluded != rules(options)
         || data.max_level != options.max_level
-        || data.lines.is_empty()
-        || data.lines.len() > MAX_NODES
         || data.known.len() > MAX_COVERED_PARENTS
         || data.stamps.len() > MAX_PARENTS
     {
@@ -965,30 +962,34 @@ fn validate_topology(
     if data.root_identity.is_some() && data.root_identity != identity {
         return None;
     }
-    if data.lines[0].1 != 0 || Path::new(&data.lines[0].2) != root {
-        return None;
+    Some(identity)
+}
+fn valid_cache_name(root: &Path, i: usize, level: usize, name: &str) -> bool {
+    if i == 0 {
+        level == 0 && Path::new(name) == root
+    } else {
+        level > 0
+            && level <= 99
+            && !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['\\', '/', ':', '\0'])
     }
-    for (_, level, name) in data.lines.iter().skip(1) {
-        if *level == 0
-            || *level > 99
-            || name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.contains(['\\', '/', ':', '\0'])
-        {
-            return None;
-        }
-    }
-    if data.known.iter().any(|&i| i >= data.lines.len())
+}
+fn validate_coverage(
+    data: &Disk,
+    tree: &Tree,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+) -> Option<()> {
+    if data.known.len() > MAX_COVERED_PARENTS
+        || data.stamps.len() > MAX_PARENTS
+        || data.known.iter().any(|&i| i >= tree.items.len())
         || !data.known.windows(2).all(|w| w[0] < w[1])
     {
         return None;
     }
-    let tree = Tree::from_cache_lines(std::mem::take(&mut data.lines))?;
     if data.complete {
-        // The coverage IDs were already checked for strict increasing
-        // order. Compare the two streams exactly, without allocating a
-        // hash table that a complete model would immediately discard.
         let expected = (0..tree.items.len()).filter(|&i| {
             tree.is_live(i)
                 && options
@@ -999,9 +1000,27 @@ fn validate_topology(
             return None;
         }
     }
-    if cancel.load(Ordering::Relaxed) {
+    (!cancel.load(Ordering::Relaxed)).then_some(())
+}
+fn validate_topology(
+    data: &mut Disk,
+    root: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+) -> Option<(Tree, Option<folder_journal::Identity>)> {
+    let identity = validate_header(data, root, options, cancel)?;
+    if data.lines.is_empty()
+        || data.lines.len() > MAX_NODES
+        || data
+            .lines
+            .iter()
+            .enumerate()
+            .any(|(i, (_, level, name))| !valid_cache_name(root, i, *level, name))
+    {
         return None;
     }
+    let tree = Tree::from_cache_lines(std::mem::take(&mut data.lines))?;
+    validate_coverage(data, &tree, options, cancel)?;
     Some((tree, identity))
 }
 fn finish_decoded(
@@ -1519,7 +1538,7 @@ fn reconcile_covered_paths(
                     state.record(path, stamp);
                     if let Some(known) = partial.as_mut() {
                         for n in before..tree.items.len() {
-                            tree.items[n].expanded = false;
+                            tree.items.set_expanded(n, false);
                         }
                         known.insert(i);
                     } else if tree.items.len() > before {
@@ -1635,8 +1654,8 @@ pub fn refresh(
     state.root_identity = identity;
     // New branches should not open dozens of rows or disturb the viewport.
     if tree.items.len() > before {
-        for item in &mut tree.items[before..] {
-            item.expanded = false;
+        for i in before..tree.items.len() {
+            tree.items.set_expanded(i, false);
         }
         tree.assign_rows();
     }
@@ -1748,8 +1767,8 @@ pub fn refresh_subtree(
     state.root_identity = identity;
     // Retain existing expansion, and do not open every newly found branch.
     if tree.items.len() > before {
-        for item in &mut tree.items[before..] {
-            item.expanded = false;
+        for i in before..tree.items.len() {
+            tree.items.set_expanded(i, false);
         }
         tree.assign_rows();
     }
@@ -1880,10 +1899,9 @@ fn build_fresh_mode(
         tree.expand_all();
     } else {
         let mut changed = false;
-        for item in &mut tree.items {
-            let next = item.level <= 3;
-            changed |= item.expanded != next;
-            item.expanded = next;
+        for i in 0..tree.items.len() {
+            let next = tree.items[i].level <= 3;
+            changed |= tree.items.set_expanded(i, next);
         }
         if changed {
             tree.assign_rows();

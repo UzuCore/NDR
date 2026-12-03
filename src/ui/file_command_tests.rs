@@ -4672,7 +4672,7 @@ fn f10_close_and_reopen_keeps_running_index_and_user_expansion() {
         form.expand(item, false, false);
         (
             Arc::clone(&form.scan.as_ref().unwrap().cancel),
-            form.tree.items.as_ptr(),
+            form.tree.items.storage_id(),
         )
     };
     app.answer_dialog(DialogResult::FolderTree(None), &ctx);
@@ -4683,7 +4683,7 @@ fn f10_close_and_reopen_keeps_running_index_and_user_expansion() {
             panic!("F10")
         };
         assert!(Arc::ptr_eq(&flag, &form.scan.as_ref().unwrap().cancel));
-        assert_eq!(form.tree.items.as_ptr(), ptr);
+        assert_eq!(form.tree.items.storage_id(), ptr);
         assert_eq!(Path::new(&form.address), selected);
         let item = form.tree.find_path(&other.to_string_lossy()).unwrap();
         assert!(!form.tree.items[item].expanded);

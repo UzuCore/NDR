@@ -662,11 +662,19 @@ impl Drop for AutoRead {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+#[derive(Clone, Copy, Debug)]
+struct BranchRetry {
+    failures: u8,
+    due: Option<Instant>,
+}
 #[derive(Default)]
 struct AutoRefresh {
     monitor: Option<BranchWatch>,
     read: Option<AutoRead>,
     recursive: HashSet<PathBuf>,
+    // Failed enumeration is not evidence of deletion. Retry individual
+    // paths with bounded backoff instead of losing them until a full scan.
+    retry: HashMap<PathBuf, BranchRetry>,
     finishing_complete: bool,
     // One bounded dirty queue, plus a replaceable viewport queue. Rapid
     // scrolling never queues a recursive disk traversal.
@@ -681,18 +689,47 @@ struct AutoRefresh {
     continuous_warm: bool,
 }
 impl AutoRefresh {
-    fn queue_dirty(&mut self, path: PathBuf) {
+    fn queue_dirty(&mut self, path: PathBuf) -> bool {
         if self.dirty.contains(&path) {
-            return;
+            return true;
         }
         if self.dirty.len() >= AUTO_DIRTY_LIMIT {
-            // Overflow does not imply any folder disappeared. Revalidate
-            // the working view instead of replacing the entire tree.
-            self.dirty.clear();
+            // Retain already queued notifications and recursive work. An
+            // overflow schedules a bounded working-view audit, not a full
+            // scan and not the loss of every earlier pending change.
             self.visible = self.demand.iter().cloned().collect();
             self.view_due = Some(Instant::now() + AUTO_DEBOUNCE);
+            self.next_audit = Some(Instant::now());
+            if let Some(retry) = self.retry.get_mut(&path) {
+                retry.due = Some(Instant::now() + Duration::from_secs(1));
+            }
+            return false;
         }
         self.dirty.push_back(path);
+        true
+    }
+    fn note_failure(&mut self, path: PathBuf, now: Instant) -> bool {
+        if self.retry.len() >= AUTO_DIRTY_LIMIT && !self.retry.contains_key(&path) {
+            return false;
+        }
+        let entry = self.retry.entry(path).or_insert(BranchRetry {
+            failures: 0,
+            due: None,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        let seconds = (1u64 << u32::from(entry.failures.saturating_sub(1).min(5))).min(30);
+        entry.due = Some(now + Duration::from_secs(seconds));
+        entry.failures == 1
+    }
+    fn due_retries(&self, now: Instant) -> Vec<PathBuf> {
+        self.retry
+            .iter()
+            .filter(|(_, r)| r.due.is_some_and(|due| due <= now))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+    fn next_retry(&self) -> Option<Instant> {
+        self.retry.values().filter_map(|r| r.due).min()
     }
     fn cancel_read(&mut self) {
         if let Some(read) = self.read.take() {
@@ -706,9 +743,15 @@ impl AutoRefresh {
     }
     fn park(&mut self) -> ParkedRefresh {
         self.cancel_read();
+        // A parked view retains pending paths, but reopens with a fresh
+        // provider session rather than inheriting its retry delay.
+        let mut overflow = false;
+        for path in std::mem::take(&mut self.retry).into_keys() {
+            overflow |= !self.queue_dirty(path);
+        }
         let monitor = self.monitor.take();
         let dirty = std::mem::take(&mut self.dirty);
-        let resync = monitor.is_none();
+        let resync = monitor.is_none() || overflow;
         let mut parked = ParkedRefresh {
             monitor,
             dirty,
@@ -946,6 +989,7 @@ pub(super) struct FolderTreeForm {
     pub favorites_open: bool,
     /// TfSearchFolder (Ctrl+F, tbSearchClick 0x42621c).
     pub search: Option<SearchFolder>,
+    closed_name_index: Option<Arc<folder_tree::NameIndexJob>>,
     /// First visible drive; independent of the selected drive and local to
     /// this dialog rather than a context-wide persisted scroll offset.
     pub top_drive: usize,
@@ -1049,7 +1093,9 @@ fn normalized_query(query: &str) -> String {
 }
 const QUICK_FIND_SETTLE: Duration = Duration::from_millis(450);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
-const SEARCH_FRAME_BUDGET: Duration = Duration::from_millis(3);
+// Leave a margin for scheduling and result-row formatting. OS preemption
+// can still exceed the wall-clock budget, so this is cooperative only.
+const SEARCH_FRAME_BUDGET: Duration = Duration::from_micros(2400);
 const SEARCH_FRAME_NODES: usize = 4096;
 // The popup searches an immutable model. Bound elapsed time as before,
 // but avoid imposing a 4096-item-per-refresh-rate ceiling on cheap names.
@@ -1083,6 +1129,13 @@ impl SearchFolder {
     fn schedule(&mut self, tree: &Tree, now: Instant, immediate: bool) {
         let query = normalized_query(&self.query);
         let model_changed = std::mem::take(&mut self.model_changed);
+        if self
+            .name_index
+            .as_ref()
+            .is_some_and(|job| !job.matches_model(tree))
+        {
+            self.name_index = None;
+        }
         if query == self.active_query {
             if immediate {
                 if self.work.is_some() {
@@ -1118,13 +1171,6 @@ impl SearchFolder {
         } else {
             vec![self.active_query.clone()]
         };
-        if self
-            .name_index
-            .as_ref()
-            .is_some_and(|job| !job.matches_model(tree))
-        {
-            self.name_index = None;
-        }
         let indexed = if path_mode || narrow {
             None
         } else {
@@ -1231,7 +1277,7 @@ impl SearchFolder {
                     }
                 }
             }
-            if visited % 16 == 0 && started.elapsed() >= budget {
+            if visited % 8 == 0 && started.elapsed() >= budget {
                 break;
             }
         }
@@ -1244,7 +1290,7 @@ impl SearchFolder {
         // Node IDs and matches belong to the previous immutable model.
         // Keep the user's query, but never accept a stale row index.
         self.model_changed = true;
-        self.name_index = None;
+        // schedule() checks topology identity before reusing the index.
         self.active_query.clear();
         self.work = None;
         self.due = None;
@@ -1444,6 +1490,7 @@ impl FolderTreeForm {
             favorites: vec![],
             favorites_open: false,
             search: None,
+            closed_name_index: None,
             top_drive: 0,
             folder_icon: None,
             drive_icons: vec![],
@@ -1629,6 +1676,7 @@ impl FolderTreeForm {
             return;
         }
         self.stash_tree();
+        self.closed_name_index = None;
         self.drive = root.clone();
         self.preserve_initial_view = false;
         self.disk_hint = false;
@@ -2042,11 +2090,10 @@ impl FolderTreeForm {
                             dirty |= tree.expand_all();
                         } else if !save_state {
                             let mut changed = false;
-                            for (i, item) in tree.items.iter_mut().enumerate() {
-                                let expanded = item.level <= 3
+                            for i in 0..tree.items.len() {
+                                let expanded = tree.items[i].level <= 3
                                     && partial.as_ref().is_none_or(|set| set.contains(&i));
-                                changed |= item.expanded != expanded;
-                                item.expanded = expanded;
+                                changed |= tree.items.set_expanded(i, expanded);
                             }
                             if changed {
                                 tree.assign_rows();
@@ -2863,7 +2910,7 @@ impl FolderTreeForm {
                     self.tree.remove(item);
                     if let (Some(parent), false) = (parent, result.is_empty()) {
                         if let Some(added) = self.tree.graft(parent, &result) {
-                            self.tree.items[added].expanded = true;
+                            self.tree.items.set_expanded(added, true);
                             if let Some(known) = &mut self.partial {
                                 let mut at = Some(added);
                                 let level = self.tree.items[added].level;
@@ -3274,8 +3321,13 @@ impl FolderTreeForm {
         self.clear_quick_find();
         self.favorites_open = false;
         if self.search.is_none() {
+            let name_index = self
+                .closed_name_index
+                .take()
+                .filter(|job| job.matches_model(&self.tree));
             self.search = Some(SearchFolder {
                 first_frame: true,
+                name_index,
                 ..Default::default()
             });
         }
@@ -3297,7 +3349,7 @@ impl FolderTreeForm {
     }
     fn select_search_result(&mut self, path: &str) {
         if self.scan.is_some() {
-            self.search = None;
+            self.close_search();
             self.set_path(path);
             // A verified live selection is already usable. A decoded hint
             // instead gets its own bounded, fresh ancestor validation.
@@ -3319,7 +3371,11 @@ impl FolderTreeForm {
     fn close_search(&mut self) {
         // A read-only popup owns no filesystem scan. Existing F5/expansion
         // or explicitly requested coverage work may finish independently.
-        self.search = None;
+        if let Some(search) = self.search.take() {
+            self.closed_name_index = search
+                .name_index
+                .filter(|job| job.matches_model(&self.tree));
+        }
     }
     fn unknown_children(&self, i: usize) -> bool {
         self.partial
@@ -3361,7 +3417,7 @@ impl FolderTreeForm {
             // Newly discovered siblings are not recursively scheduled.
             // Their own direct child lists are read on demand.
             for i in before..self.tree.items.len() {
-                self.tree.items[i].expanded = false;
+                self.tree.items.set_expanded(i, false);
             }
             known.insert(parent)
         } else {
@@ -3699,9 +3755,10 @@ impl FolderTreeForm {
                             .is_none_or(|d| d == 0 || item.level < d)
                     {
                         let path = PathBuf::from(self.tree.full_path(i));
-                        if self.auto.recursive.len() < AUTO_DIRTY_LIMIT {
-                            self.auto.recursive.insert(path.clone());
-                            self.auto.queue_dirty(path);
+                        if self.auto.recursive.len() < AUTO_DIRTY_LIMIT
+                            && self.auto.queue_dirty(path.clone())
+                        {
+                            self.auto.recursive.insert(path);
                         }
                     }
                 }
@@ -3770,6 +3827,62 @@ impl FolderTreeForm {
         }
         changed
     }
+    fn finish_auto_read(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mut observations: Vec<BranchObservation>,
+        now: Instant,
+    ) -> bool {
+        // If a parent changed while the worker was running, do not briefly
+        // publish an obsolete child's listing (including a same-name replacement).
+        let superseded: HashSet<_> = paths
+            .iter()
+            .filter(|p| self.auto.dirty.iter().any(|new| p.starts_with(new)))
+            .cloned()
+            .collect();
+        observations.retain(|o| !superseded.contains(&o.path));
+        let successful: HashSet<_> = observations.iter().map(|o| o.path.clone()).collect();
+        for path in paths {
+            if superseded.contains(&path) {
+                self.auto.queue_dirty(path);
+                continue;
+            }
+            if successful.contains(&path) {
+                self.auto.retry.remove(&path);
+                continue;
+            }
+            if self.auto_parent(&path).is_none() {
+                self.auto.retry.remove(&path);
+                self.auto.recursive.remove(&path);
+                continue;
+            }
+            let first = self.auto.note_failure(path.clone(), now);
+            // The parent's complete observation, not an error from the
+            // child, decides whether the child was actually removed.
+            if first {
+                if let Some(parent) = path.parent().filter(|p| self.auto_parent(p).is_some()) {
+                    if !successful.contains(parent) && !self.auto.retry.contains_key(parent) {
+                        self.auto.queue_dirty(parent.to_owned());
+                    }
+                }
+            }
+        }
+        let changed = self.apply_auto_observations(observations);
+        if changed {
+            let stale: Vec<_> = self
+                .auto
+                .recursive
+                .iter()
+                .filter(|p| self.auto_parent(p).is_none())
+                .cloned()
+                .collect();
+            for path in stale {
+                self.auto.recursive.remove(&path);
+                self.auto.retry.remove(&path);
+            }
+        }
+        changed
+    }
     fn update_branch(&mut self, ctx: &egui::Context) {
         if self.wake.is_none() || self.drive.is_empty() {
             return;
@@ -3810,17 +3923,28 @@ impl FolderTreeForm {
         if let Some(batch) = batch {
             if batch.resync {
                 self.auto.continuous_warm = false;
+                self.auto.cancel_read();
                 self.auto.invalidate_view();
                 self.auto.next_audit = Some(now);
             } else {
-                for relative in batch.parents {
+                let mut parents: Vec<_> = batch.parents.into_iter().collect();
+                parents.sort_unstable_by(|a, b| {
+                    a.components()
+                        .count()
+                        .cmp(&b.components().count())
+                        .then_with(|| a.cmp(b))
+                });
+                for relative in parents {
                     let path = root.join(relative);
                     if self.auto_parent(&path).is_some() {
                         // Expire earlier observations even if an older
                         // worker is still running. A subsequent read is
                         // queued after that worker drains.
                         self.observed.remove(&path);
-                        self.auto.queue_dirty(path);
+                        self.auto.retry.remove(&path);
+                        if !self.auto.queue_dirty(path) {
+                            self.auto.cancel_read();
+                        }
                     }
                 }
             }
@@ -3828,16 +3952,35 @@ impl FolderTreeForm {
         if let Some(read) = self.auto.read.as_ref() {
             match read.receiver.try_recv() {
                 Ok(observations) => {
-                    self.auto.read = None;
-                    if self.apply_auto_observations(observations) {
+                    let read = self.auto.read.take().unwrap();
+                    if self.finish_auto_read(read.paths.clone(), observations, now) {
                         ctx.request_repaint();
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.auto.read = None;
+                    let read = self.auto.read.take().unwrap();
+                    self.finish_auto_read(read.paths.clone(), Vec::new(), now);
                 }
                 Err(mpsc::TryRecvError::Empty) => return,
             }
+        }
+        for path in self.auto.due_retries(now) {
+            if self.auto_parent(&path).is_none() {
+                self.auto.retry.remove(&path);
+                self.auto.recursive.remove(&path);
+                continue;
+            }
+            let queued = self.auto.queue_dirty(path.clone());
+            if let Some(retry) = self.auto.retry.get_mut(&path) {
+                retry.due = if queued {
+                    None
+                } else {
+                    Some(now + Duration::from_secs(1))
+                };
+            }
+        }
+        if let Some(due) = self.auto.next_retry() {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
         }
         let view = (
             self.focused,
@@ -3925,7 +4068,19 @@ impl FolderTreeForm {
             let Some((path, dirty)) = next else {
                 break;
             };
-            if self.auto_parent(&path).is_some() && !work.iter().any(|(p, _)| p == &path) {
+            if self.auto_parent(&path).is_none() {
+                self.auto.retry.remove(&path);
+                self.auto.recursive.remove(&path);
+                continue;
+            }
+            if (dirty
+                || self
+                    .auto
+                    .retry
+                    .get(&path)
+                    .is_none_or(|r| r.due.is_none_or(|due| due <= now)))
+                && !work.iter().any(|(p, _)| p == &path)
+            {
                 work.push((path, dirty));
             }
         }
@@ -4666,7 +4821,9 @@ impl FolderTreeForm {
         let end = base.saturating_add(levels);
         let mut at = Some(item);
         while let Some(i) = at {
-            self.tree.items[i].expanded = self.tree.items[i].level < end;
+            self.tree
+                .items
+                .set_expanded(i, self.tree.items[i].level < end);
             at = self
                 .tree
                 .next_any(i)
@@ -8376,7 +8533,7 @@ mod tests {
         form.top_row = 10;
         form.scroll_x = 17.;
         form.reveal_focus = false;
-        let old = form.tree.items.as_ptr();
+        let old = form.tree.items.storage_id();
         let old_rows = form.tree.row_starts.clone();
         fs::create_dir_all(drive.join("z-new/leaf")).unwrap();
         form.request_manual_refresh(ManualRefreshKind::Full);
@@ -8385,7 +8542,7 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.preview_ready && !s.incremental_refresh)
         );
-        assert_eq!(form.tree.items.as_ptr(), old);
+        assert_eq!(form.tree.items.storage_id(), old);
         assert_eq!(form.tree.row_starts, old_rows);
         let newer = drive.join("branch-14/child");
         let next = form.tree.find_path(&newer.to_string_lossy()).unwrap();
@@ -8445,7 +8602,7 @@ mod tests {
             .into_owned();
         let address = form.address.clone();
         let lines = form.tree.to_lines();
-        let ptr = form.tree.items.as_ptr();
+        let ptr = form.tree.items.storage_id();
         form.persistent.cursor = None; // deterministic no-journal fallback
         form.refresh_incremental();
         assert!(form.scan.as_ref().unwrap().incremental_refresh);
@@ -8453,7 +8610,7 @@ mod tests {
         assert_eq!(form.persistent.stats.enumerated, 0);
         assert_eq!(form.persistent.stats.changed, 0);
         assert_eq!(
-            form.tree.items.as_ptr(),
+            form.tree.items.storage_id(),
             ptr,
             "unchanged model was replaced"
         );
@@ -8636,11 +8793,11 @@ mod tests {
                 .map(|s| serde_json::to_vec(s).unwrap()),
             outside_stamp
         );
-        let ptr = form.tree.items.as_ptr();
+        let ptr = form.tree.items.storage_id();
         let lines = form.tree.to_lines();
         form.refresh_scope(Some(scope.clone()));
         wait_scan(&mut form);
-        assert_eq!(form.tree.items.as_ptr(), ptr);
+        assert_eq!(form.tree.items.storage_id(), ptr);
         assert_eq!(form.tree.to_lines(), lines);
         assert_eq!(form.persistent.stats.enumerated, 0);
         assert_eq!(form.persistent.cursor, cursor);
@@ -9965,7 +10122,7 @@ mod tests {
         );
         let before = form.tree.to_lines();
         let coverage = form.partial.clone();
-        let ptr = form.tree.items.as_ptr();
+        let ptr = form.tree.items.storage_id();
         let stats = form.persistent.stats;
         let selected = form.focused;
         let address = form.address.clone();
@@ -9987,7 +10144,7 @@ mod tests {
             form.close_search();
             assert!(form.scan.is_none());
         }
-        assert_eq!(form.tree.items.as_ptr(), ptr);
+        assert_eq!(form.tree.items.storage_id(), ptr);
         assert_eq!(form.tree.to_lines(), before);
         assert_eq!(form.partial, coverage);
         assert_eq!(form.focused, selected);
@@ -10055,6 +10212,55 @@ mod tests {
         assert!(tree_command_enabled(&form, "rename"));
         drop(form);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "explicit warm F10 model publication benchmark"]
+    fn f10_large_warm_model_reopen_benchmark() {
+        let owned = owned_root("large-warm-model");
+        let drive = owned.join("drive");
+        let profile = owned.join("profile");
+        fs::create_dir_all(&drive).unwrap();
+        let mut lines = Vec::with_capacity(200_001);
+        lines.push((true, 0, drive.to_string_lossy().into_owned()));
+        for i in 0..100_000 {
+            lines.push((true, 1, format!("branch-{i:06}")));
+            lines.push((false, 2, "child".into()));
+        }
+        let mut seed = new_form(&drive, &profile);
+        seed.main_window = true;
+        seed.tree = Tree::from_owned_lines(lines).unwrap();
+        seed.cache_file = Some(folder_tree::cache_file(
+            &seed.tree_folder,
+            &drive,
+            native::volume_serial(&drive),
+            &seed.options,
+        ));
+        seed.persistent = PersistentState::begin(&drive, &AtomicBool::new(false));
+        seed.focus(seed.tree.root, 0);
+        let nodes = seed.tree.count();
+        let mut snapshot = seed.take_warm().unwrap();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut form = new_form(&drive, &profile);
+            form.main_window = true;
+            form.warm.insert(snapshot);
+            let started = Instant::now();
+            form.start_scan_cached(None, Some(drive.to_string_lossy().into_owned()), true);
+            wait_scan(&mut form);
+            times.push(started.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(form.tree.count(), nodes);
+            assert!(form.scan.is_none());
+            form.cancel_validation();
+            snapshot = form.take_warm().unwrap();
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "F10_WARM_REOPEN nodes={nodes} median_ms={:.3} max_ms={:.3}",
+            times[2], times[4]
+        );
+        drop(snapshot);
+        fs::remove_dir_all(owned).unwrap();
     }
 
     #[test]
@@ -10187,10 +10393,10 @@ mod tests {
         form.expand(b, false, false);
         // Expansion may detach the live copy from its shared worker
         // snapshot. The unchanged audit must keep this current allocation.
-        let pointer = form.tree.items.as_ptr();
+        let pointer = form.tree.items.storage_id();
         wait_scan(&mut form);
         assert!(!form.disk_hint && !form.restoring_disk && form.partial.is_none());
-        assert_eq!(form.tree.items.as_ptr(), pointer);
+        assert_eq!(form.tree.items.storage_id(), pointer);
         assert!(!form.tree.items[b].expanded);
         assert_eq!(Path::new(&form.address), selected);
         assert!(form.validation.is_none());
@@ -10723,7 +10929,7 @@ mod tests {
             wait_validation(&mut form);
             assert!(form.search.is_none() && form.partial.is_none());
             assert!(form.tree.find_path(&target.to_string_lossy()).is_some());
-            let ptr = form.tree.items.as_ptr();
+            let ptr = form.tree.items.storage_id();
             form.open_search();
             assert!(form.scan.is_none());
             let search = form.search.as_mut().unwrap();
@@ -10732,7 +10938,7 @@ mod tests {
             assert_eq!(search.results.len(), 1);
             assert_eq!(Path::new(&search.results[0]), target);
             form.close_search();
-            assert_eq!(form.tree.items.as_ptr(), ptr);
+            assert_eq!(form.tree.items.storage_id(), ptr);
             drop(form);
             fs::remove_dir_all(owned).unwrap();
         }
@@ -10887,7 +11093,7 @@ mod tests {
                 );
             }
             // A no-op F5 leaves the committed model and search rows intact.
-            let ptr = form.tree.items.as_ptr();
+            let ptr = form.tree.items.storage_id();
             let results = search.results.clone();
             paint(&mut form, vec![key(egui::Key::F5, true)]);
             assert!(form.scan.as_ref().is_some_and(|s| s.incremental_refresh));
@@ -10898,7 +11104,7 @@ mod tests {
                 paint(&mut form, vec![]);
                 thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(form.tree.items.as_ptr(), ptr);
+            assert_eq!(form.tree.items.storage_id(), ptr);
             assert_eq!(form.search.as_ref().unwrap().results, results);
             assert_eq!(form.search.as_ref().unwrap().query, "needle");
             assert!(form.manual_refresh.is_some_and(|r| {
@@ -11003,6 +11209,91 @@ mod tests {
     }
 
     #[test]
+    fn f10_auto_superseded_results_and_failed_branch_retry_keep_live_tree() {
+        let owned = owned_root("auto-retry-newer-notification");
+        let drive = owned.join("drive");
+        let profile = owned.join("profile");
+        let branch = drive.join("branch");
+        fs::create_dir_all(branch.join("old")).unwrap();
+        let mut form = new_form(&drive, &profile);
+        form.tree =
+            folder_tree::build_checked(&drive, &form.options, &AtomicBool::new(false), &mut |_| {})
+                .unwrap();
+        let now = Instant::now();
+        form.auto.queue_dirty(drive.clone());
+        let obsolete = BranchObservation {
+            path: branch.clone(),
+            names: vec!["obsolete".into()],
+            stamp: None,
+            at: now,
+        };
+        assert!(!form.finish_auto_read(vec![branch.clone()], vec![obsolete], now));
+        assert!(
+            form.tree
+                .find_path(&branch.join("old").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            form.tree
+                .find_path(&branch.join("obsolete").to_string_lossy())
+                .is_none()
+        );
+        assert!(form.auto.dirty.contains(&branch));
+        form.auto.dirty.clear();
+        assert!(!form.finish_auto_read(vec![branch.clone()], Vec::new(), now));
+        assert!(
+            form.tree
+                .find_path(&branch.join("old").to_string_lossy())
+                .is_some()
+        );
+        assert!(form.auto.due_retries(now).is_empty());
+        assert_eq!(
+            form.auto.due_retries(now + Duration::from_secs(1)),
+            vec![branch.clone()]
+        );
+        assert!(form.auto.dirty.contains(&drive));
+        form.auto.dirty.clear();
+        assert!(!form.finish_auto_read(
+            vec![branch.clone()],
+            Vec::new(),
+            now + Duration::from_secs(1)
+        ));
+        assert!(
+            form.auto
+                .due_retries(now + Duration::from_secs(2))
+                .is_empty()
+        );
+        assert_eq!(
+            form.auto.due_retries(now + Duration::from_secs(3)),
+            vec![branch.clone()]
+        );
+        let current = BranchObservation {
+            path: branch.clone(),
+            names: vec!["new".into()],
+            stamp: None,
+            at: now + Duration::from_secs(3),
+        };
+        assert!(form.finish_auto_read(
+            vec![branch.clone()],
+            vec![current],
+            now + Duration::from_secs(3)
+        ));
+        assert!(!form.auto.retry.contains_key(&branch));
+        assert!(
+            form.tree
+                .find_path(&branch.join("new").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            form.tree
+                .find_path(&branch.join("old").to_string_lossy())
+                .is_none()
+        );
+        drop(form);
+        fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
     fn f10_auto_queue_overflow_revalidates_view_without_full_scan() {
         let mut auto = AutoRefresh::default();
         auto.demand = vec![PathBuf::from("visible")];
@@ -11010,6 +11301,11 @@ mod tests {
             auto.queue_dirty(PathBuf::from(format!("branch-{i}")));
         }
         assert!(auto.dirty.len() <= AUTO_DIRTY_LIMIT);
+        assert_eq!(
+            auto.dirty.front(),
+            Some(&PathBuf::from("branch-0")),
+            "overflow must not discard earlier work"
+        );
         assert_eq!(auto.visible.front(), Some(&PathBuf::from("visible")));
         let mut inbox = ChangeInbox::default();
         for i in 0..=AUTO_DIRTY_LIMIT {

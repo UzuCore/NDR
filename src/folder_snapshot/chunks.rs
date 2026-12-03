@@ -376,6 +376,19 @@ impl<'a> PayloadReader<'a> {
     pub(super) fn len(&self) -> usize {
         self.len
     }
+    pub(super) fn read_name(&mut self, len: usize) -> Option<Arc<str>> {
+        let start = usize::try_from(self.current.position()).ok()?;
+        let end = start.checked_add(len)?;
+        if let Some(bytes) = self.current.get_ref().get(start..end) {
+            let name: Arc<str> = Arc::from(std::str::from_utf8(bytes).ok()?);
+            self.current.set_position(end as u64);
+            return Some(name);
+        }
+        // Only a name crossing a chunk boundary needs a temporary buffer.
+        let mut bytes = vec![0; len];
+        self.read_exact(&mut bytes).ok()?;
+        Some(Arc::from(std::str::from_utf8(&bytes).ok()?))
+    }
     pub(super) fn finish_crc(mut self) -> Option<()> {
         let mut expected = [0; 4];
         self.read_exact(&mut expected).ok()?;
