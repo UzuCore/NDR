@@ -245,6 +245,99 @@ impl PageWireCache {
     }
 }
 
+// Cache the stable child-membership body, not the changing preorder ID
+// or parent metadata. Small/empty lists use the packed streaming path.
+// Weak identities prevent address reuse and do not retain old child lists.
+const MAX_PROOF_WIRE: usize = 2 * 1024 * 1024;
+const MAX_PROOF_WIRE_ENTRIES: usize = 4096;
+struct ProofWireEntry {
+    source: std::sync::Weak<Vec<(String, u32)>>,
+    bytes: Vec<u8>,
+}
+#[derive(Default)]
+pub(super) struct ProofWireCache {
+    root: PathBuf,
+    entries: HashMap<usize, ProofWireEntry>,
+    bytes: usize,
+    #[cfg(test)]
+    built: usize,
+    #[cfg(test)]
+    reused: usize,
+}
+impl ProofWireCache {
+    fn begin(&mut self, root: &Path) {
+        if self.root != root {
+            self.entries.clear();
+            self.root = root.to_owned();
+        } else {
+            self.entries
+                .retain(|_, entry| entry.source.strong_count() != 0);
+        }
+        self.bytes = self
+            .entries
+            .values()
+            .map(|entry| entry.bytes.capacity())
+            .sum();
+        #[cfg(test)]
+        {
+            self.built = 0;
+            self.reused = 0;
+        }
+    }
+
+    fn child_bytes(&mut self, children: &Arc<Vec<(String, u32)>>) -> Option<&[u8]> {
+        if children.len() < 4 || children.len() > MAX_NODES {
+            return None;
+        }
+        let key = Arc::as_ptr(children) as usize;
+        if self.entries.contains_key(&key) {
+            // A matching allocation is immutable while a weak identity
+            // exists: Arc::make_mut must detach before any mutation.
+            #[cfg(test)]
+            {
+                self.reused += 1;
+            }
+            return self.entries.get(&key).map(|entry| entry.bytes.as_slice());
+        }
+        if self.entries.len() >= MAX_PROOF_WIRE_ENTRIES || self.bytes >= MAX_PROOF_WIRE {
+            return None;
+        }
+        let len = children.iter().try_fold(0usize, |sum, (name, _)| {
+            if name.len() > MAX_STRING {
+                return None;
+            }
+            sum.checked_add(8 + name.len())
+        })?;
+        if len > 256 * 1024 || len > MAX_PROOF_WIRE.saturating_sub(self.bytes) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len);
+        for (name, attrs) in children.iter() {
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&attrs.to_le_bytes());
+        }
+        if bytes.capacity() > MAX_PROOF_WIRE.saturating_sub(self.bytes) {
+            return None;
+        }
+        self.bytes += bytes.capacity();
+        #[cfg(test)]
+        {
+            self.built += 1;
+        }
+        Some(
+            self.entries
+                .entry(key)
+                .or_insert_with(|| ProofWireEntry {
+                    source: Arc::downgrade(children),
+                    bytes,
+                })
+                .bytes
+                .as_slice(),
+        )
+    }
+}
+
 pub(super) fn write_tree_indexed(
     writer: impl Write,
     data: &DiskView<'_>,
@@ -252,11 +345,15 @@ pub(super) fn write_tree_indexed(
     count: usize,
     limit: usize,
     cache: Option<&mut PageWireCache>,
+    mut proofs: Option<&mut ProofWireCache>,
 ) -> io::Result<Option<projection::Index>> {
     let mut index = (count >= projection::MIN_NODES).then(|| projection::Builder::new(count));
+    if let Some(proofs) = proofs.as_deref_mut() {
+        proofs.begin(data.root);
+    }
     if let Some(cache) = cache {
         cache.begin(data.root, tree);
-        write_payload(writer, data, count, limit, |out| {
+        write_payload(writer, data, count, limit, proofs, |out| {
             let mut written = 0;
             let mut at = tree.root;
             while let Some(id) = at {
@@ -289,7 +386,7 @@ pub(super) fn write_tree_indexed(
             let item = &tree.items[id];
             (item.expanded, item.level, item.name.as_ref())
         });
-        write_iter(writer, data, count, lines, limit, index.as_mut())?;
+        write_iter_with_proofs(writer, data, count, lines, limit, index.as_mut(), proofs)?;
     }
     Ok(index.map(projection::Builder::finish))
 }
@@ -300,9 +397,21 @@ fn write_iter<'a>(
     line_count: usize,
     lines: impl Iterator<Item = (bool, usize, &'a str)>,
     limit: usize,
-    mut index: Option<&mut projection::Builder>,
+    index: Option<&mut projection::Builder>,
 ) -> io::Result<()> {
-    write_payload(writer, data, line_count, limit, |out| {
+    write_iter_with_proofs(writer, data, line_count, lines, limit, index, None)
+}
+
+fn write_iter_with_proofs<'a>(
+    writer: impl Write,
+    data: &DiskView<'_>,
+    line_count: usize,
+    lines: impl Iterator<Item = (bool, usize, &'a str)>,
+    limit: usize,
+    mut index: Option<&mut projection::Builder>,
+    proofs: Option<&mut ProofWireCache>,
+) -> io::Result<()> {
+    write_payload(writer, data, line_count, limit, proofs, |out| {
         let mut written = 0;
         for (expanded, level, name) in lines {
             if level > 99 || written >= line_count {
@@ -327,6 +436,7 @@ fn write_payload<W: Write>(
     data: &DiskView<'_>,
     line_count: usize,
     limit: usize,
+    mut proofs: Option<&mut ProofWireCache>,
     records: impl FnOnce(&mut Encoder<LimitedWrite<W>>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut out = Encoder {
@@ -366,22 +476,51 @@ fn write_payload<W: Write>(
     out.count(line_count, MAX_NODES)?;
     records(&mut out)?;
     out.count(data.known.len(), MAX_COVERED_PARENTS)?;
-    for &id in &data.known {
-        out.count(id, MAX_NODES)?;
+    // One buffered write per block instead of per scalar ID.
+    let mut block = [0u8; 4096];
+    for ids in data.known.chunks(block.len() / 4) {
+        for (&id, bytes) in ids.iter().zip(block.chunks_exact_mut(4)) {
+            if id > MAX_NODES {
+                return Err(invalid());
+            }
+            bytes.copy_from_slice(&(id as u32).to_le_bytes());
+        }
+        out.bytes(&block[..ids.len() * 4])?;
     }
     out.count(data.stamps.len(), MAX_PARENTS)?;
     for &(id, stamp) in &data.stamps {
-        out.count(id, MAX_NODES)?;
-        out.identity(stamp.parent.identity)?;
-        out.u64(stamp.parent.modified)?;
-        out.u32(stamp.parent.attributes)?;
-        out.count(stamp.children.len(), MAX_NODES)?;
-        for (name, attrs) in stamp.children.iter() {
-            out.text(name)?;
-            out.u32(*attrs)?;
+        out.bytes(&proof_header(id, stamp)?)?;
+        if let Some(bytes) = proofs
+            .as_deref_mut()
+            .and_then(|cache| cache.child_bytes(&stamp.children))
+        {
+            out.bytes(bytes)?;
+        } else {
+            for (name, attrs) in stamp.children.iter() {
+                out.text(name)?;
+                out.u32(*attrs)?;
+            }
         }
     }
     out.finish()
+}
+
+// Exact legacy v4 proof prefix: ID, volume/file/creation identity,
+// modification time, attributes, and child count (40 bytes total).
+fn proof_header(id: usize, stamp: &Stamp) -> io::Result<[u8; 40]> {
+    if id > MAX_NODES || stamp.children.len() > MAX_NODES {
+        return Err(invalid());
+    }
+    let parent = &stamp.parent;
+    let mut bytes = [0; 40];
+    bytes[0..4].copy_from_slice(&(id as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&parent.identity.0.to_le_bytes());
+    bytes[8..16].copy_from_slice(&parent.identity.1.to_le_bytes());
+    bytes[16..24].copy_from_slice(&parent.identity.2.to_le_bytes());
+    bytes[24..32].copy_from_slice(&parent.modified.to_le_bytes());
+    bytes[32..36].copy_from_slice(&parent.attributes.to_le_bytes());
+    bytes[36..40].copy_from_slice(&(stamp.children.len() as u32).to_le_bytes());
+    Ok(bytes)
 }
 
 enum Source<'a> {
@@ -569,27 +708,60 @@ fn prefix(input: &mut Decoder<'_>) -> Option<Disk> {
         }
         Some((flags & 0x80 != 0, level, input.text()?))
     })?;
-    let known = input.vector(MAX_COVERED_PARENTS, 4, |input| Some(input.u32()? as usize))?;
+    let known = read_known(input)?;
     data.lines = lines;
     data.known = known;
     Some(data)
 }
+fn read_known(input: &mut Decoder<'_>) -> Option<Vec<usize>> {
+    let count = input.count(MAX_COVERED_PARENTS, 4)?;
+    let mut known = Vec::with_capacity(count);
+    let mut bytes = [0u8; 4096];
+    while known.len() < count {
+        if input.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let n = (count - known.len()).min(bytes.len() / 4) * 4;
+        input.read_exact(&mut bytes[..n])?;
+        known.extend(
+            bytes[..n]
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize),
+        );
+    }
+    Some(known)
+}
+
 fn read_proof(input: &mut Decoder<'_>, proof_budget: &mut usize) -> Option<(usize, Stamp)> {
-    let id = input.count(MAX_NODES, 0)?;
+    let header = input.array::<40>()?;
+    let u32_at = |start: usize| u32::from_le_bytes(header[start..start + 4].try_into().unwrap());
+    let u64_at = |start: usize| u64::from_le_bytes(header[start..start + 8].try_into().unwrap());
+    let id = u32_at(0) as usize;
+    if id > MAX_NODES {
+        return None;
+    }
     let parent = MetadataStamp {
-        identity: input.identity()?,
-        modified: input.u64()?,
-        attributes: input.u32()?,
+        identity: (u32_at(4), u64_at(8), u64_at(16)),
+        modified: u64_at(24),
+        attributes: u32_at(32),
     };
     let allowance = MAX_STAMP_BYTES.min(*proof_budget);
     let mut child_budget = allowance;
     let max_children = child_budget / std::mem::size_of::<(String, u32)>();
-    let children = input.vector(max_children, 8, |input| {
+    let count = u32_at(36) as usize;
+    if count > max_children || count.checked_mul(8)? > input.remaining {
+        return None;
+    }
+    let mut children = Vec::with_capacity(count);
+    for i in 0..count {
+        if i & 255 == 0 && input.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let name = input.text()?;
         child_budget =
             child_budget.checked_sub(std::mem::size_of::<(String, u32)>() + name.len())?;
-        Some((name, input.u32()?))
-    })?;
+        children.push((name, input.u32()?));
+    }
     *proof_budget = proof_budget.checked_sub(allowance - child_budget + 128)?;
     Some((
         id,
@@ -894,7 +1066,7 @@ pub(super) fn read_segmented(
         Some((flags & 0x80 != 0, level, name))
     });
     let tree = Tree::from_cache_iter(records, count)?;
-    data.known = input.vector(MAX_COVERED_PARENTS, 4, |input| Some(input.u32()? as usize))?;
+    data.known = read_known(&mut input)?;
     validate_coverage(&data, &tree, options, cancel)?;
     let can_hint = data.root_identity.is_some() && crate::native::direct_disk_hint(root);
     if can_hint {
@@ -1076,6 +1248,60 @@ mod tests {
     }
 
     #[test]
+    fn proof_wire_header_and_shared_child_body_match_legacy_bytes() {
+        let mut stamp = sample().stamps.remove(0).1;
+        stamp.children = Arc::new((0..16).map(|i| (format!("child-{i:03}"), i)).collect());
+        let mut cache = ProofWireCache::default();
+        cache.begin(Path::new("D:\\"));
+        let id = 1234usize;
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&(id as u32).to_le_bytes());
+        let parent = &stamp.parent;
+        legacy.extend_from_slice(&parent.identity.0.to_le_bytes());
+        legacy.extend_from_slice(&parent.identity.1.to_le_bytes());
+        legacy.extend_from_slice(&parent.identity.2.to_le_bytes());
+        legacy.extend_from_slice(&parent.modified.to_le_bytes());
+        legacy.extend_from_slice(&parent.attributes.to_le_bytes());
+        legacy.extend_from_slice(&(stamp.children.len() as u32).to_le_bytes());
+        for (name, attrs) in stamp.children.iter() {
+            legacy.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            legacy.extend_from_slice(name.as_bytes());
+            legacy.extend_from_slice(&attrs.to_le_bytes());
+        }
+        let mut encoded = proof_header(id, &stamp).unwrap().to_vec();
+        encoded.extend_from_slice(cache.child_bytes(&stamp.children).unwrap());
+        assert_eq!(encoded, legacy);
+        assert_eq!(cache.built, 1);
+        let stable = stamp.clone();
+        stamp.parent.modified += 1;
+        let mut updated = proof_header(id + 1, &stamp).unwrap().to_vec();
+        updated.extend_from_slice(cache.child_bytes(&stamp.children).unwrap());
+        assert_eq!(&updated[40..], &legacy[40..]);
+        assert_ne!(&updated[..40], &legacy[..40]);
+        assert_eq!(cache.reused, 1);
+        let stop = AtomicBool::new(false);
+        let mut input = Decoder {
+            source: Source::Slice(&updated),
+            remaining: updated.len(),
+            cancel: &stop,
+        };
+        let (decoded_id, decoded) = read_proof(&mut input, &mut MAX_PROOF_BYTES.clone()).unwrap();
+        assert_eq!(decoded_id, id + 1);
+        assert_eq!(decoded, stamp);
+        Arc::make_mut(&mut stamp.children)[2].0.push_str("-changed");
+        assert_ne!(cache.child_bytes(&stamp.children).unwrap(), &legacy[40..]);
+        assert_eq!(cache.built, 2);
+        assert_eq!(cache.child_bytes(&stable.children).unwrap(), &legacy[40..]);
+        assert!(cache.bytes <= MAX_PROOF_WIRE);
+        drop(stable);
+        cache.begin(Path::new("D:\\"));
+        assert_eq!(cache.entries.len(), 1);
+        cache.begin(Path::new("C:\\"));
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
     fn cached_wire_pages_reuse_only_unchanged_item_storage() {
         let root = PathBuf::from("D:\\");
         let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
@@ -1110,6 +1336,7 @@ mod tests {
                 tree.count(),
                 MAX_BYTES,
                 Some(cache),
+                None,
             )
             .unwrap();
             assert_eq!(actual, reference);

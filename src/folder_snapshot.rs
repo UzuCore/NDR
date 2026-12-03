@@ -521,28 +521,38 @@ impl State {
     }
     /// True only if the persisted proof changed. Clean polling must not
     /// detach a shared shard or schedule another full cache encoding.
-    pub fn record(&mut self, path: PathBuf, stamp: Option<Stamp>) -> bool {
-        let old = self.stamps.get(&path);
+    pub fn record(
+        &mut self,
+        path: impl AsRef<Path> + Into<Arc<Path>>,
+        stamp: Option<Stamp>,
+    ) -> bool {
+        let old = self.stamps.get(path.as_ref());
         if old == stamp.as_ref()
             && old
                 .zip(stamp.as_ref())
-                .is_none_or(|(a, b)| stamp_bytes(&path, a) == stamp_bytes(&path, b))
+                .is_none_or(|(a, b)| stamp_bytes(path.as_ref(), a) == stamp_bytes(path.as_ref(), b))
         {
             return false;
         }
         let had = old.is_some();
-        self.forget(&path);
+        self.forget(path.as_ref());
         let retained = stamp.is_some_and(|stamp| self.record_new(path, stamp));
         had || retained
     }
     // The disk loader has already rejected duplicate proof keys. Reuse
     // the same retention budget without looking up and removing a key
     // that cannot be present.
-    fn record_new(&mut self, path: PathBuf, stamp: Stamp) -> bool {
+    fn record_new(&mut self, path: impl Into<Arc<Path>>, stamp: Stamp) -> bool {
+        let path = path.into();
         let bytes = stamp_bytes(&path, &stamp);
         self.record_new_with_cost(path, stamp, bytes)
     }
-    fn record_new_with_cost(&mut self, path: PathBuf, stamp: Stamp, bytes: usize) -> bool {
+    fn record_new_with_cost(
+        &mut self,
+        path: impl Into<Arc<Path>>,
+        stamp: Stamp,
+        bytes: usize,
+    ) -> bool {
         // Missing proof forces revalidation on restart. Never retain an
         // older proof for a fresh observation that exceeded the budget.
         if self.stamps.len() < MAX_PARENTS
@@ -771,6 +781,7 @@ pub fn has_snapshot(legacy: &Path) -> bool {
 #[derive(Default)]
 pub struct SaveEncoder {
     pages: binary::PageWireCache,
+    children: binary::ProofWireCache,
 }
 
 pub fn save(
@@ -864,14 +875,11 @@ fn save_inner(
     if line_count >= chunks::MIN_TREE_NODES || chunks::is_manifest(&current) {
         let manifest = segmented_file(legacy);
         chunks::save_indexed(&manifest, |writer| {
-            binary::write_tree_indexed(
-                writer,
-                &data,
-                tree,
-                line_count,
-                MAX_BYTES,
-                encoder.map(|e| &mut e.pages),
-            )
+            let (pages, proofs) = match encoder {
+                Some(e) => (Some(&mut e.pages), Some(&mut e.children)),
+                None => (None, None),
+            };
+            binary::write_tree_indexed(writer, &data, tree, line_count, MAX_BYTES, pages, proofs)
         })
         .map(|_| ())
     } else {
@@ -1238,8 +1246,8 @@ fn read_current_stamps<'a>(
     })?;
     current.into_inner().ok()
 }
-fn audit_cached_stamps(
-    paths: &[(usize, PathBuf)],
+fn audit_cached_stamps<P: AsRef<Path> + Sync>(
+    paths: &[(usize, P)],
     state: &State,
     dirty: &HashSet<PathBuf>,
     cancel: &AtomicBool,
@@ -1248,8 +1256,9 @@ fn audit_cached_stamps(
     width: usize,
 ) -> Option<Vec<(bool, usize)>> {
     let mut result = vec![(false, 0); paths.len()];
-    let collect = |chunk: &[(usize, PathBuf)], out: &mut [(bool, usize)]| -> Option<()> {
+    let collect = |chunk: &[(usize, P)], out: &mut [(bool, usize)]| -> Option<()> {
         for ((_, path), slot) in chunk.iter().zip(out) {
+            let path = path.as_ref();
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -1308,7 +1317,6 @@ fn prune_retired_stamps(
             .stamps
             .keys()
             .filter(|p| scope_path.is_none_or(|scope| p.starts_with(scope)))
-            .map(PathBuf::as_path)
             .collect();
         if let Some(start) = scope.or(tree.root) {
             tree.visit_paths(start, |_, path| {
@@ -1329,6 +1337,52 @@ fn prune_retired_stamps(
     }
     Some(())
 }
+struct AuditPath {
+    path: Arc<Path>,
+    has_proof: bool,
+}
+impl AsRef<Path> for AuditPath {
+    fn as_ref(&self) -> &Path {
+        self.path.as_ref()
+    }
+}
+
+fn collect_covered_paths(
+    tree: &Tree,
+    partial: Option<&HashSet<usize>>,
+    state: &State,
+    options: &ScanOptions,
+    scope: Option<usize>,
+    cancel: &AtomicBool,
+) -> Option<Vec<(usize, AuditPath)>> {
+    let mut paths = Vec::new();
+    if let Some(start) = scope.or(tree.root) {
+        tree.visit_paths(start, |i, path| {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if tree.items[i].level < 99
+                && partial.map_or_else(
+                    || {
+                        options
+                            .max_level
+                            .is_none_or(|d| d == 0 || tree.items[i].level < d)
+                    },
+                    |known| known.contains(&i),
+                )
+            {
+                let (path, has_proof) = state.stamps.audit_key(path);
+                paths.push((i, AuditPath { path, has_proof }));
+            }
+            true
+        });
+    }
+    if cancel.load(Ordering::Relaxed) || scope.is_none() && paths.len() > MAX_COVERED_PARENTS {
+        return None;
+    }
+    Some(paths)
+}
+
 fn reconcile_with_progress(
     tree: &mut Tree,
     partial: &mut Option<HashSet<usize>>,
@@ -1340,33 +1394,7 @@ fn reconcile_with_progress(
     scope: Option<usize>,
 ) -> Option<Revalidation> {
     let scope_path = scope.map(|i| PathBuf::from(tree.full_path(i)));
-    let mut paths = Vec::new();
-    if let Some(start) = scope.or(tree.root) {
-        tree.visit_paths(start, |i, path| {
-            if cancel.load(Ordering::Relaxed) {
-                return false;
-            }
-            if tree.items[i].level < 99
-                && partial.as_ref().map_or_else(
-                    || {
-                        options
-                            .max_level
-                            .is_none_or(|d| d == 0 || tree.items[i].level < d)
-                    },
-                    |known| known.contains(&i),
-                )
-            {
-                paths.push((i, path.to_owned()));
-            }
-            true
-        });
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-    if scope.is_none() && paths.len() > MAX_COVERED_PARENTS {
-        return None;
-    }
+    let paths = collect_covered_paths(tree, partial.as_ref(), state, options, scope, cancel)?;
     // A branch-only refresh cannot consume the drive-wide journal cursor:
     // an unrelated dirty parent may still need that history on the next F5.
     // Fresh metadata proofs keep F6 local, including repeated small edits.
@@ -1377,8 +1405,8 @@ fn reconcile_with_progress(
                 .filter_map(|(_, p)| {
                     state
                         .stamps
-                        .get(p)
-                        .map(|s| (p.as_path(), s.parent.identity))
+                        .get(p.as_ref())
+                        .map(|s| (p.as_ref(), s.parent.identity))
                 })
                 .collect()
         } else {
@@ -1432,7 +1460,7 @@ fn reconcile_with_progress(
         let selected: Vec<&Path> = paths
             .iter()
             .filter_map(|(_, path)| {
-                (state.stamps.contains_key(path) && !dirty.contains(path)).then_some(path.as_path())
+                (path.has_proof && !dirty.contains(path.as_ref())).then_some(path.as_ref())
             })
             .collect();
         stats.metadata_checks += selected.len();
@@ -1498,7 +1526,7 @@ fn reconcile_covered_paths(
     tree: &mut Tree,
     partial: &mut Option<HashSet<usize>>,
     state: &mut State,
-    paths: &[(usize, PathBuf)],
+    paths: &[(usize, impl AsRef<Path>)],
     options: &ScanOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
@@ -1526,10 +1554,14 @@ fn reconcile_covered_paths(
                     return None;
                 }
                 let (i, old_path) = &paths[next];
+                let old_path = old_path.as_ref();
                 // These are the original tree's exact paths; even if a
                 // previously committed ancestor changed spelling, their
                 // prefix relation remains valid until that subtree ends.
-                if pending.iter().any(|&n| old_path.starts_with(&paths[n].1)) {
+                if pending
+                    .iter()
+                    .any(|&n| old_path.starts_with(paths[n].1.as_ref()))
+                {
                     break;
                 }
                 let index = next;
@@ -1540,7 +1572,7 @@ fn reconcile_covered_paths(
                     continue;
                 }
                 let path = if !spelling_changed {
-                    old_path.as_path()
+                    old_path
                 } else {
                     tree.write_full_path(i, &mut scratch, &mut ancestors);
                     scratch.as_path()
@@ -3742,6 +3774,108 @@ mod tests {
         fs::write(first_path, bad_part).unwrap();
         assert!(cached_path_preview(&fixture.legacy, root, &target, &options, &cancel).is_none());
         assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
+    }
+
+    #[test]
+    #[ignore = "isolated actual-cache audit work-list allocation measurement"]
+    fn actual_cache_audit_path_allocation_benchmark() {
+        let file =
+            PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let bytes = fs::read(&file).unwrap();
+        let validated = bytes.starts_with(binary::MAGIC);
+        let mut data = binary::read_compatible(&bytes, &cancel).unwrap();
+        drop(bytes);
+        let root = data.root.clone();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let (tree, identity) = validate_topology(&mut data, &root, &options, &cancel).unwrap();
+        let restored = finish_decoded(data, tree, identity, &root, validated, &cancel).unwrap();
+        let tree = &restored.tree;
+        let state = &restored.state;
+        let partial = restored.partial.as_ref();
+        let mode = std::env::var("NDR_F10_AUDIT_MODE").unwrap();
+        let memory = || {
+            use windows_sys::Win32::System::{
+                ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+                Threading::GetCurrentProcess,
+            };
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            m.cb = std::mem::size_of_val(&m) as u32;
+            assert_ne!(
+                unsafe {
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        m.cb,
+                    )
+                },
+                0
+            );
+            (m.PrivateUsage, m.WorkingSetSize)
+        };
+        let before = memory();
+        let started = Instant::now();
+        if mode == "copy" {
+            let mut paths = Vec::new();
+            tree.visit_paths(tree.root.unwrap(), |i, path| {
+                if tree.items[i].level < 99
+                    && partial.map_or_else(
+                        || {
+                            options
+                                .max_level
+                                .is_none_or(|d| d == 0 || tree.items[i].level < d)
+                        },
+                        |known| known.contains(&i),
+                    )
+                {
+                    paths.push((i, path.to_owned()));
+                }
+                true
+            });
+            let proofs = paths
+                .iter()
+                .filter(|(_, p)| state.stamps.contains_key(p))
+                .count();
+            let ms = started.elapsed().as_secs_f64() * 1000.;
+            let retained = paths.capacity() * std::mem::size_of::<(usize, PathBuf)>()
+                + paths.iter().map(|(_, p)| p.capacity()).sum::<usize>();
+            let after = memory();
+            eprintln!(
+                "F10_AUDIT_ALLOC mode=copy paths={} proofs={proofs} list_bytes={retained} private_delta={} working_delta={} elapsed_ms={ms:.3}",
+                paths.len(),
+                after.0 as i64 - before.0 as i64,
+                after.1 as i64 - before.1 as i64
+            );
+            std::hint::black_box(paths);
+        } else {
+            assert_eq!(mode, "shared");
+            let paths =
+                collect_covered_paths(tree, partial, state, &options, None, &cancel).unwrap();
+            let proofs = paths.iter().filter(|(_, p)| p.has_proof).count();
+            let ms = started.elapsed().as_secs_f64() * 1000.;
+            let reused = paths
+                .iter()
+                .filter(|(_, p)| Arc::strong_count(&p.path) > 1)
+                .count();
+            let retained = paths.capacity() * std::mem::size_of::<(usize, AuditPath)>()
+                + paths
+                    .iter()
+                    .filter(|(_, p)| Arc::strong_count(&p.path) == 1)
+                    .map(|(_, p)| p.path.as_os_str().len() + 2 * std::mem::size_of::<usize>())
+                    .sum::<usize>();
+            let after = memory();
+            eprintln!(
+                "F10_AUDIT_ALLOC mode=shared paths={} proofs={proofs} reused={reused} list_bytes={retained} private_delta={} working_delta={} elapsed_ms={ms:.3}",
+                paths.len(),
+                after.0 as i64 - before.0 as i64,
+                after.1 as i64 - before.1 as i64
+            );
+            std::hint::black_box(paths);
+        }
     }
 
     #[test]

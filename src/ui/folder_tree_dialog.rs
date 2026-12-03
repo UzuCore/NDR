@@ -357,7 +357,7 @@ fn restored_observations(state: &PersistentState, target: &Path, at: Instant) ->
         if observed.len() >= OBSERVATION_COUNT {
             break;
         }
-        observed.entry(path.clone()).or_insert(at);
+        observed.entry(path.to_owned()).or_insert(at);
     }
     observed
 }
