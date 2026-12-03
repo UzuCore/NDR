@@ -31,9 +31,9 @@ pub(super) struct ConflictForm {
     pub textures: [Option<egui::TextureHandle>; 2],
 }
 
-/// Reserve concrete transfer targets instead of entire destination folders.
-/// Independent file copies may share a directory; overlapping targets and
-/// moving sources are rejected to avoid racing changes to the same files.
+/// Reserve concrete paths instead of entire directories. Independent
+/// copies, moves and deletions can run together; mutations of overlapping
+/// trees are rejected before launching a worker.
 pub(super) struct TransferReservation {
     sources: Vec<String>,
     targets: Vec<String>,
@@ -43,13 +43,16 @@ pub(super) struct TransferReservation {
 
 impl TransferReservation {
     pub fn from_operation(op: &Operation) -> Option<Self> {
-        let Operation::Copy {
-            sources,
-            destination,
-            move_files,
-        } = op
-        else {
-            return None;
+        let (sources, destination, moving) = match op {
+            Operation::Copy {
+                sources,
+                destination,
+                move_files,
+            } => (sources.as_slice(), Some(destination), *move_files),
+            Operation::Delete { sources, .. } | Operation::DeleteSkipping { sources, .. } => {
+                (sources.as_slice(), None, true)
+            }
+            _ => return None,
         };
         fn sorted_keys(paths: impl Iterator<Item = String>) -> Vec<String> {
             let mut keys: Vec<_> = paths.collect();
@@ -58,17 +61,33 @@ impl TransferReservation {
             keys
         }
         let normalize = fsops::operation_path_key;
-        let targets =
-            sorted_keys(sources.iter().map(|source| {
+        let targets = sorted_keys(destination.into_iter().flat_map(|destination| {
+            sources.iter().map(move |source| {
                 normalize(&destination.join(source.file_name().unwrap_or_default()))
-            }));
+            })
+        }));
         let sources = sorted_keys(sources.iter().map(|source| normalize(source)));
         Some(Self {
             sources,
             targets,
-            moving: *move_files,
+            moving,
             conflict_policy: Default::default(),
         })
+    }
+
+    pub fn deleting(paths: &[PathBuf]) -> Self {
+        let mut sources: Vec<_> = paths
+            .iter()
+            .map(|path| fsops::operation_path_key(path))
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        Self {
+            sources,
+            targets: vec![],
+            moving: true,
+            conflict_policy: Default::default(),
+        }
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
@@ -755,9 +774,59 @@ fn indeterminate_segment(rect: egui::Rect, time: f64) -> egui::Rect {
         egui::vec2(span, inner.height().max(0.0)),
     )
 }
-/// Paint one track and at most one foreground. egui's stock rounded
-/// ProgressBar paints a minimum-width disc even at zero, so drawing a
-/// marquee on top of it leaves a stationary accent at the left.
+/// The slim C-style track is centered in the existing control slot.
+fn progress_track(rect: egui::Rect, show_percentage: bool) -> egui::Rect {
+    let height = rect.height().min(if show_percentage { 16.0 } else { 9.0 });
+    egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), height))
+}
+
+fn progress_accent(visuals: &egui::Visuals) -> Color32 {
+    let base = visuals.selection.stroke.color;
+    // Keep the skin's hue, but lift the accent above the normal selection color.
+    base.lerp_to_gamma(Color32::WHITE, if visuals.dark_mode { 0.26 } else { 0.10 })
+}
+
+/// A small bounded gradient mesh adds the glass-like surface and bright
+/// leading edge without extra textures or a stationary zero-width dot.
+fn progress_gloss(painter: &egui::Painter, fill: egui::Rect, accent: Color32) {
+    let inner = fill.shrink(1.25);
+    if inner.width() < 1.0 || inner.height() < 1.0 {
+        return;
+    }
+    let xs = [
+        inner.left(),
+        (inner.right() - 14.0).max(inner.left()),
+        inner.right(),
+    ];
+    let ys = [inner.top(), inner.center().y, inner.bottom()];
+    let mut mesh = egui::epaint::Mesh::default();
+    for (row, y) in ys.into_iter().enumerate() {
+        let color = match row {
+            0 => accent.lerp_to_gamma(Color32::WHITE, 0.38),
+            1 => accent,
+            _ => accent.gamma_multiply(0.85),
+        };
+        for (col, x) in xs.into_iter().enumerate() {
+            let color = if col == 2 {
+                color.lerp_to_gamma(Color32::WHITE, 0.56)
+            } else {
+                color
+            };
+            mesh.colored_vertex(egui::pos2(x, y), color);
+        }
+    }
+    for row in 0..2 {
+        for col in 0..2 {
+            let i = row * 3 + col;
+            mesh.add_triangle(i, i + 1, i + 3);
+            mesh.add_triangle(i + 1, i + 4, i + 3);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paint one track and one actual fill; a zero-total marquee must never
+/// acquire the stock ProgressBar's minimum-width accent.
 pub(super) fn file_progress_bar(
     fraction: Option<f32>,
     height: f32,
@@ -778,8 +847,23 @@ pub(super) fn file_progress_bar(
         if ui.is_rect_visible(rect) {
             let visuals = ui.visuals();
             let painter = ui.painter().with_clip_rect(rect);
-            let radius = |r: egui::Rect| (r.height().min(r.width()) / 2.0).clamp(0.0, 2.0);
+            let rect = progress_track(rect, show_percentage);
+            let radius = |r: egui::Rect| (r.height().min(r.width()) / 2.0).clamp(0.0, 3.0);
             painter.rect_filled(rect, radius(rect), visuals.extreme_bg_color);
+            painter.rect_stroke(
+                rect,
+                radius(rect),
+                egui::Stroke::new(
+                    0.7_f32,
+                    visuals
+                        .widgets
+                        .noninteractive
+                        .bg_stroke
+                        .color
+                        .gamma_multiply(0.6),
+                ),
+                egui::StrokeKind::Inside,
+            );
             let fill = match fraction {
                 Some(n) if n > 0.0 => Some(egui::Rect::from_min_size(
                     rect.min,
@@ -792,7 +876,9 @@ pub(super) fn file_progress_bar(
                 }
             };
             if let Some(fill) = fill.filter(|r| r.is_positive()) {
-                painter.rect_filled(fill, radius(fill), visuals.selection.bg_fill);
+                let accent = progress_accent(visuals);
+                painter.rect_filled(fill, radius(fill), accent);
+                progress_gloss(&painter, fill, accent);
             }
             if show_percentage && let Some(n) = fraction {
                 painter.text(
@@ -831,10 +917,15 @@ fn progress_bar_paints_no_stationary_accent_at_zero_or_while_preparing() {
             _ => {}
         }
     }
-    let accent = egui::Color32::from_rgb(19, 181, 107);
+    let base = egui::Color32::from_rgb(19, 181, 107);
     let track = egui::Color32::from_rgb(71, 82, 93);
+    let mut visuals = egui::Visuals::dark();
+    visuals.selection.bg_fill = base;
+    visuals.selection.stroke.color = base;
+    let accent = progress_accent(&visuals);
     for fraction in [None, Some(0.0), Some(0.01), Some(0.5), Some(1.0)] {
         let ctx = egui::Context::default();
+        ctx.set_visuals(visuals.clone());
         let mut bar_rect = egui::Rect::NOTHING;
         let output = ctx.run(
             egui::RawInput {
@@ -847,7 +938,8 @@ fn progress_bar_paints_no_stationary_accent_at_zero_or_while_preparing() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.visuals_mut().selection.bg_fill = accent;
+                    ui.visuals_mut().selection.bg_fill = base;
+                    ui.visuals_mut().selection.stroke.color = base;
                     ui.visuals_mut().extreme_bg_color = track;
                     bar_rect = ui
                         .add_sized([320.0, 14.0], file_progress_bar(fraction, 14.0, false))
@@ -855,6 +947,7 @@ fn progress_bar_paints_no_stationary_accent_at_zero_or_while_preparing() {
                 });
             },
         );
+        let bar_rect = progress_track(bar_rect, false);
         let mut fills = vec![];
         let mut tracks = vec![];
         for shape in &output.shapes {
@@ -1644,8 +1737,8 @@ impl App {
         }
     }
 
-    /// Keep the exact original file-progress layout and centered placement,
-    /// but make each copy/move window non-modal with its own cancellation token.
+    /// Keep the original progress layout and centered placement, with
+    /// independent non-modal windows for copy, move and deletion.
     pub(super) fn concurrent_transfers_ui(&mut self, ctx: &egui::Context) {
         use super::original_dialogs::{path_ellipsis, put_enabled, put_left};
         let cancel_label = super::favorites_dialog::access_key(
@@ -1662,10 +1755,14 @@ impl App {
         for job in jobs {
             let id = egui::Id::new(("ndr-transfer-progress", job.serial));
             let moving = job.reservation.as_ref().is_some_and(|r| r.moving);
-            let caption = if moving {
-                self.language_pack.text("RES.MOVING", "Moving...")
-            } else {
-                self.language_pack.text("RES.COPYING", "Copying...")
+            let deleting = matches!(&job.report, JobReport::Delete { .. });
+            let caption = match &job.report {
+                JobReport::Delete { recycle: true, .. } => self
+                    .language_pack
+                    .text("RES.RECYCLING", "Sending to the RecycleBin..."),
+                JobReport::Delete { .. } => self.language_pack.text("RES.DELETING", "Deleting..."),
+                _ if moving => self.language_pack.text("RES.MOVING", "Moving..."),
+                _ => self.language_pack.text("RES.COPYING", "Copying..."),
             };
             let Some(info) = job.progress.as_ref() else {
                 continue;
@@ -1701,18 +1798,25 @@ impl App {
                 None => format!("({})", n0(job.files as usize)),
             };
             let file_line = if job.path.is_empty() {
-                self.language_pack.text(
-                    if moving {
-                        "RES.MSG_MOVE_PREPARING"
-                    } else {
-                        "RES.MSG_COPY_PREPARING"
-                    },
-                    if moving {
-                        "Preparing for moving file/folder(s)"
-                    } else {
-                        "Preparing for copying file/folder(s)"
-                    },
-                )
+                if deleting {
+                    self.language_pack.text(
+                        "RES.MSG_DEL_PREPARING",
+                        "Preparing for deleting file/folder(s)",
+                    )
+                } else {
+                    self.language_pack.text(
+                        if moving {
+                            "RES.MSG_MOVE_PREPARING"
+                        } else {
+                            "RES.MSG_COPY_PREPARING"
+                        },
+                        if moving {
+                            "Preparing for moving file/folder(s)"
+                        } else {
+                            "Preparing for copying file/folder(s)"
+                        },
+                    )
+                }
             } else {
                 Path::new(&job.path)
                     .file_name()

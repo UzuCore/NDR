@@ -7379,6 +7379,9 @@ impl App {
                     return;
                 };
                 let path = ndr::names::combine_typed_name(&directory, &name);
+                if !app.mutation_paths_available(&[PathBuf::from(&path)]) {
+                    return;
+                }
                 let error = ndr::names::create_directory(&path);
                 if error != 0 {
                     return app.show_name_operation_error(error, false, |_, _, _| {});
@@ -7434,6 +7437,9 @@ impl App {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let target = ndr::names::combine_typed_name(&parent, &new);
+                if !app.mutation_paths_available(&[PathBuf::from(&old), PathBuf::from(&target)]) {
+                    return;
+                }
                 let error = ndr::names::move_file(&old, &target);
                 if error != 0 {
                     return app.show_name_operation_error(error, false, |_, _, _| {});
@@ -7471,7 +7477,13 @@ impl App {
             self.request_delete_paths(vec![target.clone()], recycle, Some(target));
             return;
         }
+        if !self.mutation_paths_available(&[PathBuf::from(&path)]) {
+            return;
+        }
         if shell_delete(Path::new(&path), recycle) == 0 && !Path::new(&path).exists() {
+            let Some(form) = self.folder_tree_form() else {
+                return;
+            };
             let next = form.tree.items[item].next.or(form.tree.items[item].parent);
             form.tree.remove(item);
             form.dirty = true;

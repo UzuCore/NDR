@@ -21,6 +21,14 @@ struct RenameRun {
     focus_after: Option<String>,
 }
 
+/// Non-modal, cancellable delete preflight with an immutable path reservation.
+pub(super) struct DeletePreparation {
+    pub serial: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub reservation: super::file_operation::TransferReservation,
+    pub label: String,
+}
+
 /// Progress state of the DeleteAsync protected item checks.
 pub(super) struct DeleteRun {
     pub scan: Option<Arc<AtomicBool>>,
@@ -211,6 +219,9 @@ impl App {
                     return;
                 };
                 let path = names::combine_typed_name(&directory, &name);
+                if !app.mutation_paths_available(&[PathBuf::from(&path)]) {
+                    return;
+                }
                 let error = names::create_directory(&path);
                 if error != 0 {
                     return app.show_name_operation_error(error, false, |_, _, _| {});
@@ -246,6 +257,9 @@ impl App {
                 return;
             };
             let path = names::combine_typed_name(&directory, &name);
+            if !app.mutation_paths_available(&[PathBuf::from(&path)]) {
+                return;
+            }
             let error = names::create_empty_file(&path);
             if error != 0 {
                 app.show_name_operation_error(error, false, |_, _, _| {});
@@ -329,6 +343,11 @@ impl App {
                 };
                 if encrypted_folder && !target_name.to_ascii_lowercase().ends_with(".ndr") {
                     target_name.push_str(".ndr");
+                }
+                if !app
+                    .mutation_paths_available(&[entry.path.clone(), directory.join(&target_name)])
+                {
+                    return app.finish_rename(run);
                 }
                 let error = names::move_file(
                     &entry.path.to_string_lossy(),
@@ -482,6 +501,9 @@ impl App {
                 let Some(value) = value else {
                     return app.finish_descriptions(pane, &directory, include_legacy);
                 };
+                if !app.mutation_paths_available(&[directory.join(&name)]) {
+                    return;
+                }
                 if let Err(message) =
                     compat::set_description(&directory, &name, &value, include_legacy)
                 {
@@ -614,49 +636,108 @@ impl App {
     /// and job. A repeated Delete command must not queue another flow.
     fn delete_flow_busy(&self) -> bool {
         self.delete_route_pending.is_some()
+            || self.delete_preparation.is_some()
             || self.original_dialogs.iter().any(|dialog| {
                 matches!(
                     &dialog.kind,
-                    DialogKind::DeleteWarning { .. }
-                        | DialogKind::DeletePreparing { .. }
-                        | DialogKind::DeleteConfirm { .. }
+                    DialogKind::DeleteWarning { .. } | DialogKind::DeleteConfirm { .. }
                 )
-            })
-            || self.job.as_ref().is_some_and(|job| {
-                !job.finished && matches!(&job.report, JobReport::Delete { .. } | JobReport::Shred)
             })
     }
 
-    fn show_delete_preparing(&mut self, cancel: Arc<AtomicBool>) {
-        let abort = cancel.clone();
+    fn show_delete_preparing(&mut self, paths: &[PathBuf], cancel: Arc<AtomicBool>) {
+        self.msgbox_serial += 1;
+        self.delete_preparation = Some(DeletePreparation {
+            serial: self.msgbox_serial,
+            cancel,
+            reservation: super::file_operation::TransferReservation::deleting(paths),
+            label: paths
+                .first()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+        self.egui_ctx.request_repaint();
+    }
+
+    fn close_delete_preparing(&mut self, cancel: &Arc<AtomicBool>) -> bool {
+        if self
+            .delete_preparation
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.cancel, cancel))
+        {
+            self.delete_preparation = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn cancel_delete_preparation(&mut self) {
+        if let Some(preparation) = self.delete_preparation.take() {
+            preparation.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(cancel) = self.delete_route_pending.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn delete_preparation_ui(&mut self, ctx: &egui::Context) {
+        let Some(preparation) = self.delete_preparation.as_ref() else {
+            return;
+        };
+        let id = egui::Id::new(("ndr-delete-preparing", preparation.serial));
         let title = self.language_pack.text("RES.DELETING", "Deleting...");
         let message = self.language_pack.text(
             "NDR.OP_TRANSFER_PREPARING_THE_OPERATION",
             "Preparing the operation.",
         );
-        self.push_original_dialog(
-            title,
-            DialogKind::DeletePreparing { message, cancel },
-            move |app, _, _| {
-                abort.store(true, Ordering::Relaxed);
-                if app
-                    .delete_route_pending
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(p, &abort))
-                {
-                    app.delete_route_pending = None;
-                }
-            },
-        );
-        self.egui_ctx.request_repaint();
-    }
-
-    fn close_delete_preparing(&mut self, cancel: &Arc<AtomicBool>) -> bool {
-        let before = self.original_dialogs.len();
-        self.original_dialogs.retain(|dialog| {
-            !matches!(&dialog.kind, DialogKind::DeletePreparing { cancel: token, .. } if Arc::ptr_eq(token, cancel))
-        });
-        self.original_dialogs.len() != before
+        let cancel_label = super::favorites_dialog::access_key(
+            &self
+                .language_pack
+                .text("formProgress.Caption.btnCancel", "&Cancel"),
+        )
+        .0;
+        let offset = ctx
+            .data(|d| d.get_temp::<egui::Vec2>(id.with("ndr-drag-offset")))
+            .unwrap_or_default();
+        let covered = !self.original_dialogs.is_empty() || !self.msgboxes.is_empty();
+        let mut cancel = false;
+        egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, offset)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let width = (ctx.content_rect().width() - 40.0).clamp(120.0, 320.0);
+                    ui.set_width(width);
+                    ui.set_max_width(width);
+                    if super::modal_title_bar(ui, id, &title, None) {
+                        cancel = true;
+                    }
+                    ui.separator();
+                    ui.add(egui::Label::new(message).wrap());
+                    ui.add(egui::Label::new(&preparation.label).truncate());
+                    ui.add_space(6.0);
+                    ui.add_sized(
+                        [width, 14.0],
+                        super::file_operation::file_progress_bar(None, 14.0, false),
+                    );
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !covered,
+                                egui::Button::new(&cancel_label).min_size(egui::vec2(90.0, 25.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        if cancel && !covered {
+            self.cancel_delete_preparation();
+        }
     }
 
     /// Keep the same confirmation and default buttons across providers.
@@ -669,7 +750,7 @@ impl App {
     ) {
         // Suppress repeated Delete keypresses while a probe is active.
         // Escape explicitly cancels it, and stale scopes never execute.
-        if paths.is_empty() || self.delete_flow_busy() || !self.exclusive_io_available() {
+        if paths.is_empty() || self.delete_flow_busy() || !self.mutation_paths_available(&paths) {
             return;
         }
         let network = paths.iter().any(|p| fsops::is_network_delete_path(p));
@@ -678,7 +759,7 @@ impl App {
                 return;
             };
             let cancel = request.cancel.clone();
-            self.show_delete_preparing(cancel.clone());
+            self.show_delete_preparing(&request.paths, cancel.clone());
             let tx = self.async_tx.clone();
             let repaint = self.egui_ctx.clone();
             let spawned = thread::Builder::new()
@@ -812,7 +893,7 @@ impl App {
         available: bool,
         network: bool,
     ) {
-        if paths.is_empty() || self.delete_flow_busy() || !self.exclusive_io_available() {
+        if paths.is_empty() || self.delete_flow_busy() || !self.mutation_paths_available(&paths) {
             return;
         }
         let use_bin = recycle && available;
@@ -853,7 +934,7 @@ impl App {
         recycle: bool,
         tree_target: Option<PathBuf>,
     ) {
-        if !self.exclusive_io_available() {
+        if !self.mutation_paths_available(&paths) {
             return;
         }
         if tree_target.is_none() {
@@ -877,7 +958,12 @@ impl App {
                 Some(progress),
             );
             if self.next_job_serial != serial {
-                if let Some(job) = self.job.as_mut() {
+                if let Some(job) = self
+                    .job
+                    .iter_mut()
+                    .chain(self.background_jobs.iter_mut())
+                    .find(|job| job.serial == self.next_job_serial)
+                {
                     job.tree_delete = tree_target;
                 }
             }
@@ -889,7 +975,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let repaint = self.egui_ctx.clone();
-        self.show_delete_preparing(cancel.clone());
+        self.show_delete_preparing(&paths, cancel.clone());
         let spawned = thread::Builder::new()
             .name("ndr-delete-prepare".into())
             .spawn(move || {
@@ -999,7 +1085,12 @@ impl App {
             Some(progress),
         );
         if self.next_job_serial != serial {
-            if let Some(job) = self.job.as_mut() {
+            if let Some(job) = self
+                .job
+                .iter_mut()
+                .chain(self.background_jobs.iter_mut())
+                .find(|job| job.serial == self.next_job_serial)
+            {
                 job.tree_delete = run.tree_target;
             }
         }

@@ -84,40 +84,42 @@ mod bounded_events_tests {
 }
 
 impl App {
-    pub(super) fn start_job(
+    /// Shared admission check for native reservations and delete preparation.
+    pub(super) fn native_reservation_available(
         &mut self,
-        title: String,
-        operation: Operation,
-        report: file_operation::JobReport,
-        progress: Option<file_operation::ProgressInfo>,
-    ) {
+        reservation: Option<&file_operation::TransferReservation>,
+    ) -> bool {
         if self.exclusive_io_busy() {
             self.status = self.language_pack.text(
                 "NDR.OP_JOB_FINISH_FIRST",
                 "Finish the current operation first.",
             );
-            return;
+            return false;
         }
-        let reservation = file_operation::TransferReservation::from_operation(&operation);
-        let active = self.job.as_ref().is_some_and(|j| !j.finished);
-        if (active && reservation.is_none())
-            || (reservation.is_none() && !self.background_jobs.is_empty())
-            || (active && self.job.as_ref().is_some_and(|j| j.reservation.is_none()))
+        let active = self
+            .job
+            .iter()
+            .chain(self.background_jobs.iter())
+            .filter(|j| !j.finished);
+        let count = active.clone().count();
+        if (reservation.is_none() && (count > 0 || self.delete_preparation.is_some()))
+            || active.clone().any(|job| job.reservation.is_none())
         {
             self.status = self.catalog(
                 "NDR.OP_JOB_FINISH_FIRST",
                 "진행 중인 작업을 먼저 마치세요.",
                 "Finish the current operation first.",
             );
-            return;
+            return false;
         }
-        if let Some(request) = &reservation {
-            let conflicts = self
-                .job
-                .iter()
-                .chain(self.background_jobs.iter())
-                .filter(|job| !job.finished)
+        if let Some(request) = reservation {
+            let conflicts = active
                 .filter_map(|job| job.reservation.as_ref())
+                .chain(
+                    self.delete_preparation
+                        .iter()
+                        .map(|preparation| &preparation.reservation),
+                )
                 .any(|running| request.overlaps(running));
             if conflicts {
                 self.status = self.catalog(
@@ -125,17 +127,39 @@ impl App {
                     "같은 파일 경로를 사용하는 다른 작업이 진행 중입니다.",
                     "Another operation is using the same file paths.",
                 );
-                return;
+                return false;
             }
-            if self.background_jobs.len() + usize::from(active) >= 16 {
+            if count + usize::from(self.delete_preparation.is_some()) >= 16 {
                 self.status = self.catalog(
                     "NDR.OP_JOB_LIMIT",
                     "파일 작업은 최대 16개까지 동시에 실행할 수 있습니다.",
                     "At most 16 concurrent file operations are allowed.",
                 );
-                return;
+                return false;
             }
         }
+        true
+    }
+
+    /// Synchronous native changes (rename, creation, attributes) must not
+    /// mutate a path reserved by another worker or a delete preflight.
+    pub(super) fn mutation_paths_available(&mut self, paths: &[PathBuf]) -> bool {
+        let request = file_operation::TransferReservation::deleting(paths);
+        self.native_reservation_available(Some(&request))
+    }
+
+    pub(super) fn start_job(
+        &mut self,
+        title: String,
+        operation: Operation,
+        report: file_operation::JobReport,
+        progress: Option<file_operation::ProgressInfo>,
+    ) {
+        let reservation = file_operation::TransferReservation::from_operation(&operation);
+        if !self.native_reservation_available(reservation.as_ref()) {
+            return;
+        }
+        let active = self.job.as_ref().is_some_and(|j| !j.finished);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();

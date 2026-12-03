@@ -333,6 +333,9 @@ impl App {
                     } else {
                         vec![run.paths[run.index].clone()]
                     };
+                    if !app.mutation_paths_available(&targets) {
+                        return app.finish_attributes(run);
+                    }
                     let tx = app.async_tx.clone();
                     thread::spawn(move || {
                         let errors = ndr::tools::change_attributes_and_time(&targets, &changes);

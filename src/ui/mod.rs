@@ -1251,6 +1251,7 @@ pub struct App {
     async_tx: WakeSender<AsyncResult>,
     async_rx: Receiver<AsyncResult>,
     delete_route_pending: Option<Arc<AtomicBool>>,
+    delete_preparation: Option<file_commands::DeletePreparation>,
     disk_queues: [main_window::DiskQueue; 2],
     job: Option<Job>,
     /// Independent local file jobs; the primary job keeps legacy operations compatible.
@@ -1710,6 +1711,7 @@ impl App {
             async_tx,
             async_rx,
             delete_route_pending: None,
+            delete_preparation: None,
             disk_queues: Default::default(),
             job: None,
             background_jobs: Vec::new(),
@@ -2077,6 +2079,7 @@ impl App {
             app.close_asking = false;
             if answer == ndr::msgbox::IDYES {
                 app.close_when_idle = true;
+                app.cancel_delete_preparation();
                 if let Some(job) = &app.job {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
@@ -4128,8 +4131,7 @@ impl eframe::App for App {
             self.preferences_dirty = false;
         }
         if self.close_when_idle
-            && self.job.as_ref().is_none_or(|j| j.finished)
-            && self.background_jobs.iter().all(|j| j.finished)
+            && !self.native_jobs_busy()
             && self.external_copy_scope.is_none()
             && !self.list_export_busy()
         {
@@ -4564,8 +4566,7 @@ impl eframe::App for App {
         crate::allocation_audit::renderer_probe(self.options.profile.as_deref(), ctx);
         // The close event is delivered once, even if egui repeats the layout pass.
         if !ctx.will_discard() && std::mem::take(&mut self.pending_close_request) {
-            let working = self.job.as_ref().is_some_and(|j| !j.finished)
-                || self.background_jobs.iter().any(|j| !j.finished);
+            let working = self.native_jobs_busy();
             if working {
                 self.confirm_close_while_working();
             }
@@ -4610,9 +4611,7 @@ impl eframe::App for App {
         // Keep polling workers without explicit wake callbacks. A settled
         // local pane can use a slower safety heartbeat: user input, native
         // watches, listing results and folder-size results all wake it.
-        let fast = self.panes.iter().any(|p| p.loading)
-            || self.job.as_ref().is_some_and(|j| !j.finished)
-            || self.background_jobs.iter().any(|j| !j.finished);
+        let fast = self.panes.iter().any(|p| p.loading) || self.native_jobs_busy();
         // Protocol logs only change during remote I/O. WakeSender wakes
         // completion events even if a worker cleared busy immediately before
         // sending; idle connected panes need no extra periodic UI refresh.

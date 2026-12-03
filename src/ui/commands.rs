@@ -2000,6 +2000,8 @@ impl App {
     pub(super) fn native_jobs_busy(&self) -> bool {
         self.job.as_ref().is_some_and(|j| !j.finished)
             || self.background_jobs.iter().any(|j| !j.finished)
+            || self.delete_preparation.is_some()
+            || self.delete_route_pending.is_some()
     }
     pub(super) fn exclusive_io_busy(&self) -> bool {
         self.external_copy_scope.is_some()

@@ -1935,6 +1935,16 @@ impl App {
                 if result != IDYES {
                     return;
                 }
+                let mut mutations = paths.clone();
+                mutations.extend(
+                    paths
+                        .iter()
+                        .zip(&plan)
+                        .filter_map(|(path, name)| path.parent().map(|parent| parent.join(name))),
+                );
+                if !app.mutation_paths_available(&mutations) {
+                    return;
+                }
                 match compat::apply_renames(&paths, &plan) {
                     Ok(()) => app.answer_dialog(DialogResult::AdvancedRename(true), ctx),
                     Err(error) => {

@@ -20,6 +20,7 @@ impl App {
         }
         self.file_progress_ui(ctx);
         self.concurrent_transfers_ui(ctx);
+        self.delete_preparation_ui(ctx);
         self.archive_clipboard_notice_ui(ctx);
         // Result text window (error lists, comparison results, archive properties). Read-only.
         if let Some(document) = &mut self.text {

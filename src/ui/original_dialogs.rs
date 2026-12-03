@@ -56,10 +56,6 @@ pub(super) enum DialogKind {
         message: String,
         attributes: String,
     },
-    DeletePreparing {
-        message: String,
-        cancel: Arc<AtomicBool>,
-    },
     Attributes(AttributeForm),
     Split(super::split_dialogs::SplitForm),
     Join(super::split_dialogs::JoinForm),
@@ -1032,27 +1028,6 @@ impl App {
         modal.show(ctx, |ui| {
             let title_row = super::modal_title_start(ui, &title);
             match &mut dialog.kind {
-                DialogKind::DeletePreparing { message, .. } => {
-                    let width = (screen.width() - 40.0).clamp(120.0, 320.0);
-                    ui.set_width(width);
-                    ui.set_max_width(width);
-                    ui.add(egui::Label::new(message.as_str()).wrap());
-                    ui.add_space(6.0);
-                    ui.add_sized(
-                        [ui.available_width(), 14.0],
-                        super::file_operation::file_progress_bar(None, 14.0, false),
-                    );
-                    ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized([90.0, 25.0], egui::Button::new(get_text_buttons.1.as_str()))
-                            .clicked()
-                        {
-                            outcome = Outcome::Cancel;
-                        }
-                    });
-                    ctx.request_repaint_after(Duration::from_millis(80));
-                }
                 DialogKind::Prompt {
                     message,
                     value,
@@ -2407,9 +2382,6 @@ impl App {
             }
             (_, DialogKind::DeleteConfirm { .. }) => {
                 DialogResult::DeleteConfirm(DeleteConfirmChoice::No)
-            }
-            (_, DialogKind::DeletePreparing { .. }) => {
-                DialogResult::DeleteConfirm(DeleteConfirmChoice::Cancel)
             }
             (_, DialogKind::Prompt { .. }) => DialogResult::Text(None),
         };
