@@ -1,16 +1,12 @@
 //! Copy-on-write proof shards. A worker snapshot copies 128 Arc handles,
 //! not every absolute path and hash bucket in a large drive's proof table.
 use super::Stamp;
-use std::{
-    collections::{HashMap, hash_map::RandomState},
-    hash::BuildHasher,
-    path::Path,
-    sync::Arc,
-};
+use hashbrown::{HashMap, hash_map::RawEntryMut};
+use std::{collections::hash_map::RandomState, hash::BuildHasher, path::Path, sync::Arc};
 const SHARDS: usize = 128;
 // A retained path is immutable. Sharing it across the revalidation work
 // list and copy-on-write shards avoids allocating long absolute names twice.
-type Shard = HashMap<Arc<Path>, Stamp>;
+type Shard = HashMap<Arc<Path>, Stamp, RandomState>;
 #[derive(Clone, Debug)]
 pub struct Proofs {
     shards: [Option<Arc<Shard>>; SHARDS],
@@ -27,8 +23,24 @@ impl Default for Proofs {
     }
 }
 impl Proofs {
+    // Keep shard bits separate from the low table index and high
+    // fingerprint bits. One salted hash serves both lookups.
+    fn shard_index(hash: u64) -> usize {
+        (hash >> 32) as usize & (SHARDS - 1)
+    }
+    #[cfg(test)]
     fn index(&self, path: &Path) -> usize {
-        self.hash.hash_one(path) as usize & (SHARDS - 1)
+        Self::shard_index(self.hash.hash_one(path))
+    }
+    fn entry(&self, path: &Path) -> Option<(&Arc<Path>, &Stamp)> {
+        if self.len == 0 {
+            return None;
+        }
+        let hash = self.hash.hash_one(path);
+        self.shards[Self::shard_index(hash)]
+            .as_deref()?
+            .raw_entry()
+            .from_hash(hash, |key| key.as_ref() == path)
     }
     pub fn len(&self) -> usize {
         self.len
@@ -37,19 +49,12 @@ impl Proofs {
         self.len == 0
     }
     pub fn get(&self, path: &Path) -> Option<&Stamp> {
-        if self.len == 0 {
-            return None;
-        }
-        self.shards[self.index(path)].as_deref()?.get(path)
+        self.entry(path).map(|(_, stamp)| stamp)
     }
     /// Sharing is only a storage optimization; exact tree spelling must
     /// not be replaced by an equivalent cached path representation.
     pub(super) fn audit_key(&self, path: &Path) -> (Arc<Path>, bool) {
-        if self.len != 0
-            && let Some((key, _)) = self.shards[self.index(path)]
-                .as_deref()
-                .and_then(|shard| shard.get_key_value(path))
-        {
+        if let Some((key, _)) = self.entry(path) {
             if key.as_os_str() == path.as_os_str() {
                 return (key.clone(), true);
             }
@@ -71,20 +76,38 @@ impl Proofs {
     }
     pub(super) fn insert(&mut self, path: impl Into<Arc<Path>>, stamp: Stamp) {
         let path = path.into();
-        let i = self.index(&path);
-        let shard = self.shards[i].get_or_insert_with(|| Arc::new(HashMap::new()));
-        if Arc::make_mut(shard).insert(path, stamp).is_none() {
-            self.len += 1;
+        let hash = self.hash.hash_one(path.as_ref());
+        let i = Self::shard_index(hash);
+        let shard =
+            self.shards[i].get_or_insert_with(|| Arc::new(HashMap::with_hasher(self.hash.clone())));
+        match Arc::make_mut(shard)
+            .raw_entry_mut()
+            .from_hash(hash, |key| key == &path)
+        {
+            RawEntryMut::Occupied(mut entry) => {
+                *entry.get_mut() = stamp;
+            }
+            RawEntryMut::Vacant(entry) => {
+                entry.insert_hashed_nocheck(hash, path, stamp);
+                self.len += 1;
+            }
         }
     }
     pub(super) fn remove_entry(&mut self, path: &Path) -> Option<(Arc<Path>, Stamp)> {
-        let i = self.index(path);
+        let hash = self.hash.hash_one(path);
+        let i = Self::shard_index(hash);
         let shard = self.shards[i].as_mut()?;
         // A missing path must never trigger a COW of a whole shard.
-        if !shard.contains_key(path) {
+        shard
+            .raw_entry()
+            .from_hash(hash, |key| key.as_ref() == path)?;
+        let RawEntryMut::Occupied(entry) = Arc::make_mut(shard)
+            .raw_entry_mut()
+            .from_hash(hash, |key| key.as_ref() == path)
+        else {
             return None;
-        }
-        let old = Arc::make_mut(shard).remove_entry(path)?;
+        };
+        let old = entry.remove_entry();
         self.len -= 1;
         if shard.is_empty() {
             self.shards[i] = None;
@@ -96,11 +119,11 @@ impl IntoIterator for Proofs {
     type Item = (Arc<Path>, Stamp);
     type IntoIter = std::iter::FlatMap<
         std::iter::Flatten<std::array::IntoIter<Option<Arc<Shard>>, SHARDS>>,
-        std::collections::hash_map::IntoIter<Arc<Path>, Stamp>,
-        fn(Arc<Shard>) -> std::collections::hash_map::IntoIter<Arc<Path>, Stamp>,
+        hashbrown::hash_map::IntoIter<Arc<Path>, Stamp>,
+        fn(Arc<Shard>) -> hashbrown::hash_map::IntoIter<Arc<Path>, Stamp>,
     >;
     fn into_iter(self) -> Self::IntoIter {
-        fn owned(s: Arc<Shard>) -> std::collections::hash_map::IntoIter<Arc<Path>, Stamp> {
+        fn owned(s: Arc<Shard>) -> hashbrown::hash_map::IntoIter<Arc<Path>, Stamp> {
             Arc::unwrap_or_clone(s).into_iter()
         }
         self.shards.into_iter().flatten().flat_map(owned)
@@ -121,6 +144,39 @@ mod tests {
             children: shared_children::owned(Vec::new()),
         }
     }
+    #[test]
+    fn prehashed_shards_match_standard_path_map_across_growth_and_cow() {
+        let mut actual = Proofs::default();
+        let mut reference = std::collections::HashMap::new();
+        for i in 0..16384 {
+            let path = PathBuf::from(format!(r"C:\folder-{}\deep\name-{i}", i % 71));
+            actual.insert(path.clone(), sample(i));
+            reference.insert(path, sample(i));
+        }
+        let before = actual.clone();
+        for (path, stamp) in &reference {
+            assert_eq!(actual.get(path), Some(stamp));
+            let alternate = path
+                .parent()
+                .unwrap()
+                .join(".")
+                .join(path.file_name().unwrap());
+            assert_eq!(actual.get(&alternate), reference.get(&alternate));
+        }
+        for (n, (path, stamp)) in reference.iter().enumerate() {
+            if n % 3 == 0 {
+                assert_eq!(actual.remove_entry(path).unwrap().1, *stamp);
+                assert!(actual.get(path).is_none());
+            } else {
+                actual.insert(path.clone(), sample(n as u64));
+                assert_eq!(actual.get(path), Some(&sample(n as u64)));
+            }
+            assert_eq!(before.get(path), Some(stamp));
+        }
+        assert_eq!(actual.len(), actual.iter().count());
+        assert_eq!(before.into_iter().count(), reference.len());
+    }
+
     #[test]
     fn audit_paths_share_immutable_keys_without_changing_spelling() {
         let mut proofs = Proofs::default();

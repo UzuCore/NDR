@@ -14,6 +14,8 @@ allocation-audit = []
 
 [dependencies]
 memchr = "=2.8.3"
+# Already locked via indexmap. Reuse the salted hash for proof shards.
+hashbrown = { version = "=0.17.1", default-features = false, features = ["raw-entry"] }
 ab_glyph = "=0.2.32"
 eframe = { version = "=0.33.3", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 serde = { version = "1", features = ["derive"] }

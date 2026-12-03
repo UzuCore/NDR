@@ -1984,6 +1984,7 @@ dependencies = [
  "eframe",
  "encoding_rs",
  "filetime",
+ "hashbrown 0.17.1",
  "log",
  "md-5",
  "memchr",

@@ -578,6 +578,7 @@ pub fn run_with_locale(
                 }
                 let count = sources.len();
                 let mut bin_session = RecycleSession::default();
+                let skipped = DeleteSkipRoots::new(&[]);
                 for (index, p) in sources.into_iter().enumerate() {
                     j.check()?;
                     let boundary = index + 1 < count;
@@ -599,7 +600,7 @@ pub fn run_with_locale(
                             Disposition::Deleted
                         })
                     } else {
-                        j.delete_filtered(&p, &[], 0, boundary)
+                        j.delete_filtered(&p, &skipped, 0, boundary)
                     };
                     match result {
                         Ok(Disposition::Deleted) => j.queue_deleted_description(&p),
@@ -639,6 +640,7 @@ pub fn run_with_locale(
                     });
                 }
                 let count = sources.len();
+                let skipped = DeleteSkipRoots::new(&skipped);
                 for (index, p) in sources.into_iter().enumerate() {
                     j.check()?;
                     let boundary = index + 1 < count;
@@ -2508,6 +2510,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "owned fixture: compare indexed and legacy protected deletion"]
+    fn protected_delete_index_real_ab_benchmark() {
+        let root = fixture();
+        let mut times = [Vec::new(), Vec::new()];
+        // Alternate execution order to reduce warm filesystem bias.
+        for round in 0..3 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let dir = root.join(format!("round-{round}-mode-{mode}"));
+                fs::create_dir(&dir).unwrap();
+                let mut skipped = Vec::new();
+                for i in 0..120 {
+                    let keep = dir.join(format!("keep-{i:03}"));
+                    fs::create_dir(&keep).unwrap();
+                    fs::write(keep.join("protected.bin"), b"keep").unwrap();
+                    skipped.push(keep);
+                }
+                for i in 0..240 {
+                    fs::write(dir.join(format!("remove-{i:03}.bin")), b"delete").unwrap();
+                }
+                let (events, rx) = mpsc::channel();
+                let mut job = Job {
+                    events,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    files: 0,
+                    bytes: 0,
+                    descriptions: Default::default(),
+                    transfers: vec![],
+                    #[cfg(windows)]
+                    deleted_descriptions: None,
+                    options: OperationOptions {
+                        use_descriptions: false,
+                        ..Default::default()
+                    },
+                    language: None,
+                    last_copy_progress: None,
+                    last_progress: None,
+                    copy_buffer: vec![],
+                    verify_buffer: vec![],
+                    skipped_count: 0,
+                    wsl_single_root_totals: false,
+                    inventory: None,
+                    published_inventory: None,
+                };
+                let start = Instant::now();
+                let mut index = DeleteSkipRoots::new(&skipped);
+                index.force_linear = mode == 0;
+                assert_eq!(
+                    job.delete_filtered(&dir, &index, 0, false).unwrap(),
+                    Disposition::Skipped
+                );
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!((job.files, job.bytes), (240, 1440));
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 120);
+                assert!(
+                    rx.try_iter()
+                        .all(|e| !matches!(e, Event::Error { .. } | Event::Fatal(_)))
+                );
+                for keep in &skipped {
+                    assert_eq!(fs::read(keep.join("protected.bin")).unwrap(), b"keep");
+                }
+                println!(
+                    "DELETE_SKIP_AB round={round} mode={mode} ms={ms:.3} removed=240 protected=120"
+                );
+                times[mode].push(ms);
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        for list in &mut times {
+            list.sort_by(f64::total_cmp);
+        }
+        println!(
+            "DELETE_SKIP_MEDIAN legacy_ms={:.3} indexed_ms={:.3}",
+            times[0][1], times[1][1]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn permanent_delete_skips_kept_items_and_clears_read_only() {
         let p = fixture();
         fs::create_dir_all(p.join("tree/keep")).unwrap();
@@ -2946,6 +3026,106 @@ impl<'a> ProgressSkipRoots<'a> {
         self.relative.iter().any(|root| same_or_inside(path, root))
     }
 }
+/// Exact index for protected deletion. Only literal absolute path keys
+/// participate in the fast path; relative roots keep their original live
+/// normalization, and any parsed WSL path uses the original comparison.
+/// In particular, a changed drive mapping cannot turn an excluded Linux
+/// entry into a deletion candidate through a cached alias.
+struct DeleteSkipRoots<'a> {
+    roots: &'a [PathBuf],
+    absolute: std::collections::HashSet<String>,
+    relative: Vec<&'a Path>,
+    #[cfg(test)]
+    force_linear: bool,
+}
+impl<'a> DeleteSkipRoots<'a> {
+    fn new(roots: &'a [PathBuf]) -> Self {
+        let mut result = Self {
+            roots,
+            absolute: Default::default(),
+            relative: Vec::new(),
+            #[cfg(test)]
+            force_linear: false,
+        };
+        for root in roots {
+            if root.is_absolute() {
+                result.absolute.insert(progress_path_key(root));
+            } else {
+                result.relative.push(root);
+            }
+        }
+        result
+    }
+    fn contains(&self, path: &Path, top_level: bool) -> bool {
+        if self.roots.is_empty() {
+            return false;
+        }
+        let exact = |root: &Path| {
+            if top_level {
+                delete_path_contains(path, root)
+            } else {
+                same_or_inside(path, root)
+            }
+        };
+        #[cfg(test)]
+        if self.force_linear {
+            return self.roots.iter().any(|root| exact(root));
+        }
+        // A path that parses as WSL must not use a case-folded literal
+        // index: top-level deletion uses exact Linux components while
+        // recursive fallback deliberately retains its legacy rule.
+        #[cfg(windows)]
+        if crate::wsl_path::parse(path).is_some() {
+            return self.roots.iter().any(|root| exact(root));
+        }
+        (!self.absolute.is_empty()
+            && progress_key_contains(&progress_path_key(path), &self.absolute))
+            || self.relative.iter().any(|root| exact(root))
+    }
+}
+
+#[test]
+fn destructive_skip_index_matches_original_predicates() {
+    let paths = [
+        r"C:\Data",
+        r"C:\Data\a",
+        r"C:\Data2",
+        r"c:\DATA\A",
+        r"C:\Data\..\Other",
+        r"C:\",
+        r".\a",
+        r".\a\..\b",
+        r"\\server\share\folder",
+        r"\\server\share\folder2",
+        r"\\wsl$\Ubuntu\home\A",
+        r"\\wsl.localhost\Ubuntu\home\a\b",
+        r"\\?\UNC\wsl.localhost\Ubuntu\home\A",
+        r"\\wsl.localhost\Ubuntu\",
+        r"\\wsl.localhost\Other\home\A",
+        "C:\\\u{00c9}",
+        "C:\\\u{00e9}\\file",
+    ];
+    for a in paths {
+        for b in paths {
+            let roots = [PathBuf::from(a), PathBuf::from(b)];
+            let index = DeleteSkipRoots::new(&roots);
+            for p in paths {
+                let path = Path::new(p);
+                assert_eq!(
+                    index.contains(path, true),
+                    roots.iter().any(|r| delete_path_contains(path, r)),
+                    "{p} vs {a}, {b}"
+                );
+                assert_eq!(
+                    index.contains(path, false),
+                    roots.iter().any(|r| same_or_inside(path, r)),
+                    "{p} vs {a}, {b}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn batch5331_progress_skip_keys_match_legacy_boundaries_and_aliases() {
     let paths = [
@@ -3609,12 +3789,15 @@ pub(crate) fn commit_file(stage: &Path, target: &Path, overwrite: bool) -> Resul
 
 #[cfg(windows)]
 fn move_file_windows(source: &Path, target: &Path, overwrite: bool) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<_> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Ordinary commit/rename paths fit inline. Long paths and WTF-8
+    // still use the same lossless UTF-16 encoding and owned overflow.
+    let mut source_buffer = AncestorPathBuffer::default();
+    let mut target_buffer = AncestorPathBuffer::default();
+    let source = source_buffer.encode(source);
+    let target = target_buffer.encode(target);
     let flags = MOVEFILE_WRITE_THROUGH
         | if overwrite {
             MOVEFILE_REPLACE_EXISTING
@@ -4522,7 +4705,7 @@ impl Job {
     fn delete_filtered(
         &mut self,
         p: &Path,
-        skipped: &[PathBuf],
+        skipped: &DeleteSkipRoots<'_>,
         depth: usize,
         boundary: bool,
     ) -> Result<Disposition, String> {
@@ -4535,7 +4718,7 @@ impl Job {
         {
             return Err("The WSL distribution root cannot be deleted".into());
         }
-        if skipped.iter().any(|root| delete_path_contains(p, root)) {
+        if skipped.contains(p, true) {
             if let Some(inventory) = self.inventory.as_mut() {
                 inventory.resolve(InventoryEntry::Unknown, 0, 0);
             }
@@ -4560,7 +4743,7 @@ impl Job {
                 self.flush_deleted_descriptions();
                 self.prepare_description_delete(p);
             }
-            if let Some(result) = self.delete_wsl_native(p, skipped, boundary) {
+            if let Some(result) = self.delete_wsl_native(p, skipped.roots, boundary) {
                 return result;
             }
         }
@@ -4593,7 +4776,7 @@ impl Job {
             // The failed single-leaf delete can safely use the Linux unlink.
             let attempted_inventory = self.inventory;
             self.inventory = inventory_before;
-            if let Some(result) = self.delete_wsl_native(p, skipped, boundary) {
+            if let Some(result) = self.delete_wsl_native(p, skipped.roots, boundary) {
                 return result;
             }
             self.inventory = attempted_inventory;
@@ -4650,7 +4833,7 @@ impl Job {
     fn delete_filtered_listed(
         &mut self,
         p: &Path,
-        skipped: &[PathBuf],
+        skipped: &DeleteSkipRoots<'_>,
         depth: usize,
         boundary: bool,
         listed: Option<fs::Metadata>,
@@ -4684,7 +4867,7 @@ impl Job {
     fn delete_filtered_listed_impl(
         &mut self,
         p: &Path,
-        skipped: &[PathBuf],
+        skipped: &DeleteSkipRoots<'_>,
         depth: usize,
         boundary: bool,
         listed: Option<fs::Metadata>,
@@ -4694,7 +4877,7 @@ impl Job {
             return Err(Diag::DeleteDepth.render(self.language.as_ref()));
         }
         self.check()?;
-        if skipped.iter().any(|root| same_or_inside(p, root)) {
+        if skipped.contains(p, false) {
             return Ok(Disposition::Skipped);
         }
         #[cfg(windows)]
@@ -6239,8 +6422,15 @@ mod optimized_delete_tests {
                 published_inventory: None,
             };
             let start = Instant::now();
-            let result =
-                j.delete_filtered_listed(&path, &[], 0, false, None, wsl, InventoryEntry::Unknown);
+            let result = j.delete_filtered_listed(
+                &path,
+                &DeleteSkipRoots::new(&[]),
+                0,
+                false,
+                None,
+                wsl,
+                InventoryEntry::Unknown,
+            );
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "DELETE {name} optimized={wsl} ms={ms:.3} files={} bytes={} result={result:?}",

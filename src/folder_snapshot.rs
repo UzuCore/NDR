@@ -3777,6 +3777,111 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "actual cache copy: compare old two-hash and new prehashed proof work lists"]
+    fn actual_cache_prehashed_audit_ab_benchmark() {
+        use std::hash::BuildHasher;
+        let file =
+            PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let bytes = fs::read(&file).unwrap();
+        let validated = bytes.starts_with(binary::MAGIC);
+        let mut data = binary::read_compatible(&bytes, &cancel).unwrap();
+        drop(bytes);
+        let root = data.root.clone();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let (tree, identity) = validate_topology(&mut data, &root, &options, &cancel).unwrap();
+        let restored = finish_decoded(data, tree, identity, &root, validated, &cancel).unwrap();
+        let tree = &restored.tree;
+        let state = &restored.state;
+        let partial = restored.partial.as_ref();
+        // Recreate the previous standard-library COW table with its
+        // independent per-shard hasher, sharing the exact same keys.
+        let hash = std::collections::hash_map::RandomState::new();
+        let mut old: Vec<std::collections::HashMap<Arc<Path>, Stamp>> =
+            (0..128).map(|_| std::collections::HashMap::new()).collect();
+        for (path, stamp) in state.stamps.iter() {
+            let (key, known) = state.stamps.audit_key(path);
+            assert!(known);
+            old[hash.hash_one(path) as usize & 127].insert(key, stamp.clone());
+        }
+        let reference = || {
+            let mut paths = Vec::new();
+            tree.visit_paths(tree.root.unwrap(), |i, path| {
+                if tree.items[i].level < 99
+                    && partial.map_or_else(
+                        || {
+                            options
+                                .max_level
+                                .is_none_or(|d| d == 0 || tree.items[i].level < d)
+                        },
+                        |known| known.contains(&i),
+                    )
+                {
+                    let (key, has_proof) =
+                        match old[hash.hash_one(path) as usize & 127].get_key_value(path) {
+                            Some((key, _)) if key.as_os_str() == path.as_os_str() => {
+                                (key.clone(), true)
+                            }
+                            Some(_) => (Arc::from(path), true),
+                            None => (Arc::from(path), false),
+                        };
+                    paths.push((
+                        i,
+                        AuditPath {
+                            path: key,
+                            has_proof,
+                        },
+                    ));
+                }
+                true
+            });
+            paths
+        };
+        let optimized =
+            || collect_covered_paths(tree, partial, state, &options, None, &cancel).unwrap();
+        let mut old_times = Vec::new();
+        let mut new_times = Vec::new();
+        for round in 0..5 {
+            let measure = |f: &dyn Fn() -> Vec<(usize, AuditPath)>| {
+                let start = Instant::now();
+                let result = f();
+                (result, start.elapsed().as_secs_f64() * 1000.)
+            };
+            let ((a, ams), (b, bms)) = if round % 2 == 0 {
+                (measure(&reference), measure(&optimized))
+            } else {
+                let b = measure(&optimized);
+                (measure(&reference), b)
+            };
+            assert_eq!(a.len(), b.len());
+            for ((ai, ap), (bi, bp)) in a.iter().zip(&b) {
+                assert_eq!(ai, bi);
+                assert_eq!(ap.path.as_os_str(), bp.path.as_os_str());
+                assert_eq!(ap.has_proof, bp.has_proof);
+                if ap.has_proof {
+                    assert!(Arc::ptr_eq(&ap.path, &bp.path));
+                }
+            }
+            old_times.push(ams);
+            new_times.push(bms);
+            eprintln!(
+                "F10_PREHASH_AB round={round} paths={} old_ms={ams:.3} new_ms={bms:.3}",
+                a.len()
+            );
+        }
+        old_times.sort_by(f64::total_cmp);
+        new_times.sort_by(f64::total_cmp);
+        eprintln!(
+            "F10_PREHASH_MEDIAN old_ms={:.3} new_ms={:.3}",
+            old_times[2], new_times[2]
+        );
+    }
+
+    #[test]
     #[ignore = "isolated actual-cache audit work-list allocation measurement"]
     fn actual_cache_audit_path_allocation_benchmark() {
         let file =
