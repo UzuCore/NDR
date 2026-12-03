@@ -1,8 +1,14 @@
 # Assemble a portable GitHub Actions release without touching the user's local
 # D:\NDRworks\release folder or invoking the interactive desktop GUI smoke test.
-# Tests and the optimized executable are built by the workflow before calling
-# this script. All temporary files are confined to target/ci-release.
-param([string]$OutputDir = 'target/ci-release')
+# The optimized executable is built by the workflow before calling this script.
+# Test switches describe optional validation already completed by the workflow.
+# All temporary files are confined to the selected target subdirectory.
+param(
+    [string]$OutputDir = 'target/ci-release',
+    [switch]$FullValidation,
+    [switch]$LayoutAudit,
+    [switch]$ArchiveBenchmark
+)
 $ErrorActionPreference = 'Stop'
 
 $project = Split-Path -Parent $PSScriptRoot
@@ -173,6 +179,13 @@ $manifest = [ordered]@{
 $manifest | ConvertTo-Json -Depth 4 |
     Set-Content -LiteralPath (Join-Path $output 'build-manifest.json') -Encoding UTF8
 
+$validationNotes = @(
+    '- Optimized release compilation, runtime-resource checks and package-integrity verification: required.'
+    $(if ($FullValidation) { '- Full Rust release test suite: passed.' } else { '- Full Rust release test suite: not run in this workflow.' })
+    $(if ($LayoutAudit) { '- All shipped locale layouts: audit passed.' } else { '- Locale layout audit: not run in this workflow.' })
+    $(if ($ArchiveBenchmark) { '- Archive decoder benchmark: passed.' } else { '- Archive decoder benchmark: not run in this workflow.' })
+) -join "`n"
+
 @"
 # NDR Windows x64 automatic build
 
@@ -187,7 +200,11 @@ Build: ``$env:GITHUB_RUN_NUMBER`` | Cargo version: ``$version`` | Target: ``x86_
 - Verify package integrity using the SHA-256 checksum recorded by the workflow
 - Original license notices and bundled 7zip+ license files are inside the ZIP.
 
-The workflow runs the full Rust release test suite before publishing. Optional user-owned archive/ISO fixtures are not included in public CI.
+## Workflow validation
+
+$validationNotes
+
+Optional user-owned archive/ISO fixtures are not included in public CI.
 "@ | Set-Content -LiteralPath (Join-Path $output 'RELEASE-NOTES.md') -Encoding UTF8
 
 Remove-Item -LiteralPath $stage -Recurse -Force

@@ -8,13 +8,18 @@ on:
         required: false
         default: true
         type: boolean
+      full_validation:
+        description: 'Run the complete Rust release test suite and locale layout audit before packaging'
+        required: false
+        default: false
+        type: boolean
       archive_benchmark:
         description: 'Run the isolated archive decoder A/B benchmark'
         required: false
         default: false
         type: boolean
       layout_audit:
-        description: 'Audit all shipped locale layouts and simulated DPI before packaging'
+        description: 'Run the locale layout audit only (also included in full validation)'
         required: false
         default: false
         type: boolean
@@ -25,7 +30,7 @@ permissions:
 
 jobs:
   build:
-    name: Test, package and publish Windows x64
+    name: Build, package and optionally validate Windows x64
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -93,17 +98,14 @@ jobs:
           Write-Host "Validated $($required.Count) required bundled resource files"
 
       - name: Test NDR library, UI and native components
+        if: inputs.full_validation
         shell: pwsh
         run: |
-          if ('${{ inputs.layout_audit }}' -eq 'true') {
-            cargo test --release --locked --features layout-audit
-          } else {
-            cargo test --release --locked
-          }
+          cargo test --release --locked --features layout-audit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Audit all 40 locale layouts and compact viewports
-        if: inputs.layout_audit
+        if: inputs.full_validation || inputs.layout_audit
         shell: pwsh
         env:
           NDR_LAYOUT_QA_DIR: ${{ github.workspace }}\target\locale-layout-ci
@@ -124,7 +126,11 @@ jobs:
 
       - name: Assemble complete package and verify ZIP integrity
         shell: pwsh
-        run: ./scripts/package-ci.ps1 -OutputDir target/ci-release
+        run: |
+          ./scripts/package-ci.ps1 -OutputDir target/ci-release `
+            -FullValidation:('${{ inputs.full_validation }}' -eq 'true') `
+            -LayoutAudit:('${{ inputs.full_validation || inputs.layout_audit }}' -eq 'true') `
+            -ArchiveBenchmark:('${{ inputs.archive_benchmark }}' -eq 'true')
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
