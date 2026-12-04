@@ -462,78 +462,143 @@ pub fn run_with_locale(
                 }
                 j.check()?;
                 let count = sources.len();
-                for (index, s) in sources.into_iter().enumerate() {
-                    j.check()?;
-                    // C# CanContinueAfterError: asks "continue?" only when sources remain after this one.
-                    let boundary = index + 1 < count;
-                    let mut ticket = Some(InventoryEntry::Unknown);
-                    let result = (|| {
-                        let name = s
-                            .file_name()
-                            .ok_or_else(|| Diag::CopyRoot.render(j.language.as_ref()))?;
-                        let mut target = destination.join(name);
-                        let mut source_absolute = absolute(&s)?;
-                        let mut target_absolute = absolute(&target)?;
-                        if same_transfer_path(&source_absolute, &target_absolute) {
-                            // A move in place has nothing to do.
-                            if move_files {
-                                return Ok(());
-                            }
-                            // Original FUN_004134e0: copying into the same folder finds the destination (itself), so it asks TfFileExists, and for rename (0x10)
-                            // gets a new name from FUN_00411bb4 and copies under it. Fixed: other answers such as overwrite could destroy the source, so they
-                            // skip (the original tries CopyFileW onto itself).
-                            let is_dir = fs::symlink_metadata(&s)
-                                .map(|m| m.is_dir())
-                                .map_err(|e| e.to_string())?;
-                            match j.conflict(&s, &target, false)? {
-                                ConflictChoice::Rename if j.options.prompt_rename => match j
-                                    .ask_rename(name.to_string_lossy().into_owned())?
-                                {
-                                    Some(new)
-                                        if !new.trim().is_empty()
-                                            && !new.contains(['\\', '/'])
-                                            && !new
-                                                .eq_ignore_ascii_case(&name.to_string_lossy()) =>
-                                    {
-                                        target = target.with_file_name(new);
-                                        if fs::symlink_metadata(&target).is_ok() {
-                                            target = available_target(&target, is_dir)?;
-                                        }
-                                    }
-                                    _ => {
-                                        j.skipped(&s);
+                let source_parent = sources.first().and_then(|s| s.parent());
+                let workers = if !move_files && count >= PARALLEL_COPY_MIN {
+                    source_parent
+                        .filter(|parent| {
+                            sources.iter().all(|s| {
+                                s.file_name().is_some_and(|name| {
+                                    !copy_stage_name(name)
+                                        && listing_child_path(parent, name).as_os_str()
+                                            == s.as_os_str()
+                                })
+                            }) && absolute(parent)
+                                .ok()
+                                .zip(absolute(&destination).ok())
+                                .is_some_and(|(a, b)| !same_transfer_path(&a, &b))
+                        })
+                        .map_or(0, |parent| {
+                            parallel_copy_workers(parent, &destination, count)
+                        })
+                } else {
+                    0
+                };
+                let lease = if workers >= 2 {
+                    ParallelCopyLease::acquire()
+                } else {
+                    None
+                };
+                let cancel = j.cancel.clone();
+                let language = j.language.clone();
+                let mut consume =
+                    |lanes: Option<&[mpsc::Receiver<Option<PreparedCopy>>]>| -> Result<(), String> {
+                        for (index, s) in sources.iter().enumerate() {
+                            j.check()?;
+                            // C# CanContinueAfterError: asks "continue?" only when sources remain after this one.
+                            let boundary = index + 1 < count;
+                            let mut ticket = Some(InventoryEntry::Unknown);
+                            let mut prepared = lanes
+                                .and_then(|lanes| lanes[index % workers].recv().ok().flatten());
+                            let result = (|| {
+                                let name = s
+                                    .file_name()
+                                    .ok_or_else(|| Diag::CopyRoot.render(j.language.as_ref()))?;
+                                let mut target = destination.join(name);
+                                let mut source_absolute = absolute(&s)?;
+                                let mut target_absolute = absolute(&target)?;
+                                if same_transfer_path(&source_absolute, &target_absolute) {
+                                    // A user rename changes the intended target.
+                                    drop(prepared.take());
+                                    // A move in place has nothing to do.
+                                    if move_files {
                                         return Ok(());
                                     }
-                                },
-                                ConflictChoice::Rename => {
-                                    target = available_target(&target, is_dir)?
+                                    // Original FUN_004134e0: copying into the same folder finds the destination (itself), so it asks TfFileExists, and for rename (0x10)
+                                    // gets a new name from FUN_00411bb4 and copies under it. Fixed: other answers such as overwrite could destroy the source, so they
+                                    // skip (the original tries CopyFileW onto itself).
+                                    let is_dir = fs::symlink_metadata(&s)
+                                        .map(|m| m.is_dir())
+                                        .map_err(|e| e.to_string())?;
+                                    match j.conflict(&s, &target, false)? {
+                                        ConflictChoice::Rename if j.options.prompt_rename => {
+                                            match j
+                                                .ask_rename(name.to_string_lossy().into_owned())?
+                                            {
+                                                Some(new)
+                                                    if !new.trim().is_empty()
+                                                        && !new.contains(['\\', '/'])
+                                                        && !new.eq_ignore_ascii_case(
+                                                            &name.to_string_lossy(),
+                                                        ) =>
+                                                {
+                                                    target = target.with_file_name(new);
+                                                    if fs::symlink_metadata(&target).is_ok() {
+                                                        target = available_target(&target, is_dir)?;
+                                                    }
+                                                }
+                                                _ => {
+                                                    j.skipped(&s);
+                                                    return Ok(());
+                                                }
+                                            }
+                                        }
+                                        ConflictChoice::Rename => {
+                                            target = available_target(&target, is_dir)?
+                                        }
+                                        _ => {
+                                            j.skipped(&s);
+                                            return Ok(());
+                                        }
+                                    }
+                                    // The only path-changing branch is the explicit
+                                    // same-folder copy rename. Recompute its target.
+                                    source_absolute = absolute(&s)?;
+                                    target_absolute = absolute(&target)?;
                                 }
-                                _ => {
-                                    j.skipped(&s);
-                                    return Ok(());
+                                if inside_absolute(&source_absolute, &target_absolute) {
+                                    return Err(Diag::RecursiveItem.render(j.language.as_ref()));
                                 }
+                                j.copy_prepared_or_serial(
+                                    s,
+                                    &target,
+                                    move_files,
+                                    0,
+                                    boundary,
+                                    &mut ticket,
+                                    prepared.take(),
+                                )
+                                .map(|_| ())
+                            })();
+                            // No-op and same-folder conflict skips may return before
+                            // entering the recursive worker. Resolve exactly once.
+                            j.finish_inventory_entry(&mut ticket, result.is_err());
+                            if let Err(message) = result {
+                                if j.cancel.load(Ordering::Relaxed) {
+                                    return Err(message);
+                                }
+                                j.report(s.to_owned(), message, boundary)?;
                             }
-                            // The only path-changing branch is the explicit
-                            // same-folder copy rename. Recompute its target.
-                            source_absolute = absolute(&s)?;
-                            target_absolute = absolute(&target)?;
                         }
-                        if inside_absolute(&source_absolute, &target_absolute) {
-                            return Err(Diag::RecursiveItem.render(j.language.as_ref()));
-                        }
-                        j.copy_depth(&s, &target, move_files, 0, boundary, &mut ticket)
-                            .map(|_| ())
-                    })();
-                    // No-op and same-folder conflict skips may return before
-                    // entering the recursive worker. Resolve exactly once.
-                    j.finish_inventory_entry(&mut ticket, result.is_err());
-                    if let Err(message) = result {
-                        if j.cancel.load(Ordering::Relaxed) {
-                            return Err(message);
-                        }
-                        j.report(s, message, boundary)?;
-                    }
+                        Ok(())
+                    };
+                if lease.is_some() {
+                    let entries: Vec<_> = sources
+                        .iter()
+                        .map(|s| (s.file_name().unwrap().to_owned(), InventoryEntry::Unknown))
+                        .collect();
+                    with_copy_pipeline(
+                        source_parent.unwrap(),
+                        &destination,
+                        &entries,
+                        workers,
+                        &cancel,
+                        language.as_ref(),
+                        |lanes| consume(Some(lanes)),
+                    )?;
+                } else {
+                    consume(None)?;
                 }
+                drop(lease);
             }
             Operation::Delete {
                 sources,
@@ -1726,6 +1791,170 @@ mod tests {
         ));
         assert_eq!(fs::read_dir(destination).unwrap().count(), 64);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parallel_stages_are_private_until_publication_and_clean_on_cancel() {
+        let root = fixture();
+        let source = root.join("parallel-source");
+        let destination = root.join("parallel-target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let mut entries = Vec::new();
+        for i in 0..32 {
+            let name = format!("item-{i:02}.bin");
+            fs::write(source.join(&name), vec![i as u8; 2048]).unwrap();
+            entries.push((std::ffi::OsString::from(name), InventoryEntry::File(2048)));
+        }
+        // An existing target must not enter speculative staging.
+        fs::write(destination.join(&entries[0].0), b"existing").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut prepared =
+            with_copy_pipeline(&source, &destination, &entries, 4, &cancel, None, |lanes| {
+                (0..entries.len())
+                    .map(|i| lanes[i % 4].recv().ok().flatten())
+                    .collect::<Vec<_>>()
+            });
+        assert!(prepared[0].is_none());
+        assert_eq!(prepared.iter().flatten().count(), 31);
+        for (i, ((name, _), pending)) in entries.iter().zip(&prepared).enumerate().skip(1) {
+            assert!(!destination.join(name).exists());
+            let pending = pending.as_ref().unwrap();
+            assert_eq!(fs::read(&pending.stage.path).unwrap(), vec![i as u8; 2048]);
+        }
+        // Even a target that appeared AFTER preparation is not overwritten.
+        let conflict = destination.join(&entries[1].0);
+        fs::write(&conflict, b"late collision").unwrap();
+        let mut staged = prepared[1].take().unwrap();
+        assert!(fs::rename(&staged.stage.path, destination.join("unwanted-rename")).is_err());
+        staged.stage.close();
+        assert!(commit_file(&staged.stage.path, &conflict, false).is_err());
+        drop(staged);
+        assert_eq!(fs::read(&conflict).unwrap(), b"late collision");
+        cancel.store(true, Ordering::Relaxed);
+        with_copy_pipeline(&source, &destination, &entries, 4, &cancel, None, |lanes| {
+            assert!(lanes.iter().all(|lane| lane.recv().is_err()));
+        });
+        drop(prepared);
+        cancel.store(false, Ordering::Relaxed);
+        with_copy_pipeline(&source, &destination, &entries, 4, &cancel, None, |lanes| {
+            let _ = lanes[0].recv();
+            // Stop without consuming the remaining results. Closing
+            // the receivers must unblock every producer and clean stages.
+        });
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+        for (i, (name, _)) in entries.iter().enumerate() {
+            assert_eq!(fs::read(source.join(name)).unwrap(), vec![i as u8; 2048]);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "owned fixed-drive 800-file fresh folder copy A/B, including actual commits"]
+    fn bounded_parallel_copy_real_ab_benchmark() {
+        let root = fixture();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("payload");
+        fs::create_dir(&source).unwrap();
+        assert!(fixed_local_copy_path(&source));
+        let count = 800u64;
+        for i in 0..count {
+            let mut data = vec![0x61; 2048];
+            data[..8].copy_from_slice(&i.to_le_bytes());
+            fs::write(source.join(format!("item-{i:04}.bin")), data).unwrap();
+        }
+        for selected in [false, true] {
+            let mut times = [Vec::new(), Vec::new()];
+            let sources: Vec<PathBuf> = if selected {
+                (0..count)
+                    .map(|i| source.join(format!("item-{i:04}.bin")))
+                    .collect()
+            } else {
+                vec![source.clone()]
+            };
+            for round in 0..3 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let target = root.join(format!("round-{round}-{mode}"));
+                    FORCE_SERIAL_COPY.with(|f| f.set(mode == 0));
+                    PARALLEL_COPY_PREPARED.with(|n| n.set(0));
+                    let (tx, rx) = mpsc::channel();
+                    let start = Instant::now();
+                    run_with_options(
+                        Operation::Copy {
+                            sources: sources.clone(),
+                            destination: target.clone(),
+                            move_files: false,
+                        },
+                        tx,
+                        Arc::new(AtomicBool::new(false)),
+                        OperationOptions {
+                            use_descriptions: false,
+                            incremental_progress: true,
+                            ..Default::default()
+                        },
+                    );
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    FORCE_SERIAL_COPY.with(|f| f.set(false));
+                    let staged = PARALLEL_COPY_PREPARED.with(|n| n.get());
+                    if mode == 0 {
+                        assert_eq!(staged, 0);
+                    } else {
+                        assert_eq!(staged, count as usize);
+                    }
+                    let events: Vec<_> = rx.into_iter().collect();
+                    assert!(!events.iter().any(|e| matches!(
+                        e,
+                        Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. }
+                    )));
+                    assert!(
+                        matches!(events.last(),Some(Event::Finished{cancelled:false,files,bytes}) if *files==count && *bytes==count*2048)
+                    );
+                    let inventory = events
+                        .iter()
+                        .rev()
+                        .find_map(|e| match e {
+                            Event::Inventory(i) => Some(i),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(inventory.complete());
+                    assert_eq!((inventory.files, inventory.bytes), (count, count * 2048));
+                    let output = if selected {
+                        target.clone()
+                    } else {
+                        target.join("payload")
+                    };
+                    assert_eq!(fs::read_dir(&output).unwrap().count(), count as usize);
+                    for i in 0..count {
+                        let name = format!("item-{i:04}.bin");
+                        assert_eq!(
+                            fs::read(source.join(&name)).unwrap(),
+                            fs::read(output.join(name)).unwrap()
+                        );
+                    }
+                    println!(
+                        "PARALLEL_COPY_AB selected={selected} round={round} mode={mode} files={count} staged={staged} ms={ms:.3}"
+                    );
+                    times[mode].push(ms);
+                    fs::remove_dir_all(target).unwrap();
+                }
+            }
+            for group in &mut times {
+                group.sort_by(f64::total_cmp);
+            }
+            println!(
+                "PARALLEL_COPY_MEDIAN selected={selected} serial_ms={:.3} parallel_ms={:.3}",
+                times[0][1], times[1][1]
+            );
+        }
     }
 
     #[test]
@@ -3731,16 +3960,323 @@ fn next_temporary_path(parent: &Path, prefix: &str) -> PathBuf {
     ))
 }
 
-fn create_copy_stage(parent: &Path) -> Result<(PathBuf, File), String> {
+fn create_copy_stage(parent: &Path, pin: bool) -> Result<(PathBuf, File), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    if pin {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        // Speculative stages wait in a bounded queue. Deny competing
+        // writers and renames until the coordinator is ready to commit.
+        options.share_mode(FILE_SHARE_READ);
+    }
+    #[cfg(not(windows))]
+    let _ = pin;
     loop {
         let path = next_temporary_path(parent, "copy");
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
     }
 }
+/// Only an exclusively created staging file is owned by this guard.
+/// A cancelled, failed or unconsumed speculative copy never publishes it.
+struct CopyStage {
+    path: PathBuf,
+    output: Option<File>,
+    committed: bool,
+}
+impl CopyStage {
+    fn close(&mut self) {
+        drop(self.output.take());
+    }
+}
+impl Drop for CopyStage {
+    fn drop(&mut self) {
+        self.close();
+        if !self.committed
+            && let Ok(metadata) = fs::symlink_metadata(&self.path)
+        {
+            clear_read_only(&self.path, &metadata);
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+struct PreparedCopy {
+    stage: CopyStage,
+    input: File,
+    delete_right: Result<(), String>,
+    len: u64,
+}
+
+/// Ordinary copy and the bounded parallel preparation path share the
+/// same source validation, metadata and durability rules. Publication is
+/// deliberately separate, so workers cannot overwrite or delete a file.
+fn prepare_regular_copy(
+    source: &Path,
+    target: &Path,
+    metadata: &fs::Metadata,
+    moving: bool,
+    clear_readonly: bool,
+    pin_stage: bool,
+    buffer: &mut Vec<u8>,
+    cancel: &AtomicBool,
+    language: Option<&crate::compat::Language>,
+    mut report: impl FnMut(u64),
+) -> Result<PreparedCopy, String> {
+    check_cancel(cancel)?;
+    let (mut input, delete_right) = open_transfer_source(source, metadata.len(), moving)?;
+    let (path, file) =
+        create_copy_stage(target.parent().ok_or("No destination parent")?, pin_stage)?;
+    let mut stage = CopyStage {
+        path,
+        output: Some(file),
+        committed: false,
+    };
+    let output = stage.output.as_mut().unwrap();
+    let buffer_len = metadata.len().clamp(4096, 1024 * 1024) as usize;
+    if buffer.len() < buffer_len {
+        buffer.resize(buffer_len, 0);
+    }
+    let mut copied = 0u64;
+    while copied < metadata.len() {
+        check_cancel(cancel)?;
+        let want = (metadata.len() - copied).min(buffer_len as u64) as usize;
+        let count = match input.read(&mut buffer[..want]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|e| e.to_string())?,
+        };
+        if count == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..count])
+            .map_err(|e| e.to_string())?;
+        copied += count as u64;
+        report(count as u64);
+    }
+    let final_source = input.metadata().map_err(|e| e.to_string())?;
+    if copied != metadata.len()
+        || final_source.len() != metadata.len()
+        || final_source.modified().ok() != metadata.modified().ok()
+    {
+        return Err(Diag::SourceChanged.render(language));
+    }
+    preserve_times(output, metadata)?;
+    let mut permissions = metadata.permissions();
+    if clear_readonly {
+        permissions.set_readonly(false);
+    }
+    output
+        .set_permissions(permissions)
+        .map_err(|e| e.to_string())?;
+    if moving {
+        check_cancel(cancel)?;
+        output.sync_all().map_err(|e| e.to_string())?;
+    }
+    if !pin_stage {
+        stage.close();
+    }
+    check_cancel(cancel)?;
+    Ok(PreparedCopy {
+        stage,
+        input,
+        delete_right,
+        len: copied,
+    })
+}
+
+const PARALLEL_COPY_MIN: usize = 32;
+const PARALLEL_COPY_MAX_FILE: u64 = 256 * 1024;
+static PARALLEL_COPY_ACTIVE: AtomicBool = AtomicBool::new(false);
+struct ParallelCopyLease;
+impl ParallelCopyLease {
+    fn acquire() -> Option<Self> {
+        PARALLEL_COPY_ACTIVE
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for ParallelCopyLease {
+    fn drop(&mut self) {
+        PARALLEL_COPY_ACTIVE.store(false, Ordering::Release);
+    }
+}
+#[cfg(test)]
+thread_local! {
+    static FORCE_SERIAL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PARALLEL_COPY_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(windows)]
+fn fixed_local_copy_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    let Ok(path) = std::path::absolute(path) else {
+        return false;
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return false,
+    };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    if unsafe { GetDriveTypeW(root.as_ptr()) } != 3 {
+        return false;
+    }
+    // WinFsp/Vault and other virtual volumes may also report DRIVE_FIXED.
+    // An unknown filesystem must use the established serial path.
+    let mut filesystem = [0u16; 32];
+    if unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            filesystem.as_mut_ptr(),
+            filesystem.len() as u32,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let len = filesystem
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(filesystem.len());
+    let name = String::from_utf16_lossy(&filesystem[..len]);
+    matches!(
+        name.as_str(),
+        "NTFS" | "ReFS" | "REFS" | "FAT" | "FAT32" | "exFAT" | "EXFAT"
+    )
+}
+#[cfg(not(windows))]
+fn fixed_local_copy_path(_: &Path) -> bool {
+    false
+}
+
+fn parallel_copy_workers(source: &Path, target: &Path, count: usize) -> usize {
+    #[cfg(test)]
+    if FORCE_SERIAL_COPY.with(|flag| flag.get()) {
+        return 0;
+    }
+    if count < PARALLEL_COPY_MIN || !fixed_local_copy_path(source) || !fixed_local_copy_path(target)
+    {
+        return 0;
+    }
+    std::thread::available_parallelism().map_or(0, |n| n.get().min(4))
+}
+
+fn copy_stage_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes()
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b".ndr-copy-"))
+}
+
+fn prepare_local_leaf(
+    source: &Path,
+    target: &Path,
+    name: &std::ffi::OsStr,
+    entry: InventoryEntry,
+    scratch: &mut Vec<u8>,
+    cancel: &AtomicBool,
+    language: Option<&crate::compat::Language>,
+) -> Option<PreparedCopy> {
+    if cancel.load(Ordering::Relaxed)
+        || matches!(entry, InventoryEntry::File(n) if n > PARALLEL_COPY_MAX_FILE)
+        || copy_stage_name(name)
+    {
+        return None;
+    }
+    let source = listing_child_path(source, name);
+    let target = listing_child_path(target, name);
+    // Enumeration data is advisory only. No speculative conflict
+    // resolution, permission changes or source removal.
+    let metadata = plain_metadata(&source).ok().flatten()?;
+    if !metadata.is_file()
+        || metadata.len() > PARALLEL_COPY_MAX_FILE
+        || !matches!(plain_metadata(&target), Ok(None))
+    {
+        return None;
+    }
+    prepare_regular_copy(
+        &source,
+        &target,
+        &metadata,
+        false,
+        false,
+        true,
+        scratch,
+        cancel,
+        language,
+        |_| {},
+    )
+    .ok()
+}
+
+/// Ordered, bounded lookahead. Each worker can queue one ready stage
+/// and prepare at most one more. The caller remains the sole publisher
+/// and conflict responder. Drop all receivers before joining on error.
+fn with_copy_pipeline<T>(
+    source: &Path,
+    target: &Path,
+    entries: &[(std::ffi::OsString, InventoryEntry)],
+    workers: usize,
+    cancel: &AtomicBool,
+    language: Option<&crate::compat::Language>,
+    consume: impl FnOnce(&[mpsc::Receiver<Option<PreparedCopy>>]) -> T,
+) -> T {
+    debug_assert!(workers >= 2);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut receivers = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let (tx, rx) = mpsc::sync_channel(1);
+            receivers.push(rx);
+            // A failed spawn drops its sender; that lane then uses the
+            // serial fallback, without losing any file in the order.
+            if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut scratch = Vec::new();
+                for (name, entry) in entries.iter().skip(worker).step_by(workers) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let ready = prepare_local_leaf(
+                        source,
+                        target,
+                        name,
+                        *entry,
+                        &mut scratch,
+                        cancel,
+                        language,
+                    );
+                    if tx.send(ready).is_err() {
+                        break;
+                    }
+                }
+            }) {
+                handles.push(handle);
+            }
+        }
+        let result = consume(&receivers);
+        // Before joining, close the bounded channels even when the
+        // consumer stopped on a conflict, error or cancellation.
+        drop(receivers);
+        for handle in handles {
+            let _ = handle.join();
+        }
+        result
+    })
+}
+
 /// Own cleanup only after exclusive creation succeeds. The payload lives
 /// inside this directory so normal copy conflict handling still sees an
 /// absent destination, and a failed replacement backup stays outside it.
@@ -4457,28 +4993,80 @@ impl Job {
                 inventory.pending = inventory.pending.saturating_add(discovered.pending);
             }
             let count = directories.len() + files.len();
-            for (index, (name, entry)) in directories.into_iter().chain(files).enumerate() {
-                let mut child_ticket = Some(entry);
-                let child_boundary = boundary || index + 1 < count;
-                let path = listing_child_path(s, &name);
-                match self.copy_depth(
-                    &path,
+            let mut index = 0;
+            for (name, entry) in directories {
+                index += 1;
+                all &= self.copy_directory_child(
+                    &listing_child_path(s, &name),
                     &listing_child_path(&d, &name),
                     moving,
                     depth + 1,
-                    child_boundary,
-                    &mut child_ticket,
-                ) {
-                    Ok(done) => all &= done,
-                    Err(e) => {
-                        if self.cancel.load(Ordering::Relaxed) {
-                            return Err(e);
+                    boundary || index < count,
+                    entry,
+                    None,
+                )?;
+            }
+            // Restrict speculative staging to an originally absent
+            // local destination directory. Merge/move, network, WSL,
+            // and large files keep the existing sequential engine.
+            let workers = if fresh
+                && !moving
+                && depth < 256
+                && files.iter().all(|(name, _)| !copy_stage_name(name))
+            {
+                parallel_copy_workers(s, &d, files.len())
+            } else {
+                0
+            };
+            let lease = if workers >= 2 {
+                ParallelCopyLease::acquire()
+            } else {
+                None
+            };
+            if lease.is_some() {
+                let cancel = self.cancel.clone();
+                let language = self.language.clone();
+                all &= with_copy_pipeline(
+                    s,
+                    &d,
+                    &files,
+                    workers,
+                    &cancel,
+                    language.as_ref(),
+                    |lanes| {
+                        let mut complete = true;
+                        for (ordinal, (name, entry)) in files.iter().enumerate() {
+                            self.check()?;
+                            let prepared = lanes[ordinal % workers].recv().ok().flatten();
+                            index += 1;
+                            complete &= self.copy_directory_child(
+                                &listing_child_path(s, name),
+                                &listing_child_path(&d, name),
+                                false,
+                                depth + 1,
+                                boundary || index < count,
+                                *entry,
+                                prepared,
+                            )?;
                         }
-                        self.report(path, e, child_boundary)?;
-                        all = false;
-                    }
+                        Ok::<_, String>(complete)
+                    },
+                )?;
+            } else {
+                for (name, entry) in files {
+                    index += 1;
+                    all &= self.copy_directory_child(
+                        &listing_child_path(s, &name),
+                        &listing_child_path(&d, &name),
+                        moving,
+                        depth + 1,
+                        boundary || index < count,
+                        entry,
+                        None,
+                    )?;
                 }
             }
+            drop(lease);
             if all {
                 let mut options = OpenOptions::new();
                 options.write(true);
@@ -4523,106 +5111,160 @@ impl Job {
         }
         self.resolve_inventory(ticket, 1, m.len());
         self.copy_progress(s, &d);
-        let (mut input, delete_right) = open_transfer_source(s, m.len(), moving)?;
-        let (stage, mut out) = create_copy_stage(d.parent().ok_or("No destination parent")?)?;
-        let buffer_len = self.prepare_transfer_buffers(m.len(), false);
-        let result = (|| {
-            let mut copied = 0u64;
-            // The read handle denies concurrent writers. Stop at the
-            // expected length rather than issuing an extra EOF read for
-            // every tiny file. The final source metadata check remains.
-            while copied < m.len() {
-                self.check()?;
-                let want = (m.len() - copied).min(buffer_len as u64) as usize;
-                let n = match input.read(&mut self.copy_buffer[..want]) {
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    result => result.map_err(|e| e.to_string())?,
-                };
-                if n == 0 {
-                    break;
-                }
-                out.write_all(&self.copy_buffer[..n])
-                    .map_err(|e| e.to_string())?;
-                self.bytes += n as u64;
-                copied += n as u64;
+        let mut scratch = std::mem::take(&mut self.copy_buffer);
+        let cancel = self.cancel.clone();
+        let language = self.language.clone();
+        let clear = self.clear_copied_read_only(s);
+        let prepared = prepare_regular_copy(
+            s,
+            &d,
+            &m,
+            moving,
+            clear,
+            false,
+            &mut scratch,
+            &cancel,
+            language.as_ref(),
+            |count| {
+                self.bytes += count;
                 self.copy_progress(s, &d);
-            }
-            let final_source = input.metadata().map_err(|e| e.to_string())?;
-            if copied != m.len()
-                || final_source.len() != m.len()
-                || final_source.modified().ok() != m.modified().ok()
-            {
-                return Err(Diag::SourceChanged.render(self.language.as_ref()));
-            }
-            preserve_times(&out, &m)?;
-            let mut permissions = m.permissions();
-            if self.clear_copied_read_only(s) {
-                permissions.set_readonly(false)
-            }
-            out.set_permissions(permissions)
-                .map_err(|e| e.to_string())?;
-            // Ordinary copies retain the OS write-cache policy. A
-            // copy/delete move additionally flushes the staged file before
-            // the only source copy can be removed. A failed flush keeps the
-            // source and the original destination intact.
-            if moving {
-                self.check()?;
-                out.sync_all().map_err(|e| e.to_string())?;
-            }
-            drop(out);
-            check_cancel(&self.cancel)?;
-            // Original FUN_004134e0 (overwrite): clears the existing destination's attributes (SetFileAttributesW 0x20) and replaces it regardless of the setting.
-            // Fixed: previously a read-only destination could not be overwritten when the read-only clearing setting was off.
-            let original_permissions = if overwrite {
-                fs::metadata(&d)
-                    .ok()
-                    .map(|m| m.permissions())
-                    .filter(|p| p.readonly())
-            } else {
-                None
-            };
-            if let Some(permissions) = &original_permissions {
-                ensure_plain_path(&d)?;
-                let mut writable = permissions.clone();
-                writable.set_readonly(false);
-                fs::set_permissions(&d, writable).map_err(|e| e.to_string())?;
-            }
-            let committed =
-                check_cancel(&self.cancel).and_then(|_| commit_file(&stage, &d, overwrite));
-            if let Err(error) = committed {
-                if let Some(permissions) = original_permissions {
-                    ensure_plain_path(&d)?;
-                    if let Err(restore) = fs::set_permissions(&d, permissions) {
-                        return Err(format!(
-                            "{error}; original destination attributes could not be restored: {restore}"
-                        ));
-                    }
-                }
-                return Err(error);
-            }
-            self.files += 1;
-            self.copy_progress(s, &d);
-            self.record_description(s, &d, description, false);
-            if moving {
-                check_cancel(&self.cancel)?;
-                finish_transfer_source(input, s, delete_right)?;
-                if let Some(transfer) = self.transfers.last_mut()
-                    && ((s.parent() == Some(transfer.source_directory.as_path())
-                        && s.file_name() == Some(std::ffi::OsStr::new(&transfer.source_name)))
-                        || transfer.source_directory.join(&transfer.source_name) == s)
-                {
-                    transfer.move_entry = true;
-                }
-            }
-            Ok(true)
-        })();
-        if result.is_err()
-            && let Ok(metadata) = fs::symlink_metadata(&stage)
-        {
-            clear_read_only(&stage, &metadata);
-            let _ = fs::remove_file(&stage);
+            },
+        );
+        self.copy_buffer = scratch;
+        self.publish_regular_copy(s, &d, moving, overwrite, description, prepared?)
+    }
+
+    fn publish_regular_copy(
+        &mut self,
+        s: &Path,
+        d: &Path,
+        moving: bool,
+        overwrite: bool,
+        description: Option<String>,
+        mut prepared: PreparedCopy,
+    ) -> Result<bool, String> {
+        self.check()?;
+        prepared.stage.close();
+        // Original FUN_004134e0 (overwrite): clears the existing destination's attributes (SetFileAttributesW 0x20) and replaces it regardless of the setting.
+        // Fixed: previously a read-only destination could not be overwritten when the read-only clearing setting was off.
+        let original_permissions = if overwrite {
+            fs::metadata(d)
+                .ok()
+                .map(|m| m.permissions())
+                .filter(|p| p.readonly())
+        } else {
+            None
+        };
+        if let Some(permissions) = &original_permissions {
+            ensure_plain_path(d)?;
+            let mut writable = permissions.clone();
+            writable.set_readonly(false);
+            fs::set_permissions(d, writable).map_err(|e| e.to_string())?;
         }
-        result
+        let committed = check_cancel(&self.cancel)
+            .and_then(|_| commit_file(&prepared.stage.path, d, overwrite));
+        if let Err(error) = committed {
+            if let Some(permissions) = original_permissions {
+                ensure_plain_path(d)?;
+                if let Err(restore) = fs::set_permissions(d, permissions) {
+                    return Err(format!(
+                        "{error}; original destination attributes could not be restored: {restore}"
+                    ));
+                }
+            }
+            return Err(error);
+        }
+        prepared.stage.committed = true;
+        self.files += 1;
+        self.copy_progress(s, d);
+        self.record_description(s, d, description, false);
+        if moving {
+            check_cancel(&self.cancel)?;
+            finish_transfer_source(prepared.input, s, prepared.delete_right)?;
+            if let Some(transfer) = self.transfers.last_mut()
+                && ((s.parent() == Some(transfer.source_directory.as_path())
+                    && s.file_name() == Some(std::ffi::OsStr::new(&transfer.source_name)))
+                    || transfer.source_directory.join(&transfer.source_name) == s)
+            {
+                transfer.move_entry = true;
+            }
+        }
+        Ok(true)
+    }
+
+    fn copy_directory_child(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        moving: bool,
+        depth: usize,
+        boundary: bool,
+        entry: InventoryEntry,
+        prepared: Option<PreparedCopy>,
+    ) -> Result<bool, String> {
+        let mut ticket = Some(entry);
+        let result = self.copy_prepared_or_serial(
+            source,
+            target,
+            moving,
+            depth,
+            boundary,
+            &mut ticket,
+            prepared,
+        );
+        self.finish_inventory_entry(&mut ticket, result.is_err());
+        match result {
+            Ok(done) => Ok(done),
+            Err(error) => {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                self.report(source.to_owned(), error, boundary)?;
+                Ok(false)
+            }
+        }
+    }
+    fn copy_prepared_or_serial(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        moving: bool,
+        depth: usize,
+        boundary: bool,
+        ticket: &mut Option<InventoryEntry>,
+        prepared: Option<PreparedCopy>,
+    ) -> Result<bool, String> {
+        if let Some(prepared) = prepared {
+            self.check()?;
+            if depth > 256 || moving {
+                drop(prepared);
+                return self.copy_depth(source, target, moving, depth, boundary, ticket);
+            }
+            // The source read handle is retained. Re-check the
+            // destination before publishing; a newly appeared target
+            // still needs the usual interactive conflict handling.
+            if fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                // commit_file still performs the full no-reparse
+                // ancestor check immediately before atomic publication.
+                let description = self.description(source)?;
+                self.resolve_inventory(ticket, 1, prepared.len);
+                self.bytes += prepared.len;
+                self.copy_progress(source, target);
+                #[cfg(test)]
+                PARALLEL_COPY_PREPARED.with(|n| n.set(n.get() + 1));
+                return self.publish_regular_copy(
+                    source,
+                    target,
+                    false,
+                    false,
+                    description,
+                    prepared,
+                );
+            }
+            drop(prepared);
+        }
+        self.copy_depth(source, target, moving, depth, boundary, ticket)
     }
     #[cfg(windows)]
     fn copy_wsl_native(
