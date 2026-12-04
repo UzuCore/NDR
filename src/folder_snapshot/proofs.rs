@@ -38,6 +38,14 @@ impl Proofs {
         (hash >> 32) as usize & (SHARDS - 1)
     }
     #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.shards
+            .iter()
+            .flatten()
+            .map(|shard| shard.capacity())
+            .sum()
+    }
+    #[cfg(test)]
     fn index(&self, path: &Path) -> usize {
         Self::shard_index(self.hash.hash_one(path))
     }
@@ -118,11 +126,36 @@ impl Proofs {
             .flat_map(|s| s.iter().map(|(p, stamp)| (p.as_ref(), stamp)))
     }
     pub(super) fn insert(&mut self, path: impl Into<Arc<Path>>, stamp: Stamp) {
+        self.insert_with_capacity(path, stamp, 0);
+    }
+    // The decoder knows an upper bound on its final population. Start
+    // each salted shard lazily at a conservative capacity, rather than
+    // repeatedly rehashing long paths while the table grows. Leave
+    // ordinary mutations and small snapshots on the previous path.
+    pub(super) fn load_capacity(count: usize) -> usize {
+        if count < 8192 {
+            return 0;
+        }
+        let average = count / SHARDS;
+        // Stay below the expected population to avoid reserving the
+        // next power-of-two table for a lightly populated shard.
+        average.saturating_sub(average / 8).min(896)
+    }
+    pub(super) fn insert_with_capacity(
+        &mut self,
+        path: impl Into<Arc<Path>>,
+        stamp: Stamp,
+        initial: usize,
+    ) {
         let path = path.into();
         let hash = self.hash.hash_one(path.as_ref());
         let i = Self::shard_index(hash);
-        let shard =
-            self.shards[i].get_or_insert_with(|| Arc::new(HashMap::with_hasher(self.hash.clone())));
+        let shard = self.shards[i].get_or_insert_with(|| {
+            Arc::new(HashMap::with_capacity_and_hasher(
+                initial,
+                self.hash.clone(),
+            ))
+        });
         match Arc::make_mut(shard)
             .raw_entry_mut()
             .from_hash(hash, |key| key == &path)

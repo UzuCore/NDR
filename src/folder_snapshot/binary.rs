@@ -6,6 +6,32 @@ use std::io::{self, Write};
 
 pub(super) const MAGIC: &[u8; 8] = b"NDRFTV4\0";
 const MAX_STRING: usize = 256 * 1024;
+#[cfg(test)]
+thread_local! {
+    static LEGACY_PROOF_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[inline]
+fn legacy_proof_restore() -> bool {
+    #[cfg(test)]
+    {
+        return LEGACY_PROOF_RESTORE.with(|flag| flag.get());
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+#[cfg(test)]
+pub(super) fn with_legacy_proof_restore<T>(legacy: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEGACY_PROOF_RESTORE.with(|f| f.set(self.0));
+        }
+    }
+    let _restore = Restore(LEGACY_PROOF_RESTORE.with(|f| f.replace(legacy)));
+    run()
+}
 
 fn invalid() -> io::Error {
     io::Error::new(
@@ -726,6 +752,31 @@ impl<'a> Decoder<'a> {
             Some((self.byte()?, self.name()?))
         }
     }
+    fn proof_child(&mut self, max_name: usize) -> Option<(String, u32)> {
+        let max_name = max_name.min(MAX_STRING);
+        if let Source::Segmented(reader) = &mut self.source {
+            let (name, attrs, consumed) = reader.read_proof_child(self.remaining, max_name)?;
+            self.remaining = self.remaining.checked_sub(consumed)?;
+            Some((name, attrs))
+        } else {
+            // Slice decoder can check the complete record and borrow the
+            // name before the only owned String allocation.
+            let Source::Slice(bytes) = &mut self.source else {
+                return None;
+            };
+            let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+            let consumed = len.checked_add(8)?;
+            if len > max_name || consumed > self.remaining {
+                return None;
+            }
+            let (record, tail) = bytes.split_at_checked(consumed)?;
+            let name = std::str::from_utf8(&record[4..4 + len]).ok()?.to_owned();
+            let attrs = u32::from_le_bytes(record[4 + len..].try_into().ok()?);
+            *bytes = tail;
+            self.remaining -= consumed;
+            Some((name, attrs))
+        }
+    }
     fn path(&mut self) -> Option<PathBuf> {
         Some(PathBuf::from(self.text()?))
     }
@@ -860,6 +911,76 @@ fn read_known(input: &mut Decoder<'_>) -> Option<Vec<usize>> {
     Some(known)
 }
 
+struct CompactCoverage {
+    words: Vec<u64>,
+    count: usize,
+}
+impl CompactCoverage {
+    fn read(
+        input: &mut Decoder<'_>,
+        tree: &Tree,
+        complete: bool,
+        options: &ScanOptions,
+    ) -> Option<Self> {
+        let count = input.count(MAX_COVERED_PARENTS, 4)?;
+        let len = tree.items.len();
+        if count > len {
+            return None;
+        }
+        let mut words = vec![0u64; len.div_ceil(64)];
+        let mut bytes = [0u8; 4096];
+        let mut previous = None;
+        let mut remaining = count;
+        let mut expected = (0..len).filter(|&id| {
+            tree.is_live(id)
+                && options
+                    .max_level
+                    .is_none_or(|d| d == 0 || tree.items[id].level < d)
+        });
+        while remaining != 0 {
+            if input.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let n = remaining.min(bytes.len() / 4);
+            input.read_exact(&mut bytes[..n * 4])?;
+            for raw in bytes[..n * 4].chunks_exact(4) {
+                let id = u32::from_le_bytes(raw.try_into().ok()?) as usize;
+                if id >= len
+                    || previous.is_some_and(|old| id <= old)
+                    || (complete && expected.next() != Some(id))
+                {
+                    return None;
+                }
+                words[id / 64] |= 1u64 << (id % 64);
+                previous = Some(id);
+            }
+            remaining -= n;
+        }
+        if complete && expected.next().is_some() {
+            return None;
+        }
+        if input.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(Self { words, count })
+    }
+    fn contains(&self, id: usize) -> bool {
+        self.words
+            .get(id / 64)
+            .is_some_and(|word| word & (1u64 << (id % 64)) != 0)
+    }
+    fn into_set(self) -> HashSet<usize> {
+        let mut set = HashSet::with_capacity(self.count);
+        for (i, mut word) in self.words.into_iter().enumerate() {
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                set.insert(i * 64 + bit);
+                word &= word - 1;
+            }
+        }
+        set
+    }
+}
 fn read_proof(input: &mut Decoder<'_>, proof_budget: &mut usize) -> Option<(usize, Stamp)> {
     let header = input.array::<40>()?;
     let u32_at = |start: usize| u32::from_le_bytes(header[start..start + 4].try_into().unwrap());
@@ -885,10 +1006,16 @@ fn read_proof(input: &mut Decoder<'_>, proof_budget: &mut usize) -> Option<(usiz
         if i & 255 == 0 && input.cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let name = input.text()?;
-        child_budget =
-            child_budget.checked_sub(std::mem::size_of::<(String, u32)>() + name.len())?;
-        children.push((name, input.u32()?));
+        let entry = std::mem::size_of::<(String, u32)>();
+        if legacy_proof_restore() {
+            let name = input.text()?;
+            child_budget = child_budget.checked_sub(entry + name.len())?;
+            children.push((name, input.u32()?));
+        } else {
+            let (name, attrs) = input.proof_child(child_budget.checked_sub(entry)?)?;
+            child_budget = child_budget.checked_sub(entry + name.len())?;
+            children.push((name, attrs));
+        }
     }
     *proof_budget = proof_budget.checked_sub(allowance - child_budget + 128)?;
     Some((
@@ -917,6 +1044,7 @@ fn read_proof_state(
     identity: Option<folder_journal::Identity>,
     root: &Path,
     cancel: &AtomicBool,
+    mut covered: impl FnMut(usize) -> bool,
 ) -> Option<State> {
     let count = input.count(MAX_PARENTS, 40)?;
     let mut state = State {
@@ -927,9 +1055,13 @@ fn read_proof_state(
     if count == 0 {
         return Some(state);
     }
+    let initial_capacity = if legacy_proof_restore() {
+        0
+    } else {
+        Proofs::load_capacity(count)
+    };
     let mut proof_budget = MAX_PROOF_BYTES;
     let mut path_budget = MAX_PROOF_BYTES;
-    let mut covered = data.known.iter().copied().peekable();
     let mut items = tree.items.iter().enumerate();
     let mut cursor = ProofPath::default();
     let mut previous = None;
@@ -942,10 +1074,7 @@ fn read_proof_state(
             return None;
         }
         previous = Some(id);
-        while covered.peek().is_some_and(|&candidate| candidate < id) {
-            covered.next();
-        }
-        if covered.next() != Some(id) {
+        if !covered(id) {
             return None;
         }
         loop {
@@ -961,7 +1090,7 @@ fn read_proof_state(
                 return None;
             }
         }
-        if !cursor.path.starts_with(root)
+        if !cursor.path().starts_with(root)
             || stamp
                 .children
                 .iter()
@@ -969,12 +1098,12 @@ fn read_proof_state(
         {
             return None;
         }
-        let cost = stamp_bytes(&cursor.path, &stamp);
+        let cost = stamp_bytes(cursor.path(), &stamp);
         if cost > MAX_STAMP_BYTES {
             return None;
         }
         path_budget = path_budget.checked_sub(cost)?;
-        if !state.record_new_with_cost(cursor.path.as_path(), stamp, cost) {
+        if !state.record_new_with_cost(cursor.path(), stamp, cost, initial_capacity) {
             return None;
         }
     }
@@ -995,13 +1124,63 @@ fn valid_child_name(name: &str) -> bool {
 #[derive(Default)]
 struct ProofPath {
     path: PathBuf,
+    drive: Option<DriveProofPath>,
     previous_level: usize,
 }
+/// A conventional absolute drive root with validated single-component
+/// child names can preserve its exact UTF-8 spelling without reparsing
+/// the Windows path for every sibling. Other roots retain PathBuf.
+struct DriveProofPath {
+    text: String,
+    ends: Vec<usize>,
+}
+impl DriveProofPath {
+    fn new(name: &str) -> Option<Self> {
+        let bytes = name.as_bytes();
+        if bytes.len() != 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..] != b":\\" {
+            return None;
+        }
+        let mut ends = Vec::with_capacity(100);
+        ends.push(3);
+        Some(Self {
+            text: name.to_owned(),
+            ends,
+        })
+    }
+    fn advance(&mut self, level: usize, name: &str) -> Option<()> {
+        let parent = *self.ends.get(level.checked_sub(1)?)?;
+        let separator = usize::from(parent != 3);
+        let end = parent.checked_add(separator)?.checked_add(name.len())?;
+        if end > MAX_STRING || level > 99 {
+            return None;
+        }
+        self.text.truncate(parent);
+        if separator != 0 {
+            self.text.push('\\');
+        }
+        self.text.push_str(name);
+        self.ends.truncate(level);
+        self.ends.push(end);
+        Some(())
+    }
+}
 impl ProofPath {
+    fn path(&self) -> &Path {
+        self.drive
+            .as_ref()
+            .map_or(self.path.as_path(), |path| Path::new(&path.text))
+    }
     fn advance(&mut self, id: usize, level: usize, name: &str) -> Option<()> {
         if id == 0 {
             if level != 0 || name.is_empty() {
                 return None;
+            }
+            if !legacy_proof_restore() {
+                self.drive = DriveProofPath::new(name);
+                if self.drive.is_some() {
+                    self.previous_level = 0;
+                    return Some(());
+                }
             }
             self.path = PathBuf::from(name);
             if (name.contains(':') || name.starts_with(['/', '\\'])) && !name.ends_with('\\') {
@@ -1010,6 +1189,11 @@ impl ProofPath {
         } else {
             if level == 0 || level > self.previous_level + 1 || !valid_child_name(name) {
                 return None;
+            }
+            if let Some(drive) = self.drive.as_mut() {
+                drive.advance(level, name)?;
+                self.previous_level = level;
+                return Some(());
             }
             if level <= self.previous_level {
                 for _ in level..=self.previous_level {
@@ -1193,8 +1377,21 @@ pub(super) fn read_segmented(
         Some((flags & 0x80 != 0, level, name))
     });
     let tree = Tree::from_cache_iter(records, count)?;
-    data.known = read_known(&mut input)?;
-    validate_coverage(&data, &tree, options, cancel)?;
+    // The old reader materialized one usize per covered node.
+    // A bounded bitset preserves the same sorted-ID/coverage admission
+    // and supplies O(1) proof membership without a second ID vector.
+    let coverage = if legacy_proof_restore() {
+        data.known = read_known(&mut input)?;
+        validate_coverage(&data, &tree, options, cancel)?;
+        None
+    } else {
+        Some(CompactCoverage::read(
+            &mut input,
+            &tree,
+            data.complete,
+            options,
+        )?)
+    };
     let can_hint = data.root_identity.is_some() && crate::native::direct_disk_hint(root);
     if can_hint {
         if let Some(hint) = hint.as_mut() {
@@ -1204,7 +1401,20 @@ pub(super) fn read_segmented(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let state = read_proof_state(&mut input, &data, &tree, identity, root, cancel)?;
+    let mut prior_covered = data.known.iter().copied().peekable();
+    let state = read_proof_state(&mut input, &data, &tree, identity, root, cancel, |id| {
+        if let Some(coverage) = &coverage {
+            coverage.contains(id)
+        } else {
+            while prior_covered
+                .peek()
+                .is_some_and(|&candidate| candidate < id)
+            {
+                prior_covered.next();
+            }
+            prior_covered.next() == Some(id)
+        }
+    })?;
     if input.remaining != 0 {
         return None;
     }
@@ -1212,7 +1422,10 @@ pub(super) fn read_segmented(
         return None;
     };
     reader.finish_crc()?;
-    let partial = (!data.complete).then(|| data.known.into_iter().collect());
+    let partial = (!data.complete).then(|| match coverage {
+        Some(coverage) => coverage.into_set(),
+        None => data.known.into_iter().collect(),
+    });
     let restored = Restored {
         tree,
         partial,
@@ -1278,12 +1491,12 @@ fn paths_for_proof_names<'a>(
         cursor.advance(id, level, name)?;
         if proofs.peek().is_some_and(|(next, _)| *next == id) {
             let (_, stamp) = proofs.next()?;
-            let cost = stamp_bytes(&cursor.path, &stamp);
+            let cost = stamp_bytes(cursor.path(), &stamp);
             if cost > MAX_STAMP_BYTES {
                 return None;
             }
             remaining = remaining.checked_sub(cost)?;
-            stamps.push((cursor.path.clone(), stamp));
+            stamps.push((cursor.path().to_path_buf(), stamp));
             if proofs.peek().is_none() {
                 break;
             }
@@ -1586,6 +1799,162 @@ mod tests {
         reader.finish_crc()?;
         Some(out)
     }
+    #[test]
+    fn drive_proof_cursor_exact_paths_and_bounds_match_legacy() {
+        let mut old = ProofPath::default();
+        let mut new = ProofPath::default();
+        let mut records = vec![(0, r"D:\".to_owned())];
+        for i in 0..1000 {
+            records.push((1, format!("folder-{i:05}-\u{d55c}\u{ae00}")));
+            records.push((2, "child".into()));
+            records.push((3, "trailing dot. ".into()));
+            records.push((2, "CON".into()));
+            records.push((3, "emoji-\u{1f680}".into()));
+        }
+        for (id, (level, name)) in records.iter().enumerate() {
+            assert_eq!(
+                with_legacy_proof_restore(true, || old.advance(id, *level, name)),
+                new.advance(id, *level, name)
+            );
+            assert_eq!(old.path().as_os_str(), new.path().as_os_str());
+        }
+        assert!(new.drive.is_some());
+        for name in ["", ".", "..", "a/b", r"a\b", "d:x", "a\0b"] {
+            assert!(new.advance(records.len(), 1, name).is_none());
+        }
+        let huge = "x".repeat(MAX_STRING);
+        assert!(new.advance(records.len(), 1, &huge).is_none());
+        let mut unc = ProofPath::default();
+        assert!(unc.advance(0, 0, r"\\server\share").is_some());
+        assert!(unc.drive.is_none());
+        assert!(unc.advance(1, 1, "child").is_some());
+    }
+
+    #[test]
+    fn compact_coverage_matches_existing_admission_and_bounds() {
+        let root = PathBuf::from(r"D:\");
+        let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+        for i in 0..2048 {
+            lines.push((true, 1, format!("branch-{i:04}")));
+        }
+        let tree = Tree::from_cache_lines(lines).unwrap();
+        let cancel = AtomicBool::new(false);
+        let encode = |ids: &[usize]| {
+            let mut bytes = (ids.len() as u32).to_le_bytes().to_vec();
+            for &id in ids {
+                bytes.extend_from_slice(&(id as u32).to_le_bytes());
+            }
+            bytes
+        };
+        for (ids, complete, max_level) in [
+            ((0..tree.count()).collect::<Vec<_>>(), true, None),
+            (vec![0], true, Some(1)),
+            (vec![0, 63, 64, 1024, 2048], false, None),
+            (vec![0, 1, 1], false, None),
+            (vec![0, 64, 1], false, None),
+            (vec![tree.count()], false, None),
+            (vec![0, 1], true, None),
+            (vec![0, 2], true, Some(1)),
+            (vec![], false, None),
+        ] {
+            let options = ScanOptions {
+                max_level,
+                ..Default::default()
+            };
+            let bytes = encode(&ids);
+            let mut input = Decoder {
+                source: Source::Slice(&bytes),
+                remaining: bytes.len(),
+                cancel: &cancel,
+            };
+            let got = CompactCoverage::read(&mut input, &tree, complete, &options);
+            let mut data = sample();
+            data.known = ids.clone();
+            data.complete = complete;
+            assert_eq!(
+                got.is_some(),
+                validate_coverage(&data, &tree, &options, &cancel).is_some()
+            );
+            if let Some(got) = got {
+                assert_eq!(got.words.len(), tree.count().div_ceil(64));
+                assert_eq!(got.into_set(), ids.into_iter().collect());
+                assert_eq!(input.remaining, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn proof_child_decode_matches_legacy_across_parts_and_rejects_malformed_lengths() {
+        let root = topology_fixture();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("proof.coverage-v5");
+        let cancel = AtomicBool::new(false);
+        let names = (0..15000)
+            .map(|i| {
+                if i % 997 == 0 {
+                    "long-".repeat(20000)
+                } else {
+                    format!("child-{i}-\u{d55c}\u{ae00}")
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut bytes = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&(i as u32).to_le_bytes());
+        }
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        chunks::save(&path, |w| w.write_all(&bytes)).unwrap();
+        for bulk in [false, true] {
+            let reader = chunks::PayloadReader::open(&path, &cancel).unwrap();
+            let mut input = Decoder {
+                remaining: reader.len() - 4,
+                source: Source::Segmented(reader),
+                cancel: &cancel,
+            };
+            for (i, name) in names.iter().enumerate() {
+                let got = if bulk {
+                    input.proof_child(MAX_STRING)
+                } else {
+                    Some((input.text().unwrap(), input.u32().unwrap()))
+                };
+                assert_eq!(got, Some((name.clone(), i as u32)));
+            }
+            assert_eq!(input.remaining, 0);
+            let Source::Segmented(reader) = input.source else {
+                panic!("segmented");
+            };
+            reader.finish_crc().unwrap();
+        }
+        for body in [
+            vec![255, 255, 255, 255, 0, 0, 0, 0],
+            vec![1, 0, 0, 0, 255, 0, 0, 0, 0],
+            vec![5, 0, 0, 0, b'x', 0, 0, 0, 0],
+        ] {
+            let mut input = Decoder {
+                source: Source::Slice(&body),
+                remaining: body.len(),
+                cancel: &cancel,
+            };
+            assert!(input.proof_child(MAX_STRING).is_none());
+        }
+        let small = [1, 0, 0, 0, b'x', 1, 0, 0, 0];
+        let mut input = Decoder {
+            source: Source::Slice(&small),
+            remaining: small.len(),
+            cancel: &cancel,
+        };
+        assert!(input.proof_child(0).is_none());
+    }
+
     #[test]
     fn topology_record_fast_decode_matches_scalar_and_rejects_corruption() {
         let root = topology_fixture();

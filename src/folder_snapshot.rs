@@ -568,13 +568,14 @@ impl State {
     fn record_new(&mut self, path: impl Into<Arc<Path>>, stamp: Stamp) -> bool {
         let path = path.into();
         let bytes = stamp_bytes(&path, &stamp);
-        self.record_new_with_cost(path, stamp, bytes)
+        self.record_new_with_cost(path, stamp, bytes, 0)
     }
     fn record_new_with_cost(
         &mut self,
         path: impl Into<Arc<Path>>,
         stamp: Stamp,
         bytes: usize,
+        initial_capacity: usize,
     ) -> bool {
         // Missing proof forces revalidation on restart. Never retain an
         // older proof for a fresh observation that exceeded the budget.
@@ -583,7 +584,8 @@ impl State {
             && self.stamp_bytes.saturating_add(bytes) <= MAX_PROOF_BYTES
         {
             self.stamp_bytes += bytes;
-            self.stamps.insert(path, stamp);
+            self.stamps
+                .insert_with_capacity(path, stamp, initial_capacity);
             true
         } else {
             false
@@ -4693,6 +4695,83 @@ mod tests {
         assert_eq!(hinted, 1, "valid topology must precede damaged proof tail");
         assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
         part_paths.clear();
+    }
+
+    #[test]
+    #[ignore = "owned actual cache copy; prior versus optimized segmented proof restoration"]
+    fn segmented_proof_restore_actual_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        let nodes = data.lines.len();
+        let proofs = data.stamps.len();
+        let known = data.known.len();
+        let file = old.with_extension("coverage-v5");
+        assert!(!file.exists());
+        chunks::save(&file, |w| binary::write(w, &binary::view(&data), MAX_BYTES)).unwrap();
+        drop(data);
+        let mut times = [Vec::new(), Vec::new()];
+        let mut hints = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            let mut results = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                let mut hint_ms = 0.;
+                results[mode] = binary::with_legacy_proof_restore(mode == 0, || {
+                    binary::read_segmented(
+                        &file,
+                        &root,
+                        &options,
+                        &cancel,
+                        Some(&mut |tree| {
+                            hint_ms = t.elapsed().as_secs_f64() * 1000.;
+                            assert_eq!(tree.count(), nodes);
+                        }),
+                    )
+                });
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                hints[mode].push(hint_ms);
+                let restored = results[mode].as_ref().unwrap();
+                assert_eq!(restored.tree.count(), nodes);
+                assert_eq!(restored.state.stamps.len(), proofs);
+                println!(
+                    "F10_PROOF_RESTORE_AB round={round} mode={mode} nodes={nodes} proofs={proofs} known={known} hint_ms={hint_ms:.3} total_ms={ms:.3} retained_proof_budget={} table_capacity={}",
+                    restored.state.estimated_bytes(),
+                    restored.state.stamps.capacity()
+                );
+            }
+            let a = results[0].take().unwrap();
+            let b = results[1].take().unwrap();
+            assert_eq!(a.tree.to_lines(), b.tree.to_lines());
+            assert_eq!(a.partial, b.partial);
+            assert_eq!(a.state.root_identity, b.state.root_identity);
+            assert_eq!(a.state.cursor, b.state.cursor);
+            assert_eq!(a.state.estimated_bytes(), b.state.estimated_bytes());
+            for (path, stamp) in a.state.stamps.iter() {
+                assert_eq!(b.state.stamps.get(path), Some(stamp));
+            }
+        }
+        for group in times.iter_mut().chain(hints.iter_mut()) {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "F10_PROOF_RESTORE_MEDIAN prior_ms={:.3} optimized_ms={:.3} prior_hint_ms={:.3} optimized_hint_ms={:.3} prior_coverage_bytes={} compact_coverage_bytes={}",
+            times[0][2],
+            times[1][2],
+            hints[0][2],
+            hints[1][2],
+            known * std::mem::size_of::<usize>(),
+            nodes.div_ceil(64) * 8
+        );
+        fs::remove_file(&file).unwrap();
+        chunks::remove_parts(&file);
     }
 
     #[test]

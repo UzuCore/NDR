@@ -571,6 +571,50 @@ impl<'a> PayloadReader<'a> {
         }
         Some((flags, self.read_name(len)?, consumed))
     }
+    /// Read a proof child from a SHA256-verified part. Keep the old
+    /// cross-boundary read path; check the entire length and its remaining
+    /// proof allocation budget before allocating the name.
+    pub(super) fn read_proof_child(
+        &mut self,
+        remaining: usize,
+        max_string: usize,
+    ) -> Option<(String, u32, usize)> {
+        if self.failed || remaining < 8 {
+            return None;
+        }
+        if self.current.position() == self.current.get_ref().len() as u64
+            && !self.load_next().ok()?
+        {
+            return None;
+        }
+        let start = usize::try_from(self.current.position()).ok()?;
+        let rest = self.current.get_ref().get(start..)?;
+        if let Some(header) = rest.get(..4) {
+            let len = u32::from_le_bytes(header.try_into().ok()?) as usize;
+            let consumed = len.checked_add(8)?;
+            if len > max_string || consumed > remaining {
+                return None;
+            }
+            if let Some(record) = rest.get(..consumed) {
+                let name = std::str::from_utf8(&record[4..4 + len]).ok()?.to_owned();
+                let attrs = u32::from_le_bytes(record[4 + len..].try_into().ok()?);
+                self.current.set_position((start + consumed) as u64);
+                return Some((name, attrs, consumed));
+            }
+        }
+        let mut header = [0u8; 4];
+        self.read_exact(&mut header).ok()?;
+        let len = u32::from_le_bytes(header) as usize;
+        let consumed = len.checked_add(8)?;
+        if len > max_string || consumed > remaining {
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        self.read_exact(&mut bytes).ok()?;
+        let name = String::from_utf8(bytes).ok()?;
+        self.read_exact(&mut header).ok()?;
+        Some((name, u32::from_le_bytes(header), consumed))
+    }
     pub(super) fn read_name(&mut self, len: usize) -> Option<Arc<str>> {
         if self.failed {
             return None;
