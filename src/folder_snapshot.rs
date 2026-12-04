@@ -4824,6 +4824,56 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "owned actual cache copy; same decoded records for fresh page restoration A/B"]
+    fn actual_cache_fresh_page_restore_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let records: Vec<(bool, usize, Arc<str>)> = data
+            .lines
+            .into_iter()
+            .map(|(expanded, level, name)| (expanded, level, Arc::from(name)))
+            .collect();
+        let nodes = records.len();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            let mut trees = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                let records = records.iter().cloned().map(Some);
+                let tree = if mode == 0 {
+                    Tree::from_cache_iter_shared_for_test(records, nodes)
+                } else {
+                    Tree::from_cache_iter(records, nodes)
+                }
+                .unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "ACTUAL_FRESH_RESTORE nodes={nodes} mode={mode} round={round} ms={ms:.3} resident={}",
+                    tree.estimated_bytes()
+                );
+                trees[mode] = Some(tree);
+            }
+            let a = trees[0].as_ref().unwrap();
+            let b = trees[1].as_ref().unwrap();
+            assert!(a.same_membership(b));
+            assert_eq!(a.items, b.items);
+            assert_eq!(a.row_starts, b.row_starts);
+            assert_eq!(a.last, b.last);
+            assert_eq!(a.max_level, b.max_level);
+            assert!(b.estimated_bytes() <= a.estimated_bytes());
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "ACTUAL_FRESH_RESTORE_MEDIAN nodes={nodes} shared_ms={:.3} fresh_ms={:.3}",
+            times[0][2], times[1][2]
+        );
+    }
+
+    #[test]
     #[ignore = "owned actual cache copy; prior versus optimized segmented proof restoration"]
     fn segmented_proof_restore_actual_ab_benchmark() {
         let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));

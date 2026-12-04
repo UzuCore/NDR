@@ -22,6 +22,82 @@ type PageIter<'a> = std::iter::FlatMap<
     std::slice::Iter<'a, Item>,
     fn(&'a Arc<Vec<Item>>) -> std::slice::Iter<'a, Item>,
 >;
+/// Unpublished page storage for restoring a complete tree. There can be no
+/// readers or weak version tokens until finish(), so linking records does
+/// not need the per-node COW checks used by edits of a live tree.
+pub(super) trait RestorePages: Index<usize, Output = Item> + IndexMut<usize> {
+    fn with_count(count: usize) -> Self;
+    fn len(&self) -> usize;
+    fn push(&mut self, item: Item);
+    fn finish(self) -> ItemPages;
+}
+
+pub(super) struct FreshPages {
+    pages: Vec<Vec<Item>>,
+    len: usize,
+}
+impl RestorePages for FreshPages {
+    fn with_count(count: usize) -> Self {
+        Self {
+            pages: Vec::with_capacity(count.div_ceil(PAGE)),
+            len: 0,
+        }
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn push(&mut self, item: Item) {
+        if self.len % PAGE == 0 {
+            self.pages
+                .push(Vec::with_capacity(if self.len == 0 { 16 } else { PAGE }));
+        }
+        self.pages.last_mut().expect("page allocated").push(item);
+        self.len += 1;
+    }
+    fn finish(self) -> ItemPages {
+        let versions = (0..self.pages.len()).map(|_| Arc::new(())).collect();
+        // Do not reuse the Vec<Vec<Item>> allocation for smaller Arc
+        // handles: in-place collect may retain triple the needed capacity.
+        let mut pages = Vec::with_capacity(self.pages.len());
+        pages.extend(self.pages.into_iter().map(Arc::new));
+        ItemPages {
+            pages: Arc::new(pages),
+            versions: Arc::new(versions),
+            len: self.len,
+            topology: Arc::new(()),
+        }
+    }
+}
+impl Index<usize> for FreshPages {
+    type Output = Item;
+    fn index(&self, i: usize) -> &Item {
+        &self.pages[i / PAGE][i % PAGE]
+    }
+}
+impl IndexMut<usize> for FreshPages {
+    fn index_mut(&mut self, i: usize) -> &mut Item {
+        &mut self.pages[i / PAGE][i % PAGE]
+    }
+}
+
+// Keep the previous shared-page insertion path as a same-model A/B control.
+#[cfg(test)]
+impl RestorePages for ItemPages {
+    fn with_count(count: usize) -> Self {
+        let mut pages = Self::default();
+        pages.reserve(count);
+        pages
+    }
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn push(&mut self, item: Item) {
+        self.push(item);
+    }
+    fn finish(self) -> ItemPages {
+        self
+    }
+}
 impl ItemPages {
     pub fn len(&self) -> usize {
         self.len
@@ -38,6 +114,7 @@ impl ItemPages {
     pub fn get(&self, i: usize) -> Option<&Item> {
         if i < self.len { Some(&self[i]) } else { None }
     }
+    #[cfg(test)]
     pub(super) fn reserve(&mut self, n: usize) {
         let needed = self.len.saturating_add(n).div_ceil(PAGE);
         let current = self.pages.len();

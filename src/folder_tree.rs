@@ -336,36 +336,47 @@ impl Tree {
     ) -> Option<Tree> {
         Self::build_line_iter(lines, count, true)
     }
+    #[cfg(test)]
+    pub(crate) fn from_cache_iter_shared_for_test(
+        lines: impl Iterator<Item = Option<(bool, usize, Arc<str>)>>,
+        count: usize,
+    ) -> Option<Tree> {
+        Self::build_line_iter_using::<ItemPages>(lines, count, true)
+    }
     fn build_line_iter(
+        lines: impl Iterator<Item = Option<(bool, usize, Arc<str>)>>,
+        count: usize,
+        reject_duplicates: bool,
+    ) -> Option<Tree> {
+        Self::build_line_iter_using::<item_pages::FreshPages>(lines, count, reject_duplicates)
+    }
+    fn build_line_iter_using<P: item_pages::RestorePages>(
         mut lines: impl Iterator<Item = Option<(bool, usize, Arc<str>)>>,
         count: usize,
         reject_duplicates: bool,
     ) -> Option<Tree> {
-        let mut tree = Tree::default();
         let first = lines.next()??;
         let base = first.1;
         // Record unsorted sibling sets during linking, so the usual
         // preorder cache never needs a second full order-check pass.
         let mut parents: Vec<(usize, Option<usize>, bool)> = Vec::new();
         let mut unsorted = Vec::new();
-        tree.items.reserve(count);
-        tree.removed.reserve(count);
+        let mut items = P::with_count(count);
+        let mut root = None;
         for record in std::iter::once(Some(first)).chain(lines) {
             let (expanded, level, name) = record?;
             let relative = level.checked_sub(base)?;
-            if relative > parents.len()
-                || (relative == 0 && tree.root.is_some())
-                || tree.items.len() >= count
+            if relative > parents.len() || (relative == 0 && root.is_some()) || items.len() >= count
             {
                 return None;
             }
-            let item = tree.items.len();
+            let item = items.len();
             let parent = if relative == 0 {
                 None
             } else {
                 Some(parents[relative - 1].0)
             };
-            tree.items.push(Item {
+            items.push(Item {
                 name,
                 level,
                 expanded,
@@ -374,30 +385,33 @@ impl Tree {
                 next: None,
                 row: 0,
             });
-            tree.removed.push(false);
             if relative == 0 {
-                tree.root = Some(item);
+                root = Some(item);
             } else {
                 let (parent, tail, needs_sort) = &mut parents[relative - 1];
                 if let Some(t) = *tail {
-                    if !*needs_sort
-                        && !name_order(&tree.items[t].name, &tree.items[item].name).is_lt()
-                    {
+                    if !*needs_sort && !name_order(&items[t].name, &items[item].name).is_lt() {
                         *needs_sort = true;
                         unsorted.push(*parent);
                     }
-                    tree.items[t].next = Some(item);
+                    items[t].next = Some(item);
                 } else {
-                    tree.items[*parent].child = Some(item);
+                    items[*parent].child = Some(item);
                 }
                 *tail = Some(item);
             }
             parents.truncate(relative);
             parents.push((item, None, false));
         }
-        if tree.items.len() != count {
+        if items.len() != count {
             return None;
         }
+        let mut tree = Tree {
+            items: items.finish(),
+            root,
+            removed: SharedVec(Arc::new(vec![false; count])),
+            ..Tree::default()
+        };
         for parent in unsorted {
             let mut children: Vec<_> = tree.children(parent).collect();
             children
@@ -2427,6 +2441,107 @@ mod tests {
         assert!(!tree.refresh_path(&root, &target, &options, &AtomicBool::new(true)));
         assert_eq!(tree.to_lines(), snapshot);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn restore_records(lines: &[(bool, usize, Arc<str>)], fresh: bool) -> Option<Tree> {
+        let records = lines.iter().cloned().map(Some);
+        if fresh {
+            Tree::build_line_iter_using::<item_pages::FreshPages>(records, lines.len(), true)
+        } else {
+            Tree::build_line_iter_using::<ItemPages>(records, lines.len(), true)
+        }
+    }
+
+    fn assert_restore_equal(a: &Tree, b: &Tree) {
+        assert_eq!(a.items, b.items);
+        assert_eq!(a.root, b.root);
+        assert_eq!(a.removed, b.removed);
+        assert_eq!(a.row_starts, b.row_starts);
+        assert_eq!(a.row_depth_blocks, b.row_depth_blocks);
+        assert_eq!(a.max_level, b.max_level);
+        assert_eq!(a.last, b.last);
+        assert_eq!(a.items.capacity(), b.items.capacity());
+        // Exact-capacity page directories may use fewer bytes than the
+        // legacy Vec minimum-growth allocation on small trees.
+        assert!(b.items.estimated_bytes() <= a.items.estimated_bytes());
+    }
+
+    #[test]
+    fn fresh_page_restore_matches_shared_pages_and_preserves_cow() {
+        let mut records = vec![(true, 0, Arc::from("C:\\"))];
+        for branch in (0..20).rev() {
+            records.push((branch % 2 == 0, 1, Arc::from(format!("Branch-{branch:03}"))));
+            for child in (0..60).rev() {
+                records.push((
+                    child % 3 == 0,
+                    2,
+                    Arc::from(format!("\u{d55c}\u{ae00}-{child:03}")),
+                ));
+            }
+        }
+        let baseline = restore_records(&records, false).unwrap();
+        let mut fresh = restore_records(&records, true).unwrap();
+        assert_restore_equal(&baseline, &fresh);
+        let previous = fresh.clone();
+        assert!(fresh.same_membership(&previous));
+        assert!(fresh.items.shares(&previous.items));
+        fresh.add_child(fresh.root.unwrap(), "Extra").unwrap();
+        assert!(!fresh.same_membership(&previous));
+        assert_restore_equal(&baseline, &previous);
+        records.push((true, 1, Arc::from("branch-000")));
+        assert!(restore_records(&records, true).is_none());
+        assert!(restore_records(&records, false).is_none());
+        for records in [
+            vec![Some((true, 0, Arc::from("C:\\"))), None],
+            vec![
+                Some((true, 0, Arc::from("C:\\"))),
+                Some((true, 2, Arc::from("bad"))),
+            ],
+            vec![Some((true, 0, Arc::from("C:\\")))],
+        ] {
+            assert!(Tree::from_cache_iter(records.into_iter(), 2).is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit 100k/1m fresh page restore A/B; prebuilt verified name records"]
+    fn fresh_page_restore_ab_benchmark() {
+        for branches in [1000, 10000] {
+            let mut records = Vec::with_capacity(1 + branches * 100);
+            records.push((true, 0, Arc::from("C:\\")));
+            for branch in 0..branches {
+                records.push((branch % 4 != 0, 1, Arc::from(format!("Branch-{branch:05}"))));
+                for child in 0..99 {
+                    records.push((true, 2, Arc::from(format!("Folder-{child:03}"))));
+                }
+            }
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                let mut trees = [None, None];
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let start = std::time::Instant::now();
+                    let tree = restore_records(&records, mode == 1).unwrap();
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    println!(
+                        "FRESH_RESTORE nodes={} mode={mode} round={round} ms={ms:.3} resident={}",
+                        records.len(),
+                        tree.estimated_bytes()
+                    );
+                    times[mode].push(ms);
+                    trees[mode] = Some(tree);
+                }
+                assert_restore_equal(trees[0].as_ref().unwrap(), trees[1].as_ref().unwrap());
+            }
+            for group in &mut times {
+                group.sort_by(f64::total_cmp);
+            }
+            println!(
+                "FRESH_RESTORE_MEDIAN nodes={} shared_ms={:.3} fresh_ms={:.3}",
+                records.len(),
+                times[0][2],
+                times[1][2]
+            );
+        }
     }
 
     #[test]
