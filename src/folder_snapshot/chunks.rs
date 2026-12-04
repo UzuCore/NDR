@@ -530,6 +530,47 @@ impl<'a> PayloadReader<'a> {
     pub(super) fn len(&self) -> usize {
         self.len
     }
+    /// Most topology records fit in a verified chunk. Read their flag,
+    /// length and name in one visit, without separate Read calls for
+    /// the flag/length. Cross-chunk records use the original reader.
+    pub(super) fn read_topology_record(
+        &mut self,
+        remaining: usize,
+        max_string: usize,
+    ) -> Option<(u8, Arc<str>, usize)> {
+        if self.failed || remaining < 5 {
+            return None;
+        }
+        if self.current.position() == self.current.get_ref().len() as u64
+            && !self.load_next().ok()?
+        {
+            return None;
+        }
+        let start = usize::try_from(self.current.position()).ok()?;
+        let rest = self.current.get_ref().get(start..)?;
+        if let Some(header) = rest.get(..5) {
+            let flags = header[0];
+            let len = u32::from_le_bytes(header[1..5].try_into().ok()?) as usize;
+            let consumed = 5usize.checked_add(len)?;
+            if len > max_string || consumed > remaining {
+                return None;
+            }
+            if let Some(name) = rest.get(5..consumed) {
+                let name = Arc::from(std::str::from_utf8(name).ok()?);
+                self.current.set_position((start + consumed) as u64);
+                return Some((flags, name, consumed));
+            }
+        }
+        let mut header = [0u8; 5];
+        self.read_exact(&mut header).ok()?;
+        let flags = header[0];
+        let len = u32::from_le_bytes(header[1..5].try_into().ok()?) as usize;
+        let consumed = 5usize.checked_add(len)?;
+        if len > max_string || consumed > remaining {
+            return None;
+        }
+        Some((flags, self.read_name(len)?, consumed))
+    }
     pub(super) fn read_name(&mut self, len: usize) -> Option<Arc<str>> {
         if self.failed {
             return None;
