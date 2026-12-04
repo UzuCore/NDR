@@ -59,22 +59,24 @@ impl Postings {
         }
     }
     fn add(&mut self, tree: &Tree, i: usize, lower: &mut String) -> Option<()> {
-        let name = tree.items[i].name.as_ref();
+        self.add_text(tree.items[i].name.as_ref(), u32::try_from(i).ok()?, lower)
+    }
+    fn add_text(&mut self, name: &str, id: u32, lower: &mut String) -> Option<()> {
         let unicode;
-        let name = if name.is_ascii() {
-            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let name = match name_case(name) {
+            NameCase::LowerAscii => name,
+            NameCase::UpperAscii => {
                 lower.clear();
                 lower.push_str(name);
                 lower.make_ascii_lowercase();
                 lower.as_str()
-            } else {
-                name
             }
-        } else {
-            unicode = name.to_lowercase();
-            unicode.as_str()
+            NameCase::Unicode => {
+                unicode = name.to_lowercase();
+                unicode.as_str()
+            }
         };
-        self.add_name(name.as_bytes(), u32::try_from(i).ok()?)
+        self.add_name(name.as_bytes(), id)
     }
 
     /// Return whether this bucket has been deliberately omitted. Neither
@@ -89,11 +91,20 @@ impl Postings {
             return Some(false);
         }
         let old = list.capacity();
+        // Once the next distinct ID would saturate this posting, it is
+        // discarded anyway. Do not double its allocation just to drop it.
+        if list.len() >= self.limit {
+            self.bytes = self.bytes.saturating_sub(old * std::mem::size_of::<u32>());
+            *slot = None;
+            return Some(true);
+        }
         list.push(id);
-        self.bytes = self
-            .bytes
-            .checked_add((list.capacity() - old) * std::mem::size_of::<u32>())?;
-        if list.len() > self.limit || self.bytes > MAX_BYTES {
+        if list.capacity() != old {
+            self.bytes = self
+                .bytes
+                .checked_add((list.capacity() - old) * std::mem::size_of::<u32>())?;
+        }
+        if self.bytes > MAX_BYTES {
             self.bytes = self
                 .bytes
                 .saturating_sub(list.capacity() * std::mem::size_of::<u32>());
@@ -104,8 +115,8 @@ impl Postings {
     }
 
     fn add_name(&mut self, bytes: &[u8], id: u32) -> Option<()> {
-        // A cached prefix is used ONLY for an exact byte match. Preserve
-        // the two-byte overlap so grams across its boundary are indexed.
+        // A cached prefix is used ONLY for an exact byte match.
+        // Preserve the two-byte overlap at its boundary.
         let skip = if self.prefix_len >= 3
             && bytes.starts_with(&self.saturated_prefix[..self.prefix_len])
         {
@@ -136,6 +147,45 @@ impl Postings {
         Some(())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameCase {
+    LowerAscii,
+    UpperAscii,
+    Unicode,
+}
+
+/// Classify eight ASCII bytes at once. Each lane has its high bit
+/// clear, so adding either constant cannot carry into the next lane.
+/// The difference between >= 'A' and >= '[' detects uppercase only.
+/// Non-ASCII takes the unchanged full Unicode lowercase path.
+#[inline]
+fn name_case(name: &str) -> NameCase {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const A: u64 = 0x3f3f_3f3f_3f3f_3f3f;
+    const AFTER_Z: u64 = 0x2525_2525_2525_2525;
+    let (words, tail) = name.as_bytes().as_chunks::<8>();
+    let mut upper = 0;
+    for word in words {
+        let n = u64::from_ne_bytes(*word);
+        if n & HIGH != 0 {
+            return NameCase::Unicode;
+        }
+        upper |= (n + A) & !(n + AFTER_Z) & HIGH;
+    }
+    let mut last = [0; 8];
+    last[..tail.len()].copy_from_slice(tail);
+    let n = u64::from_ne_bytes(last);
+    if n & HIGH != 0 {
+        return NameCase::Unicode;
+    }
+    upper |= (n + A) & !(n + AFTER_Z) & HIGH;
+    if upper != 0 {
+        NameCase::UpperAscii
+    } else {
+        NameCase::LowerAscii
+    }
+}
+
 impl NameIndex {
     fn empty(tree: &Tree, updates: u8) -> Self {
         Self {
@@ -182,9 +232,10 @@ impl NameIndex {
                 return None;
             }
             seen += 1;
-            at = tree.next_any(i);
+            let item = &tree.items[i];
+            at = item.child.or(item.next).or_else(|| tree.next_any(i));
             mark(&mut index.live, i);
-            postings.add(tree, i, &mut lower)?;
+            postings.add_text(item.name.as_ref(), u32::try_from(i).ok()?, &mut lower)?;
         }
         index
             .buckets
@@ -455,6 +506,200 @@ mod tests {
         assert_eq!(optimized.buckets, reference.buckets);
         assert_eq!(optimized.bytes, reference.bytes);
         assert!(optimized.prefix_len >= 3);
+    }
+
+    #[test]
+    fn packed_ascii_case_matches_scalar_and_unicode_reference() {
+        fn reference(s: &str) -> NameCase {
+            if !s.is_ascii() {
+                NameCase::Unicode
+            } else if s.bytes().any(|b| b.is_ascii_uppercase()) {
+                NameCase::UpperAscii
+            } else {
+                NameCase::LowerAscii
+            }
+        }
+        for len in 0usize..=40 {
+            let mut bytes = vec![b'x'; len];
+            assert_eq!(
+                name_case(std::str::from_utf8(&bytes).unwrap()),
+                NameCase::LowerAscii
+            );
+            for i in 0..len {
+                for byte in 0..=127u8 {
+                    bytes[i] = byte;
+                    let name = std::str::from_utf8(&bytes).unwrap();
+                    assert_eq!(name_case(name), reference(name));
+                }
+                bytes[i] = b'x';
+                for word in ["\u{ac00}", "\u{0130}", "\u{039f}\u{03a3}", "\u{1f600}"] {
+                    let name = format!("{}{word}{}", "x".repeat(i), "y".repeat(len - i));
+                    assert_eq!(name_case(&name), reference(&name));
+                }
+            }
+        }
+        let mut optimized = Postings::new(0, 8192);
+        let mut exact = Postings::new(0, 8192);
+        optimized.limit = 5;
+        exact.limit = 5;
+        let mut lower = String::new();
+        for id in 0..20000u32 {
+            let name = match id % 17 {
+                0 => format!("Prefix-{:08}-\u{d55c}\u{ae00}", id),
+                1 => format!("OTHER-{id:08}"),
+                2 => format!("folder-{}", id % 3),
+                _ => format!("folder-common-{:08}", id % 10000),
+            };
+            optimized.add_text(&name, id, &mut lower).unwrap();
+            for gram in name.to_lowercase().as_bytes().windows(3) {
+                exact.append_bucket(bucket(gram), id).unwrap();
+            }
+        }
+        assert_eq!(optimized.buckets, exact.buckets);
+        assert_eq!(optimized.bytes, exact.bytes);
+    }
+
+    #[test]
+    #[ignore = "million-node same-model A/B for cold name index construction"]
+    fn million_name_build_ab_benchmark() {
+        // Previous append/growth, prefix and scalar casing rules.
+        fn old_append(postings: &mut Postings, b: usize, id: u32) -> bool {
+            let slot = &mut postings.buckets[b];
+            let Some(list) = slot.as_mut() else {
+                return true;
+            };
+            if list.last() == Some(&id) {
+                return false;
+            }
+            let old = list.capacity();
+            list.push(id);
+            postings.bytes = postings
+                .bytes
+                .checked_add((list.capacity() - old) * 4)
+                .unwrap();
+            if list.len() > postings.limit || postings.bytes > MAX_BYTES {
+                postings.bytes = postings.bytes.saturating_sub(list.capacity() * 4);
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        }
+        fn prior(postings: &mut Postings, bytes: &[u8], id: u32) {
+            let skip = if postings.prefix_len >= 3
+                && bytes.starts_with(&postings.saturated_prefix[..postings.prefix_len])
+            {
+                postings.prefix_len - 2
+            } else {
+                0
+            };
+            let mut grams = bytes[skip..].windows(3);
+            let mut omitted = skip;
+            for gram in grams.by_ref() {
+                if !old_append(postings, bucket(gram), id) {
+                    break;
+                }
+                omitted += 1;
+            }
+            if omitted > 0 {
+                let len = (omitted + 2)
+                    .min(postings.saturated_prefix.len())
+                    .min(bytes.len());
+                if len > skip + 2 {
+                    postings.saturated_prefix[..len].copy_from_slice(&bytes[..len]);
+                    postings.prefix_len = len;
+                }
+            }
+            for gram in grams {
+                old_append(postings, bucket(gram), id);
+            }
+        }
+        let mut lines = Vec::with_capacity(1_000_001);
+        lines.push((true, 0, "D:\\".into()));
+        for i in 0..1_000_000 {
+            lines.push((
+                true,
+                1,
+                format!(
+                    "{}-{i:07}",
+                    if i % 1009 == 0 {
+                        "unusual-needle"
+                    } else {
+                        "folder"
+                    }
+                ),
+            ));
+        }
+        let tree = Tree::from_owned_lines(lines).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..3 {
+            let mut indexes = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = std::time::Instant::now();
+                let index = if mode == 0 {
+                    let mut index = NameIndex::empty(&tree, 0);
+                    let mut postings = Postings::new(index.base_bytes(), tree.items.len());
+                    let mut at = tree.root;
+                    let mut seen = 0usize;
+                    let mut lower = String::new();
+                    while let Some(i) = at {
+                        if seen % 128 == 0 {
+                            assert!(!cancel.load(Ordering::Relaxed));
+                        }
+                        seen += 1;
+                        at = tree.next_any(i);
+                        mark(&mut index.live, i);
+                        let name = tree.items[i].name.as_ref();
+                        let unicode;
+                        let name = if name.is_ascii() {
+                            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                                lower.clear();
+                                lower.push_str(name);
+                                lower.make_ascii_lowercase();
+                                lower.as_str()
+                            } else {
+                                name
+                            }
+                        } else {
+                            unicode = name.to_lowercase();
+                            unicode.as_str()
+                        };
+                        prior(&mut postings, name.as_bytes(), i as u32);
+                    }
+                    index
+                        .buckets
+                        .extend(postings.buckets.into_iter().map(|v| v.map(Arc::new)));
+                    index
+                } else {
+                    NameIndex::build(&tree, &cancel).unwrap()
+                };
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                println!(
+                    "F10_BUILD_AB round={round} mode={mode} nodes={} ms={ms:.3} bytes={}",
+                    tree.count(),
+                    index.bytes()
+                );
+                times[mode].push(ms);
+                indexes[mode] = Some(index);
+            }
+            let a = indexes[0].take().unwrap();
+            let b = indexes[1].take().unwrap();
+            assert_eq!(a.buckets, b.buckets);
+            assert_eq!(a.live, b.live);
+            assert_eq!(a.bytes(), b.bytes());
+            assert_eq!(
+                exact_matches(&a, &tree, "unusual-needle"),
+                exact_matches(&b, &tree, "unusual-needle")
+            );
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "F10_BUILD_MEDIAN old_ms={:.3} new_ms={:.3}",
+            times[0][1], times[1][1]
+        );
     }
 
     #[test]
