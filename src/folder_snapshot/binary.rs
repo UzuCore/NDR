@@ -1259,6 +1259,7 @@ pub(super) fn preview_segmented(
         };
         let name = component.to_str()?;
         let hash = projection::name_hash(name);
+        let folded = (!name.is_ascii()).then(|| name.to_lowercase());
         let depth = records.len();
         let parent_row = index.row(parent)?;
         let end = parent_row.end as usize;
@@ -1276,7 +1277,15 @@ pub(super) fn preview_segmented(
             previous_offset = row.offset;
             if row.name_hash == hash {
                 let record = projection_record(&index, &mut reader, root, child, depth)?;
-                if record.2.to_lowercase() == name.to_lowercase() {
+                let equal = if record.2.is_ascii() && name.is_ascii() {
+                    record.2.eq_ignore_ascii_case(name)
+                } else {
+                    let lhs = record.2.to_lowercase();
+                    folded
+                        .as_ref()
+                        .map_or_else(|| lhs == name.to_ascii_lowercase(), |rhs| lhs == *rhs)
+                };
+                if equal {
                     if found.is_some() {
                         return None;
                     }
@@ -1321,25 +1330,16 @@ fn projection_record(
     depth: usize,
 ) -> Option<(bool, usize, Arc<str>)> {
     let row = index.row(id)?;
-    let mut prefix = [0u8; 5];
     let offset = row.offset as usize;
-    reader.read_at(offset, &mut prefix)?;
-    let level = usize::from(prefix[0] & 0x7f);
-    let len = u32::from_le_bytes(prefix[1..].try_into().ok()?) as usize;
-    if len == 0 || len > MAX_STRING || level != depth {
+    let (flags, name, end) = reader.topology_at(offset, MAX_STRING)?;
+    let level = usize::from(flags & 0x7f);
+    if level != depth || (id + 1 < index.count && index.row(id + 1)?.offset as usize != end) {
         return None;
     }
-    let end = offset.checked_add(5)?.checked_add(len)?;
-    if id + 1 < index.count && index.row(id + 1)?.offset as usize != end {
+    if !valid_cache_name(root, id, level, &name) || projection::name_hash(&name) != row.name_hash {
         return None;
     }
-    let mut bytes = vec![0; len];
-    reader.read_at(offset + 5, &mut bytes)?;
-    let name = std::str::from_utf8(&bytes).ok()?;
-    if !valid_cache_name(root, id, level, name) || projection::name_hash(name) != row.name_hash {
-        return None;
-    }
-    Some((prefix[0] & 0x80 != 0, level, Arc::from(name)))
+    Some((flags & 0x80 != 0, level, name))
 }
 
 /// Read and validate topology before allocating the proof table. The hint
@@ -1953,6 +1953,137 @@ mod tests {
             cancel: &cancel,
         };
         assert!(input.proof_child(0).is_none());
+    }
+
+    #[test]
+    fn projected_record_reads_crossing_parts_preserve_names_and_bounds() {
+        let root = topology_fixture();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("projected.coverage-v5");
+        let cancel = AtomicBool::new(false);
+        // Force records across content-defined part boundaries with
+        // long names and mixed Unicode, while retaining the I/O budget.
+        let mut bytes = b"NDR-owned-test".to_vec();
+        let mut builder = projection::Builder::new(1200);
+        let mut offsets = Vec::new();
+        let mut names = Vec::new();
+        for i in 0..1200 {
+            let name = if i % 211 == 0 {
+                format!("{}-{i}", "x".repeat(190000))
+            } else {
+                format!("folder-{i:06}-\u{d55c}\u{ae00}")
+            };
+            let level = usize::from(i != 0);
+            let flags = level as u8 | 0x80;
+            builder.record(level, &name, bytes.len());
+            offsets.push(bytes.len());
+            bytes.push(flags);
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            names.push(name);
+        }
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        let written = chunks::save_indexed(&path, |out| {
+            out.write_all(&bytes)?;
+            Ok(Some(builder.finish()))
+        })
+        .unwrap();
+        assert!(written.parts > 1);
+        let (index, mut reader) = chunks::ProjectionReader::open(&path, &cancel).unwrap();
+        for (id, &offset) in offsets.iter().enumerate() {
+            assert_eq!(index.row(id).unwrap().offset as usize, offset);
+            let (flags, name, end) = reader.topology_at(offset, MAX_STRING).unwrap();
+            assert_eq!(flags, usize::from(id != 0) as u8 | 0x80);
+            assert_eq!(name.as_ref(), names[id]);
+            assert_eq!(end, offset + 5 + name.len());
+            assert_eq!(end, offsets.get(id + 1).copied().unwrap_or(bytes.len() - 4));
+        }
+        assert!(reader.topology_at(bytes.len() - 4, MAX_STRING).is_none());
+        assert!(reader.topology_at(offsets[1199], 1).is_none());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(reader.topology_at(offsets[1199], MAX_STRING).is_none());
+    }
+
+    #[test]
+    #[ignore = "actual projected record read A/B on owned indexed cache"]
+    fn projected_record_read_ab_benchmark() {
+        let root = topology_fixture();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("projected.coverage-v5");
+        let cancel = AtomicBool::new(false);
+        let count = 40000usize;
+        let mut bytes = b"NDR-owned-test".to_vec();
+        let mut builder = projection::Builder::new(count);
+        let mut offsets = Vec::new();
+        for i in 0..count {
+            let name = format!("folder-{i:07}-\u{d55c}\u{ae00}");
+            let level = usize::from(i != 0);
+            builder.record(level, &name, bytes.len());
+            offsets.push(bytes.len());
+            bytes.push(level as u8 | 0x80);
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        chunks::save_indexed(&path, |out| {
+            out.write_all(&bytes)?;
+            Ok(Some(builder.finish()))
+        })
+        .unwrap();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            let mut results = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = std::time::Instant::now();
+                let (_, mut reader) = chunks::ProjectionReader::open(&path, &cancel).unwrap();
+                let mut records = Vec::with_capacity(count);
+                for &offset in &offsets {
+                    let record = if mode == 0 {
+                        let mut prefix = [0u8; 5];
+                        reader.read_at(offset, &mut prefix).unwrap();
+                        let len = u32::from_le_bytes(prefix[1..].try_into().unwrap()) as usize;
+                        let mut scratch = vec![0; len];
+                        reader.read_at(offset + 5, &mut scratch).unwrap();
+                        (
+                            prefix[0],
+                            Arc::<str>::from(std::str::from_utf8(&scratch).unwrap()),
+                            offset + 5 + len,
+                        )
+                    } else {
+                        reader.topology_at(offset, MAX_STRING).unwrap()
+                    };
+                    records.push(record);
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                println!(
+                    "F10_PROJECT_RECORD_AB round={round} mode={mode} records={count} ms={ms:.3}"
+                );
+                times[mode].push(ms);
+                results[mode] = Some(records);
+            }
+            assert_eq!(results[0], results[1]);
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "F10_PROJECT_RECORD_MEDIAN copy_ms={:.3} direct_ms={:.3}",
+            times[0][2], times[1][2]
+        );
     }
 
     #[test]

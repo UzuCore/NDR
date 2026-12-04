@@ -5581,7 +5581,7 @@ impl Job {
             // Snapshot the names before deleting (mutating a live directory
             // enumeration can skip entries), but do not duplicate the full
             // parent path for every child or ignore cancellation while reading.
-            let mut children = Vec::new();
+            let mut children = DeleteChildren::new(wsl);
             for item in fs::read_dir(p).map_err(|e| e.to_string())? {
                 self.check()?;
                 let item = item.map_err(|e| e.to_string())?;
@@ -5595,16 +5595,16 @@ impl Job {
                 } else {
                     InventoryEntry::Unknown
                 };
-                children.push((item.file_name(), listed, entry));
+                children.push(item.file_name(), listed, entry);
             }
-            let count = children.len();
+            let count = children.entries.len();
             if let Some(inventory) = self.inventory.as_mut() {
                 inventory.expanded = inventory.expanded.saturating_add(1);
-                for (_, _, entry) in &children {
+                for (_, entry) in &children.entries {
                     inventory.add(*entry);
                 }
             }
-            for (index, (name, listed, entry)) in children.into_iter().enumerate() {
+            for (index, (name, listed, entry)) in children.into_children().enumerate() {
                 let child = p.join(name);
                 let child_boundary = boundary || index + 1 < count;
                 match self.delete_filtered_listed(
@@ -6735,6 +6735,91 @@ fn remove_link(path: &Path, is_dir: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+/// Local permanent-delete enumeration needs only a name and inventory
+/// ticket. WSL may reuse metadata supplied by its directory enumeration,
+/// so allocate that separate column only when it is actually used.
+struct DeleteChildren {
+    entries: Vec<(std::ffi::OsString, InventoryEntry)>,
+    metadata: Option<Vec<Option<fs::Metadata>>>,
+}
+impl DeleteChildren {
+    fn new(wsl: bool) -> Self {
+        Self {
+            entries: Vec::new(),
+            metadata: wsl.then(Vec::new),
+        }
+    }
+    fn push(
+        &mut self,
+        name: std::ffi::OsString,
+        listed: Option<fs::Metadata>,
+        entry: InventoryEntry,
+    ) {
+        if let Some(metadata) = self.metadata.as_mut() {
+            metadata.push(listed);
+        } else {
+            debug_assert!(listed.is_none());
+        }
+        self.entries.push((name, entry));
+    }
+    fn into_children(
+        self,
+    ) -> impl Iterator<Item = (std::ffi::OsString, Option<fs::Metadata>, InventoryEntry)> {
+        let mut metadata = self.metadata.map(Vec::into_iter);
+        self.entries.into_iter().map(move |(name, entry)| {
+            let listed = metadata.as_mut().and_then(Iterator::next).flatten();
+            (name, listed, entry)
+        })
+    }
+}
+#[cfg(test)]
+#[test]
+fn compact_delete_listing_preserves_order_and_optional_metadata() {
+    use std::ffi::OsString;
+    let root = std::env::current_dir().unwrap();
+    let directory = fs::symlink_metadata(&root).unwrap();
+    let mut local = DeleteChildren::new(false);
+    let mut wsl = DeleteChildren::new(true);
+    for i in 0..10000 {
+        let name = OsString::from(format!("item-{i:05}"));
+        let entry = if i % 3 == 0 {
+            InventoryEntry::Unknown
+        } else {
+            InventoryEntry::File(i as u64)
+        };
+        local.push(name.clone(), None, entry);
+        wsl.push(
+            name,
+            if i % 2 == 0 {
+                Some(directory.clone())
+            } else {
+                None
+            },
+            entry,
+        );
+    }
+    assert!(local.metadata.is_none());
+    let capacity = local.entries.capacity();
+    let prior = capacity * std::mem::size_of::<(OsString, Option<fs::Metadata>, InventoryEntry)>();
+    let compact = capacity * std::mem::size_of::<(OsString, InventoryEntry)>();
+    assert!(compact < prior);
+    println!(
+        "DELETE_LISTING_MEMORY capacity={capacity} prior_bytes={prior} compact_bytes={compact}"
+    );
+    assert_eq!(wsl.metadata.as_ref().unwrap().len(), 10000);
+    for (i, ((a, am, ae), (b, bm, be))) in
+        local.into_children().zip(wsl.into_children()).enumerate()
+    {
+        assert_eq!(a, b);
+        assert!(am.is_none());
+        assert_eq!(bm.is_some(), i % 2 == 0);
+        assert!(
+            matches!((ae, be), (InventoryEntry::Unknown, InventoryEntry::Unknown))
+                || matches!((ae,be),(InventoryEntry::File(a),InventoryEntry::File(b)) if a==b)
+        );
     }
 }
 

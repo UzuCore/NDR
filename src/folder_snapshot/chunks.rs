@@ -455,34 +455,44 @@ impl<'a> ProjectionReader<'a> {
             },
         ))
     }
+    fn load_at(&mut self, offset: usize) -> Option<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let cached = self.loaded.filter(|&id| {
+            let first = self.starts[id];
+            offset >= first && offset - first < self.bytes.len()
+        });
+        let id = if let Some(id) = cached {
+            id
+        } else {
+            let id = self
+                .starts
+                .partition_point(|&start| start <= offset)
+                .checked_sub(1)?;
+            let part = *self.manifest.parts.get(id)?;
+            self.budget = self.budget.checked_sub(part.len as usize)?;
+            self.loaded = None;
+            read_bounded_into(
+                &self.dir.join(hex_name(&part.digest)),
+                part.len as usize,
+                &mut self.bytes,
+            )
+            .ok()?;
+            if self.bytes.len() != part.len as usize || digest(&self.bytes) != part.digest {
+                return None;
+            }
+            self.loaded = Some(id);
+            id
+        };
+        offset.checked_sub(self.starts[id])
+    }
     pub(super) fn read_at(&mut self, mut offset: usize, mut out: &mut [u8]) -> Option<()> {
         if offset.checked_add(out.len())? > self.manifest.len.checked_sub(4)? {
             return None;
         }
         while !out.is_empty() {
-            if self.cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let id = self
-                .starts
-                .partition_point(|&start| start <= offset)
-                .checked_sub(1)?;
-            if self.loaded != Some(id) {
-                let part = *self.manifest.parts.get(id)?;
-                self.budget = self.budget.checked_sub(part.len as usize)?;
-                self.loaded = None;
-                read_bounded_into(
-                    &self.dir.join(hex_name(&part.digest)),
-                    part.len as usize,
-                    &mut self.bytes,
-                )
-                .ok()?;
-                if self.bytes.len() != part.len as usize || digest(&self.bytes) != part.digest {
-                    return None;
-                }
-                self.loaded = Some(id);
-            }
-            let start = offset.checked_sub(self.starts[id])?;
+            let start = self.load_at(offset)?;
             let n = out.len().min(self.bytes.len().checked_sub(start)?);
             if n == 0 {
                 return None;
@@ -492,6 +502,42 @@ impl<'a> ProjectionReader<'a> {
             out = &mut out[n..];
         }
         Some(())
+    }
+    /// The optional preview is still bounded by its generation lock,
+    /// I/O budget and verified part digests. Only crossing a chunk
+    /// boundary requires a separate scratch buffer.
+    pub(super) fn topology_at(
+        &mut self,
+        offset: usize,
+        max_string: usize,
+    ) -> Option<(u8, Arc<str>, usize)> {
+        let end_body = self.manifest.len.checked_sub(4)?;
+        if offset.checked_add(5)? > end_body {
+            return None;
+        }
+        let start = self.load_at(offset)?;
+        if let Some(rest) = self.bytes.get(start..) {
+            if let Some(prefix) = rest.get(..5) {
+                let len = u32::from_le_bytes(prefix[1..5].try_into().ok()?) as usize;
+                let end = offset.checked_add(5)?.checked_add(len)?;
+                if len == 0 || len > max_string || end > end_body {
+                    return None;
+                }
+                if let Some(name) = rest.get(5..5 + len) {
+                    return Some((prefix[0], Arc::from(std::str::from_utf8(name).ok()?), end));
+                }
+            }
+        }
+        let mut prefix = [0; 5];
+        self.read_at(offset, &mut prefix)?;
+        let len = u32::from_le_bytes(prefix[1..5].try_into().ok()?) as usize;
+        let end = offset.checked_add(5)?.checked_add(len)?;
+        if len == 0 || len > max_string || end > end_body {
+            return None;
+        }
+        let mut bytes = vec![0; len];
+        self.read_at(offset + 5, &mut bytes)?;
+        Some((prefix[0], Arc::from(std::str::from_utf8(&bytes).ok()?), end))
     }
 }
 
