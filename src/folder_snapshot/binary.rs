@@ -582,14 +582,28 @@ fn write_payload<W: Write>(
     out.count(data.known.len(), MAX_COVERED_PARENTS)?;
     // One buffered write per block instead of per scalar ID.
     let mut block = [0u8; 4096];
-    for ids in data.known.chunks(block.len() / 4) {
-        for (&id, bytes) in ids.iter().zip(block.chunks_exact_mut(4)) {
-            if id > MAX_NODES {
-                return Err(invalid());
+    match &data.known {
+        SaveKnown::All(count) => {
+            let per_block = block.len() / 4;
+            for first in (0..*count).step_by(per_block) {
+                let n = (*count - first).min(per_block);
+                for (id, bytes) in (first..first + n).zip(block.chunks_exact_mut(4)) {
+                    bytes.copy_from_slice(&(id as u32).to_le_bytes());
+                }
+                out.bytes(&block[..n * 4])?;
             }
-            bytes.copy_from_slice(&(id as u32).to_le_bytes());
         }
-        out.bytes(&block[..ids.len() * 4])?;
+        SaveKnown::Sparse(known) => {
+            for ids in known.chunks(block.len() / 4) {
+                for (&id, bytes) in ids.iter().zip(block.chunks_exact_mut(4)) {
+                    if id > MAX_NODES {
+                        return Err(invalid());
+                    }
+                    bytes.copy_from_slice(&(id as u32).to_le_bytes());
+                }
+                out.bytes(&block[..ids.len() * 4])?;
+            }
+        }
     }
     out.count(data.stamps.len(), MAX_PARENTS)?;
     for &(id, stamp) in &data.stamps {
@@ -960,7 +974,7 @@ fn read_proof_state(
             return None;
         }
         path_budget = path_budget.checked_sub(cost)?;
-        if !state.record_new_with_cost(cursor.path.clone(), stamp, cost) {
+        if !state.record_new_with_cost(cursor.path.as_path(), stamp, cost) {
             return None;
         }
     }
@@ -1306,7 +1320,7 @@ pub(super) fn view(d: &Disk) -> DiskView<'_> {
             .iter()
             .map(|(expanded, level, name)| (*expanded, *level, name.as_str()))
             .collect(),
-        known: d.known.clone(),
+        known: SaveKnown::Sparse(d.known.clone()),
         complete: d.complete,
         stamps,
         legacy_privileged_index: d.legacy_privileged_index,
@@ -1415,6 +1429,39 @@ mod tests {
     }
 
     #[test]
+    fn full_known_range_preserves_exact_wire_bytes_and_bounds() {
+        let root = PathBuf::from("D:\\");
+        let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+        for i in 0..5000 {
+            lines.push((true, 1, format!("folder-{i:05}")));
+        }
+        let tree = Tree::from_cache_lines(lines).unwrap();
+        let mut data = DiskView {
+            version: VERSION,
+            root: &root,
+            serial: None,
+            show_hidden: false,
+            excluded: vec![],
+            max_level: None,
+            root_identity: None,
+            cursor: None,
+            lines: vec![],
+            known: SaveKnown::All(tree.count()),
+            complete: true,
+            stamps: vec![],
+            legacy_privileged_index: false,
+        };
+        let mut compact = Vec::new();
+        write_tree(&mut compact, &data, &tree, tree.count(), MAX_BYTES).unwrap();
+        data.known = SaveKnown::Sparse((0..tree.count()).collect());
+        let mut prior = Vec::new();
+        write_tree(&mut prior, &data, &tree, tree.count(), MAX_BYTES).unwrap();
+        assert_eq!(compact, prior);
+        data.known = SaveKnown::All(MAX_COVERED_PARENTS + 1);
+        assert!(write_tree(Vec::new(), &data, &tree, tree.count(), MAX_BYTES).is_err());
+    }
+
+    #[test]
     fn cached_wire_pages_reuse_only_unchanged_item_storage() {
         let root = PathBuf::from("D:\\");
         let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
@@ -1432,7 +1479,7 @@ mod tests {
             root_identity: None,
             cursor: None,
             lines: vec![],
-            known: (0..tree.count()).collect(),
+            known: SaveKnown::All(tree.count()),
             complete: true,
             stamps: vec![],
             legacy_privileged_index: false,
@@ -1646,7 +1693,7 @@ mod tests {
                 root_identity: None,
                 cursor: None,
                 lines: vec![],
-                known: (0..tree.count()).collect(),
+                known: SaveKnown::All(tree.count()),
                 complete: true,
                 stamps: vec![],
                 legacy_privileged_index: false,
@@ -1740,7 +1787,7 @@ mod tests {
                 root_identity: None,
                 cursor: None,
                 lines: vec![],
-                known: (0..tree.count()).collect(),
+                known: SaveKnown::All(tree.count()),
                 complete: true,
                 stamps: stamps.iter().enumerate().collect(),
                 legacy_privileged_index: false,
@@ -1827,7 +1874,7 @@ mod tests {
                 root_identity: None,
                 cursor: None,
                 lines: vec![],
-                known: (0..tree.count()).collect(),
+                known: SaveKnown::All(tree.count()),
                 complete: true,
                 stamps: vec![],
                 legacy_privileged_index: false,
@@ -1917,7 +1964,10 @@ mod tests {
         write(&mut bytes, &bad, MAX_BYTES).unwrap();
         assert!(read_compatible(&bytes, &cancel).is_none());
         let mut bad = view(&disk);
-        bad.known.retain(|i| *i != 1);
+        let SaveKnown::Sparse(known) = &mut bad.known else {
+            panic!("raw test view");
+        };
+        known.retain(|i| *i != 1);
         bytes.clear();
         write(&mut bytes, &bad, MAX_BYTES).unwrap();
         assert!(read_compatible(&bytes, &cancel).is_none());
@@ -1974,7 +2024,7 @@ fn streaming_topology_is_byte_identical_to_materialized_view() {
         root_identity: None,
         cursor: None,
         lines,
-        known: vec![0, 1, 3],
+        known: SaveKnown::Sparse(vec![0, 1, 3]),
         complete: false,
         stamps: vec![],
         legacy_privileged_index: false,

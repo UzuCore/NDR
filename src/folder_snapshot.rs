@@ -526,7 +526,8 @@ impl State {
         path: impl AsRef<Path> + Into<Arc<Path>>,
         stamp: Option<Stamp>,
     ) -> bool {
-        let old = self.stamps.get(path.as_ref());
+        let entry = self.stamps.entry(path.as_ref());
+        let old = entry.map(|(_, stamp)| stamp);
         if old == stamp.as_ref()
             && old
                 .zip(stamp.as_ref())
@@ -535,6 +536,28 @@ impl State {
             return false;
         }
         let had = old.is_some();
+        // A changed observation of the very same stored path can update
+        // its value without replacing the key. Preserve the old remove-
+        // and-insert behavior for spelling changes or rejected proofs.
+        if let (Some((key, old)), Some(next)) = (entry, stamp.as_ref()) {
+            if key.as_os_str() == path.as_ref().as_os_str() {
+                let before = stamp_bytes(key, old);
+                let after = stamp_bytes(key, next);
+                let total = self
+                    .stamp_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after);
+                if self.stamps.len() <= MAX_PARENTS
+                    && after <= MAX_STAMP_BYTES
+                    && total <= MAX_PROOF_BYTES
+                {
+                    let key = key.clone();
+                    self.stamps.insert(key, stamp.unwrap());
+                    self.stamp_bytes = total;
+                    return true;
+                }
+            }
+        }
         self.forget(path.as_ref());
         let retained = stamp.is_some_and(|stamp| self.record_new(path, stamp));
         had || retained
@@ -682,6 +705,21 @@ struct Disk {
     #[serde(default, rename = "mft")]
     legacy_privileged_index: bool,
 }
+// Full coverage is an ordinal range, not an allocated Vec of every
+// ID. The writer still emits the identical sequence of u32 records.
+#[derive(Debug, PartialEq, Eq)]
+enum SaveKnown {
+    All(usize),
+    Sparse(Vec<usize>),
+}
+impl SaveKnown {
+    fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Sparse(ids) => ids.len(),
+        }
+    }
+}
 // Borrow the large immutable strings and proofs while writing instead
 // of cloning them into a second snapshot.
 struct DiskView<'a> {
@@ -695,7 +733,7 @@ struct DiskView<'a> {
     cursor: Option<&'a folder_journal::Cursor>,
     #[cfg(test)]
     lines: Vec<(bool, usize, &'a str)>,
-    known: Vec<usize>,
+    known: SaveKnown,
     complete: bool,
     stamps: Vec<(usize, &'a Stamp)>,
     legacy_privileged_index: bool,
@@ -782,6 +820,188 @@ pub fn has_snapshot(legacy: &Path) -> bool {
 pub struct SaveEncoder {
     pages: binary::PageWireCache,
     children: binary::ProofWireCache,
+    mapping: Option<SaveMapping>,
+    #[cfg(test)]
+    disable_mapping: bool,
+}
+
+/// Bounded cache of exact preorder ordinals and immutable proof key
+/// locators. It owns no stamps, path strings, or old tree pages.
+const MAX_SAVE_MAPPING_BYTES: usize = 4 * 1024 * 1024;
+struct MappedProof {
+    ordinal: u32,
+    item: u32,
+    key: proofs::Locator,
+}
+struct SaveMapping {
+    membership: folder_tree::MembershipVersion,
+    keys: std::sync::Weak<()>,
+    line_count: usize,
+    rows: Vec<MappedProof>,
+}
+struct SaveRecords<'a> {
+    line_count: usize,
+    known: SaveKnown,
+    stamps: Vec<(usize, &'a Stamp)>,
+}
+fn save_covered(
+    tree: &Tree,
+    id: usize,
+    partial: Option<&HashSet<usize>>,
+    options: &ScanOptions,
+) -> bool {
+    partial.map_or_else(
+        || {
+            options
+                .max_level
+                .is_none_or(|d| d == 0 || tree.items[id].level < d)
+        },
+        |set| set.contains(&id),
+    )
+}
+impl SaveMapping {
+    fn reuse<'a>(
+        &self,
+        tree: &Tree,
+        partial: Option<&HashSet<usize>>,
+        state: &'a State,
+        options: &ScanOptions,
+    ) -> Option<SaveRecords<'a>> {
+        if !self.membership.matches(tree) || !state.stamps.matches_keys(&self.keys) {
+            return None;
+        }
+        let known = if partial.is_none() && options.max_level.is_none_or(|d| d == 0) {
+            SaveKnown::All(self.line_count)
+        } else {
+            let mut known = Vec::new();
+            let mut at = tree.root;
+            let mut ordinal = 0;
+            while let Some(id) = at {
+                if save_covered(tree, id, partial, options) {
+                    known.push(ordinal);
+                }
+                ordinal += 1;
+                at = tree.next_any(id);
+            }
+            if ordinal != self.line_count {
+                return None;
+            }
+            SaveKnown::Sparse(known)
+        };
+        let mut stamps = Vec::with_capacity(self.rows.len().min(known.len()));
+        for row in &self.rows {
+            let id = row.item as usize;
+            if save_covered(tree, id, partial, options) {
+                // Always retrieve the CURRENT stamp, even if its key is
+                // unchanged. A missing locator abandons the optimization.
+                stamps.push((row.ordinal as usize, state.stamps.located(row.key)?));
+            }
+        }
+        Some(SaveRecords {
+            line_count: self.line_count,
+            known,
+            stamps,
+        })
+    }
+}
+fn collect_save_records<'a>(
+    tree: &Tree,
+    partial: Option<&HashSet<usize>>,
+    state: &'a State,
+    options: &ScanOptions,
+    mut cache: Option<&mut Option<SaveMapping>>,
+) -> SaveRecords<'a> {
+    if let Some(result) = cache
+        .as_ref()
+        .and_then(|slot| slot.as_ref())
+        .and_then(|mapping| mapping.reuse(tree, partial, state, options))
+    {
+        return result;
+    }
+    // Do not retain a stale plan while allocating its replacement.
+    if let Some(slot) = cache.as_mut() {
+        **slot = None;
+    }
+    let eligible = cache.is_some()
+        && tree.items.len() >= chunks::MIN_TREE_NODES
+        && tree.items.len() <= MAX_NODES
+        && state.stamps.len() >= 512
+        && state.stamps.len() <= MAX_SAVE_MAPPING_BYTES / std::mem::size_of::<MappedProof>();
+    let mut rows = eligible.then(|| Vec::with_capacity(state.stamps.len()));
+    let full = partial.is_none() && options.max_level.is_none_or(|d| d == 0);
+    let mut result = SaveRecords {
+        line_count: 0,
+        known: if full {
+            SaveKnown::All(0)
+        } else {
+            SaveKnown::Sparse(Vec::new())
+        },
+        stamps: Vec::new(),
+    };
+    let mut append = |id: usize, path: Option<&Path>| {
+        let ordinal = result.line_count;
+        let covered = save_covered(tree, id, partial, options);
+        if covered {
+            if let SaveKnown::Sparse(ids) = &mut result.known {
+                ids.push(ordinal);
+            }
+        }
+        if let Some(path) = path {
+            if let Some(mapped) = rows.as_mut() {
+                // Map every live proof, not just currently covered ones,
+                // so a changed partial-coverage set can reuse the plan.
+                if let Some((key, stamp)) = state.stamps.locate(path) {
+                    if mapped.len() == mapped.capacity() {
+                        // Duplicate/equivalent paths must not grow the
+                        // bounded cache beyond its original allocation.
+                        rows = None;
+                    } else {
+                        mapped.push(MappedProof {
+                            ordinal: ordinal as u32,
+                            item: id as u32,
+                            key,
+                        });
+                    }
+                    if covered {
+                        result.stamps.push((ordinal, stamp));
+                    }
+                }
+            } else if covered {
+                if let Some(stamp) = state.stamps.get(path) {
+                    result.stamps.push((ordinal, stamp));
+                }
+            }
+        }
+        result.line_count += 1;
+    };
+    if state.stamps.is_empty() {
+        let mut at = tree.root;
+        while let Some(id) = at {
+            append(id, None);
+            at = tree.next_any(id);
+        }
+    } else if let Some(root) = tree.root {
+        tree.visit_paths(root, |id, path| {
+            append(id, Some(path));
+            true
+        });
+    }
+    if full {
+        result.known = SaveKnown::All(result.line_count);
+    }
+    if let Some(cache) = cache {
+        *cache = rows
+            .filter(|rows| {
+                rows.capacity() <= MAX_SAVE_MAPPING_BYTES / std::mem::size_of::<MappedProof>()
+            })
+            .map(|rows| SaveMapping {
+                membership: tree.membership_version(),
+                keys: state.stamps.key_version(),
+                line_count: result.line_count,
+                rows,
+            });
+    }
+    result
 }
 
 pub fn save(
@@ -820,37 +1040,19 @@ fn save_inner(
         return Err("folder coverage exceeds limit".into());
     }
     let root = PathBuf::from(tree.items[tree.root.ok_or("missing root")?].name.as_ref());
-    let mut line_count = 0usize;
-    let mut known = Vec::new();
-    let mut stamps = Vec::new();
-    let mut append_line = |i: usize, path: Option<&Path>| {
-        let item = &tree.items[i];
-        let covered = partial.map_or_else(
-            || options.max_level.is_none_or(|d| d == 0 || item.level < d),
-            |set| set.contains(&i),
-        );
-        if covered {
-            known.push(line_count);
-            if let Some(stamp) = path.and_then(|path| state.stamps.get(path)) {
-                stamps.push((line_count, stamp));
-            }
+    let mut encoder = encoder;
+    let mapping = encoder.as_deref_mut().and_then(|encoder| {
+        #[cfg(test)]
+        if encoder.disable_mapping {
+            return None;
         }
-        line_count += 1;
-    };
-    if state.stamps.is_empty() {
-        // Network snapshots without local proofs do not need full paths
-        // just to serialize names and coverage IDs.
-        let mut at = tree.root;
-        while let Some(i) = at {
-            append_line(i, None);
-            at = tree.next_any(i);
-        }
-    } else {
-        tree.visit_paths(tree.root.ok_or("missing root")?, |i, path| {
-            append_line(i, Some(path));
-            true
-        });
-    }
+        Some(&mut encoder.mapping)
+    });
+    let SaveRecords {
+        line_count,
+        known,
+        stamps,
+    } = collect_save_records(tree, partial, state, options, mapping);
     if known.len() > MAX_COVERED_PARENTS {
         return Err("folder coverage parent limit".into());
     }
@@ -3598,6 +3800,300 @@ mod tests {
                 .iter()
                 .all(|p| p.starts_with(root.join("unrequested")))
         );
+    }
+
+    fn mapping_fixture(count: usize) -> (Tree, State) {
+        let root = PathBuf::from(r"D:\ndr-owned-mapping");
+        let mut lines = Vec::with_capacity(count + 1);
+        lines.push((true, 0, root.to_string_lossy().into_owned()));
+        for i in 0..count {
+            lines.push((true, 1, format!("folder-{i:07}")));
+        }
+        let tree = Tree::from_cache_lines(lines).unwrap();
+        let mut state = State::default();
+        for i in 0..count {
+            if i % 3 == 0 {
+                continue;
+            }
+            state.record(
+                root.join(format!("folder-{i:07}")),
+                Some(Stamp {
+                    parent: MetadataStamp {
+                        identity: (1, i as u64, 2),
+                        modified: 3,
+                        attributes: 16,
+                    },
+                    children: shared_children::owned(vec![("child".into(), 16)]),
+                }),
+            );
+        }
+        (tree, state)
+    }
+    fn compare_save_records(a: &SaveRecords<'_>, b: &SaveRecords<'_>) {
+        assert_eq!(a.line_count, b.line_count);
+        assert_eq!(a.known, b.known);
+        assert_eq!(a.stamps, b.stamps);
+    }
+    #[test]
+    fn save_mapping_reuses_exact_topology_and_latest_proof_values() {
+        let (mut tree, mut state) = mapping_fixture(18000);
+        let root = PathBuf::from(tree.items[tree.root.unwrap()].name.as_ref());
+        let mut mapping = None;
+        let options = ScanOptions::default();
+        let check = |tree: &Tree,
+                     state: &State,
+                     partial: Option<&HashSet<usize>>,
+                     options: &ScanOptions,
+                     mapping: &mut Option<SaveMapping>| {
+            let old = collect_save_records(tree, partial, state, options, None);
+            let new = collect_save_records(tree, partial, state, options, Some(mapping));
+            compare_save_records(&old, &new);
+            assert!(
+                mapping.as_ref().unwrap().rows.capacity() * std::mem::size_of::<MappedProof>()
+                    <= MAX_SAVE_MAPPING_BYTES
+            );
+        };
+        check(&tree, &state, None, &options, &mut mapping);
+        let original_tree = tree.clone();
+        let original_state = state.clone();
+        let previous = mapping.as_ref().unwrap().rows.as_ptr();
+        assert!(tree.items.set_expanded(700, false));
+        let path = root.join("folder-0000001");
+        let mut stamp = state.stamps.get(&path).unwrap().clone();
+        stamp.parent.modified += 100;
+        let key_version = state.stamps.key_version();
+        let before = state.estimated_bytes();
+        assert!(state.record(path.clone(), Some(stamp.clone())));
+        assert_eq!(state.estimated_bytes(), before);
+        assert!(state.stamps.matches_keys(&key_version));
+        assert_ne!(original_state.stamps.get(&path), Some(&stamp));
+        assert_eq!(state.stamps.get(&path), Some(&stamp));
+        assert!(
+            mapping
+                .as_ref()
+                .unwrap()
+                .reuse(&tree, None, &state, &options)
+                .is_some()
+        );
+        check(&tree, &state, None, &options, &mut mapping);
+        assert_eq!(mapping.as_ref().unwrap().rows.as_ptr(), previous);
+        let partial: HashSet<_> = (0..tree.items.len()).filter(|i| i % 7 == 0).collect();
+        check(&tree, &state, Some(&partial), &options, &mut mapping);
+        let shallow = ScanOptions {
+            max_level: Some(1),
+            ..options.clone()
+        };
+        check(&tree, &state, None, &shallow, &mut mapping);
+        // Value-only mutation did not invalidate the original snapshot
+        // or a changed coverage selection.
+        check(
+            &original_tree,
+            &original_state,
+            None,
+            &options,
+            &mut mapping,
+        );
+        assert_eq!(mapping.as_ref().unwrap().rows.as_ptr(), previous);
+        // Add/remove a proof, change topology, then return to a prior
+        // snapshot. None of these may reuse stale ordinals or locators.
+        assert!(state.record(root.join("folder-0000000"), Some(stamp.clone())));
+        assert!(
+            mapping
+                .as_ref()
+                .unwrap()
+                .reuse(&tree, None, &state, &options)
+                .is_none()
+        );
+        check(&tree, &state, None, &options, &mut mapping);
+        assert!(state.record(path.clone(), None));
+        assert!(
+            mapping
+                .as_ref()
+                .unwrap()
+                .reuse(&tree, None, &state, &options)
+                .is_none()
+        );
+        check(&tree, &state, None, &options, &mut mapping);
+        tree.remove(701);
+        tree.add_child(tree.root.unwrap(), "A-inserted").unwrap();
+        assert!(
+            mapping
+                .as_ref()
+                .unwrap()
+                .reuse(&tree, None, &state, &options)
+                .is_none()
+        );
+        check(&tree, &state, Some(&partial), &options, &mut mapping);
+        assert!(
+            mapping
+                .as_ref()
+                .unwrap()
+                .reuse(&original_tree, None, &original_state, &options)
+                .is_none()
+        );
+        check(
+            &original_tree,
+            &original_state,
+            None,
+            &options,
+            &mut mapping,
+        );
+        let separate = Tree::from_cache_lines(original_tree.to_lines()).unwrap();
+        assert!(
+            mapping
+                .as_ref()
+                .unwrap()
+                .reuse(&separate, None, &original_state, &options)
+                .is_none()
+        );
+        check(&separate, &original_state, None, &options, &mut mapping);
+    }
+
+    #[test]
+    #[ignore = "actual installed cache copy; compare previous cached writer with bounded proof mapping"]
+    fn actual_save_mapping_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let bytes = fs::read(&old).unwrap();
+        let data = binary::read_compatible(&bytes, &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        drop(data);
+        let mut restored = decode_payload(bytes, &root, &options, &cancel).unwrap();
+        let nodes = restored.tree.count();
+        let proofs = restored.state.stamps.len();
+        let mut mapping = None;
+        let start = Instant::now();
+        let reference = collect_save_records(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            None,
+        );
+        let prior_cold_ms = start.elapsed().as_secs_f64() * 1000.;
+        let start = Instant::now();
+        let warm = collect_save_records(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            Some(&mut mapping),
+        );
+        let cold_mapping_ms = start.elapsed().as_secs_f64() * 1000.;
+        compare_save_records(&reference, &warm);
+        println!(
+            "F10_MAPPING_COLD prior_ms={prior_cold_ms:.3} mapping_ms={cold_mapping_ms:.3} known_ids={} full_range={} avoided_known_vec_bytes={}",
+            reference.known.len(),
+            matches!(reference.known, SaveKnown::All(_)),
+            if matches!(reference.known, SaveKnown::All(_)) {
+                reference.known.len() * std::mem::size_of::<usize>()
+            } else {
+                0
+            }
+        );
+        drop((reference, warm));
+        let cached = mapping.as_ref().unwrap();
+        let mapping_bytes = cached.rows.capacity() * std::mem::size_of::<MappedProof>();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            let mut results = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                results[mode] = Some(collect_save_records(
+                    &restored.tree,
+                    restored.partial.as_ref(),
+                    &restored.state,
+                    &options,
+                    if mode == 1 { Some(&mut mapping) } else { None },
+                ));
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "F10_MAPPING_AB round={round} mode={mode} nodes={nodes} proofs={proofs} map_bytes={mapping_bytes} ms={ms:.3}"
+                );
+            }
+            compare_save_records(results[0].as_ref().unwrap(), results[1].as_ref().unwrap());
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "F10_MAPPING_MEDIAN prior_ms={:.3} reused_ms={:.3}",
+            times[0][2], times[1][2]
+        );
+        // Full disk save, same previous wire page/proof-body caches.
+        // Warm both writers first, then change expansion and a proof value
+        // each round, without changing its stored key.
+        let mut encoders = [
+            SaveEncoder {
+                disable_mapping: true,
+                ..Default::default()
+            },
+            SaveEncoder::default(),
+        ];
+        let paths = [
+            old.with_extension("baseline.xcd"),
+            old.with_extension("mapped.xcd"),
+        ];
+        let files = paths.each_ref().map(|p| segmented_file(p));
+        for mode in 0..2 {
+            assert!(!has_snapshot(&paths[mode]));
+            save_reusing(
+                &restored.tree,
+                restored.partial.as_ref(),
+                &restored.state,
+                &options,
+                &paths[mode],
+                &mut encoders[mode],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            chunks::read(&files[0], &cancel),
+            chunks::read(&files[1], &cancel)
+        );
+        let key_path = restored.state.stamps.keys().next().unwrap().to_path_buf();
+        let mut save_times = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            restored.tree.items.set_expanded(701 + round, false);
+            let mut stamp = restored.state.stamps.get(&key_path).unwrap().clone();
+            stamp.parent.modified ^= 1;
+            assert!(restored.state.record(key_path.clone(), Some(stamp)));
+            let mut payloads = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                save_reusing(
+                    &restored.tree,
+                    restored.partial.as_ref(),
+                    &restored.state,
+                    &options,
+                    &paths[mode],
+                    &mut encoders[mode],
+                )
+                .unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                save_times[mode].push(ms);
+                payloads[mode] = Some(chunks::read(&files[mode], &cancel).unwrap());
+                println!("F10_MAPPING_SAVE_AB round={round} mode={mode} ms={ms:.3}");
+            }
+            assert_eq!(payloads[0], payloads[1]);
+        }
+        for group in &mut save_times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "F10_MAPPING_SAVE_MEDIAN prior_ms={:.3} reused_ms={:.3}",
+            save_times[0][2], save_times[1][2]
+        );
+        for file in files {
+            fs::remove_file(&file).unwrap();
+            chunks::remove_parts(&file);
+        }
     }
 
     #[test]

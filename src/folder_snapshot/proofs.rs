@@ -12,6 +12,14 @@ pub struct Proofs {
     shards: [Option<Arc<Shard>>; SHARDS],
     hash: RandomState,
     len: usize,
+    // Changed only when a key is inserted or removed. Replacing a stamp
+    // in an occupied slot preserves the immutable key allocation.
+    keys: Arc<()>,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Locator {
+    hash: u64,
+    address: usize,
 }
 impl Default for Proofs {
     fn default() -> Self {
@@ -19,6 +27,7 @@ impl Default for Proofs {
             shards: std::array::from_fn(|_| None),
             hash: RandomState::new(),
             len: 0,
+            keys: Arc::new(()),
         }
     }
 }
@@ -32,7 +41,7 @@ impl Proofs {
     fn index(&self, path: &Path) -> usize {
         Self::shard_index(self.hash.hash_one(path))
     }
-    fn entry(&self, path: &Path) -> Option<(&Arc<Path>, &Stamp)> {
+    pub(super) fn entry(&self, path: &Path) -> Option<(&Arc<Path>, &Stamp)> {
         if self.len == 0 {
             return None;
         }
@@ -41,6 +50,40 @@ impl Proofs {
             .as_deref()?
             .raw_entry()
             .from_hash(hash, |key| key.as_ref() == path)
+    }
+    pub(super) fn key_version(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.keys)
+    }
+    pub(super) fn matches_keys(&self, version: &std::sync::Weak<()>) -> bool {
+        version.as_ptr() == Arc::as_ptr(&self.keys)
+    }
+    pub(super) fn locate(&self, path: &Path) -> Option<(Locator, &Stamp)> {
+        if self.len == 0 {
+            return None;
+        }
+        let hash = self.hash.hash_one(path);
+        let (key, stamp) = self.shards[Self::shard_index(hash)]
+            .as_deref()?
+            .raw_entry()
+            .from_hash(hash, |key| key.as_ref() == path)?;
+        Some((
+            Locator {
+                hash,
+                address: Arc::as_ptr(key) as *const () as usize,
+            },
+            stamp,
+        ))
+    }
+    // Callers must first match the key version. The address is compared,
+    // never dereferenced. Hash collisions still require exact key identity.
+    pub(super) fn located(&self, location: Locator) -> Option<&Stamp> {
+        self.shards[Self::shard_index(location.hash)]
+            .as_deref()?
+            .raw_entry()
+            .from_hash(location.hash, |key| {
+                Arc::as_ptr(key) as *const () as usize == location.address
+            })
+            .map(|(_, stamp)| stamp)
     }
     pub fn len(&self) -> usize {
         self.len
@@ -90,6 +133,7 @@ impl Proofs {
             RawEntryMut::Vacant(entry) => {
                 entry.insert_hashed_nocheck(hash, path, stamp);
                 self.len += 1;
+                Arc::make_mut(&mut self.keys);
             }
         }
     }
@@ -109,6 +153,7 @@ impl Proofs {
         };
         let old = entry.remove_entry();
         self.len -= 1;
+        Arc::make_mut(&mut self.keys);
         if shard.is_empty() {
             self.shards[i] = None;
         }

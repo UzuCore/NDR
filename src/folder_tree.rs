@@ -94,6 +94,21 @@ pub struct Tree {
     removed: SharedVec<bool>,
 }
 
+/// Exact immutable membership identity, without retaining old tree pages.
+/// Geometry and expanded flags do not affect serialization ordinals.
+pub(crate) struct MembershipVersion {
+    root: Option<usize>,
+    topology: std::sync::Weak<()>,
+    removed: std::sync::Weak<Vec<bool>>,
+}
+impl MembershipVersion {
+    pub(crate) fn matches(&self, tree: &Tree) -> bool {
+        self.root == tree.root
+            && self.topology.as_ptr() == Arc::as_ptr(&tree.items.topology)
+            && self.removed.as_ptr() == Arc::as_ptr(&tree.removed.0)
+    }
+}
+
 /// One tree file line (ScanDir 0x7e9634, FUN_007e5330 "%d%2d%s"): (expanded, level, name).
 pub type Line = (bool, usize, String);
 
@@ -187,6 +202,14 @@ impl Tree {
 
     pub fn is_empty(&self) -> bool {
         self.root.is_none()
+    }
+
+    pub(crate) fn membership_version(&self) -> MembershipVersion {
+        MembershipVersion {
+            root: self.root,
+            topology: Arc::downgrade(&self.items.topology),
+            removed: Arc::downgrade(&self.removed.0),
+        }
     }
 
     /// IDs and topology must match exactly before attaching coverage from
