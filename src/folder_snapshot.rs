@@ -21,8 +21,10 @@ use std::{
 // legacy JSON is accepted through the same structural and identity gates.
 mod binary;
 mod chunks;
+mod coverage;
 mod projection;
 mod proofs;
+pub use coverage::CoverageSet;
 pub use proofs::Proofs;
 const VERSION: u32 = 3;
 // Separate coverage capacity from expensive native identity proofs.
@@ -656,12 +658,13 @@ pub fn preview(
     options: &ScanOptions,
     cancel: &AtomicBool,
     state: &mut State,
-) -> Option<(Tree, HashSet<usize>)> {
+) -> Option<(Tree, CoverageSet)> {
     folder_tree::preview_with_reader(root, target, options, cancel, |path| {
         let (names, stamp) = read_branch(path, options, cancel, false)?;
         state.record(path.to_owned(), stamp);
         Some(names)
     })
+    .map(|(tree, known)| (tree, known.into_iter().collect()))
 }
 
 /// A root/provenance reset must not reuse a previous membership cache.
@@ -672,7 +675,7 @@ pub fn preview_fresh(
     cancel: &AtomicBool,
     state: &mut State,
     progress: &mut dyn FnMut(&Path),
-) -> Option<(Tree, HashSet<usize>)> {
+) -> Option<(Tree, CoverageSet)> {
     let result = folder_tree::preview_with_reader(root, target, options, cancel, |path| {
         progress(path);
         let (names, stamp) = read_branch(path, options, cancel, true)?;
@@ -685,7 +688,7 @@ pub fn preview_fresh(
     {
         return None;
     }
-    Some(result)
+    Some((result.0, result.1.into_iter().collect()))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -849,7 +852,7 @@ struct SaveRecords<'a> {
 fn save_covered(
     tree: &Tree,
     id: usize,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     options: &ScanOptions,
 ) -> bool {
     partial.map_or_else(
@@ -865,7 +868,7 @@ impl SaveMapping {
     fn reuse<'a>(
         &self,
         tree: &Tree,
-        partial: Option<&HashSet<usize>>,
+        partial: Option<&CoverageSet>,
         state: &'a State,
         options: &ScanOptions,
     ) -> Option<SaveRecords<'a>> {
@@ -908,7 +911,7 @@ impl SaveMapping {
 }
 fn collect_save_records<'a>(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     state: &'a State,
     options: &ScanOptions,
     mut cache: Option<&mut Option<SaveMapping>>,
@@ -1008,7 +1011,7 @@ fn collect_save_records<'a>(
 
 pub fn save(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     state: &State,
     options: &ScanOptions,
     legacy: &Path,
@@ -1019,7 +1022,7 @@ pub fn save(
 /// The ordered background writer retains a bounded encoding context.
 pub fn save_reusing(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     state: &State,
     options: &ScanOptions,
     legacy: &Path,
@@ -1029,7 +1032,7 @@ pub fn save_reusing(
 }
 fn save_inner(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     state: &State,
     options: &ScanOptions,
     legacy: &Path,
@@ -1112,7 +1115,7 @@ pub fn cached_path_preview(
 
 pub struct Restored {
     pub tree: Tree,
-    pub partial: Option<HashSet<usize>>,
+    pub partial: Option<CoverageSet>,
     pub state: State,
 }
 pub fn load(
@@ -1377,7 +1380,7 @@ fn finish_decoded(
 /// Providers lacking reliable local metadata are conservatively read again.
 pub fn reconcile(
     tree: &mut Tree,
-    partial: &mut Option<HashSet<usize>>,
+    partial: &mut Option<CoverageSet>,
     state: &mut State,
     root: &Path,
     options: &ScanOptions,
@@ -1553,7 +1556,7 @@ impl AsRef<Path> for AuditPath {
 
 fn collect_covered_paths(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     state: &State,
     options: &ScanOptions,
     scope: Option<usize>,
@@ -1589,7 +1592,7 @@ fn collect_covered_paths(
 
 fn reconcile_with_progress(
     tree: &mut Tree,
-    partial: &mut Option<HashSet<usize>>,
+    partial: &mut Option<CoverageSet>,
     state: &mut State,
     root: &Path,
     options: &ScanOptions,
@@ -1728,7 +1731,7 @@ fn reconcile_with_progress(
 /// read or publish a result at an obsolete descendant path.
 fn reconcile_covered_paths(
     tree: &mut Tree,
-    partial: &mut Option<HashSet<usize>>,
+    partial: &mut Option<CoverageSet>,
     state: &mut State,
     paths: &[(usize, impl AsRef<Path>)],
     options: &ScanOptions,
@@ -1876,7 +1879,7 @@ fn reconcile_covered_paths(
 /// The caller owns a worker copy and publishes only a non-cancelled result.
 pub fn refresh(
     tree: &mut Tree,
-    partial: &mut Option<HashSet<usize>>,
+    partial: &mut Option<CoverageSet>,
     state: &mut State,
     root: &Path,
     options: &ScanOptions,
@@ -1967,7 +1970,7 @@ pub fn refresh(
 /// retains the original F6 behavior of ignoring the global scan-depth limit.
 pub fn refresh_subtree(
     tree: &mut Tree,
-    partial: &mut Option<HashSet<usize>>,
+    partial: &mut Option<CoverageSet>,
     state: &mut State,
     root: &Path,
     scope: &Path,
@@ -2076,7 +2079,7 @@ pub fn refresh_subtree(
 /// Work is bounded to the requested branch and configured depth.
 pub fn extend(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     scope: &Path,
     options: &ScanOptions,
@@ -2091,7 +2094,7 @@ pub fn extend(
 /// predates those observations, and the root guard still applies.
 pub fn complete_coverage(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     root: &Path,
     options: &ScanOptions,
@@ -2111,13 +2114,13 @@ pub fn complete_coverage(
 }
 pub fn complete_coverage_with_checkpoint(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     root: &Path,
     options: &ScanOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Path),
-    checkpoint: &mut dyn FnMut(&Tree, &HashSet<usize>, &State),
+    checkpoint: &mut dyn FnMut(&Tree, &CoverageSet, &State),
 ) -> Option<()> {
     let width = scan_width(root, true);
     with_branch_workers(options, cancel, true, width, |workers| {
@@ -2178,7 +2181,7 @@ fn build_fresh_mode(
     }
     let mut state = State::begin(root, cancel);
     let mut tree = Tree::with_root(&root.to_string_lossy());
-    let mut known = HashSet::new();
+    let mut known = CoverageSet::new();
     extend_mode(
         &mut tree, &mut known, &mut state, root, options, cancel, progress, true,
     )?;
@@ -2207,7 +2210,7 @@ fn build_fresh_mode(
 
 fn extend_mode(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     scope: &Path,
     options: &ScanOptions,
@@ -2244,7 +2247,7 @@ fn scan_width(scope: &Path, fresh: bool) -> usize {
 
 fn extend_frontier(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     scope: &Path,
     options: &ScanOptions,
@@ -2260,7 +2263,7 @@ fn extend_frontier(
 
 fn extend_frontier_mode(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     scope: &Path,
     options: &ScanOptions,
@@ -2290,7 +2293,7 @@ fn extend_frontier_mode(
 
 fn extend_frontier_inner(
     tree: &mut Tree,
-    known: &mut HashSet<usize>,
+    known: &mut CoverageSet,
     state: &mut State,
     scope: &Path,
     options: &ScanOptions,
@@ -2300,7 +2303,7 @@ fn extend_frontier_inner(
     width: usize,
     mut refresh_stats: Option<&mut Revalidation>,
     workers: &[BranchWorker],
-    checkpoint: &mut dyn FnMut(&Tree, &HashSet<usize>, &State),
+    checkpoint: &mut dyn FnMut(&Tree, &CoverageSet, &State),
 ) -> Option<()> {
     let start = tree.find_path(&scope.to_string_lossy())?;
     let mut stack = vec![start];
@@ -2633,7 +2636,7 @@ mod tests {
             );
             Self { base, root, legacy }
         }
-        fn seed(&self) -> (Tree, HashSet<usize>, State) {
+        fn seed(&self) -> (Tree, CoverageSet, State) {
             let cancel = AtomicBool::new(false);
             let options = ScanOptions::default();
             let mut state = State::begin(&self.root, &cancel);
@@ -3344,10 +3347,10 @@ mod tests {
                 .iter()
                 .all(|(_, _, name)| name != "beyond-depth")
         );
-        let coverage = |tree: &Tree, set: &HashSet<usize>| {
+        let coverage = |tree: &Tree, set: &CoverageSet| {
             set.iter()
-                .filter(|&&i| tree.is_live(i))
-                .map(|&i| tree.full_path(i))
+                .filter(|&i| tree.is_live(i))
+                .map(|i| tree.full_path(i))
                 .collect::<HashSet<_>>()
         };
         assert_eq!(
@@ -3703,7 +3706,7 @@ mod tests {
         assert!(
             save(
                 &fallback,
-                Some(&HashSet::new()),
+                Some(&CoverageSet::new()),
                 &failed_state,
                 &options,
                 &fixture.legacy
@@ -3844,7 +3847,7 @@ mod tests {
         let options = ScanOptions::default();
         let check = |tree: &Tree,
                      state: &State,
-                     partial: Option<&HashSet<usize>>,
+                     partial: Option<&CoverageSet>,
                      options: &ScanOptions,
                      mapping: &mut Option<SaveMapping>| {
             let old = collect_save_records(tree, partial, state, options, None);
@@ -3879,7 +3882,7 @@ mod tests {
         );
         check(&tree, &state, None, &options, &mut mapping);
         assert_eq!(mapping.as_ref().unwrap().rows.as_ptr(), previous);
-        let partial: HashSet<_> = (0..tree.items.len()).filter(|i| i % 7 == 0).collect();
+        let partial: CoverageSet = (0..tree.items.len()).filter(|i| i % 7 == 0).collect();
         check(&tree, &state, Some(&partial), &options, &mut mapping);
         let shallow = ScanOptions {
             max_level: Some(1),
@@ -4695,6 +4698,129 @@ mod tests {
         assert_eq!(hinted, 1, "valid topology must precede damaged proof tail");
         assert!(decode_snapshot(&fixture.legacy, root, &options, &cancel).is_none());
         part_paths.clear();
+    }
+
+    #[test]
+    #[ignore = "owned actual cache copy; dense coverage restore, clone and save compatibility"]
+    fn actual_partial_coverage_storage_contract() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let source_complete = data.complete;
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        let expected: HashSet<_> = data.known.iter().copied().collect();
+        let file = old.with_extension("coverage-v5");
+        assert!(!file.exists());
+        chunks::save(&file, |out| {
+            binary::write(out, &binary::view(&data), MAX_BYTES)
+        })
+        .unwrap();
+        let before = chunks::read(&file, &cancel).unwrap();
+        drop(data);
+        let restored = binary::read_segmented(&file, &root, &options, &cancel, None).unwrap();
+        if source_complete {
+            // A complete depth-bounded or unlimited source deliberately
+            // has no retained partial set. Do not manufacture a claimed
+            // memory saving for that case.
+            assert!(restored.partial.is_none());
+            save(&restored.tree, None, &restored.state, &options, &old).unwrap();
+            assert_eq!(chunks::read(&file, &cancel).unwrap(), before);
+            let reload = binary::read_segmented(&file, &root, &options, &cancel, None).unwrap();
+            assert_eq!(reload.tree.to_lines(), restored.tree.to_lines());
+            assert!(reload.partial.is_none());
+            assert_eq!(reload.state.stamps.len(), restored.state.stamps.len());
+            for (p, stamp) in restored.state.stamps.iter() {
+                assert_eq!(reload.state.stamps.get(p), Some(stamp));
+            }
+            println!(
+                "ACTUAL_COVERAGE_COMPLETE nodes={} known={} retained_partial_bytes=0 payload_equal=true",
+                restored.tree.count(),
+                expected.len()
+            );
+            fs::remove_file(&file).unwrap();
+            chunks::remove_parts(&file);
+            return;
+        }
+        let known = restored.partial.as_ref().unwrap();
+        assert_eq!(known.len(), expected.len());
+        assert_eq!(known.iter().collect::<HashSet<_>>(), expected);
+        let reference_budget = expected.capacity() * 2 * std::mem::size_of::<usize>();
+        let compact_budget = known.estimated_bytes();
+        let mut clone_times = [Vec::new(), Vec::new()];
+        let mut lookup_times = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                if mode == 0 {
+                    let snapshots: Vec<_> = (0..16).map(|_| expected.clone()).collect();
+                    assert!(snapshots.iter().all(|s| s.len() == known.len()));
+                    std::hint::black_box(&snapshots);
+                } else {
+                    let snapshots: Vec<_> = (0..16).map(|_| known.clone()).collect();
+                    assert!(snapshots.iter().all(|s| s.len() == known.len()));
+                    std::hint::black_box(&snapshots);
+                }
+                clone_times[mode].push(start.elapsed().as_secs_f64() * 1000.);
+                let start = Instant::now();
+                let count = (0..restored.tree.items.len())
+                    .filter(|i| {
+                        if mode == 0 {
+                            expected.contains(i)
+                        } else {
+                            known.contains(i)
+                        }
+                    })
+                    .count();
+                lookup_times[mode].push(start.elapsed().as_secs_f64() * 1000.);
+                assert_eq!(count, expected.len());
+            }
+        }
+        for group in clone_times.iter_mut().chain(lookup_times.iter_mut()) {
+            group.sort_by(f64::total_cmp);
+        }
+        let snapshot = known.clone();
+        let mut changed = snapshot.clone();
+        let existing = changed.iter().next().unwrap();
+        assert!(changed.remove(&existing));
+        assert!(snapshot.contains(&existing));
+        assert!(changed.insert(existing));
+        assert_eq!(changed, snapshot);
+        // Persist the actual restored model through the same production
+        // save path and require the exact logical v4 payload bytes. No
+        // live filesystem enumeration or proof policy changes.
+        save(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            &old,
+        )
+        .unwrap();
+        let after = chunks::read(&file, &cancel).unwrap();
+        assert_eq!(after, before);
+        let reload = binary::read_segmented(&file, &root, &options, &cancel, None).unwrap();
+        assert_eq!(reload.tree.to_lines(), restored.tree.to_lines());
+        assert_eq!(reload.partial, restored.partial);
+        assert_eq!(reload.state.stamps.len(), restored.state.stamps.len());
+        for (p, stamp) in restored.state.stamps.iter() {
+            assert_eq!(reload.state.stamps.get(p), Some(stamp));
+        }
+        println!(
+            "ACTUAL_COVERAGE nodes={} known={} prior_budget={reference_budget} compact_budget={compact_budget} clone16_prior_ms={:.3} clone16_compact_ms={:.3} lookup_prior_ms={:.3} lookup_compact_ms={:.3} payload_equal=true",
+            restored.tree.count(),
+            known.len(),
+            clone_times[0][2],
+            clone_times[1][2],
+            lookup_times[0][2],
+            lookup_times[1][2]
+        );
+        fs::remove_file(&file).unwrap();
+        chunks::remove_parts(&file);
     }
 
     #[test]

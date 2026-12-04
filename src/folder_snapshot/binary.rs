@@ -969,16 +969,8 @@ impl CompactCoverage {
             .get(id / 64)
             .is_some_and(|word| word & (1u64 << (id % 64)) != 0)
     }
-    fn into_set(self) -> HashSet<usize> {
-        let mut set = HashSet::with_capacity(self.count);
-        for (i, mut word) in self.words.into_iter().enumerate() {
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                set.insert(i * 64 + bit);
-                word &= word - 1;
-            }
-        }
-        set
+    fn into_set(self) -> CoverageSet {
+        CoverageSet::from_words(self.words, self.count)
     }
 }
 fn read_proof(input: &mut Decoder<'_>, proof_budget: &mut usize) -> Option<(usize, Stamp)> {

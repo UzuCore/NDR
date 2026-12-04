@@ -6,7 +6,7 @@
 //! Difference (HANDOFF): folder/drive icons are drawn shapes instead of the original ImageList. No drive-button images. Window size/position saving (TntFormClose) is not done yet.
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
-use ndr::folder_snapshot::{self, State as PersistentState};
+use ndr::folder_snapshot::{self, CoverageSet, State as PersistentState};
 use ndr::folder_tree::{self, ScanOptions, Tree};
 use ndr::msgbox::MB_ICONASTERISK;
 use std::fs;
@@ -141,7 +141,7 @@ struct TreeLoad {
     observed: Observations,
     view: Option<(String, usize, f32, bool)>,
     parked: Option<ParkedRefresh>,
-    partial: Option<HashSet<usize>>,
+    partial: Option<CoverageSet>,
     persistent: PersistentState,
 }
 
@@ -159,7 +159,7 @@ pub(super) struct WarmTree {
     observed: Observations,
     view: (String, usize, f32),
     parked: Option<ParkedRefresh>,
-    partial: Option<HashSet<usize>>,
+    partial: Option<CoverageSet>,
     persistent: PersistentState,
     options: ScanOptions,
 }
@@ -441,13 +441,13 @@ struct TreeWrite {
     tree: Arc<Tree>,
     saved: Arc<AtomicBool>,
     bytes: usize,
-    partial: Option<HashSet<usize>>,
+    partial: Option<CoverageSet>,
     options: ScanOptions,
     persistent: PersistentState,
 }
 fn write_tree_cache(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     persistent: &PersistentState,
     options: &ScanOptions,
     folder: &Path,
@@ -457,7 +457,7 @@ fn write_tree_cache(
 }
 fn write_tree_cache_inner(
     tree: &Tree,
-    partial: Option<&HashSet<usize>>,
+    partial: Option<&CoverageSet>,
     persistent: &PersistentState,
     options: &ScanOptions,
     folder: &Path,
@@ -978,7 +978,7 @@ pub(super) struct FolderTreeForm {
     // None is a complete configured-depth tree; Some tracks exactly
     // enumerated parents in a demand-loaded tree. Item IDs remain stable
     // until a complete replacement (partial snapshots are not compacted).
-    partial: Option<HashSet<usize>>,
+    partial: Option<CoverageSet>,
     persistent: PersistentState,
     defer_cold_scan: bool,
     expand_on_open: bool,
@@ -1586,10 +1586,11 @@ impl FolderTreeForm {
             .tree
             .estimated_bytes()
             .saturating_add(self.persistent.estimated_bytes())
-            .saturating_add(self.partial.as_ref().map_or(0, |set| {
-                set.capacity()
-                    .saturating_mul(2 * std::mem::size_of::<usize>())
-            }));
+            .saturating_add(
+                self.partial
+                    .as_ref()
+                    .map_or(0, CoverageSet::estimated_bytes),
+            );
         if self.scan.is_some()
             || self.tree.is_empty()
             || bytes > WARM_TREE_BYTES
@@ -1619,10 +1620,11 @@ impl FolderTreeForm {
             .tree
             .estimated_bytes()
             .saturating_add(self.persistent.estimated_bytes())
-            .saturating_add(self.partial.as_ref().map_or(0, |set| {
-                set.capacity()
-                    .saturating_mul(2 * std::mem::size_of::<usize>())
-            }));
+            .saturating_add(
+                self.partial
+                    .as_ref()
+                    .map_or(0, CoverageSet::estimated_bytes),
+            );
         let tree = Arc::new(std::mem::take(&mut self.tree));
         let saved = Arc::new(AtomicBool::new(!self.dirty));
         if self.dirty {
@@ -2044,7 +2046,7 @@ impl FolderTreeForm {
                     let mut last_checkpoint = Instant::now();
                     let mut checkpoint_count = 0usize;
                     let mut checkpoint =
-                        |tree: &Tree, known: &HashSet<usize>, state: &PersistentState| {
+                        |tree: &Tree, known: &CoverageSet, state: &PersistentState| {
                             if flag.load(Ordering::Relaxed)
                                 || known.len().saturating_sub(checkpoint_count)
                                     < (checkpoint_count / 8).max(2048)
@@ -2196,10 +2198,10 @@ impl FolderTreeForm {
                         .unwrap_or_else(|| {
                             let mut tree = Tree::with_root(&root.to_string_lossy());
                             tree.assign_rows();
-                            (tree, HashSet::new())
+                            (tree, CoverageSet::new())
                         });
                         let mut observed = Observations::new();
-                        for &i in &known {
+                        for i in known.iter() {
                             observe(&mut observed, PathBuf::from(tree.full_path(i)), at);
                         }
                         TreeLoad {
@@ -2229,7 +2231,7 @@ impl FolderTreeForm {
                             .unwrap_or_else(|| {
                                 let mut tree = Tree::with_root(&root.to_string_lossy());
                                 tree.assign_rows();
-                                (tree, HashSet::new())
+                                (tree, CoverageSet::new())
                             });
                             (tree, known, state)
                         };
@@ -2705,7 +2707,7 @@ impl FolderTreeForm {
             if self.tree.is_empty() {
                 self.tree = Tree::with_root(&self.drive);
                 self.tree.assign_rows();
-                self.partial = Some(HashSet::new());
+                self.partial = Some(CoverageSet::new());
                 self.focus(self.tree.root, 0);
             }
             return true;
@@ -2744,7 +2746,7 @@ impl FolderTreeForm {
                 if self.tree.is_empty() {
                     self.tree = Tree::with_root(&self.drive);
                     self.tree.assign_rows();
-                    self.partial = Some(HashSet::new());
+                    self.partial = Some(CoverageSet::new());
                     self.focus(self.tree.root, 0);
                 }
                 return true;
@@ -2805,7 +2807,7 @@ impl FolderTreeForm {
             self.partial = if cached {
                 None
             } else {
-                partial.or_else(|| Some(HashSet::new()))
+                partial.or_else(|| Some(CoverageSet::new()))
             };
             self.persistent = persistent;
             self.observed = observed;
@@ -2933,7 +2935,7 @@ impl FolderTreeForm {
             if self.tree.is_empty() {
                 self.tree = Tree::with_root(&self.drive);
                 self.tree.assign_rows();
-                self.partial = Some(HashSet::new());
+                self.partial = Some(CoverageSet::new());
                 self.focus(self.tree.root, 0);
             }
             return true;
@@ -3402,7 +3404,7 @@ impl FolderTreeForm {
         if self.tree.is_empty() {
             self.tree = Tree::with_root(&self.drive);
             self.tree.assign_rows();
-            self.partial = Some(HashSet::new());
+            self.partial = Some(CoverageSet::new());
             self.focus(self.tree.root, 0);
         }
     }
@@ -3636,7 +3638,7 @@ impl FolderTreeForm {
             if self.tree.is_empty() {
                 self.tree = Tree::with_root(&self.drive);
                 self.tree.assign_rows();
-                self.partial = Some(HashSet::new());
+                self.partial = Some(CoverageSet::new());
                 self.persistent = PersistentState::default();
             }
         }
@@ -8451,7 +8453,7 @@ mod tests {
             (false, 1, "other".into()),
         ])
         .unwrap();
-        form.partial = Some(HashSet::new());
+        form.partial = Some(CoverageSet::new());
         form.scan = Some(TreeScan {
             cancel: flag.clone(),
             count: Arc::new(AtomicUsize::new(0)),
@@ -8553,7 +8555,7 @@ mod tests {
                 .unwrap();
         form.drive = "D:\\".into();
         form.focus(form.tree.root, 0);
-        form.partial = Some(HashSet::new());
+        form.partial = Some(CoverageSet::new());
         let ime = |e| egui::Event::Ime(e);
         form.apply_find_events(&[ime(egui::ImeEvent::Preedit("\u{314e}".into()))]);
         assert_eq!(form.find, "\u{314e}");
@@ -9748,7 +9750,7 @@ mod tests {
         let mut form = lazy_form(&drive, &root.join("profile"));
         form.start_scan_cached(None, None, true);
         wait_scan(&mut form);
-        assert!(form.partial.as_ref().is_some_and(HashSet::is_empty));
+        assert!(form.partial.as_ref().is_some_and(CoverageSet::is_empty));
         let file = form.cache_file.clone().unwrap();
         form.dirty = true;
         form.open_search();
@@ -10694,7 +10696,7 @@ mod tests {
             observed: Observations::new(),
             view: None,
             parked: None,
-            partial: Some(HashSet::new()),
+            partial: Some(CoverageSet::new()),
             persistent: PersistentState::default(),
         })
         .unwrap();
