@@ -4824,6 +4824,16 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "owned actual cache copy; cold name index variants with identical ordered postings"]
+    fn actual_cache_cold_name_index_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let tree = Tree::from_cache_lines(data.lines).unwrap();
+        folder_tree::NameIndex::benchmark_cold_build_ab(&tree);
+    }
+
+    #[test]
     #[ignore = "owned actual cache copy; same decoded records for fresh page restoration A/B"]
     fn actual_cache_fresh_page_restore_ab_benchmark() {
         let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));

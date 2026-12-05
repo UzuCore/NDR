@@ -30,6 +30,14 @@ fn bucket(bytes: &[u8]) -> usize {
         ^ (u32::from(bytes[2]) * 0xc2b2)) as usize
         & (BUCKETS - 1)
 }
+#[inline]
+fn bucket_fixed([a, b, c]: [u8; 3]) -> usize {
+    // Only the low 12 bits are used; wrapping u16 products preserve them.
+    ((a as u16).wrapping_mul(0x9e37)
+        ^ (b as u16).wrapping_mul(0x85eb)
+        ^ (c as u16).wrapping_mul(0xc2b2)) as usize
+        & (BUCKETS - 1)
+}
 fn is_marked(bits: &[u8], id: usize) -> bool {
     bits.get(id / 8).is_some_and(|b| b & (1 << (id % 8)) != 0)
 }
@@ -62,8 +70,16 @@ impl Postings {
         self.add_text(tree.items[i].name.as_ref(), u32::try_from(i).ok()?, lower)
     }
     fn add_text(&mut self, name: &str, id: u32, lower: &mut String) -> Option<()> {
+        self.add_text_using::<false>(name, id, lower)
+    }
+    fn add_text_using<const LEGACY: bool>(
+        &mut self,
+        name: &str,
+        id: u32,
+        lower: &mut String,
+    ) -> Option<()> {
         let unicode;
-        let name = match name_case(name) {
+        let name = match name_case_using::<LEGACY>(name) {
             NameCase::LowerAscii => name,
             NameCase::UpperAscii => {
                 lower.clear();
@@ -76,7 +92,7 @@ impl Postings {
                 unicode.as_str()
             }
         };
-        self.add_name(name.as_bytes(), id)
+        self.add_name_using::<LEGACY>(name.as_bytes(), id)
     }
 
     /// Return whether this bucket has been deliberately omitted. Neither
@@ -114,7 +130,11 @@ impl Postings {
         Some(false)
     }
 
+    #[cfg(test)]
     fn add_name(&mut self, bytes: &[u8], id: u32) -> Option<()> {
+        self.add_name_using::<false>(bytes, id)
+    }
+    fn add_name_using<const LEGACY: bool>(&mut self, bytes: &[u8], id: u32) -> Option<()> {
         // A cached prefix is used ONLY for an exact byte match.
         // Preserve the two-byte overlap at its boundary.
         let skip = if self.prefix_len >= 3
@@ -124,6 +144,29 @@ impl Postings {
         } else {
             0
         };
+        if !LEGACY {
+            let mut grams = bytes[skip..].array_windows::<3>();
+            let mut omitted = skip;
+            for gram in grams.by_ref() {
+                if !self.append_bucket(bucket_fixed(*gram), id)? {
+                    break;
+                }
+                omitted += 1;
+            }
+            if omitted > 0 {
+                let len = (omitted + 2)
+                    .min(self.saturated_prefix.len())
+                    .min(bytes.len());
+                if len > skip + 2 {
+                    self.saturated_prefix[..len].copy_from_slice(&bytes[..len]);
+                    self.prefix_len = len;
+                }
+            }
+            for gram in grams {
+                self.append_bucket(bucket_fixed(*gram), id)?;
+            }
+            return Some(());
+        }
         let mut grams = bytes[skip..].windows(3);
         let mut omitted = skip;
         for gram in grams.by_ref() {
@@ -147,6 +190,7 @@ impl Postings {
         Some(())
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NameCase {
     LowerAscii,
@@ -158,12 +202,32 @@ enum NameCase {
 /// clear, so adding either constant cannot carry into the next lane.
 /// The difference between >= 'A' and >= '[' detects uppercase only.
 /// Non-ASCII takes the unchanged full Unicode lowercase path.
-#[inline]
+#[cfg(test)]
 fn name_case(name: &str) -> NameCase {
+    name_case_using::<false>(name)
+}
+#[inline]
+fn name_case_using<const LEGACY: bool>(name: &str) -> NameCase {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const A: u64 = 0x3f3f_3f3f_3f3f_3f3f;
     const AFTER_Z: u64 = 0x2525_2525_2525_2525;
-    let (words, tail) = name.as_bytes().as_chunks::<8>();
+    let bytes = name.as_bytes();
+    if !LEGACY && (8..=16).contains(&bytes.len()) {
+        // Two possibly overlapping full words cover every byte. Avoid
+        // copying and zero-padding the tail of common short names.
+        let a = u64::from_ne_bytes(*bytes.first_chunk::<8>().unwrap());
+        let b = u64::from_ne_bytes(*bytes.last_chunk::<8>().unwrap());
+        if (a | b) & HIGH != 0 {
+            return NameCase::Unicode;
+        }
+        let upper = ((a + A) & !(a + AFTER_Z)) | ((b + A) & !(b + AFTER_Z));
+        return if upper & HIGH != 0 {
+            NameCase::UpperAscii
+        } else {
+            NameCase::LowerAscii
+        };
+    }
+    let (words, tail) = bytes.as_chunks::<8>();
     let mut upper = 0;
     for word in words {
         let n = u64::from_ne_bytes(*word);
@@ -219,6 +283,9 @@ impl NameIndex {
                 .sum::<usize>()
     }
     fn build(tree: &Tree, cancel: &AtomicBool) -> Option<Self> {
+        Self::build_using::<false>(tree, cancel)
+    }
+    fn build_using<const LEGACY: bool>(tree: &Tree, cancel: &AtomicBool) -> Option<Self> {
         if tree.items.len() > MAX_NODES {
             return None;
         }
@@ -227,15 +294,30 @@ impl NameIndex {
         let mut lower = String::new();
         let mut at = tree.root;
         let mut seen = 0usize;
+        let mut cached_page = usize::MAX;
+        let mut page: &[super::Item] = &[];
         while let Some(i) = at {
             if seen % 128 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
             seen += 1;
-            let item = &tree.items[i];
+            let item = if LEGACY {
+                &tree.items[i]
+            } else {
+                let p = i / PAGE;
+                if p != cached_page {
+                    page = tree.items.wire_page_at(p)?.as_slice();
+                    cached_page = p;
+                }
+                &page[i % PAGE]
+            };
             at = item.child.or(item.next).or_else(|| tree.next_any(i));
             mark(&mut index.live, i);
-            postings.add_text(item.name.as_ref(), u32::try_from(i).ok()?, &mut lower)?;
+            postings.add_text_using::<LEGACY>(
+                item.name.as_ref(),
+                u32::try_from(i).ok()?,
+                &mut lower,
+            )?;
         }
         index
             .buckets
@@ -376,6 +458,46 @@ impl NameIndex {
         debug_assert!(next.bytes() <= MAX_BYTES);
         (!cancel.load(Ordering::Relaxed)).then_some(next)
     }
+    #[cfg(test)]
+    pub(crate) fn benchmark_cold_build_ab(tree: &Tree) {
+        let cancel = AtomicBool::new(false);
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            let mut indexes = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = std::time::Instant::now();
+                let index = match mode {
+                    0 => Self::build_using::<true>(tree, &cancel),
+                    _ => Self::build(tree, &cancel),
+                }
+                .unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                println!(
+                    "COLD_INDEX_AB nodes={} mode={mode} round={round} ms={ms:.3} bytes={}",
+                    tree.count(),
+                    index.bytes()
+                );
+                times[mode].push(ms);
+                indexes[mode] = Some(index);
+            }
+            let prior = indexes[0].take().unwrap();
+            for candidate in indexes.into_iter().flatten() {
+                assert_eq!(prior.buckets, candidate.buckets);
+                assert_eq!(prior.live, candidate.live);
+                assert_eq!(prior.bytes(), candidate.bytes());
+                assert!(candidate.matches_model(tree));
+            }
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "COLD_INDEX_MEDIAN nodes={} prior_ms={:.3} new_ms={:.3}",
+            tree.count(),
+            times[0][3],
+            times[1][3]
+        );
+    }
     pub fn matches_model(&self, tree: &Tree) -> bool {
         self.root == tree.root
             && self.items.as_ptr() == Arc::as_ptr(&tree.items.topology)
@@ -481,6 +603,62 @@ impl NameIndexJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "explicit million-node fixed-gram, short-name and page traversal A/B"]
+    fn million_fixed_gram_ab_benchmark() {
+        let mut lines = Vec::with_capacity(1_000_001);
+        lines.push((true, 0, "D:\\".into()));
+        for i in 0..1_000_000 {
+            lines.push((
+                true,
+                1,
+                format!(
+                    "{}-{i:07}",
+                    if i % 1009 == 0 {
+                        "unusual-needle"
+                    } else {
+                        "folder"
+                    }
+                ),
+            ));
+        }
+        let tree = Tree::from_owned_lines(lines).unwrap();
+        NameIndex::benchmark_cold_build_ab(&tree);
+        let cancel = AtomicBool::new(false);
+        let index = NameIndex::build(&tree, &cancel).unwrap();
+        for query in ["unusual-needle", "folder", "0000", "999999", "not-found"] {
+            assert_eq!(
+                exact_matches(&index, &tree, query),
+                reference_matches(&tree, query)
+            );
+        }
+    }
+    #[test]
+    fn fixed_gram_hash_matches_reference_and_edited_tree() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for c in [0, 1, 31, 65, 97, 127, 128, 255] {
+                    assert_eq!(bucket_fixed([a, b, c]), bucket(&[a, b, c]));
+                }
+            }
+        }
+        let mut tree = update_fixture(80, 128);
+        edit_fixture(&mut tree, 15, 128);
+        let cancel = AtomicBool::new(false);
+        let old = NameIndex::build_using::<true>(&tree, &cancel).unwrap();
+        let new = NameIndex::build(&tree, &cancel).unwrap();
+        assert_eq!(old.buckets, new.buckets);
+        assert_eq!(old.live, new.live);
+        assert_eq!(old.bytes(), new.bytes());
+        for query in ["needle", "folder", "a-new", "\u{d55c}\u{ae00}", "missing"] {
+            assert_eq!(
+                exact_matches(&new, &tree, query),
+                reference_matches(&tree, query)
+            );
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(NameIndex::build(&tree, &cancel).is_none());
+    }
     #[test]
     fn saturated_prefix_reuse_matches_unoptimized_postings() {
         let mut optimized = Postings::new(0, 8192);
