@@ -5359,6 +5359,125 @@ fn resize_and_refresh_adjust_the_page_like_the_original() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn find_reveals_matches_beyond_the_current_page_in_every_list_view() {
+    let (root, ctx, mut app) = fixture("find-reveal-page");
+    let left = app.panes[0].path.clone();
+    for i in 0..600 {
+        fs::write(left.join(format!("m{i:04}.txt")), b"x").unwrap();
+    }
+    for name in ["a-findhit.txt", "z-findhit.txt"] {
+        fs::write(left.join(name), b"x").unwrap();
+    }
+    app.active = 0;
+    app.settings.set_flag("ShowIcons", false);
+    app.settings.set_flag("AttachExtensionToName", true);
+    app.settings
+        .values
+        .insert("LeftColumnCount".into(), serde_json::json!(2));
+    app.refresh(0);
+    wait(&mut app, &ctx);
+    fn visible_name(shape: &egui::Shape, clip: egui::Rect, name: &str) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| visible_name(s, clip, name)),
+            egui::Shape::Text(t) => {
+                t.galley.text().contains(name)
+                    && clip.expand(1.0).contains_rect(t.visual_bounding_rect())
+            }
+            _ => false,
+        }
+    }
+    let paint = |app: &mut App, name: &str| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.columns(2, |cols| {
+                        app.pane_ui(&mut cols[0], 0, ctx);
+                        app.pane_ui(&mut cols[1], 1, ctx);
+                    });
+                });
+            },
+        );
+        let list = app.panes[0].list_rect.unwrap();
+        output
+            .shapes
+            .iter()
+            .any(|s| visible_name(&s.shape, s.clip_rect.intersect(list), name))
+    };
+    for (view, group) in [
+        ("Names", "None"),
+        ("Auto", "None"),
+        ("Details", "None"),
+        ("Details", "Extension"),
+        ("Thumbnails", "None"),
+        ("Auto", "Extension"),
+    ] {
+        app.settings.set_text("LeftViewStyle", view);
+        app.settings.set_text("LeftGroupMode", group);
+        app.sort_pane(0);
+        for step in [2, 1] {
+            app.settings
+                .values
+                .insert("LeftScrollStep".into(), serde_json::json!(step));
+            let row = |app: &App, name: &str| {
+                app.panes[0]
+                    .entries
+                    .iter()
+                    .position(|e| e.name == name)
+                    .unwrap()
+            };
+            let first = row(&app, "a-findhit.txt");
+            let last = row(&app, "z-findhit.txt");
+            assert!(last > first + 500, "{view}/{group}");
+            app.panes[0].cursor = first;
+            app.panes[0].reveal = true;
+            app.panes[0].selected = [row(&app, "b.txt")].into_iter().collect();
+            let marks = app.panes[0].selected.clone();
+            paint(&mut app, "a-findhit");
+            assert!(
+                paint(&mut app, "a-findhit"),
+                "initial {view}/{group}/{step}"
+            );
+            assert!(
+                !paint(&mut app, "z-findhit"),
+                "fixture must span multiple pages: {view}/{group}/{step}"
+            );
+            app.dispatch("find", &ctx);
+            app.answer_dialog(
+                original_dialogs::DialogResult::Text(Some("FINDHIT".into())),
+                &ctx,
+            );
+            assert_eq!(app.panes[0].cursor, last);
+            paint(&mut app, "z-findhit");
+            assert!(
+                paint(&mut app, "z-findhit"),
+                "Find must paint the matched row: {view}/{group}/{step}"
+            );
+            app.dispatch("findNext", &ctx);
+            assert_eq!(app.panes[0].cursor, first);
+            paint(&mut app, "a-findhit");
+            assert!(
+                paint(&mut app, "a-findhit"),
+                "Find Next must reveal wrapped match: {view}/{group}/{step}"
+            );
+            app.original_find("not-a-real-file");
+            assert_eq!(app.panes[0].cursor, first);
+            assert_eq!(app.last_find, "FINDHIT");
+            assert_eq!(app.panes[0].selected, marks);
+            assert!(paint(&mut app, "a-findhit"));
+        }
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Original FUN_00487ce8 and SetSortType (0x7dbb28): in Details, rereading the same folder keeps the old vertical position (SetScrollTop), changing the sort makes the cursor
 /// item visible (SetItemIndex), and going to another folder shows the list from the first item.
 #[test]

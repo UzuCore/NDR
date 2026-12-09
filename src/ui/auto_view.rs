@@ -580,7 +580,7 @@ impl App {
             top: cursor,
             last: cursor,
         };
-        self.panes[index].reveal = false;
+        let reveal = std::mem::take(&mut self.panes[index].reveal);
         self.panes[index].adjust = None;
         let (by_page, wheel_lines) = (self.scroll_by_page(index), (self.system.wheel_lines)());
         let mut begin_drag = None;
@@ -593,14 +593,10 @@ impl App {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(column_width);
-                        let wheel = Self::wheel_scroll(
-                            ui,
-                            egui::Id::new(("auto", index, number)),
-                            height,
-                            row_height + ui.spacing().item_spacing.y,
-                            by_page,
-                            wheel_lines,
-                        );
+                        let stride = row_height + ui.spacing().item_spacing.y;
+                        let salt = egui::Id::new(("auto", index, number));
+                        let wheel =
+                            Self::wheel_scroll(ui, salt, height, stride, by_page, wheel_lines);
                         let mut area = egui::ScrollArea::vertical()
                             .id_salt(("auto", index, number))
                             .scroll_source(super::panes::WHEEL_OFF)
@@ -609,6 +605,31 @@ impl App {
                             .min_scrolled_height(height);
                         if let Some(offset) = wheel {
                             area = area.vertical_scroll_offset(offset);
+                        } else if reveal
+                            && let Some(line) = cursor
+                                .checked_sub(list.start)
+                                .and_then(|item| list.rows.line_for_item(item))
+                        {
+                            // Only scroll the column containing the cursor.
+                            // Group headers occupy real lines, not file indices.
+                            let current = egui::scroll_area::State::load(
+                                ui.ctx(),
+                                ui.make_persistent_id(salt),
+                            )
+                            .map_or(0.0, |s| s.offset.y);
+                            let top = line as f32 * stride;
+                            let bottom = top + row_height;
+                            if top < current || bottom > current + height {
+                                let offset = if by_page {
+                                    let page_rows = ((height / stride).floor() as usize).max(1);
+                                    (line / page_rows * page_rows) as f32 * stride
+                                } else if top < current {
+                                    top
+                                } else {
+                                    bottom - height
+                                };
+                                area = area.vertical_scroll_offset(offset.max(0.0));
+                            }
                         }
                         area.show_rows(ui, row_height, list.rows.len(), |ui, range| {
                             let row_width = ui.available_width().min(column_width).max(1.0);

@@ -347,6 +347,9 @@ impl App {
         let names: Vec<String> = pane.entries.iter().map(|e| e.name.clone()).collect();
         if let Some(index) = ndr::parity::find_in_list(&names, Some(pane.cursor), text, prefix) {
             pane.cursor = index;
+            // SetItemIndex also reveals the matched row, even when it is
+            // the current cursor on a page scrolled out of view.
+            pane.reveal = true;
             self.last_find = text.to_owned();
         }
     }
