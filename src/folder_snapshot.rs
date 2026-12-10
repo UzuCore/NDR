@@ -5321,6 +5321,82 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "owned actual cache copy; compare regular chunking with authenticated prior-part reuse"]
+    fn actual_direct_part_reuse_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let mut data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        let nodes = data.lines.len();
+        let proof_count = data.stamps.len();
+        let paths = [
+            old.with_extension("prior.coverage-v5"),
+            old.with_extension("direct.coverage-v5"),
+        ];
+        assert!(paths.iter().all(|p| !p.exists()));
+        let mut times: [[Vec<f64>; 2]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
+        // Initial generation, then alternating proof-only changes and no-op
+        // saves. Generate the exact logical bytes outside the timed region.
+        for round in 0..15 {
+            if round > 0 && round % 2 == 0 {
+                let middle = proof_count / 2;
+                data.stamps[middle].1.parent.modified ^= 1;
+            }
+            let mut payload = Vec::new();
+            binary::write(&mut payload, &binary::view(&data), MAX_BYTES).unwrap();
+            let mut results = [None, None];
+            for mode in if (round / 2) % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                let written = chunks::save_indexed_using(
+                    &paths[mode],
+                    |w| {
+                        for part in payload.chunks(64 * 1024) {
+                            w.write_all(part)?;
+                        }
+                        Ok(None)
+                    },
+                    mode == 1,
+                )
+                .unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                if round != 0 {
+                    times[mode][round % 2].push(ms);
+                }
+                println!(
+                    "F10_DIRECT_PART_AB nodes={nodes} round={round} mode={mode} ms={ms:.3} new_bytes={} reused={}/{} direct={}",
+                    written.bytes, written.reused, written.parts, written.direct_reused
+                );
+                assert_eq!(chunks::read(&paths[mode], &cancel).unwrap(), payload);
+                results[mode] = Some(written);
+            }
+            let a = results[0].as_ref().unwrap();
+            let b = results[1].as_ref().unwrap();
+            assert_eq!(
+                (a.bytes, a.reused, a.parts, a.manifest_changed),
+                (b.bytes, b.reused, b.parts, b.manifest_changed)
+            );
+            assert_eq!(fs::read(&paths[0]).unwrap(), fs::read(&paths[1]).unwrap());
+            if round > 0 && round % 2 != 0 {
+                assert_eq!(b.direct_reused, b.parts - 1);
+                assert_eq!(b.bytes, 0);
+            }
+        }
+        for metrics in &mut times {
+            for values in metrics {
+                values.sort_by(f64::total_cmp);
+            }
+        }
+        println!(
+            "F10_DIRECT_PART_MEDIAN nodes={nodes} proofs={proof_count} prior_delta_ms={:.3} new_delta_ms={:.3} prior_noop_ms={:.3} new_noop_ms={:.3}",
+            times[0][0][3], times[1][0][3], times[0][1][3], times[1][1][3]
+        );
+        for path in paths {
+            fs::remove_file(&path).unwrap();
+            chunks::remove_parts(&path);
+        }
+    }
+
+    #[test]
     #[ignore = "owned copy of an actual v3/v4 cache; NDR_F10_QA_COVERAGE points to the copy"]
     fn segmented_actual_cache_delta_benchmark() {
         let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("cache copy"));

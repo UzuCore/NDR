@@ -220,6 +220,71 @@ pub(super) struct Written {
     pub(super) reused: usize,
     pub(super) parts: usize,
     pub(super) manifest_changed: bool,
+    #[cfg(test)]
+    pub(super) direct_reused: usize,
+}
+/// A save may consume an unchanged, authenticated prior part directly.
+/// The incoming bytes must compare exactly, not just share a filename
+/// or metadata stamp. Only non-final parts can be reused this way: the
+/// final part may have ended at EOF rather than a rolling boundary.
+struct PriorChunks {
+    parts: Vec<Part>,
+    next: Option<usize>,
+    bytes: Vec<u8>,
+    matched: usize,
+    loaded: bool,
+}
+impl PriorChunks {
+    fn new(manifest: Manifest) -> Option<Self> {
+        (manifest.parts.len() > 1).then(|| Self {
+            parts: manifest.parts,
+            next: Some(0),
+            bytes: Vec::new(),
+            matched: 0,
+            loaded: false,
+        })
+    }
+    fn advance(&mut self, id: usize) {
+        self.next = (id + 2 < self.parts.len()).then_some(id + 1);
+        self.matched = 0;
+        self.loaded = false;
+    }
+    fn resume_after(&mut self, part: Part) {
+        // Bounded by MAX_PARTS. This search is needed only after the
+        // regular chunker sealed a part, not on the direct-reuse path.
+        if let Some(id) = self.parts.iter().position(|p| *p == part) {
+            self.advance(id);
+        } else {
+            self.next = None;
+        }
+    }
+    fn compare(&mut self, dir: &Path, data: &[u8]) -> Option<(usize, Option<Part>)> {
+        let id = self.next?;
+        let part = *self.parts.get(id)?;
+        if !self.loaded {
+            read_bounded_into(
+                &dir.join(hex_name(&part.digest)),
+                part.len as usize,
+                &mut self.bytes,
+            )
+            .ok()?;
+            if self.bytes.len() != part.len as usize || digest(&self.bytes) != part.digest {
+                return None;
+            }
+            self.loaded = true;
+        }
+        let n = data.len().min(self.bytes.len() - self.matched);
+        if data[..n] != self.bytes[self.matched..self.matched + n] {
+            return None;
+        }
+        self.matched += n;
+        if self.matched == self.bytes.len() {
+            self.advance(id);
+            Some((n, Some(part)))
+        } else {
+            Some((n, None))
+        }
+    }
 }
 struct Writer<'a> {
     dir: &'a Path,
@@ -229,6 +294,7 @@ struct Writer<'a> {
     len: usize,
     parts: Vec<Part>,
     written: Written,
+    prior: Option<PriorChunks>,
 }
 impl Writer<'_> {
     fn seal(&mut self) -> io::Result<()> {
@@ -256,13 +322,79 @@ impl Writer<'_> {
             atomic_part(&target, &self.buffer).map_err(err)?;
             self.written.bytes += self.buffer.len();
         }
-        self.parts.push(Part {
+        let part = Part {
             len: self.buffer.len() as u32,
             digest: d,
-        });
+        };
+        self.parts.push(part);
+        if let Some(prior) = &mut self.prior {
+            prior.resume_after(part);
+        }
         self.buffer.clear();
         self.hash = 0;
         Ok(())
+    }
+    /// Consume up to the next content-defined boundary. The caller can
+    /// resume a prior sequence immediately after the regular part seals.
+    fn append_regular(&mut self, mut remaining: &[u8]) -> io::Result<usize> {
+        let original = remaining.len();
+        // No boundary can be selected before MIN_PART. The gear hash
+        // forgets every earlier byte after 64 shifts, so the prefix
+        // before the final 64 bytes of that minimum is irrelevant.
+        let skip = (MIN_PART - 64)
+            .saturating_sub(self.buffer.len())
+            .min(remaining.len());
+        if skip != 0 {
+            self.buffer.extend_from_slice(&remaining[..skip]);
+            remaining = &remaining[skip..];
+            self.hash = 0;
+            if remaining.is_empty() {
+                return Ok(original);
+            }
+        }
+        let start = self.buffer.len();
+        let available = (MAX_PART - start).min(remaining.len());
+        let mut take = available;
+        let mut boundary = false;
+        for (offset, &byte) in remaining[..available].iter().enumerate() {
+            self.hash = (self.hash << 1).wrapping_add(GEAR[byte as usize]);
+            let len = start + offset + 1;
+            if len == MAX_PART || (len >= MIN_PART && self.hash & MASK == 0) {
+                take = offset + 1;
+                boundary = true;
+                break;
+            }
+        }
+        self.buffer.extend_from_slice(&remaining[..take]);
+        if boundary {
+            self.seal()?;
+        }
+        Ok(skip + take)
+    }
+    /// A later write can invalidate a match begun by an earlier write.
+    /// Replay exactly the consumed prefix through the regular chunker.
+    /// This also handles EOF before the predicted prior boundary.
+    fn abandon_match(&mut self) -> io::Result<()> {
+        let Some(prior) = &mut self.prior else {
+            return Ok(());
+        };
+        prior.next = None;
+        prior.loaded = false;
+        let matched = std::mem::take(&mut prior.matched);
+        if matched != 0 {
+            let bytes = std::mem::take(&mut prior.bytes);
+            let mut prefix = &bytes[..matched];
+            while !prefix.is_empty() {
+                let n = self.append_regular(prefix)?;
+                prefix = &prefix[n..];
+            }
+            self.prior.as_mut().expect("prior plan").bytes = bytes;
+        }
+        Ok(())
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.abandon_match()?;
+        self.seal()
     }
 }
 impl Write for Writer<'_> {
@@ -276,38 +408,28 @@ impl Write for Writer<'_> {
         }
         let mut remaining = data;
         while !remaining.is_empty() {
-            // No boundary can be selected before MIN_PART. The gear hash
-            // forgets every earlier byte after 64 shifts, so the prefix
-            // before the final 64 bytes of that minimum is irrelevant.
-            let skip = (MIN_PART - 64)
-                .saturating_sub(self.buffer.len())
-                .min(remaining.len());
-            if skip != 0 {
-                self.buffer.extend_from_slice(&remaining[..skip]);
-                remaining = &remaining[skip..];
-                self.hash = 0;
-                if remaining.is_empty() {
-                    break;
+            if self.buffer.is_empty()
+                && let Some(prior) = &mut self.prior
+            {
+                if let Some((n, part)) = prior.compare(self.dir, remaining) {
+                    if let Some(part) = part {
+                        if self.parts.len() == MAX_PARTS {
+                            return Err(invalid());
+                        }
+                        self.parts.push(part);
+                        self.written.reused += 1;
+                        #[cfg(test)]
+                        {
+                            self.written.direct_reused += 1;
+                        }
+                    }
+                    remaining = &remaining[n..];
+                    continue;
                 }
+                self.abandon_match()?;
             }
-            let start = self.buffer.len();
-            let available = (MAX_PART - start).min(remaining.len());
-            let mut take = available;
-            let mut boundary = false;
-            for (offset, &byte) in remaining[..available].iter().enumerate() {
-                self.hash = (self.hash << 1).wrapping_add(GEAR[byte as usize]);
-                let len = start + offset + 1;
-                if len == MAX_PART || (len >= MIN_PART && self.hash & MASK == 0) {
-                    take = offset + 1;
-                    boundary = true;
-                    break;
-                }
-            }
-            self.buffer.extend_from_slice(&remaining[..take]);
-            remaining = &remaining[take..];
-            if boundary {
-                self.seal()?;
-            }
+            let n = self.append_regular(remaining)?;
+            remaining = &remaining[n..];
         }
         self.len += data.len();
         Ok(data.len())
@@ -354,12 +476,29 @@ pub(super) fn save_indexed(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> io::Result<Option<projection::Index>>,
 ) -> Result<Written, String> {
+    save_indexed_using(path, write, true)
+}
+
+pub(super) fn save_indexed_using(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<Option<projection::Index>>,
+    reuse: bool,
+) -> Result<Written, String> {
     let parent = path.parent().ok_or("invalid manifest parent")?;
     let dir = parts_dir(path);
     let cancel = AtomicBool::new(false);
     let _guard = lock(parent, &cancel).map_err(|e| e.to_string())?;
     plain(path).map_err(|e| e.to_string())?;
     crate::cache::prepare(&dir)?;
+    let prior = if reuse {
+        read_bounded(path, MAX_MANIFEST)
+            .ok()
+            .as_deref()
+            .and_then(Manifest::decode)
+            .and_then(PriorChunks::new)
+    } else {
+        None
+    };
     let mut writer = Writer {
         dir: &dir,
         buffer: Vec::with_capacity(MAX_PART),
@@ -368,9 +507,10 @@ pub(super) fn save_indexed(
         len: 0,
         parts: Vec::new(),
         written: Written::default(),
+        prior,
     };
     let index = write(&mut writer).map_err(|e| e.to_string())?;
-    writer.seal().map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
     if writer.len == 0 {
         return Err("empty folder coverage".into());
     }
@@ -971,6 +1111,98 @@ mod tests {
             assert!(reader.finish_crc().is_none());
         }
         fs::remove_dir_all(owned).unwrap();
+    }
+
+    #[test]
+    fn direct_prior_parts_match_regular_chunker_through_edits_and_eof() {
+        let owned = fixture();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(owned.clone());
+        let paths = [
+            owned.join("regular.coverage-v5"),
+            owned.join("direct.coverage-v5"),
+        ];
+        let cancel = AtomicBool::new(false);
+        let mut x = 0x12345678u64;
+        let mut data = vec![0; 4 * 1024 * 1024 + 121];
+        for b in &mut data {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let write = |bytes: &[u8], split: usize| {
+            let mut result = Vec::new();
+            for (mode, path) in paths.iter().enumerate() {
+                result.push(
+                    save_indexed_using(
+                        path,
+                        |w| {
+                            for piece in bytes.chunks(split) {
+                                w.write_all(piece)?;
+                            }
+                            Ok(None)
+                        },
+                        mode == 1,
+                    )
+                    .unwrap(),
+                );
+                assert_eq!(read(path, &cancel).unwrap(), bytes);
+            }
+            assert_eq!(fs::read(&paths[0]).unwrap(), fs::read(&paths[1]).unwrap());
+            assert_eq!(result[0].bytes, result[1].bytes);
+            assert_eq!(result[0].reused, result[1].reused);
+            assert_eq!(result[0].manifest_changed, result[1].manifest_changed);
+            result.pop().unwrap()
+        };
+        let initial = write(&data, 64 * 1024);
+        let noop = write(&data, 173);
+        assert_eq!(noop.direct_reused, initial.parts - 1);
+        let manifest = Manifest::decode(&fs::read(&paths[1]).unwrap()).unwrap();
+        let boundary = manifest.parts[0].len as usize;
+        // A mismatch after several previously consumed writes must replay
+        // their matching prefix, then resume at a later matching part.
+        data[boundary + 70_000] ^= 7;
+        let edited = write(&data, 4093);
+        assert!(edited.direct_reused > 1, "{edited:?}");
+        data.splice(boundary / 2..boundary / 2, b"insertion".iter().copied());
+        assert!(write(&data, 65537).direct_reused > 0);
+        data.drain(110_000..110_037);
+        write(&data, 17_003);
+        // EOF inside a candidate, then extension of the short final part.
+        let prior = Manifest::decode(&fs::read(&paths[1]).unwrap()).unwrap();
+        data.truncate(prior.parts[0].len as usize / 2);
+        write(&data, 1021);
+        data.resize(2 * MAX_PART + 3, 0x5a);
+        write(&data, 701);
+        let prior = Manifest::decode(&fs::read(&paths[1]).unwrap()).unwrap();
+        let first = prior.parts[0];
+        // A poisoned prior chunk cannot be admitted directly. Both modes
+        // must regenerate it and recover the exact same manifest/payload.
+        for path in &paths {
+            let p = parts_dir(path).join(hex_name(&first.digest));
+            let mut damaged = fs::read(&p).unwrap();
+            damaged[0] ^= 1;
+            fs::write(p, damaged).unwrap();
+        }
+        assert!(write(&data, 503).bytes > 0);
+        // Even a poisoned old part that is byte-identical to the new
+        // input must not be reused under its now incorrect digest.
+        let prior = Manifest::decode(&fs::read(&paths[1]).unwrap()).unwrap();
+        let first = prior.parts[0];
+        data[0] ^= 3;
+        for path in &paths {
+            let p = parts_dir(path).join(hex_name(&first.digest));
+            fs::write(p, &data[..first.len as usize]).unwrap();
+        }
+        assert!(write(&data, 4096).bytes > 0);
+        let prior = Manifest::decode(&fs::read(&paths[1]).unwrap()).unwrap();
+        assert_ne!(prior.parts[0].digest, first.digest);
     }
 
     #[test]
