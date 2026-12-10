@@ -712,10 +712,10 @@ struct Disk {
 }
 // Full coverage is an ordinal range, not an allocated Vec of every
 // ID. The writer still emits the identical sequence of u32 records.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SaveKnown {
     All(usize),
-    Sparse(Vec<usize>),
+    Sparse(Arc<Vec<u32>>),
 }
 impl SaveKnown {
     fn len(&self) -> usize {
@@ -826,6 +826,7 @@ pub struct SaveEncoder {
     pages: binary::PageWireCache,
     children: binary::ProofWireCache,
     mapping: Option<SaveMapping>,
+    coverage: Option<CachedKnown>,
     #[cfg(test)]
     disable_mapping: bool,
 }
@@ -849,6 +850,46 @@ struct SaveRecords<'a> {
     known: SaveKnown,
     stamps: Vec<(usize, &'a Stamp)>,
 }
+// Coverage and proof keys change independently. Keep the exact ordinal
+// selection in its own bounded cache, not tied to proof key identity.
+const MAX_KNOWN_CACHE: usize = 2 * 1024 * 1024;
+struct CachedKnown {
+    membership: folder_tree::MembershipVersion,
+    partial: Option<coverage::CoverageVersion>,
+    max_level: Option<usize>,
+    known: SaveKnown,
+}
+impl CachedKnown {
+    fn matches(&self, tree: &Tree, partial: Option<&CoverageSet>, options: &ScanOptions) -> bool {
+        self.membership.matches(tree)
+            && match (&self.partial, partial) {
+                (Some(version), Some(set)) => version.matches(set),
+                (None, None) => self.max_level == options.max_level,
+                _ => false,
+            }
+    }
+    fn new(
+        tree: &Tree,
+        partial: Option<&CoverageSet>,
+        options: &ScanOptions,
+        known: &SaveKnown,
+    ) -> Option<Self> {
+        let SaveKnown::Sparse(ids) = known else {
+            return None;
+        };
+        if tree.items.len() < chunks::MIN_TREE_NODES
+            || ids.capacity() > MAX_KNOWN_CACHE / std::mem::size_of::<u32>()
+        {
+            return None;
+        }
+        Some(Self {
+            membership: tree.membership_version(),
+            partial: partial.map(CoverageSet::version),
+            max_level: options.max_level,
+            known: known.clone(),
+        })
+    }
+}
 fn save_covered(
     tree: &Tree,
     id: usize,
@@ -865,6 +906,7 @@ fn save_covered(
     )
 }
 impl SaveMapping {
+    #[cfg(test)]
     fn reuse<'a>(
         &self,
         tree: &Tree,
@@ -872,10 +914,22 @@ impl SaveMapping {
         state: &'a State,
         options: &ScanOptions,
     ) -> Option<SaveRecords<'a>> {
+        self.reuse_with_known(tree, partial, state, options, None)
+    }
+    fn reuse_with_known<'a>(
+        &self,
+        tree: &Tree,
+        partial: Option<&CoverageSet>,
+        state: &'a State,
+        options: &ScanOptions,
+        cached_known: Option<&SaveKnown>,
+    ) -> Option<SaveRecords<'a>> {
         if !self.membership.matches(tree) || !state.stamps.matches_keys(&self.keys) {
             return None;
         }
-        let known = if partial.is_none() && options.max_level.is_none_or(|d| d == 0) {
+        let known = if let Some(known) = cached_known {
+            known.clone()
+        } else if partial.is_none() && options.max_level.is_none_or(|d| d == 0) {
             SaveKnown::All(self.line_count)
         } else {
             let mut known = Vec::new();
@@ -883,7 +937,7 @@ impl SaveMapping {
             let mut ordinal = 0;
             while let Some(id) = at {
                 if save_covered(tree, id, partial, options) {
-                    known.push(ordinal);
+                    known.push(ordinal as u32);
                 }
                 ordinal += 1;
                 at = tree.next_any(id);
@@ -891,7 +945,7 @@ impl SaveMapping {
             if ordinal != self.line_count {
                 return None;
             }
-            SaveKnown::Sparse(known)
+            SaveKnown::Sparse(Arc::new(known))
         };
         let mut stamps = Vec::with_capacity(self.rows.len().min(known.len()));
         for row in &self.rows {
@@ -909,18 +963,48 @@ impl SaveMapping {
         })
     }
 }
+#[cfg(test)]
 fn collect_save_records<'a>(
     tree: &Tree,
     partial: Option<&CoverageSet>,
     state: &'a State,
     options: &ScanOptions,
-    mut cache: Option<&mut Option<SaveMapping>>,
+    cache: Option<&mut Option<SaveMapping>>,
 ) -> SaveRecords<'a> {
+    collect_save_records_with_known(tree, partial, state, options, cache, None)
+}
+fn collect_save_records_with_known<'a>(
+    tree: &Tree,
+    partial: Option<&CoverageSet>,
+    state: &'a State,
+    options: &ScanOptions,
+    mut cache: Option<&mut Option<SaveMapping>>,
+    mut known_cache: Option<&mut Option<CachedKnown>>,
+) -> SaveRecords<'a> {
+    if let Some(slot) = known_cache.as_mut() {
+        if slot
+            .as_ref()
+            .is_some_and(|known| !known.matches(tree, partial, options))
+        {
+            **slot = None;
+        }
+    }
+    let cached_known = known_cache
+        .as_ref()
+        .and_then(|slot| slot.as_ref())
+        .map(|known| known.known.clone());
     if let Some(result) = cache
         .as_ref()
         .and_then(|slot| slot.as_ref())
-        .and_then(|mapping| mapping.reuse(tree, partial, state, options))
+        .and_then(|mapping| {
+            mapping.reuse_with_known(tree, partial, state, options, cached_known.as_ref())
+        })
     {
+        if let Some(slot) = known_cache.as_mut()
+            && slot.is_none()
+        {
+            **slot = CachedKnown::new(tree, partial, options, &result.known);
+        }
         return result;
     }
     // Do not retain a stale plan while allocating its replacement.
@@ -934,22 +1018,18 @@ fn collect_save_records<'a>(
         && state.stamps.len() <= MAX_SAVE_MAPPING_BYTES / std::mem::size_of::<MappedProof>();
     let mut rows = eligible.then(|| Vec::with_capacity(state.stamps.len()));
     let full = partial.is_none() && options.max_level.is_none_or(|d| d == 0);
+    let mut known = Vec::new();
+    let build_known = !full && cached_known.is_none();
     let mut result = SaveRecords {
         line_count: 0,
-        known: if full {
-            SaveKnown::All(0)
-        } else {
-            SaveKnown::Sparse(Vec::new())
-        },
+        known: SaveKnown::All(0),
         stamps: Vec::new(),
     };
     let mut append = |id: usize, path: Option<&Path>| {
         let ordinal = result.line_count;
         let covered = save_covered(tree, id, partial, options);
-        if covered {
-            if let SaveKnown::Sparse(ids) = &mut result.known {
-                ids.push(ordinal);
-            }
+        if covered && build_known {
+            known.push(ordinal as u32);
         }
         if let Some(path) = path {
             if let Some(mapped) = rows.as_mut() {
@@ -993,6 +1073,13 @@ fn collect_save_records<'a>(
     }
     if full {
         result.known = SaveKnown::All(result.line_count);
+    } else {
+        result.known = cached_known.unwrap_or_else(|| SaveKnown::Sparse(Arc::new(known)));
+    }
+    if let Some(slot) = known_cache.as_mut()
+        && slot.is_none()
+    {
+        **slot = CachedKnown::new(tree, partial, options, &result.known);
     }
     if let Some(cache) = cache {
         *cache = rows
@@ -1046,18 +1133,20 @@ fn save_inner(
     }
     let root = PathBuf::from(tree.items[tree.root.ok_or("missing root")?].name.as_ref());
     let mut encoder = encoder;
-    let mapping = encoder.as_deref_mut().and_then(|encoder| {
+    let (mapping, coverage) = if let Some(encoder) = encoder.as_deref_mut() {
         #[cfg(test)]
-        if encoder.disable_mapping {
-            return None;
-        }
-        Some(&mut encoder.mapping)
-    });
+        let mapping = (!encoder.disable_mapping).then_some(&mut encoder.mapping);
+        #[cfg(not(test))]
+        let mapping = Some(&mut encoder.mapping);
+        (mapping, Some(&mut encoder.coverage))
+    } else {
+        (None, None)
+    };
     let SaveRecords {
         line_count,
         known,
         stamps,
-    } = collect_save_records(tree, partial, state, options, mapping);
+    } = collect_save_records_with_known(tree, partial, state, options, mapping, coverage);
     if known.len() > MAX_COVERED_PARENTS {
         return Err("folder coverage parent limit".into());
     }
@@ -3952,6 +4041,212 @@ mod tests {
                 .is_none()
         );
         check(&separate, &original_state, None, &options, &mut mapping);
+    }
+
+    #[test]
+    fn independent_known_cache_tracks_coverage_topology_and_proof_key_changes() {
+        let (mut tree, mut state) = mapping_fixture(18000);
+        let root = PathBuf::from(tree.items[tree.root.unwrap()].name.as_ref());
+        let options = ScanOptions::default();
+        let mut partial: CoverageSet = (0..tree.items.len()).filter(|i| i % 3 != 0).collect();
+        let mut mapping = None;
+        let mut known = None;
+        let check = |tree: &Tree,
+                     state: &State,
+                     partial: Option<&CoverageSet>,
+                     options: &ScanOptions,
+                     mapping: &mut Option<SaveMapping>,
+                     known: &mut Option<CachedKnown>| {
+            let expected = collect_save_records(tree, partial, state, options, None);
+            let got = collect_save_records_with_known(
+                tree,
+                partial,
+                state,
+                options,
+                Some(mapping),
+                Some(known),
+            );
+            compare_save_records(&expected, &got);
+            got.known
+        };
+        let sparse = |known: SaveKnown| match known {
+            SaveKnown::Sparse(ids) => ids,
+            _ => panic!("expected sparse coverage"),
+        };
+        let before = sparse(check(
+            &tree,
+            &state,
+            Some(&partial),
+            &options,
+            &mut mapping,
+            &mut known,
+        ));
+        assert!(before.capacity() * 4 <= MAX_KNOWN_CACHE);
+        tree.items.set_expanded(700, false);
+        let path = root.join("folder-0000001");
+        let stamp = state.stamps.get(&path).unwrap().clone();
+        assert!(state.record(root.join("folder-0000000"), Some(stamp)));
+        assert!(state.record(path, None));
+        let same = sparse(check(
+            &tree,
+            &state,
+            Some(&partial),
+            &options,
+            &mut mapping,
+            &mut known,
+        ));
+        assert!(
+            Arc::ptr_eq(&before, &same),
+            "proof keys and expansion are independent of coverage ordinals"
+        );
+        let old_partial = partial.clone();
+        partial.insert(0);
+        partial.remove(&1);
+        let changed = sparse(check(
+            &tree,
+            &state,
+            Some(&partial),
+            &options,
+            &mut mapping,
+            &mut known,
+        ));
+        assert_ne!(same, changed);
+        assert!(!Arc::ptr_eq(&same, &changed));
+        let restored = sparse(check(
+            &tree,
+            &state,
+            Some(&old_partial),
+            &options,
+            &mut mapping,
+            &mut known,
+        ));
+        assert_eq!(restored, before);
+        tree.remove(701);
+        tree.add_child(tree.root.unwrap(), "A inserted").unwrap();
+        let edited = sparse(check(
+            &tree,
+            &state,
+            Some(&partial),
+            &options,
+            &mut mapping,
+            &mut known,
+        ));
+        assert!(!Arc::ptr_eq(&restored, &edited));
+        let shallow = ScanOptions {
+            max_level: Some(1),
+            ..options.clone()
+        };
+        let shallow_ids = sparse(check(
+            &tree,
+            &state,
+            None,
+            &shallow,
+            &mut mapping,
+            &mut known,
+        ));
+        assert_eq!(shallow_ids.as_slice(), &[0]);
+        assert!(matches!(
+            check(&tree, &state, None, &options, &mut mapping, &mut known),
+            SaveKnown::All(_)
+        ));
+        assert!(known.is_none());
+    }
+
+    #[test]
+    #[ignore = "owned actual cache copy; compare previous warm writer with independent ordinal and projection reuse"]
+    fn actual_save_independent_reuse_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let bytes = fs::read(&old).unwrap();
+        let data = binary::read_compatible(&bytes, &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        drop(data);
+        let mut restored = decode_payload(bytes, &root, &options, &cancel).unwrap();
+        let mut encoders = [SaveEncoder::default(), SaveEncoder::default()];
+        encoders[0].pages.disable_projection_reuse = true;
+        let mut times = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
+        for round in 0..8 {
+            restored.tree.items.set_expanded(700, round % 2 == 0);
+            let mut output = [Vec::new(), Vec::new()];
+            let mut indexes = [None, None];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let e = &mut encoders[mode];
+                let t = Instant::now();
+                let records = collect_save_records_with_known(
+                    &restored.tree,
+                    restored.partial.as_ref(),
+                    &restored.state,
+                    &options,
+                    Some(&mut e.mapping),
+                    (mode == 1).then_some(&mut e.coverage),
+                );
+                let prepare = t.elapsed().as_secs_f64() * 1000.;
+                let data = DiskView {
+                    version: VERSION,
+                    root: &root,
+                    serial: None,
+                    show_hidden: options.show_hidden,
+                    excluded: rules(&options),
+                    max_level: options.max_level,
+                    root_identity: restored.state.root_identity,
+                    cursor: restored.state.cursor.as_ref(),
+                    lines: vec![],
+                    known: records.known,
+                    complete: restored.partial.is_none(),
+                    stamps: records.stamps,
+                    legacy_privileged_index: false,
+                };
+                let t = Instant::now();
+                let index = binary::write_tree_indexed(
+                    &mut output[mode],
+                    &data,
+                    &restored.tree,
+                    records.line_count,
+                    MAX_BYTES,
+                    Some(&mut e.pages),
+                    Some(&mut e.children),
+                )
+                .unwrap();
+                let encoded = index.as_ref().map(|i| i.encode());
+                let serialize = t.elapsed().as_secs_f64() * 1000.;
+                let index_bytes = index.as_ref().map_or(0, |i| {
+                    i.rows.capacity() * std::mem::size_of::<projection::Row>()
+                });
+                let known_bytes = match &data.known {
+                    SaveKnown::Sparse(ids) => ids.capacity() * 4,
+                    _ => 0,
+                };
+                println!(
+                    "F10_INDEPENDENT_AB nodes={} round={round} mode={mode} prepare_ms={prepare:.3} serialize_ms={serialize:.3} known_bytes={known_bytes} index_bytes={index_bytes}",
+                    restored.tree.count()
+                );
+                if round != 0 {
+                    times[mode][0].push(prepare);
+                    times[mode][1].push(serialize);
+                }
+                indexes[mode] = encoded;
+            }
+            assert_eq!(output[0], output[1]);
+            assert_eq!(indexes[0], indexes[1]);
+        }
+        for group in &mut times {
+            for metric in group {
+                metric.sort_by(f64::total_cmp);
+            }
+        }
+        println!(
+            "F10_INDEPENDENT_MEDIAN nodes={} prior_prepare_ms={:.3} new_prepare_ms={:.3} prior_serialize_ms={:.3} new_serialize_ms={:.3}",
+            restored.tree.count(),
+            times[0][0][3],
+            times[1][0][3],
+            times[0][1][3],
+            times[1][1][3]
+        );
     }
 
     #[test]

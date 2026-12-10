@@ -67,12 +67,15 @@ impl Builder {
         for (_, id) in self.ancestors {
             self.rows[id].end = end as u32;
         }
-        Index { rows: self.rows }
+        Index {
+            rows: Arc::new(self.rows),
+        }
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Index {
-    pub rows: Vec<Row>,
+    pub rows: Arc<Vec<Row>>,
 }
 impl Index {
     /// Keep the immutable offset table independent of proof/expansion
@@ -81,7 +84,7 @@ impl Index {
         let mut out = Vec::with_capacity(16 + self.rows.len() * 12);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
-        for row in &self.rows {
+        for row in self.rows.iter() {
             out.extend_from_slice(&row.offset.to_le_bytes());
             out.extend_from_slice(&row.end.to_le_bytes());
             out.extend_from_slice(&row.name_hash.to_le_bytes());

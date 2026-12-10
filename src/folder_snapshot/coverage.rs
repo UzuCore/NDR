@@ -14,7 +14,18 @@ struct Bits {
 }
 #[derive(Clone, Debug, Default)]
 pub struct CoverageSet(Arc<Bits>);
+/// Exact immutable coverage identity; a weak reference does not retain
+/// the old bitmap and forces COW on a later mutation.
+pub(super) struct CoverageVersion(std::sync::Weak<Bits>);
+impl CoverageVersion {
+    pub(super) fn matches(&self, set: &CoverageSet) -> bool {
+        self.0.as_ptr() == Arc::as_ptr(&set.0)
+    }
+}
 impl CoverageSet {
+    pub(super) fn version(&self) -> CoverageVersion {
+        CoverageVersion(Arc::downgrade(&self.0))
+    }
     pub fn new() -> Self {
         Self::default()
     }

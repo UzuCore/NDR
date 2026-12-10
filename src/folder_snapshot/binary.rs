@@ -145,6 +145,15 @@ pub(super) fn write_tree(
 /// keeps an old tree alive, and expansion changes detach the actual page.
 /// The long-lived writer owns one bounded cache; no global retention.
 const MAX_WIRE_CACHE: usize = 4 * 1024 * 1024;
+// Projection offsets and subtree ends depend on membership and the exact
+// header length, not on expansion flags, coverage, or changed proofs.
+// Bound the additional retained immutable index independently of pages.
+const MAX_PROJECTION_CACHE: usize = 4 * 1024 * 1024;
+struct CachedProjection {
+    membership: folder_tree::MembershipVersion,
+    start: usize,
+    index: projection::Index,
+}
 struct WireData {
     bytes: Vec<u8>,
     offsets: Vec<u32>,
@@ -210,6 +219,9 @@ pub(super) struct PageWireCache {
     root: PathBuf,
     entries: Vec<Option<WireEntry>>,
     bytes: usize,
+    projection: Option<CachedProjection>,
+    #[cfg(test)]
+    pub(super) disable_projection_reuse: bool,
     #[cfg(test)]
     built_pages: usize,
     #[cfg(test)]
@@ -219,7 +231,15 @@ impl PageWireCache {
     fn begin(&mut self, root: &Path, tree: &Tree) {
         if self.root != root {
             self.entries.clear();
+            self.projection = None;
             self.root = root.to_owned();
+        }
+        if self
+            .projection
+            .as_ref()
+            .is_some_and(|p| !p.membership.matches(tree))
+        {
+            self.projection = None;
         }
         for (page, entry) in self.entries.iter_mut().enumerate() {
             if entry.as_ref().is_some_and(|e| {
@@ -397,23 +417,60 @@ pub(super) fn write_tree_indexed(
     cache: Option<&mut PageWireCache>,
     mut proofs: Option<&mut ProofWireCache>,
 ) -> io::Result<Option<projection::Index>> {
-    let mut index = (count >= projection::MIN_NODES).then(|| projection::Builder::new(count));
     if let Some(proofs) = proofs.as_deref_mut() {
         proofs.begin(data.root);
     }
     if let Some(cache) = cache {
         cache.begin(data.root, tree);
+        let mut result = None;
         write_payload(writer, data, count, limit, proofs, |out| {
-            write_cached_preorder(out, tree, count, cache, index.as_mut())
+            let start = out.position;
+            if count >= projection::MIN_NODES {
+                #[cfg(test)]
+                let reuse = !cache.disable_projection_reuse;
+                #[cfg(not(test))]
+                let reuse = true;
+                if reuse
+                    && let Some(saved) = cache
+                        .projection
+                        .as_ref()
+                        .filter(|p| p.start == start && p.index.rows.len() == count)
+                {
+                    result = Some(saved.index.clone());
+                    return write_cached_preorder(out, tree, count, cache, None);
+                }
+                // Retire the old allocation before constructing its replacement.
+                cache.projection = None;
+                let mut builder = projection::Builder::new(count);
+                write_cached_preorder(out, tree, count, cache, Some(&mut builder))?;
+                let index = builder.finish();
+                if reuse
+                    && index.rows.capacity()
+                        <= MAX_PROJECTION_CACHE / std::mem::size_of::<projection::Row>()
+                {
+                    cache.projection = Some(CachedProjection {
+                        membership: tree.membership_version(),
+                        start,
+                        index: index.clone(),
+                    });
+                }
+                result = Some(index);
+                Ok(())
+            } else {
+                cache.projection = None;
+                write_cached_preorder(out, tree, count, cache, None)
+            }
         })?;
+        Ok(result)
     } else {
+        let mut index = (count >= projection::MIN_NODES).then(|| projection::Builder::new(count));
         let lines = std::iter::successors(tree.root, |&id| tree.next_any(id)).map(|id| {
             let item = &tree.items[id];
             (item.expanded, item.level, item.name.as_ref())
         });
         write_iter_with_proofs(writer, data, count, lines, limit, index.as_mut(), proofs)?;
+        Ok(index.map(projection::Builder::finish))
     }
-    Ok(index.map(projection::Builder::finish))
 }
 
 /// Write consecutive live preorder records in a page as a single
@@ -622,10 +679,10 @@ fn write_payload<W: Write>(
         SaveKnown::Sparse(known) => {
             for ids in known.chunks(block.len() / 4) {
                 for (&id, bytes) in ids.iter().zip(block.chunks_exact_mut(4)) {
-                    if id > MAX_NODES {
+                    if id as usize > MAX_NODES {
                         return Err(invalid());
                     }
-                    bytes.copy_from_slice(&(id as u32).to_le_bytes());
+                    bytes.copy_from_slice(&id.to_le_bytes());
                 }
                 out.bytes(&block[..ids.len() * 4])?;
             }
@@ -1525,7 +1582,7 @@ pub(super) fn view(d: &Disk) -> DiskView<'_> {
             .iter()
             .map(|(expanded, level, name)| (*expanded, *level, name.as_str()))
             .collect(),
-        known: SaveKnown::Sparse(d.known.clone()),
+        known: SaveKnown::Sparse(Arc::new(d.known.iter().map(|&id| id as u32).collect())),
         complete: d.complete,
         stamps,
         legacy_privileged_index: d.legacy_privileged_index,
@@ -1658,7 +1715,7 @@ mod tests {
         };
         let mut compact = Vec::new();
         write_tree(&mut compact, &data, &tree, tree.count(), MAX_BYTES).unwrap();
-        data.known = SaveKnown::Sparse((0..tree.count()).collect());
+        data.known = SaveKnown::Sparse(Arc::new((0..tree.count() as u32).collect()));
         let mut prior = Vec::new();
         write_tree(&mut prior, &data, &tree, tree.count(), MAX_BYTES).unwrap();
         assert_eq!(compact, prior);
@@ -2225,6 +2282,87 @@ mod tests {
     }
 
     #[test]
+    fn projection_reuse_matches_fresh_index_and_invalidates_on_offset_or_membership_change() {
+        let root = PathBuf::from("D:\\");
+        let mut lines = vec![(true, 0, root.to_string_lossy().into_owned())];
+        for i in 0..66000 {
+            lines.push((true, 1, format!("folder-{i:06}")));
+            if i % 200 == 0 {
+                lines.push((false, 2, "\u{d55c}\u{ae00}".into()));
+            }
+        }
+        let mut tree = Tree::from_cache_lines(lines).unwrap();
+        let mut cache = PageWireCache::default();
+        let mut reference = PageWireCache::default();
+        reference.disable_projection_reuse = true;
+        let check = |tree: &Tree,
+                     rules: &[&str],
+                     cache: &mut PageWireCache,
+                     reference: &mut PageWireCache| {
+            let data = DiskView {
+                version: VERSION,
+                root: &root,
+                serial: None,
+                show_hidden: false,
+                excluded: rules.iter().map(|s| s.to_string()).collect(),
+                max_level: None,
+                root_identity: None,
+                cursor: None,
+                lines: vec![],
+                known: SaveKnown::All(tree.count()),
+                complete: true,
+                stamps: vec![],
+                legacy_privileged_index: false,
+            };
+            let mut prior = Vec::new();
+            let mut next = Vec::new();
+            let a = write_tree_indexed(
+                &mut prior,
+                &data,
+                tree,
+                tree.count(),
+                MAX_BYTES,
+                Some(reference),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let b = write_tree_indexed(
+                &mut next,
+                &data,
+                tree,
+                tree.count(),
+                MAX_BYTES,
+                Some(cache),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(prior, next);
+            assert_eq!(a.encode(), b.encode());
+            assert!(
+                b.rows.capacity() * std::mem::size_of::<projection::Row>() <= MAX_PROJECTION_CACHE
+            );
+            b
+        };
+        let old = check(&tree, &["skip-a"], &mut cache, &mut reference);
+        tree.items.set_expanded(700, false);
+        let same = check(&tree, &["skip-b"], &mut cache, &mut reference);
+        assert!(
+            Arc::ptr_eq(&old.rows, &same.rows),
+            "equal header length and unchanged membership"
+        );
+        let shifted = check(&tree, &["longer-rule"], &mut cache, &mut reference);
+        assert!(!Arc::ptr_eq(&same.rows, &shifted.rows));
+        assert_ne!(same.rows[0].offset, shifted.rows[0].offset);
+        tree.remove(701);
+        tree.add_child(tree.root.unwrap(), "A inserted").unwrap();
+        let edited = check(&tree, &["longer-rule"], &mut cache, &mut reference);
+        assert!(!Arc::ptr_eq(&shifted.rows, &edited.rows));
+        assert_ne!(shifted.rows, edited.rows);
+    }
+
+    #[test]
     #[ignore = "owned 100k node cache disk generations with page and proof edits"]
     fn cached_page_run_disk_delta_contract() {
         let owned = topology_fixture();
@@ -2459,7 +2597,7 @@ mod tests {
         let SaveKnown::Sparse(known) = &mut bad.known else {
             panic!("raw test view");
         };
-        known.retain(|i| *i != 1);
+        Arc::make_mut(known).retain(|i| *i != 1);
         bytes.clear();
         write(&mut bytes, &bad, MAX_BYTES).unwrap();
         assert!(read_compatible(&bytes, &cancel).is_none());
@@ -2516,7 +2654,7 @@ fn streaming_topology_is_byte_identical_to_materialized_view() {
         root_identity: None,
         cursor: None,
         lines,
-        known: SaveKnown::Sparse(vec![0, 1, 3]),
+        known: SaveKnown::Sparse(Arc::new(vec![0, 1, 3])),
         complete: false,
         stamps: vec![],
         legacy_privileged_index: false,
