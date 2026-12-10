@@ -232,10 +232,45 @@ struct Pending {
     hwnd: Option<isize>,
     prepared: Receiver<PreparedStartup>,
     painted: bool,
+    presentation: StartupPresentation,
+    cloak: Option<native::StartupWindowCloak>,
+    placed_restore: Option<(f32, f32, f32, f32)>,
     created: Instant,
     shell_ms: u64,
     loading_text: String,
     failure_text: String,
+}
+
+/// Frame numbers, not pass numbers: egui may run update several times
+/// before eframe swaps a single surface. After a maximize, allow one full
+/// frame at the new geometry to finish before making the window visible.
+#[derive(Default)]
+struct StartupPresentation {
+    first: Option<u64>,
+    placed: Option<u64>,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum PresentationStep {
+    Paint,
+    Maximize,
+    Reveal,
+}
+impl StartupPresentation {
+    fn next(&mut self, frame: u64, needs_placement: bool) -> PresentationStep {
+        let first = *self.first.get_or_insert(frame);
+        if frame <= first {
+            return PresentationStep::Paint;
+        }
+        if let Some(placed) = self.placed {
+            if frame <= placed.saturating_add(1) {
+                return PresentationStep::Paint;
+            }
+        } else if needs_placement {
+            self.placed = Some(frame);
+            return PresentationStep::Maximize;
+        }
+        PresentationStep::Reveal
+    }
 }
 
 pub struct StartupApp {
@@ -260,6 +295,10 @@ impl StartupApp {
                 RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
                 _ => None,
             });
+        // eframe makes its window visible before the first swap_buffers.
+        // DWM cloaking leaves rendering and native placement functional
+        // but prevents a white/uninitialized rectangle on the desktop.
+        let cloak = hwnd.and_then(native::StartupWindowCloak::begin);
         let settings = loaded.as_ref().ok();
         let labels = compat::Language::load_startup_labels(
             &resource_dir().join("Languages"),
@@ -346,6 +385,9 @@ impl StartupApp {
                 hwnd,
                 prepared,
                 painted: false,
+                presentation: StartupPresentation::default(),
+                cloak,
+                placed_restore: None,
                 created,
                 shell_ms: 0,
                 loading_text,
@@ -382,20 +424,49 @@ impl eframe::App for StartupApp {
         match &mut self.phase {
             StartupPhase::Ready(app) => return app.update(ctx, frame),
             StartupPhase::Failed { message } => return Self::draw_loading(ctx, message, true),
-            StartupPhase::Loading(pending) if !pending.painted => {
-                // eframe reveals the window after this paint, even if the
-                // startup worker has not returned or already finished.
-                pending.painted = true;
-                Self::draw_loading(ctx, &pending.loading_text, false);
-                pending.shell_ms = pending.created.elapsed().as_millis() as u64;
-                ctx.request_repaint();
-                return;
-            }
             StartupPhase::Loading(_) => {}
         }
         let StartupPhase::Loading(pending) = &mut self.phase else {
             unreachable!()
         };
+        let step = pending.presentation.next(
+            ctx.cumulative_frame_nr(),
+            pending.cloak.is_some() && pending.options.maximize_restore.is_some(),
+        );
+        let ready = match step {
+            PresentationStep::Paint => false,
+            PresentationStep::Maximize => {
+                if let (Some(hwnd), Some((restore, _))) =
+                    (pending.hwnd, pending.options.maximize_restore)
+                    && native::maximize_with_restore(hwnd, restore)
+                {
+                    pending.placed_restore = Some(restore);
+                    pending.options.maximize_restore = None;
+                }
+                false
+            }
+            PresentationStep::Reveal => {
+                if let Some(cloak) = &mut pending.cloak {
+                    if cloak.reveal() {
+                        pending.cloak = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            }
+        };
+        if !ready {
+            Self::draw_loading(ctx, &pending.loading_text, false);
+            if !pending.painted {
+                pending.painted = true;
+                pending.shell_ms = pending.created.elapsed().as_millis() as u64;
+            }
+            ctx.request_repaint();
+            return;
+        }
         match pending.prepared.try_recv() {
             Ok(prepared) => {
                 let prepare_ms = prepared.prepare_ms;
@@ -407,6 +478,10 @@ impl eframe::App for StartupApp {
                     pending.guard.take(),
                     pending.hwnd,
                 ));
+                if let Some((x, y, width, height)) = pending.placed_restore.take() {
+                    app.window_bounds = Some((egui::pos2(x, y), egui::vec2(width, height)));
+                    app.window_maximized = Some(true);
+                }
                 app.smoke_startup = serde_json::json!({"shellSubmittedMs":pending.shell_ms,
                     "workerPrepareMs":prepare_ms,"handoffMs":pending.created.elapsed().as_millis() as u64});
                 app.update(ctx, frame);
@@ -431,6 +506,116 @@ impl eframe::App for StartupApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_reveal_waits_for_presented_frames_not_extra_egui_passes() {
+        let mut normal = StartupPresentation::default();
+        assert_eq!(normal.next(100, false), PresentationStep::Paint);
+        assert_eq!(normal.next(100, false), PresentationStep::Paint);
+        assert_eq!(normal.next(101, false), PresentationStep::Reveal);
+        let mut maximized = StartupPresentation::default();
+        assert_eq!(maximized.next(100, true), PresentationStep::Paint);
+        assert_eq!(maximized.next(100, true), PresentationStep::Paint);
+        assert_eq!(maximized.next(101, true), PresentationStep::Maximize);
+        assert_eq!(maximized.next(101, false), PresentationStep::Paint);
+        assert_eq!(maximized.next(102, false), PresentationStep::Paint);
+        assert_eq!(maximized.next(102, false), PresentationStep::Paint);
+        assert_eq!(maximized.next(103, false), PresentationStep::Reveal);
+        // Failed placement still cannot keep the presentation gate shut.
+        let mut fallback = StartupPresentation::default();
+        assert_eq!(fallback.next(0, true), PresentationStep::Paint);
+        assert_eq!(fallback.next(1, true), PresentationStep::Maximize);
+        assert_eq!(fallback.next(2, true), PresentationStep::Paint);
+        assert_eq!(fallback.next(3, true), PresentationStep::Reveal);
+    }
+
+    #[test]
+    fn native_startup_cloak_covers_maximize_and_releases_on_drop() {
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowPlacement, IsZoomed, SW_HIDE,
+                SW_SHOWNOACTIVATE, ShowWindow, WINDOWPLACEMENT, WS_EX_NOACTIVATE,
+                WS_OVERLAPPEDWINDOW,
+            },
+        };
+        struct Owned(HWND);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let window = Owned(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPEDWINDOW,
+                -30000,
+                -30000,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        });
+        assert!(!window.0.is_null());
+        let hwnd = window.0 as isize;
+        let Some(mut cloak) = native::StartupWindowCloak::begin(hwnd) else {
+            return;
+        };
+        let cloaked = || {
+            let mut value = 0u32;
+            assert!(
+                unsafe {
+                    DwmGetWindowAttribute(
+                        window.0,
+                        DWMWA_CLOAKED as u32,
+                        (&mut value as *mut u32).cast(),
+                        4,
+                    )
+                } >= 0
+            );
+            value & 1 != 0
+        };
+        assert!(cloaked());
+        // Do not expose the test window on the user's desktop. The actual
+        // maximize/restore transition occurs entirely under its cloak.
+        unsafe {
+            ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        }
+        assert!(native::maximize_with_restore(
+            hwnd,
+            (10.0, 10.0, 1000.0, 750.0)
+        ));
+        assert_ne!(unsafe { IsZoomed(window.0) }, 0);
+        assert!(cloaked());
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        assert_ne!(unsafe { GetWindowPlacement(window.0, &mut placement) }, 0);
+        assert!(placement.rcNormalPosition.right > placement.rcNormalPosition.left);
+        assert!(placement.rcNormalPosition.bottom > placement.rcNormalPosition.top);
+        unsafe {
+            ShowWindow(window.0, SW_HIDE);
+        }
+        assert!(cloak.reveal());
+        assert!(!cloaked());
+        assert!(cloak.reveal());
+        {
+            let _guard = native::StartupWindowCloak::begin(hwnd).unwrap();
+            assert!(cloaked());
+        }
+        assert!(!cloaked());
+        println!("STARTUP_NATIVE_CLOAK verified maximize, reveal, drop");
+    }
 
     #[test]
     fn startup_preparation_keeps_explicit_folder_and_restores_valid_saved_tabs() {

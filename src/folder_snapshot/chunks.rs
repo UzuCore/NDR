@@ -530,11 +530,11 @@ pub(super) fn save_indexed_using(
     if let Some(index) = index {
         let index_path = dir.join("topology.idx");
         let reference_path = dir.join("topology.ref");
-        let encoded = index.encode();
+        let encoded = index.as_bytes();
         let identical =
             read_bounded(&index_path, projection::MAX_INDEX).is_ok_and(|old| old == encoded);
-        if identical || atomic_part(&index_path, &encoded).is_ok() {
-            let reference = projection::reference(&digest(&bytes), &digest(&encoded));
+        if identical || atomic_part(&index_path, encoded).is_ok() {
+            let reference = projection::reference(&digest(&bytes), index.digest());
             if !read_bounded(&reference_path, projection::REF_BYTES)
                 .is_ok_and(|old| old == reference)
             {

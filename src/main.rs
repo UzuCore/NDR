@@ -41,7 +41,8 @@ pub struct Options {
     report: Option<PathBuf>,
     /// For tests: during the (off-screen) startup check, opens a sample of this kind of original window and saves that screen as PNG (`--shot kind file`).
     shot: Option<(String, PathBuf)>,
-    /// Start maximized: (restore outer x, y, width, height (egui points), whether the first frame finished). App maximizes after the first frame.
+    /// Saved restore bounds and the fallback maximize phase. StartupApp
+    /// normally applies this while the compositor still hides the window.
     maximize_restore: Option<((f32, f32, f32, f32), bool)>,
 }
 /// Settings file name. This is the only settings file.
@@ -378,8 +379,12 @@ fn main() {
             } else {
                 viewport = viewport
                     .with_inner_size(main_window_inner_size([width, height], frame))
-                    .with_position([left, top])
-                    .with_maximized(maximized);
+                    .with_position([left, top]);
+                if maximized {
+                    // Even if the work-area query failed, do not let winit
+                    // show an unpainted maximized window during creation.
+                    options.maximize_restore = Some(((left, top, width, height), false));
+                }
             }
         }
         if options.smoke_seconds.is_some() {

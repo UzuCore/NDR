@@ -4108,8 +4108,9 @@ impl eframe::App for App {
         }
         // Count left button presses by the Windows double-click rule (so presses in frames that do not draw the list are not missed).
         let _ = panes::windows_double_press(ctx);
-        // Fixed (user report: flicker when starting maximized): winit with_maximized showed an empty window with ShowWindow(SW_MAXIMIZE) before the first frame.
-        // main.rs creates a hidden window of work area size, and after the first frame is shown (second frame) the saved normal size becomes the restore size and the window is maximized.
+        // Fallback for an unavailable DWM startup cloak or failed native
+        // placement. Normally StartupApp consumes maximize_restore while
+        // the window is still hidden by the compositor.
         match self.options.maximize_restore {
             Some((restore, true)) => {
                 native::maximize_with_restore(self.hwnd, restore);

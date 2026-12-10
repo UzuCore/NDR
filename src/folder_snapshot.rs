@@ -4212,11 +4212,9 @@ mod tests {
                     Some(&mut e.children),
                 )
                 .unwrap();
-                let encoded = index.as_ref().map(|i| i.encode());
+                let encoded = index.clone();
                 let serialize = t.elapsed().as_secs_f64() * 1000.;
-                let index_bytes = index.as_ref().map_or(0, |i| {
-                    i.rows.capacity() * std::mem::size_of::<projection::Row>()
-                });
+                let index_bytes = index.as_ref().map_or(0, |i| i.retained_bytes());
                 let known_bytes = match &data.known {
                     SaveKnown::Sparse(ids) => ids.capacity() * 4,
                     _ => 0,
@@ -4232,7 +4230,10 @@ mod tests {
                 indexes[mode] = encoded;
             }
             assert_eq!(output[0], output[1]);
-            assert_eq!(indexes[0], indexes[1]);
+            assert_eq!(
+                indexes[0].as_ref().map(|i| i.as_bytes()),
+                indexes[1].as_ref().map(|i| i.as_bytes())
+            );
         }
         for group in &mut times {
             for metric in group {
@@ -5318,6 +5319,15 @@ mod tests {
         }
         fs::remove_file(&file).unwrap();
         chunks::remove_parts(&file);
+    }
+
+    #[test]
+    #[ignore = "owned actual cache copy; compare native row table encoding with final projection wire reuse"]
+    fn actual_projection_wire_reuse_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
+        projection::benchmark_wire_reuse(&data.lines);
     }
 
     #[test]

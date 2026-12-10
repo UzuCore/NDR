@@ -434,7 +434,7 @@ pub(super) fn write_tree_indexed(
                     && let Some(saved) = cache
                         .projection
                         .as_ref()
-                        .filter(|p| p.start == start && p.index.rows.len() == count)
+                        .filter(|p| p.start == start && p.index.count() == count)
                 {
                     result = Some(saved.index.clone());
                     return write_cached_preorder(out, tree, count, cache, None);
@@ -444,10 +444,7 @@ pub(super) fn write_tree_indexed(
                 let mut builder = projection::Builder::new(count);
                 write_cached_preorder(out, tree, count, cache, Some(&mut builder))?;
                 let index = builder.finish();
-                if reuse
-                    && index.rows.capacity()
-                        <= MAX_PROJECTION_CACHE / std::mem::size_of::<projection::Row>()
-                {
+                if reuse && index.retained_bytes() <= MAX_PROJECTION_CACHE {
                     cache.projection = Some(CachedProjection {
                         membership: tree.membership_version(),
                         start,
@@ -2265,7 +2262,7 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(a, b);
-            assert_eq!(x.rows, y.rows);
+            assert_eq!(x.as_bytes(), y.as_bytes());
             assert!(bulk.bytes <= MAX_WIRE_CACHE);
         };
         check(&tree, &mut prior, &mut bulk);
@@ -2339,27 +2336,26 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(prior, next);
-            assert_eq!(a.encode(), b.encode());
-            assert!(
-                b.rows.capacity() * std::mem::size_of::<projection::Row>() <= MAX_PROJECTION_CACHE
-            );
+            assert_eq!(a.as_bytes(), b.as_bytes());
+            assert_eq!(a.digest(), b.digest());
+            assert!(b.retained_bytes() <= MAX_PROJECTION_CACHE);
             b
         };
         let old = check(&tree, &["skip-a"], &mut cache, &mut reference);
         tree.items.set_expanded(700, false);
         let same = check(&tree, &["skip-b"], &mut cache, &mut reference);
         assert!(
-            Arc::ptr_eq(&old.rows, &same.rows),
+            old.shares(&same),
             "equal header length and unchanged membership"
         );
         let shifted = check(&tree, &["longer-rule"], &mut cache, &mut reference);
-        assert!(!Arc::ptr_eq(&same.rows, &shifted.rows));
-        assert_ne!(same.rows[0].offset, shifted.rows[0].offset);
+        assert!(!same.shares(&shifted));
+        assert_ne!(same.first_offset(), shifted.first_offset());
         tree.remove(701);
         tree.add_child(tree.root.unwrap(), "A inserted").unwrap();
         let edited = check(&tree, &["longer-rule"], &mut cache, &mut reference);
-        assert!(!Arc::ptr_eq(&shifted.rows, &edited.rows));
-        assert_ne!(shifted.rows, edited.rows);
+        assert!(!shifted.shares(&edited));
+        assert_ne!(shifted.as_bytes(), edited.as_bytes());
     }
 
     #[test]
@@ -2548,8 +2544,8 @@ mod tests {
             }
             assert_eq!(output[0], output[1]);
             assert_eq!(
-                indexes[0].as_ref().unwrap().rows,
-                indexes[1].as_ref().unwrap().rows
+                indexes[0].as_ref().unwrap().as_bytes(),
+                indexes[1].as_ref().unwrap().as_bytes()
             );
             assert_eq!(a.bytes, b.bytes);
         }

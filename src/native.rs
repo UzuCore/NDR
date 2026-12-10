@@ -3739,6 +3739,65 @@ pub fn set_window_caption_colors(hwnd: isize, background: [u8; 3], text: [u8; 3]
     true
 }
 
+/// Keep the compositor from exposing the unpresented OpenGL surface during
+/// eframe's initial ShowWindow and native maximize/restore transition.
+/// Scoped to startup; no window alpha or global animation changes.
+pub struct StartupWindowCloak {
+    hwnd: isize,
+}
+impl StartupWindowCloak {
+    fn set(hwnd: isize, cloaked: bool) -> bool {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        if hwnd == 0
+            || unsafe {
+                GetWindowThreadProcessId(hwnd as HWND, ptr::null_mut()) != GetCurrentThreadId()
+            }
+        {
+            return false;
+        }
+        let value = i32::from(cloaked);
+        // SAFETY: the BOOL is live for the call; the HWND belongs to
+        // our startup window on its owning UI thread.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd as HWND,
+                DWMWA_CLOAK as u32,
+                (&value as *const i32).cast(),
+                size_of::<i32>() as u32,
+            ) >= 0
+        }
+    }
+
+    pub fn begin(hwnd: isize) -> Option<Self> {
+        Self::set(hwnd, true).then(|| Self { hwnd })
+    }
+
+    /// Called only after a complete prior frame has been presented.
+    /// On failure leave the guard armed so the next frame can retry.
+    pub fn reveal(&mut self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        if self.hwnd == 0
+            || unsafe { IsWindow(self.hwnd as HWND) == 0 }
+            || Self::set(self.hwnd, false)
+        {
+            self.hwnd = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+impl Drop for StartupWindowCloak {
+    fn drop(&mut self) {
+        // Also release on startup failure or early shutdown.
+        if self.hwnd != 0 {
+            let _ = Self::set(self.hwnd, false);
+        }
+    }
+}
+
 /// Whether this window is currently the foreground window (GetForegroundWindow).
 pub fn is_foreground(hwnd: isize) -> bool {
     // SAFETY: plain system call without pointers.
