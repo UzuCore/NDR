@@ -1210,7 +1210,6 @@ impl App {
         // and archive moves retain exclusive admission.
         let copy_scope = if fresh_output
             && matches!(kind, ArchiveKind::Create | ArchiveKind::Zip)
-            && !self.native_jobs_busy()
             && !self.exclusive_io_busy()
             && !options.append
             && options.volume_bytes.is_none()
@@ -1311,12 +1310,12 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        let started = self.start_archive_progress_task(title, progress_info, work);
+        let started =
+            self.start_scoped_archive_progress_task(title, progress_info, copy_scope, work);
         if started {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
                 job.chime = kind == ArchiveKind::Create;
-                job.archive_copy_scope = copy_scope;
             }
             // After creating, put the cursor on the new archive (user request), in a pane that shows that folder (current pane first).
             let key = |p: &Path| {
@@ -1567,15 +1566,17 @@ impl App {
             &[&base.display()],
         );
         let title = self.language_pack.text("NDR.OP_ARCHIVE_EXTRACT", "Extract");
-        // NewFolder/Each publish with a no-replace rename under base.
-        // Auto can merge a single-root archive into an existing folder;
-        // selected members and existing-folder merges stay exclusive.
-        let copy_scope = if matches!(mode, ExtractMode::NewFolder | ExtractMode::Each)
-            && keys.is_empty()
-            && !self.native_jobs_busy()
-            && !self.exclusive_io_busy()
-        {
-            archive_concurrency::ArchiveCopyScope::for_extract(&archives, &base, &self.resources)
+        // Reserve the output parent as well for existing-folder merges:
+        // the engine's staging and rollback directories are siblings of
+        // base, not necessarily children. Auto may choose either layout.
+        let may_merge = !matches!(mode, ExtractMode::NewFolder | ExtractMode::Each);
+        let copy_scope = if !self.exclusive_io_busy() {
+            archive_concurrency::ArchiveCopyScope::for_extract(
+                &archives,
+                &base,
+                &self.resources,
+                may_merge,
+            )
         } else {
             None
         };
@@ -1734,14 +1735,13 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        let started = self.start_archive_progress_task(title, progress, work);
+        let started = self.start_scoped_archive_progress_task(title, progress, copy_scope, work);
         if mode == ExtractMode::Auto {
             self.trace_auto_extract("start", &format!("started={started}"));
         }
         if started {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
-                job.archive_copy_scope = copy_scope;
             }
         }
     }
@@ -2547,6 +2547,7 @@ mod tests {
                     &[archive_file.clone()],
                     &base,
                     &app.resources,
+                    false,
                 )
             };
             assert!(scope().is_some());
@@ -2844,7 +2845,7 @@ mod tests {
                         vec![archive_file.clone()],
                         vec![],
                         String::new(),
-                        base.clone(),
+                        base.join(format!("missing-base-{exclusive:?}")),
                         exclusive,
                     );
                     assert!(app.job.as_ref().unwrap().archive_copy_scope.is_none());
@@ -2907,6 +2908,446 @@ mod tests {
         println!(
             "EXTRACT_REVERSE archive_finished_with_peer_pending={archive_finished_with_peer} total_ms={:.3}",
             started.elapsed().as_secs_f64() * 1000.0
+        );
+        drop(app);
+    }
+
+    #[test]
+    #[ignore = "owned existing-folder archive merge, conflicts, and copy-first actual I/O"]
+    fn archive_merge_and_copy_first_actual_contract() {
+        use std::fs;
+        use std::io::{Read, Write};
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "ndr-archive-merge-peer-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("source");
+        let archive_dir = root.join("archives");
+        let parent = root.join("merge-parent");
+        let base = parent.join("target");
+        let sibling = parent.join("sibling");
+        let peer_in = root.join("peer-in");
+        let peer_out = root.join("peer-out");
+        for path in [&source, &archive_dir, &base, &sibling, &peer_in, &peer_out] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let a = source.join("a.bin");
+        let b = source.join("b.bin");
+        let payload = vec![0x7bu8; 8 * 1024 * 1024];
+        fs::write(&a, &payload).unwrap();
+        fs::write(&b, b"new b").unwrap();
+        let zip = archive_dir.join("pair.zip");
+        let archive_options = |extension: &str| ndr::commands::ArchiveOptions {
+            extension: extension.into(),
+            level: 0,
+            password: String::new(),
+            volume_bytes: None,
+            recursive: true,
+            append: false,
+        };
+        archive::create_with_progress(
+            &[a.clone(), b.clone()],
+            &zip,
+            &archive_options("zip"),
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        let nested = source.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("a.bin"), &payload).unwrap();
+        fs::write(nested.join("b.bin"), b"nested b").unwrap();
+        let seven = archive_dir.join("nested.7z");
+        archive::create_with_progress(
+            &[nested],
+            &seven,
+            &archive_options("7z"),
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        let zip_bytes = fs::read(&zip).unwrap();
+        let seven_bytes = fs::read(&seven).unwrap();
+        let peer = peer_in.join("peer.bin");
+        let mut file = fs::File::create(&peer).unwrap();
+        for _ in 0..64 {
+            file.write_all(&payload).unwrap();
+        }
+        drop(file);
+        let verify_peer = || {
+            let mut f = fs::File::open(peer_out.join("peer.bin")).unwrap();
+            let mut block = vec![0u8; payload.len()];
+            for _ in 0..64 {
+                f.read_exact(&mut block).unwrap();
+                assert_eq!(block, payload);
+            }
+            assert_eq!(f.read(&mut block).unwrap(), 0);
+        };
+        let ctx = egui::Context::default();
+        let mut app = App::from_context(
+            &ctx,
+            Options {
+                profile: Some(root.join("profile")),
+                left: Some(base.clone()),
+                right: Some(peer_out.clone()),
+                language: Some("en".into()),
+                ..Default::default()
+            },
+        );
+        app.settings
+            .values
+            .insert("PlayCompletionSound".into(), serde_json::Value::Bool(false));
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "job timeout: {}", app.status);
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let idle = |a: &App| {
+            a.job.as_ref().is_some_and(|j| j.finished)
+                && a.background_jobs.is_empty()
+                && a.panes.iter().all(|p| !p.loading)
+        };
+        let conflict = |a: &App| {
+            a.original_dialogs
+                .last()
+                .is_some_and(|d| matches!(d.kind, DialogKind::FileConflict(_)))
+        };
+        let answer = |a: &mut App, choice| {
+            a.answer_dialog(DialogResult::FileConflict(Some((choice, false))), &ctx)
+        };
+        let copy = |a: &mut App, file: PathBuf, dest: PathBuf, moving: bool| {
+            a.local_transfer_native(
+                vec![file],
+                dest,
+                moving,
+                file_operation::TransferKind::OtherPane,
+                None,
+            );
+        };
+        wait(&mut app, &|a| a.panes.iter().all(|p| !p.loading));
+
+        // Merges reserve the base's parent, not just its child tree.
+        fs::write(base.join("a.bin"), b"old a").unwrap();
+        fs::write(base.join("b.bin"), b"old b").unwrap();
+        let scope = archive_concurrency::ArchiveCopyScope::for_extract(
+            &[zip.clone()],
+            &base,
+            &app.resources,
+            true,
+        )
+        .unwrap();
+        let req = |file: PathBuf, dest: PathBuf| Operation::Copy {
+            sources: vec![file],
+            destination: dest,
+            move_files: false,
+        };
+        assert!(!scope.allows_operation(&req(peer.clone(), sibling.clone()), true));
+        assert!(!scope.allows_operation(&req(peer_in.clone(), peer_out.clone()), true));
+        let hardlink = peer_in.join("alias.bin");
+        fs::hard_link(base.join("a.bin"), &hardlink).unwrap();
+        assert!(!scope.allows_operation(&req(hardlink.clone(), peer_out.clone()), true));
+        fs::remove_file(hardlink).unwrap();
+        fs::write(peer_in.join("descript.dat"), b"peer.bin=note").unwrap();
+        assert!(!scope.allows_operation(&req(peer.clone(), peer_out.clone()), true));
+        fs::remove_file(peer_in.join("descript.dat")).unwrap();
+        assert!(scope.allows_operation(&req(peer.clone(), peer_out.clone()), true));
+
+        app.run_extract(
+            vec![zip.clone()],
+            vec![],
+            String::new(),
+            base.clone(),
+            ExtractMode::CurrentFolder,
+        );
+        assert!(app.job.as_ref().unwrap().archive_copy_scope.is_some());
+        copy(&mut app, peer.clone(), sibling.clone(), false);
+        assert!(app.background_jobs.is_empty());
+        copy(&mut app, peer.clone(), peer_out.clone(), false);
+        assert_eq!(app.background_jobs.len(), 1);
+        let peer_cancel = app.background_jobs[0].cancel.clone();
+        wait(&mut app, &conflict);
+        answer(&mut app, ConflictChoice::Overwrite);
+        wait(&mut app, &conflict);
+        answer(&mut app, ConflictChoice::Cancel);
+        wait(&mut app, &idle);
+        assert!(!app.job.as_ref().unwrap().errors.is_empty());
+        assert!(!peer_cancel.load(Ordering::Relaxed));
+        assert_eq!(fs::read(base.join("a.bin")).unwrap(), b"old a");
+        assert_eq!(fs::read(base.join("b.bin")).unwrap(), b"old b");
+        verify_peer();
+        fs::remove_file(peer_out.join("peer.bin")).unwrap();
+
+        // Selected members are flattened into the chosen existing folder.
+        let move_file = peer_in.join("move.bin");
+        fs::write(&move_file, b"independent move").unwrap();
+        app.run_extract(
+            vec![seven.clone()],
+            vec!["nested/a.bin".into()],
+            String::new(),
+            base.clone(),
+            ExtractMode::Selected,
+        );
+        assert!(app.job.as_ref().unwrap().archive_copy_scope.is_some());
+        copy(&mut app, move_file.clone(), peer_out.clone(), true);
+        assert_eq!(app.background_jobs.len(), 1);
+        wait(&mut app, &conflict);
+        answer(&mut app, ConflictChoice::Rename);
+        wait(&mut app, &idle);
+        assert!(app.job.as_ref().unwrap().errors.is_empty());
+        assert_eq!(fs::read(base.join("a (1).bin")).unwrap(), payload);
+        assert_eq!(fs::read(base.join("a.bin")).unwrap(), b"old a");
+        assert_eq!(fs::read(base.join("b.bin")).unwrap(), b"old b");
+        assert!(!move_file.exists());
+        assert_eq!(
+            fs::read(peer_out.join("move.bin")).unwrap(),
+            b"independent move"
+        );
+
+        // Auto chooses a merge for an archive with a single root folder.
+        // Replacement of that subtree must remain an explicit conflict.
+        fs::create_dir(base.join("nested")).unwrap();
+        fs::write(base.join("nested/old.bin"), b"old subtree").unwrap();
+        app.run_extract(
+            vec![seven.clone()],
+            vec![],
+            String::new(),
+            base.clone(),
+            ExtractMode::Auto,
+        );
+        assert!(app.job.as_ref().unwrap().archive_copy_scope.is_some());
+        copy(&mut app, peer.clone(), peer_out.clone(), false);
+        assert_eq!(app.background_jobs.len(), 1);
+        wait(&mut app, &conflict);
+        assert!(
+            matches!(&app.original_dialogs.last().unwrap().kind, DialogKind::FileConflict(f) if f.source_dir && f.destination_dir)
+        );
+        answer(&mut app, ConflictChoice::ReplaceFolder);
+        wait(&mut app, &idle);
+        assert!(app.job.as_ref().unwrap().errors.is_empty());
+        assert_eq!(fs::read(base.join("nested/a.bin")).unwrap(), payload);
+        assert_eq!(fs::read(base.join("nested/b.bin")).unwrap(), b"nested b");
+        assert!(!base.join("nested/old.bin").exists());
+        verify_peer();
+        fs::remove_file(peer_out.join("peer.bin")).unwrap();
+
+        let copying = || {
+            fs::read_dir(&peer_out)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".ndr-copy-"))
+        };
+        // Real copy-first transfer, no gate. Reject an overlapping
+        // extraction, then promote a disjoint archive without replacing
+        // the existing job's serial or cancellation channel.
+        let begin = Instant::now();
+        copy(&mut app, peer.clone(), peer_out.clone(), false);
+        wait(&mut app, &|a| {
+            a.job
+                .as_ref()
+                .unwrap()
+                .native_archive_peer
+                .as_ref()
+                .is_some_and(|s| s.get().is_some())
+        });
+        let serial = app.job.as_ref().unwrap().serial;
+        let flag = app.job.as_ref().unwrap().cancel.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !copying() {
+            assert!(
+                Instant::now() < deadline,
+                "native copy staging not observed"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        app.run_extract(
+            vec![zip.clone()],
+            vec![],
+            String::new(),
+            peer_out.clone(),
+            ExtractMode::NewFolder,
+        );
+        assert_eq!(app.job.as_ref().unwrap().serial, serial);
+        assert!(app.background_jobs.is_empty());
+        app.run_extract(
+            vec![zip.clone()],
+            vec![],
+            String::new(),
+            base.clone(),
+            ExtractMode::Auto,
+        );
+        assert!(app.job.as_ref().unwrap().archive_copy_scope.is_some());
+        assert_eq!(app.background_jobs.len(), 1);
+        assert_eq!(app.background_jobs[0].serial, serial);
+        assert!(Arc::ptr_eq(&app.background_jobs[0].cancel, &flag));
+        assert!(!Arc::ptr_eq(&app.job.as_ref().unwrap().cancel, &flag));
+        let admitted = begin.elapsed();
+        let stage_after_admission = copying();
+        wait(&mut app, &idle);
+        let completed = begin.elapsed();
+        assert!(app.job.as_ref().unwrap().errors.is_empty());
+        assert_eq!(fs::read(base.join("pair/a.bin")).unwrap(), payload);
+        assert_eq!(fs::read(base.join("pair/b.bin")).unwrap(), b"new b");
+        verify_peer();
+        fs::remove_file(peer_out.join("peer.bin")).unwrap();
+        println!(
+            "ARCHIVE_MERGE_COPY_FIRST admitted_ms={:.3} completed_ms={:.3} stage_after_admission={stage_after_admission} rollback=true selected_rename=true auto_replace=true",
+            admitted.as_secs_f64() * 1000.0,
+            completed.as_secs_f64() * 1000.0
+        );
+
+        // Creation can follow the same copy-first contract. A subsequent
+        // admitted native mutation revokes the pre-write proof instead of
+        // letting a future archive reuse stale directory observations.
+        copy(&mut app, peer.clone(), peer_out.clone(), false);
+        wait(&mut app, &|a| {
+            a.job
+                .as_ref()
+                .unwrap()
+                .native_archive_peer
+                .as_ref()
+                .is_some_and(|s| s.get().is_some())
+        });
+        let serial = app.job.as_ref().unwrap().serial;
+        let out = archive_dir.join("created.zip");
+        let format = app
+            .archive_formats(false)
+            .into_iter()
+            .find(|f| f.extension == "zip")
+            .unwrap();
+        app.run_archive_task(
+            ArchiveKind::Create,
+            vec![a.clone()],
+            out.clone(),
+            ArchiveChoice {
+                format,
+                format_index: 0,
+                preset: 1,
+                level: 0,
+                password: String::new(),
+                volume: None,
+                recursive: true,
+                output: Some(out.clone()),
+            },
+            true,
+        );
+        assert_eq!(app.background_jobs.len(), 1);
+        assert_eq!(app.background_jobs[0].serial, serial);
+        wait(&mut app, &idle);
+        assert!(app.job.as_ref().unwrap().errors.is_empty());
+        let restored = root.join("created-restored");
+        archive::extract(&out, &restored, None, &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(restored.join("a.bin")).unwrap(), payload);
+        verify_peer();
+        fs::remove_file(peer_out.join("peer.bin")).unwrap();
+
+        copy(&mut app, peer.clone(), peer_out.clone(), false);
+        wait(&mut app, &|a| {
+            a.job
+                .as_ref()
+                .unwrap()
+                .native_archive_peer
+                .as_ref()
+                .is_some_and(|s| s.get().is_some())
+        });
+        let serial = app.job.as_ref().unwrap().serial;
+        assert!(app.mutation_paths_available(&[root.join("unrelated-name")]));
+        assert!(app.job.as_ref().unwrap().native_archive_peer.is_none());
+        app.run_extract(
+            vec![zip.clone()],
+            vec![],
+            String::new(),
+            base.clone(),
+            ExtractMode::NewFolder,
+        );
+        assert_eq!(app.job.as_ref().unwrap().serial, serial);
+        assert!(app.background_jobs.is_empty());
+        wait(&mut app, &idle);
+        verify_peer();
+        fs::remove_file(peer_out.join("peer.bin")).unwrap();
+        // Paired real copy-first measurements, using the same inputs,
+        // destination naming, job polling and verification in both modes.
+        let mut sequential = Vec::new();
+        let mut parallel = Vec::new();
+        let mut overlap = 0;
+        for trial in 0..5 {
+            for concurrent in [trial % 2 == 1, trial % 2 == 0] {
+                let restored = archive::available_extract_folder(&base, "pair").unwrap();
+                let started = Instant::now();
+                copy(&mut app, peer.clone(), peer_out.clone(), false);
+                if concurrent {
+                    wait(&mut app, &|a| {
+                        a.job
+                            .as_ref()
+                            .unwrap()
+                            .native_archive_peer
+                            .as_ref()
+                            .is_some_and(|s| s.get().is_some())
+                    });
+                } else {
+                    wait(&mut app, &idle);
+                }
+                app.run_extract(
+                    vec![zip.clone()],
+                    vec![],
+                    String::new(),
+                    base.clone(),
+                    ExtractMode::NewFolder,
+                );
+                if concurrent {
+                    assert_eq!(app.background_jobs.len(), 1);
+                    overlap += usize::from(copying());
+                }
+                wait(&mut app, &idle);
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                if concurrent {
+                    parallel.push(elapsed);
+                } else {
+                    sequential.push(elapsed);
+                }
+                assert!(app.job.as_ref().unwrap().errors.is_empty());
+                assert_eq!(fs::read(restored.join("a.bin")).unwrap(), payload);
+                assert_eq!(fs::read(restored.join("b.bin")).unwrap(), b"new b");
+                verify_peer();
+                fs::remove_dir_all(restored).unwrap();
+                fs::remove_file(peer_out.join("peer.bin")).unwrap();
+            }
+        }
+        sequential.sort_by(f64::total_cmp);
+        parallel.sort_by(f64::total_cmp);
+        println!(
+            "COPY_FIRST_AB pairs=5 active_copy_stages={overlap} serial_ms={:.3} concurrent_ms={:.3} serial={sequential:?} concurrent={parallel:?}",
+            sequential[2], parallel[2]
+        );
+        assert_eq!(fs::read(&zip).unwrap(), zip_bytes);
+        assert_eq!(fs::read(&seven).unwrap(), seven_bytes);
+        assert_eq!(fs::read(a).unwrap(), payload);
+        assert_eq!(fs::read(b).unwrap(), b"new b");
+        assert!(
+            fs::read_dir(&parent)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".ndr-"))
+        );
+        println!(
+            "ARCHIVE_MERGE_CONTRACT staging_parent=true rollback=true copy_first_extract=true copy_first_create=true proof_revoked=true bytes=true"
         );
         drop(app);
     }

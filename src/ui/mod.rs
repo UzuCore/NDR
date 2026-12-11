@@ -916,6 +916,8 @@ struct Job {
     /// Archive workers never block ordinary browsing.
     modeless_progress: bool,
     archive_copy_scope: Option<archive_concurrency::ArchiveCopyScope>,
+    /// Worker-captured, fresh-file-only reservation for copy-first admission.
+    native_archive_peer: Option<Arc<std::sync::OnceLock<archive_concurrency::ArchiveCopyScope>>>,
     /// Focus belongs to the archive worker, not whichever job finishes first.
     archive_focus: Option<(usize, PathBuf)>,
     progress_offset: egui::Vec2,
@@ -960,6 +962,7 @@ impl Job {
             progress: Some(file_operation::ProgressInfo::default()),
             modeless_progress: false,
             archive_copy_scope: None,
+            native_archive_peer: None,
             archive_focus: None,
             progress_offset: egui::Vec2::ZERO,
             transfer_progress_shown: 0.0,

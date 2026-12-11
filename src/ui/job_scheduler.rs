@@ -157,6 +157,11 @@ impl App {
                 return false;
             }
         }
+        // Do not keep a copy-first proof after admitting any other
+        // native operation or synchronous mutation.
+        for job in self.job.iter_mut().chain(self.background_jobs.iter_mut()) {
+            job.native_archive_peer = None;
+        }
         true
     }
 
@@ -252,15 +257,22 @@ impl App {
         }
         job.report = report;
         job.progress = progress;
+        // Collect the optional copy-first reservation on the I/O worker,
+        // before it starts writing. No extra metadata probes on the UI.
+        let peer_candidate = (!self.native_jobs_busy()
+            && matches!(
+                &operation,
+                Operation::Copy {
+                    move_files: false,
+                    ..
+                }
+            ))
+        .then(|| Arc::new(std::sync::OnceLock::new()));
+        job.native_archive_peer = peer_candidate.clone();
         if independent_archive_peer {
             // Keep both cancel buttons visible by default, and preserve
             // user drag offsets. Tiny viewports can still drag the areas.
-            let vertical = self.egui_ctx.content_rect().height() >= 420.0;
-            let offset = if vertical {
-                egui::vec2(0.0, 100.0)
-            } else {
-                egui::vec2(35.0, 55.0)
-            };
+            let offset = self.archive_peer_offset();
             if let Some(archive) = self.job.as_mut() {
                 archive.progress_offset = -offset;
             }
@@ -273,7 +285,25 @@ impl App {
         }
         // Cancel speculative recursive I/O before launching the writer.
         self.sync_folder_size_activity();
-        thread::spawn(move || fsops::run_with_locale(operation, tx, flag, options, Some(language)));
+        thread::spawn(move || {
+            if let Some(slot) = peer_candidate
+                && !flag.load(Ordering::Relaxed)
+                && let Some(scope) = archive_concurrency::ArchiveCopyScope::for_native_copy(
+                    &operation,
+                    options.use_descriptions,
+                )
+            {
+                let _ = slot.set(scope);
+            }
+            fsops::run_with_locale(operation, tx, flag, options, Some(language));
+        });
+    }
+    pub(super) fn archive_peer_offset(&self) -> egui::Vec2 {
+        if self.egui_ctx.content_rect().height() >= 420.0 {
+            egui::vec2(0.0, 100.0)
+        } else {
+            egui::vec2(35.0, 55.0)
+        }
     }
     pub(super) fn poll_active_job_events(&mut self) {
         let mut finished = None;

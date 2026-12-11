@@ -1,6 +1,6 @@
 //! Conservative admission for native file operations while an ordinary archive is being
-//! created or extracted to a fresh folder. This is a scheduling guard for NDR jobs, not a replacement for
-//! the engines' fresh no-follow checks, staged writes or conflict handling.
+//! created or extracted. This is a scheduling guard for NDR jobs, not a replacement
+//! for the engines' fresh no-follow checks, staged writes or conflict handling.
 use super::*;
 use ndr::archive;
 use std::path::{Component, Prefix};
@@ -75,6 +75,9 @@ impl DirectoryScope {
 #[derive(Debug, Default)]
 pub(super) struct ArchiveCopyScope {
     folders: Vec<DirectoryScope>,
+    // An existing-folder merge may replace a whole subtree. Keep its
+    // peer read sources narrowly limited to regular, single-link files.
+    merge: bool,
 }
 impl ArchiveCopyScope {
     fn add(&mut self, folder: &Path) -> Option<()> {
@@ -123,15 +126,30 @@ impl ArchiveCopyScope {
         self.add(std::env::current_exe().ok()?.parent()?)?;
         self.add(resources)
     }
-    /// Only complete ZIP/7z extraction into fresh numbered folders.
-    /// The input parents cover volume siblings and the output base covers
-    /// both dynamic destination names and all staging/rollback paths.
+    /// Ordinary ZIP/7z extraction. Fresh destinations stage under base.
+    /// A merge (including Auto, which can choose either layout) also
+    /// stages and journals beside base, so reserve its entire parent.
     /// Keep split inputs, links, virtual paths and uncertain metadata
     /// exclusive. Never create a destination or read archive contents here.
-    pub(super) fn for_extract(archives: &[PathBuf], base: &Path, resources: &Path) -> Option<Self> {
+    pub(super) fn for_extract(
+        archives: &[PathBuf],
+        base: &Path,
+        resources: &Path,
+        may_merge: bool,
+    ) -> Option<Self> {
         let mut scope = Self::default();
         scope.sources(archives)?;
         scope.add(base)?;
+        if may_merge {
+            // Match archive::stage_parent for existing absolute directories.
+            // A drive root has no parent and stages inside itself.
+            scope.add(
+                base.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(base),
+            )?;
+            scope.merge = true;
+        }
         for path in archives {
             let ext = path.extension()?.to_str()?.to_ascii_lowercase();
             if !matches!(ext.as_str(), "zip" | "7z") {
@@ -162,6 +180,28 @@ impl ArchiveCopyScope {
                 .iter()
                 .all(|reserved| !reserved.overlaps(folder))
         })
+    }
+    /// Capture on the native worker before it writes any targets.
+    /// Copy-first admission is limited to fresh ordinary-file transfers.
+    pub(super) fn for_native_copy(operation: &Operation, use_descriptions: bool) -> Option<Self> {
+        let Operation::Copy {
+            sources,
+            destination,
+            move_files: false,
+        } = operation
+        else {
+            return None;
+        };
+        let guard = Self {
+            merge: true,
+            ..Self::default()
+        };
+        guard.transfer_scope(sources, destination, false, use_descriptions)
+    }
+    pub(super) fn shares_with(&self, peer: &Self) -> bool {
+        self.disjoint(peer)
+            && self.folders.iter().all(DirectoryScope::still_current)
+            && peer.folders.iter().all(DirectoryScope::still_current)
     }
     /// Admit only one independent peer. Copy to new names preserves the
     /// existing directory-copy contract. Move/delete are deliberately
@@ -244,28 +284,37 @@ impl ArchiveCopyScope {
         moving: bool,
         use_descriptions: bool,
     ) -> bool {
+        self.transfer_scope(sources, destination, moving, use_descriptions)
+            .is_some()
+    }
+    fn transfer_scope(
+        &self,
+        sources: &[PathBuf],
+        destination: &Path,
+        moving: bool,
+        use_descriptions: bool,
+    ) -> Option<Self> {
         if !ordinary_local(destination) || sources.is_empty() || sources.len() > MAX_SELECTION {
-            return false;
+            return None;
         }
         let mut requested = Self::default();
-        if requested.add(destination).is_none() {
-            return false;
-        }
+        requested.add(destination)?;
         // Reject overlapping folders before probing individual files.
         if !self.disjoint(&requested) {
-            return false;
+            return None;
         }
         if use_descriptions
             && (!absent(&destination.join("descript.dat"))
                 || moving && !absent(&destination.join("descript.ion")))
         {
-            return false;
+            return None;
         }
-        if requested.sources(sources).is_none() {
-            return false;
-        }
+        requested.sources(sources)?;
         if !self.disjoint(&requested) {
-            return false;
+            return None;
+        }
+        if self.merge && !moving && !requested.mutation_files(sources, None, use_descriptions) {
+            return None;
         }
         if moving
             && !requested.mutation_files(
@@ -274,27 +323,23 @@ impl ArchiveCopyScope {
                 use_descriptions,
             )
         {
-            return false;
+            return None;
         }
         let mut names: Vec<&str> = Vec::with_capacity(sources.len());
         for source in sources {
-            let Some(name) = source.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
+            let name = source.file_name()?.to_str()?;
             if names
                 .iter()
                 .any(|previous| ndr::names::equals_ignore_case(previous, name))
                 || !absent(&destination.join(name))
             {
-                return false;
+                return None;
             }
             names.push(name);
         }
-        // Fail closed if an outside process replaced or moved any folder
-        // after the archive was admitted. The engines still recheck paths
-        // at use time; no path validation result becomes an I/O cache.
-        self.folders.iter().all(DirectoryScope::still_current)
-            && requested.folders.iter().all(DirectoryScope::still_current)
+        // Engines still recheck paths at use time; no path validation
+        // result becomes an I/O cache.
+        self.shares_with(&requested).then_some(requested)
     }
 }
 fn single_link_file(path: &Path) -> Option<DirectoryId> {

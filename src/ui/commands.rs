@@ -2117,6 +2117,52 @@ impl App {
         }
         true
     }
+    /// A fresh-file native copy can precede a scoped archive. Promote the
+    /// archive without changing the native job's serial, reply channels,
+    /// cancellation flag, or conflict policy. Other jobs stay exclusive.
+    pub(super) fn start_scoped_archive_progress_task(
+        &mut self,
+        title: String,
+        progress: super::file_operation::ProgressInfo,
+        scope: Option<archive_concurrency::ArchiveCopyScope>,
+        task: impl FnOnce(Sender<Event>, Arc<AtomicBool>) -> Result<(), String> + Send + 'static,
+    ) -> bool {
+        let promote = !self.exclusive_io_busy()
+            && !self.modal_keyboard_blocked()
+            && self.background_jobs.is_empty()
+            && self.delete_preparation.is_none()
+            && self.delete_route_pending.is_none()
+            && self.job.as_ref().is_some_and(|job| {
+                !job.finished
+                    && !job.cancel.load(Ordering::Relaxed)
+                    && job
+                        .native_archive_peer
+                        .as_ref()
+                        .and_then(|slot| slot.get())
+                        .zip(scope.as_ref())
+                        .is_some_and(|(peer, archive)| archive.shares_with(peer))
+            });
+        let mut peer = if promote { self.job.take() } else { None };
+        if !self.start_archive_progress_task(title, progress, task) {
+            if let Some(peer) = peer {
+                self.job = Some(peer);
+            }
+            return false;
+        }
+        let offset = self.archive_peer_offset();
+        if let Some(job) = self.job.as_mut() {
+            job.archive_copy_scope = scope;
+            if peer.is_some() {
+                job.progress_offset = -offset;
+            }
+        }
+        if let Some(mut peer) = peer.take() {
+            peer.native_archive_peer = None;
+            peer.progress_offset = offset;
+            self.background_jobs.push(peer);
+        }
+        true
+    }
 }
 /// Original Recycle Bin button FUN_0042f13c (GetKeyState): no key = Recycle Bin (FUN_0042c734 mode 0), Shift only = delete (1),
 /// Shift+Ctrl = shred (2), Ctrl+Alt = open the Recycle Bin (FUN_00432fe4). Other combinations do nothing.
