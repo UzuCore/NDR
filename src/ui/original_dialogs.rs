@@ -1,6 +1,7 @@
 //! Original dialog boxes: TfGetText (input), TfRename (rename), TfDelWarning (delete warning), TfDelConfirm (confirm deleting protected items).
 //! Same rules as C# NDR's InputDialog, RenameWindow, DeleteWarningWindow, DeleteConfirmationWindow.
 //! Drawn as egui modals; results are returned through a callback. Only the most recently opened (topmost) dialog is visible at a time (they can stack like an input box on top of a window).
+use super::dialog_focus::ButtonUi as _;
 use super::*;
 use eframe::egui::{FontId, text::LayoutJob};
 
@@ -424,10 +425,16 @@ pub(super) fn compact_input_buttons(
         .fold(25.0_f32, |h, y| h.max(y + 2.0 * pad.y + 4.0));
     ui.horizontal(|ui| {
         let ok = ui
-            .add_sized([button_width, height], egui::Button::new(ok).wrap())
+            .add_sized(
+                [button_width, height],
+                super::dialog_focus::Button::new(ok).wrap(),
+            )
             .clicked();
         let cancel = ui
-            .add_sized([button_width, height], egui::Button::new(cancel).wrap())
+            .add_sized(
+                [button_width, height],
+                super::dialog_focus::Button::new(cancel).wrap(),
+            )
             .clicked();
         (ok, cancel)
     })
@@ -948,8 +955,7 @@ impl App {
         } else {
             None
         };
-        let nested_settings_popup =
-            matches!(dialog.kind, DialogKind::Settings(_)) && egui::Popup::is_any_open(ctx);
+        let nested_popup = egui::Popup::is_any_open(ctx);
         let (enter, escape) = if waiting {
             (false, false)
         } else {
@@ -991,7 +997,7 @@ impl App {
                 ctx.data_mut(|d| d.insert_temp(tab_id, (focused, pass)));
             }
         }
-        set_dialog_char(ctx, !waiting && !nested_settings_popup);
+        set_dialog_char(ctx, !waiting && !nested_popup);
         // Preferences are singleton dialogs. Reuse their egui identity so
         // each open does not retain a new set of scroll, edit and area state.
         let settings_dialog = matches!(dialog.kind, DialogKind::Settings(_));
@@ -1025,7 +1031,34 @@ impl App {
         } else {
             super::movable_modal(ctx, modal_id)
         };
+        let auto_default = matches!(
+            dialog.kind,
+            DialogKind::ArchiveCreate(_)
+                | DialogKind::FileConflict(_)
+                | DialogKind::Choice(_)
+                | DialogKind::Split(_)
+                | DialogKind::Join(_)
+                | DialogKind::Attributes(_)
+                | DialogKind::DeleteConfirm { .. }
+                | DialogKind::DeleteWarning { .. }
+                | DialogKind::ListExport(_)
+                | DialogKind::Credentials { .. }
+                | DialogKind::Prompt { .. }
+                | DialogKind::Rename { .. }
+                | DialogKind::RemotePermissions(_)
+                | DialogKind::FunctionKeyEdit(_)
+                | DialogKind::Checksum(_)
+        );
         modal.show(ctx, |ui| {
+            let owns_enter =
+                super::dialog_focus::begin(ui, modal_id, !waiting, first_frame, auto_default);
+            // Shift+Enter in the FTP permissions dialog is an explicit
+            // Apply-All shortcut. The newly focused OK must not swallow it.
+            let permission_apply_all = enter && shift && !nested_popup && matches!(dialog.kind,DialogKind::RemotePermissions(_));
+            if permission_apply_all {
+                ctx.input_mut(|i|i.events.retain(|e|!matches!(e,egui::Event::Key{key:egui::Key::Enter,pressed:true,modifiers,..} if modifiers.shift)));
+            }
+            let enter = enter && !owns_enter;
             let title_row = super::modal_title_start(ui, &title);
             match &mut dialog.kind {
                 DialogKind::Prompt {
@@ -1060,7 +1093,10 @@ impl App {
                                             .show(ui, |ui| {
                                                 for item in items {
                                                     if ui
-                                                        .add(egui::Button::new(item).wrap())
+                                                        .add(
+                                                            super::dialog_focus::Button::new(item)
+                                                                .wrap(),
+                                                        )
                                                         .clicked()
                                                     {
                                                         *value = item.clone();
@@ -1123,7 +1159,7 @@ impl App {
                                 |ui| {
                                     ui.menu_button("▼", |ui| {
                                         for item in items {
-                                            if ui.button(item).clicked() {
+                                            if ui.dialog_button(item).clicked() {
                                                 *value = item.clone();
                                                 ui.close();
                                             }
@@ -1139,7 +1175,7 @@ impl App {
                         if ui
                             .put(
                                 at(265.0, 95.0, 79.0, 25.0),
-                                egui::Button::new(get_text_buttons.0.as_str()),
+                                super::dialog_focus::Button::new(get_text_buttons.0.as_str()),
                             )
                             .clicked()
                         {
@@ -1148,13 +1184,13 @@ impl App {
                         if ui
                             .put(
                                 at(351.0, 95.0, 79.0, 25.0),
-                                egui::Button::new(get_text_buttons.1.as_str()),
+                                super::dialog_focus::Button::new(get_text_buttons.1.as_str()),
                             )
                             .clicked()
                         {
                             outcome = Outcome::Cancel;
                         }
-                        if enter {
+                        if enter && matches!(outcome, Outcome::None) {
                             outcome = Outcome::Ok;
                         }
                     }
@@ -1248,18 +1284,24 @@ impl App {
                             .language_pack
                             .text("formRename.Caption.btnCancel", "Cancel");
                         if ui
-                            .put(at(270.0, 100.0, 75.0, 25.0), egui::Button::new(ok_label))
+                            .put(
+                                at(270.0, 100.0, 75.0, 25.0),
+                                super::dialog_focus::Button::new(ok_label),
+                            )
                             .clicked()
                         {
                             outcome = Outcome::Ok;
                         }
                         if ui
-                            .put(at(357.0, 99.0, 75.0, 25.0), egui::Button::new(cancel_label))
+                            .put(
+                                at(357.0, 99.0, 75.0, 25.0),
+                                super::dialog_focus::Button::new(cancel_label),
+                            )
                             .clicked()
                         {
                             outcome = Outcome::Cancel;
                         }
-                        if enter {
+                        if enter && matches!(outcome, Outcome::None) {
                             outcome = Outcome::Ok;
                         }
                     }
@@ -1484,7 +1526,9 @@ impl App {
                         if ui
                             .add_sized(
                                 [82.0, 28.0],
-                                egui::Button::new(self.language_pack.text("RES.CANCEL", "Cancel")),
+                                super::dialog_focus::Button::new(
+                                    self.language_pack.text("RES.CANCEL", "Cancel"),
+                                ),
                             )
                             .clicked()
                         {
@@ -1493,14 +1537,17 @@ impl App {
                         if ui
                             .add_sized(
                                 [82.0, 28.0],
-                                egui::Button::new(self.language_pack.text("RES.OK", "OK")),
+                                super::dialog_focus::Button::new(
+                                    self.language_pack.text("RES.OK", "OK"),
+                                )
+                                .preferred(),
                             )
                             .clicked()
                         {
                             outcome = Outcome::Ok;
                         }
                     });
-                    if enter {
+                    if enter && matches!(outcome, Outcome::None) {
                         outcome = Outcome::Ok;
                     }
                 }
@@ -1548,7 +1595,7 @@ impl App {
                         form,
                         &self.language_pack,
                         enter && !shift,
-                        enter && shift,
+                        permission_apply_all,
                         escape,
                     ) {
                         permission_result = Some(choice.map(|action| (action, form.mode())));
@@ -1700,7 +1747,7 @@ impl App {
                     {
                         outcome = Outcome::Choice(choice);
                     }
-                    if enter {
+                    if enter && matches!(outcome, Outcome::None) {
                         outcome = Outcome::Choice(0);
                     }
                 }
@@ -1976,6 +2023,7 @@ impl App {
                                 egui::Checkbox::new(&mut checked, label)
                                     .indeterminate(state.is_none()),
                             );
+                            super::dialog_focus::option(&response);
                             // Original TfChangeAttr: chkArchive (tab order 0) has the focus when the window opens, so Space toggles it and Tab moves on.
                             if first_frame && index == 0 {
                                 response.request_focus();
@@ -2186,6 +2234,7 @@ impl App {
             if super::modal_title_finish(ui, modal_id, title_row) {
                 outcome = Outcome::Cancel;
             }
+            super::dialog_focus::finish(ui);
         });
         self.original_dialogs.push(taken);
         if waiting {
@@ -2248,7 +2297,7 @@ impl App {
         // The folder tree window handles Esc itself (cancels scanning if a scan is in progress).
         // Original TfDelConfirm has no button with Cancel = True (DFM btnAll/btnYes/btnNo), so Esc does nothing there.
         let escape = escape
-            && !nested_settings_popup
+            && !nested_popup
             && !self.original_dialogs.last().is_some_and(|d| {
                 matches!(
                     d.kind,
@@ -2634,7 +2683,7 @@ pub(super) fn vcl_button(
     caption: &str,
 ) -> (egui::Response, bool) {
     let (job, access) = access_job(ui, caption);
-    let response = put_enabled(ui, rect, enabled, egui::Button::new(job));
+    let response = put_enabled(ui, rect, enabled, super::dialog_focus::Button::new(job));
     let pressed =
         response.clicked() || (enabled && ui.is_enabled() && take_dialog_char(ui.ctx(), access));
     (response, pressed)
@@ -2708,11 +2757,15 @@ pub(super) fn responsive_scroll_form<R>(
         let (mut job, access) = access_job(&child, label);
         job.wrap.max_width = (rect.width() - 2.0 * child.spacing().button_padding.x - 2.0).max(1.0);
         job.wrap.break_anywhere = true;
-        if child
-            .add_sized(rect.size(), egui::Button::new(job).wrap())
-            .clicked()
-            || (child.is_enabled() && take_dialog_char(child.ctx(), access))
-        {
+        let response = child.add_sized(rect.size(), super::dialog_focus::Button::new(job).wrap());
+        if i == if matches!(id, "attributes-responsive" | "ftp-permission-responsive") {
+            2
+        } else {
+            0
+        } {
+            super::dialog_focus::prefer(&response);
+        }
+        if response.clicked() || (child.is_enabled() && take_dialog_char(child.ctx(), access)) {
             choice = Some(i);
         }
     }
@@ -2748,7 +2801,8 @@ pub(super) fn flowing_button(ui: &mut egui::Ui, caption: &str) -> bool {
     job.wrap.max_width =
         (ui.available_width() - 2.0 * ui.spacing().button_padding.x - 4.0).max(1.0);
     job.wrap.break_anywhere = true;
-    ui.add(egui::Button::new(job).wrap()).clicked()
+    ui.add(super::dialog_focus::Button::new(job).wrap())
+        .clicked()
         || (ui.is_enabled() && take_dialog_char(ui.ctx(), access))
 }
 
@@ -2761,7 +2815,12 @@ pub(super) fn vcl_wrapped_button(
     let (mut job, access) = access_job(ui, caption);
     job.wrap.max_width = (rect.width() - 2.0 * ui.spacing().button_padding.x - 2.0).max(1.0);
     job.wrap.break_anywhere = true;
-    let response = put_enabled(ui, rect, enabled, egui::Button::new(job).wrap());
+    let response = put_enabled(
+        ui,
+        rect,
+        enabled,
+        super::dialog_focus::Button::new(job).wrap(),
+    );
     let pressed =
         response.clicked() || (enabled && ui.is_enabled() && take_dialog_char(ui.ctx(), access));
     (response, pressed)

@@ -9,6 +9,7 @@
 //! - Copy to the other pane (FUN_0042d518·FUN_0042d910): local→FTP uploads, FTP→local downloads (no destination prompt).
 //! - New folder in an FTP pane (miNewFolderClick 0x432378 → FUN_0045d0b4), rename (miRenameClick 0x4351cc → TfRename, FUN_0045d214),
 //!   delete (miDeleteClick 0x431c04 → FUN_0042c734: always a delete confirmation (no recycle bin) → FUN_0045de18).
+use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DeleteWarningChoice, DeleteWarningMode, DialogKind, DialogResult};
 use super::remote_window::{
     PermissionAction, PermissionForm, SiteProfile, load_sites, parent_path, prepare_host,
@@ -1289,7 +1290,7 @@ pub(super) fn ftp_quick_ui(
                     address_changed = host.changed();
                     ui.menu_button("▼", |ui| {
                         for host in &form.recent_hosts {
-                            if ui.button(host).clicked() {
+                            if ui.dialog_button(host).clicked() {
                                 form.host = host.clone();
                                 address_changed = true;
                                 ui.close();
@@ -1396,7 +1397,7 @@ pub(super) fn ftp_quick_ui(
             |ui| {
                 ui.menu_button("▼", |ui| {
                     for host in form.recent_hosts.clone() {
-                        if ui.button(&host).clicked() {
+                        if ui.dialog_button(&host).clicked() {
                             form.host = host;
                             address_changed = true;
                             ui.close();
@@ -3340,7 +3341,7 @@ impl App {
             ui,
             at(1.0, 0.0, 75.0, 21.0),
             transferring,
-            egui::Button::new(pause),
+            super::dialog_focus::Button::new(pause),
         )
         .clicked()
         {
@@ -3350,7 +3351,7 @@ impl App {
             ui,
             at(78.0, 0.0, 75.0, 21.0),
             transferring,
-            egui::Button::new(
+            super::dialog_focus::Button::new(
                 self.language_pack
                     .text("formMain.Caption.btnFTPAbort", "Abort"),
             ),
@@ -3409,7 +3410,7 @@ impl App {
         if ui
             .put(
                 at(right - 46.0, 0.0, 19.0, 19.0),
-                egui::Button::new(">>").frame(false),
+                super::dialog_focus::Button::new(">>").frame(false),
             )
             .clicked()
         {

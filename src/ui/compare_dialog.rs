@@ -525,7 +525,7 @@ pub(super) fn comparison_ui(
             "Synchronize selected",
         );
         if ui
-            .add_sized([116.0, 26.0], egui::Button::new(close))
+            .add_sized([116.0, 26.0], super::dialog_focus::Button::new(close))
             .clicked()
         {
             action = Some(ComparisonAction::Commit);
@@ -533,7 +533,9 @@ pub(super) fn comparison_ui(
         if ui
             .add_sized(
                 [84.0, 26.0],
-                egui::Button::new(language.text("formSyncPreview.Caption.btnSave", "Save Result")),
+                super::dialog_focus::Button::new(
+                    language.text("formSyncPreview.Caption.btnSave", "Save Result"),
+                ),
             )
             .clicked()
         {
@@ -542,7 +544,11 @@ pub(super) fn comparison_ui(
         if ui
             .add_sized(
                 [84.0, 26.0],
-                egui::Button::new(t("NDR.UI_COMPARE_CLEAR_ALL", "모두 해제", "Clear all")),
+                super::dialog_focus::Button::new(t(
+                    "NDR.UI_COMPARE_CLEAR_ALL",
+                    "모두 해제",
+                    "Clear all",
+                )),
             )
             .clicked()
         {
@@ -551,7 +557,11 @@ pub(super) fn comparison_ui(
         if ui
             .add_sized(
                 [84.0, 26.0],
-                egui::Button::new(t("NDR.UI_COMPARE_SELECT_ALL", "모두 선택", "Select all")),
+                super::dialog_focus::Button::new(t(
+                    "NDR.UI_COMPARE_SELECT_ALL",
+                    "모두 선택",
+                    "Select all",
+                )),
             )
             .clicked()
         {
@@ -1245,7 +1255,7 @@ impl App {
                 if ui
                     .add_enabled(
                         !stopping,
-                        egui::Button::new(label).min_size(egui::vec2(88.0, 26.0)),
+                        super::dialog_focus::Button::new(label).min_size(egui::vec2(88.0, 26.0)),
                     )
                     .clicked()
                 {

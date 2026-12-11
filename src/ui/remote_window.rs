@@ -5,6 +5,7 @@
 //! Transfers use a progress window (pause/resume, details/brief, abort). Closing the window disconnects, and if something was downloaded the opening pane moves to that local folder.
 //! Difference (HANDOFF): transfers use the Rust remote module (download to a temp name then rename, name checks), and the progress bar is indeterminate when the file size is unknown.
 //! FTP remote commands send only the Rust safe control command list. An English UI shows all window text in English (C# is partly Korean).
+use super::dialog_focus::ButtonUi as _;
 use super::grid::{self, Column, GridState, GridView};
 use super::original_dialogs::{DeleteWarningChoice, DeleteWarningMode, DialogKind, DialogResult};
 use super::*;
@@ -770,7 +771,7 @@ pub(super) fn remote_ui(
             if !form.recent_hosts.is_empty() {
                 ui.menu_button("▼", |ui| {
                     for host in form.recent_hosts.clone() {
-                        if ui.button(&host).clicked() {
+                        if ui.dialog_button(&host).clicked() {
                             form.host = host;
                             ui.close();
                         }
@@ -800,14 +801,17 @@ pub(super) fn remote_ui(
             if ui
                 .add_enabled(
                     form.busy != Some(Busy::Connecting),
-                    egui::Button::new(&labels.connect),
+                    super::dialog_focus::Button::new(&labels.connect),
                 )
                 .clicked()
             {
                 action = Some(RemoteAction::Connect);
             }
             if ui
-                .add_enabled(form.connected, egui::Button::new(&labels.disconnect))
+                .add_enabled(
+                    form.connected,
+                    super::dialog_focus::Button::new(&labels.disconnect),
+                )
                 .clicked()
             {
                 action = Some(RemoteAction::Disconnect);
@@ -833,21 +837,21 @@ pub(super) fn remote_ui(
                     .is_some_and(|i| i + 1 < form.local_history.len())
                     && !form.local_loading;
                 if ui
-                    .add_enabled(back, egui::Button::new("←"))
+                    .add_enabled(back, super::dialog_focus::Button::new("←"))
                     .on_hover_text(&labels.back)
                     .clicked()
                 {
                     action = Some(RemoteAction::LocalBack);
                 }
                 if ui
-                    .add_enabled(forward, egui::Button::new("→"))
+                    .add_enabled(forward, super::dialog_focus::Button::new("→"))
                     .on_hover_text(&labels.forward)
                     .clicked()
                 {
                     action = Some(RemoteAction::LocalForward);
                 }
                 if ui
-                    .button("↑")
+                    .dialog_button("↑")
                     .on_hover_text(language.text("RES.FUNC_GOTOPARENT", "Parent folder"))
                     .clicked()
                 {
@@ -862,11 +866,14 @@ pub(super) fn remote_ui(
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     action = Some(RemoteAction::LocalGo);
                 }
-                if ui.button(language.text("NDR.NET_GO", "Go")).clicked() {
+                if ui
+                    .dialog_button(language.text("NDR.NET_GO", "Go"))
+                    .clicked()
+                {
                     action = Some(RemoteAction::LocalGo);
                 }
                 if ui
-                    .button("↻")
+                    .dialog_button("↻")
                     .on_hover_text(
                         language.text("NDR.NET_REFRESH_LOCAL_FOLDER", "Refresh local folder"),
                     )
@@ -887,10 +894,10 @@ pub(super) fn remote_ui(
             egui::vec2(half, 26.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                if ui.button("←").clicked() {
+                if ui.dialog_button("←").clicked() {
                     action = Some(RemoteAction::RemoteBack);
                 }
-                if ui.button("↑").clicked() {
+                if ui.dialog_button("↑").clicked() {
                     action = Some(RemoteAction::RemoteUp);
                 }
                 let response = ui
@@ -902,11 +909,14 @@ pub(super) fn remote_ui(
                 if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     action = Some(RemoteAction::RemoteGo);
                 }
-                if ui.button(language.text("NDR.NET_GO", "Go")).clicked() {
+                if ui
+                    .dialog_button(language.text("NDR.NET_GO", "Go"))
+                    .clicked()
+                {
                     action = Some(RemoteAction::RemoteGo);
                 }
                 if ui
-                    .button("↻")
+                    .dialog_button("↻")
                     .on_hover_text(
                         language.text("NDR.NET_REFRESH_REMOTE_FOLDER", "Refresh remote folder"),
                     )
@@ -979,7 +989,7 @@ pub(super) fn remote_ui(
     let menu = move |ui: &mut egui::Ui| -> Option<usize> {
         menu_labels
             .iter()
-            .position(|label| ui.button(label).clicked())
+            .position(|label| ui.dialog_button(label).clicked())
     };
     ui.horizontal_top(|ui| {
         ui.allocate_ui(egui::vec2(half, height + 26.0), |ui| {
@@ -1041,8 +1051,11 @@ pub(super) fn remote_ui(
                         };
                         // egui Image fits the whole strip ratio before applying uv, squashing the cell, so the cell (16x16) is painted directly over the button frame.
                         let response = match texture {
-                            Some(_) => ui.put(rect, egui::Button::new("").min_size(rect.size())),
-                            None => ui.put(rect, egui::Button::new(glyph)),
+                            Some(_) => ui.put(
+                                rect,
+                                super::dialog_focus::Button::new("").min_size(rect.size()),
+                            ),
+                            None => ui.put(rect, super::dialog_focus::Button::new(glyph)),
                         };
                         if let Some(texture) = texture {
                             let uv = egui::Rect::from_min_max(
@@ -1156,21 +1169,21 @@ pub(super) fn remote_ui(
         ui.label(RichText::new(&form.status).weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .button(language.text("formCleanup.Caption.btnClose", "Close"))
+                .dialog_button(language.text("formCleanup.Caption.btnClose", "Close"))
                 .clicked()
             {
                 action = Some(RemoteAction::Close);
             }
             if ui
-                .button(language.text("NDR.NET_UPLOAD_FOLDER", "Upload folder…"))
+                .dialog_button(language.text("NDR.NET_UPLOAD_FOLDER", "Upload folder…"))
                 .clicked()
             {
                 action = Some(RemoteAction::UploadFolder);
             }
-            if ui.button(&labels.upload).clicked() {
+            if ui.dialog_button(&labels.upload).clicked() {
                 action = Some(RemoteAction::Upload);
             }
-            if ui.button(&labels.download).clicked() {
+            if ui.dialog_button(&labels.download).clicked() {
                 action = Some(RemoteAction::Download);
             }
         });
@@ -1325,7 +1338,7 @@ pub(super) fn transfer_ui(ui: &mut egui::Ui, form: &mut TransferForm) -> Option<
         if ui
             .add_enabled(
                 !form.cancelling,
-                egui::Button::new(language.text("NDR.NET_ABORT", "Abort"))
+                super::dialog_focus::Button::new(language.text("NDR.NET_ABORT", "Abort"))
                     .min_size(egui::vec2(88.0, 26.0)),
             )
             .clicked()
@@ -1338,7 +1351,7 @@ pub(super) fn transfer_ui(ui: &mut egui::Ui, form: &mut TransferForm) -> Option<
             language.text("NDR.NET_MORE_DETAILS", "More details")
         };
         if ui
-            .add(egui::Button::new(details).min_size(egui::vec2(88.0, 26.0)))
+            .add(super::dialog_focus::Button::new(details).min_size(egui::vec2(88.0, 26.0)))
             .clicked()
         {
             action = Some(TransferAction::Details);
@@ -1351,7 +1364,7 @@ pub(super) fn transfer_ui(ui: &mut egui::Ui, form: &mut TransferForm) -> Option<
         if ui
             .add_enabled(
                 !form.cancelling,
-                egui::Button::new(pause).min_size(egui::vec2(88.0, 26.0)),
+                super::dialog_focus::Button::new(pause).min_size(egui::vec2(88.0, 26.0)),
             )
             .clicked()
         {
@@ -1680,8 +1693,11 @@ pub(super) fn permission_ui(
         };
         let response = ui.put(
             at(left, 207.0, button_width, 25.0),
-            egui::Button::new(text(key, fallback)),
+            super::dialog_focus::Button::new(text(key, fallback)),
         );
+        if key == "Caption.btnOk" {
+            super::dialog_focus::prefer(&response);
+        }
         let response = if key == "Caption.btnAll" {
             response.on_hover_text("Shift+Enter")
         } else {

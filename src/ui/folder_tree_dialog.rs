@@ -5721,8 +5721,10 @@ pub(super) fn folder_tree_ui(
                 .add_enabled_ui(full_tree_input, |ui| {
                     ui.put(
                         button_rect,
-                        egui::Button::new(RichText::new(&caption).font(menu_font.clone()))
-                            .truncate(),
+                        super::dialog_focus::Button::new(
+                            RichText::new(&caption).font(menu_font.clone()),
+                        )
+                        .truncate(),
                     )
                 })
                 .inner
@@ -5831,7 +5833,8 @@ pub(super) fn folder_tree_ui(
                                     );
                                     let response = ui.add_enabled(
                                         tree_command_enabled(form, "level1"),
-                                        egui::Button::new(label).shortcut_text(format!("Alt+{n}")),
+                                        super::dialog_focus::Button::new(label)
+                                            .shortcut_text(format!("Alt+{n}")),
                                     );
                                     levels.item(
                                         &response,
@@ -6056,7 +6059,10 @@ pub(super) fn folder_tree_ui(
                 } else {
                     at(w - 2.0 * bw - 6.0, 26.0, bw, 22.0)
                 },
-                egui::Button::new(RichText::new(&actions[0]).font(action_font.clone())).truncate(),
+                super::dialog_focus::Button::new(
+                    RichText::new(&actions[0]).font(action_font.clone()),
+                )
+                .truncate(),
             )
         })
         .inner
@@ -6070,7 +6076,8 @@ pub(super) fn folder_tree_ui(
                 } else {
                     at(w - bw, 26.0, bw, 22.0)
                 },
-                egui::Button::new(RichText::new(&actions[1]).font(action_font)).truncate(),
+                super::dialog_focus::Button::new(RichText::new(&actions[1]).font(action_font))
+                    .truncate(),
             )
         })
         .inner
@@ -6388,7 +6395,7 @@ pub(super) fn folder_tree_ui(
             .intersects(button);
         if ui
             .add_enabled_ui(input && !search_covers_button, |ui| {
-                ui.put(button, egui::Button::new(caption))
+                ui.put(button, super::dialog_focus::Button::new(caption))
             })
             .inner
             .clicked()
@@ -6471,7 +6478,7 @@ pub(super) fn folder_tree_ui(
                     body.min + egui::vec2((sw - cancel_width) / 2.0, 70.0),
                     egui::vec2(cancel_width, 25.0),
                 ),
-                egui::Button::new(cancel_caption),
+                super::dialog_focus::Button::new(cancel_caption),
             )
             .clicked()
         {
@@ -6531,7 +6538,7 @@ pub(super) fn folder_tree_ui(
                     ui.set_min_width(220.0_f32.min(w - 12.0));
                     ui.set_max_width((w - 12.0).min(420.0));
                     if form.favorites.is_empty() {
-                        ui.add_enabled(false, egui::Button::new("-"));
+                        ui.add_enabled(false, super::dialog_focus::Button::new("-"));
                     }
                     egui::ScrollArea::vertical()
                         .max_height((h - 60.0).max(48.0))
@@ -6545,9 +6552,11 @@ pub(super) fn folder_tree_ui(
                                     format!("Shift+Ctrl+F{}", slot - 9)
                                 };
                                 let response = ui.add(
-                                    egui::Button::new(super::favorites_dialog::access_key(name).0)
-                                        .shortcut_text(gesture)
-                                        .wrap(),
+                                    super::dialog_focus::Button::new(
+                                        super::favorites_dialog::access_key(name).0,
+                                    )
+                                    .shortcut_text(gesture)
+                                    .wrap(),
                                 );
                                 choices.item(&response, (*slot, path.as_str()), response.clicked());
                             }
@@ -6646,7 +6655,7 @@ pub(super) fn folder_tree_ui(
         let mut run = ui
             .put(
                 put(sw - search_bw - 8.0, 6.0, search_bw, search_bh),
-                egui::Button::new(search_label).wrap(),
+                super::dialog_focus::Button::new(search_label).wrap(),
             )
             .clicked();
         // cbSearchKeyPress 0x4523bc: Enter = search. cbSearchKeyDown 0x452bcc: ↓ = move to the list.

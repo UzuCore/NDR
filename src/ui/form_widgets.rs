@@ -106,6 +106,7 @@ fn paint_option(
         egui::WidgetType::Checkbox
     };
     r.widget_info(|| egui::WidgetInfo::selected(kind, ui.is_enabled(), checked, title));
+    super::dialog_focus::option(&r);
     let a = accent(ui);
     let fg = muted_ink(ui);
     let enabled = ui.is_enabled();

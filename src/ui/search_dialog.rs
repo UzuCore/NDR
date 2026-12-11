@@ -1,6 +1,7 @@
 //! C# SearchWindow + SearchAsync (find files and folders): search location list (presets, browse, add, up/down/remove, save), name history,
 //! category, extension, content, size range, date range, date basis, options. Results become the active pane list like C# (F5 returns to the original list).
 //! Rules are ndr::tools::search_advanced. Difference: dates are typed as "yyyy-MM-dd" text instead of a calendar.
+use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::tools_dialog::network_share_code;
 use super::*;
@@ -412,15 +413,26 @@ fn responsive_search_ui(
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add(
-                                egui::Button::new(t("Caption.btnBrowse", "Browse…", "찾아보기…"))
-                                    .wrap(),
+                                super::dialog_focus::Button::new(t(
+                                    "Caption.btnBrowse",
+                                    "Browse…",
+                                    "찾아보기…",
+                                ))
+                                .wrap(),
                             )
                             .clicked()
                         {
                             *action = Some(SearchAction::Browse);
                         }
                         if ui
-                            .add(egui::Button::new(t("Caption.btnAdd", "Add", "추가")).wrap())
+                            .add(
+                                super::dialog_focus::Button::new(t(
+                                    "Caption.btnAdd",
+                                    "Add",
+                                    "추가",
+                                ))
+                                .wrap(),
+                            )
                             .clicked()
                         {
                             *action = Some(SearchAction::Add);
@@ -483,7 +495,10 @@ fn responsive_search_ui(
                                 SearchAction::SaveLocations,
                             ),
                         ] {
-                            if ui.add(egui::Button::new(label).wrap()).clicked() {
+                            if ui
+                                .add(super::dialog_focus::Button::new(label).wrap())
+                                .clicked()
+                            {
                                 *action = Some(value);
                             }
                         }
@@ -496,14 +511,15 @@ fn responsive_search_ui(
                         } else {
                             (ui.available_width() - 34.0).max(40.0)
                         };
-                        ui.add_sized(
+                        let response = ui.add_sized(
                             [w, 23.0],
                             super::form_widgets::text_edit(&mut form.patterns),
                         );
+                        super::dialog_focus::prefer_input(&response);
                         if !form.history.is_empty() {
                             ui.menu_button("▼", |ui| {
                                 for item in form.history.clone() {
-                                    if ui.button(&item).clicked() {
+                                    if ui.dialog_button(&item).clicked() {
                                         form.patterns = item;
                                         ui.close();
                                     }

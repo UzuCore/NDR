@@ -487,10 +487,11 @@ fn compact_conflict_ui(
                 }
             });
     });
-    ui.put(
+    let apply_all = ui.put(
         at(6.0, body_height + 3.0, width - 12.0, ch),
         egui::Checkbox::new(&mut form.apply_all, check_job),
     );
+    super::dialog_focus::auxiliary(&apply_all);
     if ui.is_enabled() && take_dialog_char(ui.ctx(), access) {
         form.apply_all = !form.apply_all;
     }
@@ -500,12 +501,19 @@ fn compact_conflict_ui(
         for col in 0..columns {
             let i = row * columns + col;
             if let Some(&(button, enabled)) = buttons.get(i) {
-                let (_, pressed) = vcl_wrapped_button(
+                let (response, pressed) = vcl_wrapped_button(
                     ui,
                     at(6.0 + col as f32 * (bw + 6.0), y, bw, height),
                     enabled,
                     &labels[i],
                 );
+                if buttons
+                    .iter()
+                    .find(|(_, enabled)| *enabled)
+                    .is_some_and(|(b, _)| *b == button)
+                {
+                    super::dialog_focus::prefer(&response);
+                }
                 if pressed && chosen.is_none() {
                     chosen = Some(button.choice());
                 }
@@ -711,13 +719,21 @@ pub(super) fn conflict_ui(
             .raw(&format!("formFileExists.{key}"))
             .unwrap_or_else(|| fallback.to_owned())
     };
-    super::original_dialogs::access_checkbox(
+    let (apply_all, access) = super::form_widgets::mnemonic_option(
         ui,
         at(20.0, 221.0, 390.0, 17.0),
-        &mut form.apply_all,
         &raw("Caption.chkApplyAll", "&Apply to all"),
+        form.apply_all,
+        false,
     );
+    super::dialog_focus::auxiliary(&apply_all);
+    if apply_all.clicked()
+        || (ui.is_enabled() && super::original_dialogs::take_dialog_char(ui.ctx(), access))
+    {
+        form.apply_all = !form.apply_all;
+    }
     let mut chosen = None;
+    let mut preferred = false;
     for (button, enabled) in conflict_buttons(form) {
         // Original FUN_00422314: for a folder conflict the overwrite button text is MERGE_FOLDER ("폴더 합치기(&G)").
         let label = conflict_button_label(form, language, button);
@@ -727,6 +743,10 @@ pub(super) fn conflict_ui(
             enabled,
             &label,
         );
+        if enabled && !preferred {
+            super::dialog_focus::prefer(&response);
+            preferred = true;
+        }
         response.on_hover_text(super::favorites_dialog::access_key(&label).0);
         if pressed && chosen.is_none() {
             chosen = Some(button.choice());
@@ -1102,7 +1122,10 @@ impl App {
                         ui.label(egui::RichText::new(&count).weak().small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!covered, egui::Button::new(&cancel_text))
+                                .add_enabled(
+                                    !covered,
+                                    super::dialog_focus::Button::new(&cancel_text),
+                                )
                                 .clicked()
                             {
                                 cancel = true;
@@ -1613,7 +1636,7 @@ impl App {
                 ui,
                 at(355.0, 90.0, 78.0, 25.0),
                 true,
-                egui::Button::new(&cancel_label),
+                super::dialog_focus::Button::new(&cancel_label),
             )
             .clicked()
             {
@@ -1821,7 +1844,7 @@ impl App {
                             ui,
                             at(355.0, 90.0, 78.0, 25.0),
                             true,
-                            egui::Button::new(&cancel_label),
+                            super::dialog_focus::Button::new(&cancel_label),
                         )
                         .clicked()
                         {

@@ -1,4 +1,5 @@
 //! Structured export preview and asynchronous atomic save.
+use super::dialog_focus::ButtonUi as _;
 use super::grid::{self, Column, GridState, GridView};
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
@@ -248,7 +249,10 @@ fn body(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let caption = text(language, "Caption.btnEdit", "Edit");
             if ui
-                .add_enabled(form.grid.cursor.is_some(), egui::Button::new(caption))
+                .add_enabled(
+                    form.grid.cursor.is_some(),
+                    super::dialog_focus::Button::new(caption),
+                )
                 .clicked()
             {
                 edit = form.grid.cursor;
@@ -332,7 +336,7 @@ fn body(
                         }
                     });
                 if ui
-                    .button(language.text("formGetText.Caption.btnOk", "OK"))
+                    .dialog_button(language.text("formGetText.Caption.btnOk", "OK"))
                     .clicked()
                 {
                     form.edit_row = None;
@@ -450,14 +454,16 @@ pub(super) fn list_export_ui(
             ),
             egui::vec2(button_width, button_height),
         );
-        if super::original_dialogs::vcl_wrapped_button(
+        let (response, pressed) = super::original_dialogs::vcl_wrapped_button(
             &mut buttons,
             rect,
             i != 0 || !form.rows.is_empty(),
             label,
-        )
-        .1
-        {
+        );
+        if i == 0 {
+            super::dialog_focus::prefer(&response);
+        }
+        if pressed {
             choice = Some(i);
         }
     }

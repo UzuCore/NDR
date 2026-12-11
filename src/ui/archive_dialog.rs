@@ -4,6 +4,7 @@
 //! cannot create, such as RAR and ARJ, cannot be chosen. The name field takes a name only; the archive is always created in the current pane folder.
 //! Difference (HANDOFF): C# writes "built-in" ZIP/7Z/TAR with SharpCompress, Rust uses the bundled 7-Zip (same output format). Adding to a multi-volume
 //! ZIP/7Z archive extracts a temporary snapshot and rebuilds the volume set; ordinary archive jobs use a progress window without pause.
+use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
 use ndr::archive;
@@ -287,11 +288,10 @@ fn compact_archive_create_ui(
                         continue;
                     };
                     let (job, access) = access_job_colored(ui, caption, None);
-                    if ui
-                        .add(egui::RadioButton::new(form.format == index, job))
-                        .clicked()
-                        || take_dialog_char(ui.ctx(), access)
-                    {
+                    let response = ui.add(egui::RadioButton::new(form.format == index, job));
+                    let moved =
+                        super::dialog_focus::radio(&response, egui::Id::new("archive-formats"));
+                    if response.clicked() || moved || take_dialog_char(ui.ctx(), access) {
                         picked = index;
                     }
                 }
@@ -321,7 +321,8 @@ fn compact_archive_create_ui(
                 None,
             );
             job.wrap.max_width = (ui.available_width() - 24.0).max(1.0);
-            ui.add(egui::Checkbox::new(&mut form.recursive, job));
+            let response = ui.add(egui::Checkbox::new(&mut form.recursive, job));
+            super::dialog_focus::option(&response);
             if take_dialog_char(ui.ctx(), access) {
                 form.recursive = !form.recursive;
             }
@@ -335,7 +336,7 @@ fn compact_archive_create_ui(
                 );
                 ui.menu_button("▼", |ui| {
                     for label in form.volume_labels.clone() {
-                        if ui.button(&label).clicked() {
+                        if ui.dialog_button(&label).clicked() {
                             form.volume = label;
                             ui.close();
                         }
@@ -473,13 +474,16 @@ pub(super) fn archive_create_ui(
                 );
             }
         }
-        let clicked = put_left(
+        let response = put_left(
             ui,
             at(left, 104.0, width, 17.0),
             egui::RadioButton::new(form.format == index, job),
-        )
-        .clicked();
-        if clicked || super::original_dialogs::take_dialog_char(ui.ctx(), access) {
+        );
+        let moved = super::dialog_focus::radio(&response, egui::Id::new("archive-formats"));
+        if response.clicked()
+            || moved
+            || super::original_dialogs::take_dialog_char(ui.ctx(), access)
+        {
             picked = index;
         }
     }
@@ -531,7 +535,7 @@ pub(super) fn archive_create_ui(
         |ui| {
             ui.menu_button("▼", |ui| {
                 for label in form.volume_labels.clone() {
-                    if ui.button(&label).clicked() {
+                    if ui.dialog_button(&label).clicked() {
                         form.volume = label;
                         ui.close();
                     }
@@ -560,7 +564,7 @@ pub(super) fn archive_create_ui(
     if ui
         .put(
             at(width - 28.0 - 2.0 * button_width, 352.0, button_width, 25.0),
-            egui::Button::new(ok),
+            super::dialog_focus::Button::new(ok).preferred(),
         )
         .clicked()
     {
@@ -569,7 +573,7 @@ pub(super) fn archive_create_ui(
     if ui
         .put(
             at(width - 20.0 - button_width, 352.0, button_width, 25.0),
-            egui::Button::new(cancel),
+            super::dialog_focus::Button::new(cancel),
         )
         .clicked()
     {

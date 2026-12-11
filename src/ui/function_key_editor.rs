@@ -1,6 +1,7 @@
 //! C# FunctionKeyEditorWindow (function keys, 900x560: F1-F12 table with key/name/kind/command/arguments, edit and reset, OK and cancel) and
 //! FunctionKeyEditWindow ("edit function key - Fn", 660x430: name, internal/user command, command, arguments) + FunctionKeyBindingService.Get/InternalCommands.
 //! Internal command names are shown by reverse lookup of language file values (`Language::translate_pair`) like C# TranslateText.
+use super::dialog_focus::ButtonUi as _;
 use super::grid::GridState;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
@@ -455,7 +456,7 @@ pub(super) fn function_key_edit_ui(
                             form.name = form.command.clone();
                         }
                         if ui
-                            .add_sized([34.0, 23.0], egui::Button::new("..."))
+                            .add_sized([34.0, 23.0], super::dialog_focus::Button::new("..."))
                             .clicked()
                         {
                             let title = text("Form.Caption", "Edit Function Key");
@@ -495,7 +496,7 @@ pub(super) fn function_key_edit_ui(
                         );
                         ui.menu_button("...", |ui| {
                             for caption in PARAMETER_MENU {
-                                if ui.button(caption).clicked() {
+                                if ui.dialog_button(caption).clicked() {
                                     let mut state = egui::TextEdit::load_state(ui.ctx(), id)
                                         .unwrap_or_default();
                                     let caret = state
@@ -613,7 +614,10 @@ pub(super) fn function_key_edit_ui(
         // Original btnBrowseClick (0x41fca4): Filter = OD_PROGRAMFILTER, initial name = command text without surrounding quotes. The chosen file goes into cbCommand
         // and its OnChange (cbCommandChange) fills the name field too.
         if ui
-            .put(at(412.0, 85.0, 29.0, 21.0), egui::Button::new("..."))
+            .put(
+                at(412.0, 85.0, 29.0, 21.0),
+                super::dialog_focus::Button::new("..."),
+            )
             .clicked()
         {
             let title = text("Form.Caption", "Edit Function Key");
@@ -654,7 +658,7 @@ pub(super) fn function_key_edit_ui(
             |ui| {
                 ui.menu_button("...", |ui| {
                     for caption in PARAMETER_MENU {
-                        if ui.button(caption).clicked() {
+                        if ui.dialog_button(caption).clicked() {
                             let mut state =
                                 egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
                             let caret = state
@@ -695,7 +699,7 @@ pub(super) fn function_key_edit_ui(
     if ui
         .put(
             at(285.0, 191.0, 75.0, 25.0),
-            egui::Button::new(text("Caption.btnOk", "OK")),
+            super::dialog_focus::Button::new(text("Caption.btnOk", "OK")).preferred(),
         )
         .clicked()
     {
@@ -704,7 +708,7 @@ pub(super) fn function_key_edit_ui(
     if ui
         .put(
             at(366.0, 191.0, 75.0, 25.0),
-            egui::Button::new(text("Caption.btnCancel", "Cancel")),
+            super::dialog_focus::Button::new(text("Caption.btnCancel", "Cancel")),
         )
         .clicked()
     {

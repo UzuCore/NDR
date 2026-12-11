@@ -756,8 +756,10 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
             if ui
                 .add_enabled(
                     !running,
-                    egui::Button::new(language.text("NDR.OP_DISK_BROWSE", "Browse…"))
-                        .min_size(egui::vec2(96.0, 22.0)),
+                    super::dialog_focus::Button::new(
+                        language.text("NDR.OP_DISK_BROWSE", "Browse…"),
+                    )
+                    .min_size(egui::vec2(96.0, 22.0)),
                 )
                 .clicked()
             {
@@ -785,7 +787,7 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
         if ui
             .add_enabled(
                 !running,
-                egui::Button::new(language.text("NDR.OP_DISK_CLOSE", "Close"))
+                super::dialog_focus::Button::new(language.text("NDR.OP_DISK_CLOSE", "Close"))
                     .min_size(egui::vec2(90.0, 26.0)),
             )
             .clicked()
@@ -795,7 +797,7 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
         if ui
             .add_enabled(
                 can_cancel,
-                egui::Button::new(language.text("NDR.OP_DISK_CANCEL", "Cancel"))
+                super::dialog_focus::Button::new(language.text("NDR.OP_DISK_CANCEL", "Cancel"))
                     .min_size(egui::vec2(90.0, 26.0)),
             )
             .clicked()
@@ -805,7 +807,7 @@ pub(super) fn disk_copy_ui(ui: &mut egui::Ui, form: &mut DiskCopyForm) -> Option
         if ui
             .add_enabled(
                 can_start,
-                egui::Button::new(start_label).min_size(egui::vec2(100.0, 26.0)),
+                super::dialog_focus::Button::new(start_label).min_size(egui::vec2(100.0, 26.0)),
             )
             .clicked()
         {

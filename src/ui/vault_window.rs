@@ -4978,7 +4978,7 @@ impl VaultDialog {
         if ui.is_enabled()
             && !close
             && self.created_path.is_none()
-            && (choice == Some(0) || ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            && (choice == Some(0) || super::dialog_focus::default_enter(ui))
         {
             self.authenticate();
         }
@@ -5109,7 +5109,7 @@ impl VaultDialog {
         if ui
             .put(
                 at(265.0 + delta, 215.0 + extra, 79.0, 25.0),
-                egui::Button::new(lang.text("NDRVault.OK", "OK")),
+                super::dialog_focus::Button::new(lang.text("NDRVault.OK", "OK")),
             )
             .clicked()
         {
@@ -5118,7 +5118,7 @@ impl VaultDialog {
         if ui
             .put(
                 at(351.0 + delta, 215.0 + extra, 79.0, 25.0),
-                egui::Button::new(lang.text("NDRVault.Cancel", "Cancel")),
+                super::dialog_focus::Button::new(lang.text("NDRVault.Cancel", "Cancel")),
             )
             .clicked()
         {
@@ -5130,7 +5130,7 @@ impl VaultDialog {
             close = true;
         }
         if ui.is_enabled()
-            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            && super::dialog_focus::default_enter(ui)
             && !close
             && self.created_path.is_none()
         {
@@ -5228,13 +5228,13 @@ impl VaultDialog {
         let submit = ui
             .put(
                 at(265.0 + delta, 145.0 + extra, 79.0, 25.0),
-                egui::Button::new(lang.text("NDRVault.OK", "OK")),
+                super::dialog_focus::Button::new(lang.text("NDRVault.OK", "OK")),
             )
             .clicked();
         if ui
             .put(
                 at(351.0 + delta, 145.0 + extra, 79.0, 25.0),
-                egui::Button::new(lang.text("NDRVault.Cancel", "Cancel")),
+                super::dialog_focus::Button::new(lang.text("NDRVault.Cancel", "Cancel")),
             )
             .clicked()
         {
@@ -5245,10 +5245,7 @@ impl VaultDialog {
         {
             close = true;
         }
-        if ui.is_enabled()
-            && !close
-            && (submit || ui.input(|input| input.key_pressed(egui::Key::Enter)))
-        {
+        if ui.is_enabled() && !close && (submit || super::dialog_focus::default_enter(ui)) {
             self.authenticate();
         }
         close
@@ -5304,6 +5301,7 @@ impl App {
             let id = egui::Id::new("ndr-vault-create-modal");
             super::keep_opaque(ctx, id);
             super::movable_modal(ctx, id).show(ctx, |ui| {
+                super::dialog_focus::begin(ui, id, !covered, dialog.name_select_pending, true);
                 if covered {
                     ui.disable();
                 }
@@ -5315,11 +5313,13 @@ impl App {
                 );
                 close = dialog.draw_create(ui, &self.language_pack);
                 close |= super::modal_title_finish(ui, id, title);
+                super::dialog_focus::finish(ui);
             });
         } else {
             let id = egui::Id::new("ndr-vault-unlock-modal");
             super::keep_opaque(ctx, id);
             super::movable_modal(ctx, id).show(ctx, |ui| {
+                super::dialog_focus::begin(ui, id, !covered, dialog.name_select_pending, true);
                 if covered {
                     ui.disable();
                 }
@@ -5331,6 +5331,7 @@ impl App {
                 );
                 close = dialog.draw_unlock(ui, &self.language_pack);
                 close |= super::modal_title_finish(ui, id, title);
+                super::dialog_focus::finish(ui);
             });
         }
         if let Some(database) = dialog.vault.take() {

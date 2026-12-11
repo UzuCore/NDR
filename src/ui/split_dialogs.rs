@@ -1,4 +1,5 @@
 //! C# SplitFileWindow / JoinFilesWindow and the SplitFileAsync / JoinPartsAsync flows. Rules are in ndr::split.
+use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
 use ndr::msgbox::{MB_ICONEXCLAMATION, MB_OK};
@@ -149,7 +150,7 @@ fn compact_split_ui(
                         .desired_width(field),
                 );
                 if ui
-                    .add_sized([34.0, 23.0], egui::Button::new("..."))
+                    .add_sized([34.0, 23.0], super::dialog_focus::Button::new("..."))
                     .clicked()
                 {
                     let title = format!(
@@ -182,7 +183,7 @@ fn compact_split_ui(
                         .max_height((screen.height() - 65.0).max(48.0))
                         .show(ui, |ui| {
                             for preset in ndr::split::SPLIT_SIZE_PRESETS {
-                                if ui.button(preset).clicked() {
+                                if ui.dialog_button(preset).clicked() {
                                     form.size = preset.into();
                                     ui.close();
                                 }
@@ -316,7 +317,10 @@ fn compact_join_ui(
         super::original_dialogs::select_all(ui, name_id, form.name.chars().count());
     }
     if ui
-        .put(at(width - 38.0, y, 34.0, 23.0), egui::Button::new("..."))
+        .put(
+            at(width - 38.0, y, 34.0, 23.0),
+            super::dialog_focus::Button::new("..."),
+        )
         .clicked()
     {
         if let Some(chosen) = ndr::file_dialogs::open_any_file("", None, "", &[]) {
@@ -423,7 +427,7 @@ fn compact_join_ui(
     let ok = ui
         .put(
             at(4.0, y, confirm_width, confirm_height),
-            egui::Button::new(ok).wrap(),
+            super::dialog_focus::Button::new(ok).wrap(),
         )
         .clicked();
     let cancel = ui
@@ -434,7 +438,7 @@ fn compact_join_ui(
                 confirm_width,
                 confirm_height,
             ),
-            egui::Button::new(cancel).wrap(),
+            super::dialog_focus::Button::new(cancel).wrap(),
         )
         .clicked();
     if cancel {
@@ -532,7 +536,10 @@ pub(super) fn split_ui(
         super::form_widgets::text_edit(&mut form.path).id(path_id),
     );
     if ui
-        .put(at(width - 49.0, 54.0, 41.0, 25.0), egui::Button::new("..."))
+        .put(
+            at(width - 49.0, 54.0, 41.0, 25.0),
+            super::dialog_focus::Button::new("..."),
+        )
         .clicked()
     {
         // Original (0x423b8e): FILESPLIT + SELECTDEST.
@@ -564,7 +571,7 @@ pub(super) fn split_ui(
         |ui| {
             ui.menu_button("▼", |ui| {
                 for preset in ndr::split::SPLIT_SIZE_PRESETS {
-                    if ui.button(preset).clicked() {
+                    if ui.dialog_button(preset).clicked() {
                         form.size = preset.into();
                         ui.close();
                     }
@@ -586,7 +593,7 @@ pub(super) fn split_ui(
     if ui
         .put(
             at(width - 16.0 - 2.0 * button_width, 151.0, button_width, 25.0),
-            egui::Button::new(ok),
+            super::dialog_focus::Button::new(ok).preferred(),
         )
         .clicked()
     {
@@ -595,13 +602,13 @@ pub(super) fn split_ui(
     if ui
         .put(
             at(width - 10.0 - button_width, 151.0, button_width, 25.0),
-            egui::Button::new(cancel),
+            super::dialog_focus::Button::new(cancel),
         )
         .clicked()
     {
         choice = Some(1);
     }
-    if enter {
+    if enter && choice.is_none() {
         choice = Some(0);
     }
     choice
@@ -678,7 +685,10 @@ pub(super) fn join_ui(
         super::original_dialogs::select_all(ui, name_id, form.name.chars().count());
     }
     if ui
-        .put(at(width - 45.0, 20.0, 33.0, 25.0), egui::Button::new("..."))
+        .put(
+            at(width - 45.0, 20.0, 33.0, 25.0),
+            super::dialog_focus::Button::new("..."),
+        )
         .clicked()
     {
         // Original btnBrowseClick (0x423444): the window's OpenDialog (no Title, Filter or InitialDir) with ofAllowMultiSelect and ofFileMustExist turned off
@@ -788,7 +798,7 @@ pub(super) fn join_ui(
                 confirm_width,
                 25.0,
             ),
-            egui::Button::new(ok),
+            super::dialog_focus::Button::new(ok).preferred(),
         )
         .clicked()
     {
@@ -797,13 +807,13 @@ pub(super) fn join_ui(
     if ui
         .put(
             at(width - 15.0 - confirm_width, 313.0, confirm_width, 25.0),
-            egui::Button::new(cancel),
+            super::dialog_focus::Button::new(cancel),
         )
         .clicked()
     {
         choice = Some(1);
     }
-    if enter {
+    if enter && choice.is_none() {
         choice = Some(0);
     }
     choice

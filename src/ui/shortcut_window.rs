@@ -672,7 +672,7 @@ pub(super) fn edit_shortcut_ui(
             let size = [button_width, button_height];
             if ui
                 .add_enabled_ui(validation.ok_enabled, |ui| {
-                    ui.add_sized(size, egui::Button::new(&ok_label).wrap())
+                    ui.add_sized(size, super::dialog_focus::Button::new(&ok_label).wrap())
                 })
                 .inner
                 .clicked()
@@ -680,13 +680,13 @@ pub(super) fn edit_shortcut_ui(
                 choice = Some(0);
             }
             if ui
-                .add_sized(size, egui::Button::new(&cancel_label).wrap())
+                .add_sized(size, super::dialog_focus::Button::new(&cancel_label).wrap())
                 .clicked()
             {
                 choice = Some(1);
             }
             if ui
-                .add_sized(size, egui::Button::new(&remove_label).wrap())
+                .add_sized(size, super::dialog_focus::Button::new(&remove_label).wrap())
                 .clicked()
             {
                 form.text.clear();
@@ -792,7 +792,7 @@ pub(super) fn edit_shortcut_ui(
         let size = [button_width, button_height];
         if ui
             .add_enabled_ui(validation.ok_enabled, |ui| {
-                ui.add_sized(size, egui::Button::new(&ok_label).wrap())
+                ui.add_sized(size, super::dialog_focus::Button::new(&ok_label).wrap())
             })
             .inner
             .clicked()
@@ -800,13 +800,13 @@ pub(super) fn edit_shortcut_ui(
             choice = Some(0);
         }
         if ui
-            .add_sized(size, egui::Button::new(&cancel_label).wrap())
+            .add_sized(size, super::dialog_focus::Button::new(&cancel_label).wrap())
             .clicked()
         {
             choice = Some(1);
         }
         if ui
-            .add_sized(size, egui::Button::new(&remove_label).wrap())
+            .add_sized(size, super::dialog_focus::Button::new(&remove_label).wrap())
             .clicked()
         {
             form.text.clear();

@@ -315,14 +315,17 @@ pub(super) fn checksum_ui(
     if form.files.len() > 1 {
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(form.selected > 0, egui::Button::new("<"))
+                .add_enabled(form.selected > 0, super::dialog_focus::Button::new("<"))
                 .clicked()
             {
                 form.selected -= 1;
             }
             ui.label(format!("{} / {}", form.selected + 1, form.files.len()));
             if ui
-                .add_enabled(form.selected + 1 < form.files.len(), egui::Button::new(">"))
+                .add_enabled(
+                    form.selected + 1 < form.files.len(),
+                    super::dialog_focus::Button::new(">"),
+                )
                 .clicked()
             {
                 form.selected += 1;
@@ -348,7 +351,7 @@ pub(super) fn checksum_ui(
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let button = egui::Button::new(&copy)
+                            let button = super::dialog_focus::Button::new(&copy)
                                 .wrap()
                                 .min_size(egui::vec2(76.0, 24.0));
                             if ui.add_enabled(value.is_some(), button).clicked() {
@@ -383,7 +386,7 @@ pub(super) fn checksum_ui(
     ui.add_space(8.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if ui
-            .add_sized([90.0, 25.0], egui::Button::new(close))
+            .add_sized([90.0, 25.0], super::dialog_focus::Button::new(close))
             .clicked()
         {
             choice = Some(4);
@@ -504,7 +507,7 @@ pub(super) fn credentials_ui(
     if ui
         .put(
             at(width - 30.0 - button_width * 2.0, 105.0, button_width, 25.0),
-            egui::Button::new(ok),
+            super::dialog_focus::Button::new(ok),
         )
         .clicked()
     {
@@ -513,7 +516,7 @@ pub(super) fn credentials_ui(
     if ui
         .put(
             at(width - 22.0 - button_width, 105.0, button_width, 25.0),
-            egui::Button::new(cancel),
+            super::dialog_focus::Button::new(cancel),
         )
         .clicked()
     {

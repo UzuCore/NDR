@@ -309,6 +309,7 @@ impl App {
         let modal_id = egui::Id::new(("ndr-msgbox", serial));
         super::keep_opaque(ctx, modal_id);
         super::movable_modal(ctx, modal_id).show(ctx, |ui| {
+            super::dialog_focus::begin(ui, modal_id, true, !focused, true);
             let font = FontId::proportional(FONT);
             let max_text_width = (screen.width() - 124.0 - extra_width)
                 .max(if program_icon { 96.0 } else { 180.0 })
@@ -495,7 +496,7 @@ impl App {
                 }
                 let response = ui.put(
                     button_rect,
-                    egui::Button::new(job).min_size(vec2(button_width, 25.0)),
+                    super::dialog_focus::Button::new(job).min_size(vec2(button_width, 25.0)),
                 );
                 // TfMsgBox: the first button in TabOrder. In place of MessageBoxW (system): MB_DEFBUTTON1..3.
                 let focus_slot = if system {
@@ -520,6 +521,7 @@ impl App {
             layout.title_shown = has_title;
             layout.line_count = line_count;
             layout.captions = captions.clone();
+            super::dialog_focus::finish(ui);
         });
 
         // Keyboard: Esc is the Cancel button, Enter without focus the Default button, access keys work without Alt (CM_DIALOGCHAR).

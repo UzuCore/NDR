@@ -2,6 +2,7 @@
 //! existing folders only, MaxRecentFileCount entries, removable from the right-click menu), work folders 1-5 (number keys), browse for another folder.
 //! RememberDestination (LastDestination + use count and last use time) and CopyMoveToFolderAsync.
 //! Inside an archive, copy chooses the extraction destination (EXTRACT title) like original FUN_00439bac, and move does nothing.
+use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
 use ndr::msgbox::{IDYES, MB_ICONASTERISK, MB_ICONQUESTION, MB_OK, MB_YESNO};
@@ -767,12 +768,12 @@ pub(super) fn destination_ui_original(
             }
             if let DestinationItem::Recent(recent) = item {
                 super::skin_pane::context_menu(&response, |ui| {
-                    if ui.button(&form.remove_label).clicked() {
+                    if ui.dialog_button(&form.remove_label).clicked() {
                         action = Some(DestinationAction::Remove(recent.clone()));
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(&form.clear_label).clicked() {
+                    if ui.dialog_button(&form.clear_label).clicked() {
                         action = Some(DestinationAction::Clear);
                         ui.close();
                     }
@@ -833,7 +834,9 @@ pub(super) fn destination_ui_original(
     // Original btnTree (4,37 138x25, "&Folder Tree") -> btnTreeClick (FUN_00453de4).
     let browse_rect = at(4.0, 37.0, browse_width, button_height);
     let (job, access) = super::original_dialogs::access_job_colored(ui, &form.browse_label, None);
-    if ui.put(browse_rect, egui::Button::new(job).wrap()).clicked()
+    if ui
+        .put(browse_rect, super::dialog_focus::Button::new(job).wrap())
+        .clicked()
         || super::original_dialogs::take_dialog_char(ui.ctx(), access)
     {
         action = Some(DestinationAction::Browse);
@@ -846,7 +849,7 @@ pub(super) fn destination_ui_original(
                 action_width,
                 button_height,
             ),
-            egui::Button::new(&form.ok_label).wrap(),
+            super::dialog_focus::Button::new(&form.ok_label).wrap(),
         )
         .clicked()
     {
@@ -860,7 +863,7 @@ pub(super) fn destination_ui_original(
                 action_width,
                 button_height,
             ),
-            egui::Button::new(&form.cancel_label).wrap(),
+            super::dialog_focus::Button::new(&form.cancel_label).wrap(),
         )
         .clicked()
     {

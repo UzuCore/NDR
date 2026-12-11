@@ -1002,7 +1002,7 @@ impl App {
                                 let highlighted = popup.highlight == Some(index);
                                 // VCL TMenuItem.Checked: the check mark slot before the text (drawn with two lines instead of a glyph the font may lack).
                                 let text = format!("     {label}");
-                                let button = egui::Button::new(text)
+                                let button = super::dialog_focus::Button::new(text)
                                     .shortcut_text(gesture.as_str())
                                     .frame(false)
                                     .selected(highlighted)

@@ -1289,7 +1289,10 @@ impl App {
                 super::progress_bar::bar(Some(job.progress_shown), 16.0),
             );
             if ui
-                .put(at(355.0, 90.0, 78.0, 25.0), egui::Button::new(cancel_text))
+                .put(
+                    at(355.0, 90.0, 78.0, 25.0),
+                    super::dialog_focus::Button::new(cancel_text),
+                )
                 .clicked()
                 && !covered
             {

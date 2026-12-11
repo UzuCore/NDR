@@ -10,6 +10,7 @@ mod completion_toast;
 mod date_time_picker;
 mod destination_dialog;
 mod detail_rows;
+mod dialog_focus;
 mod dialogs;
 mod disk_copy_dialog;
 mod drag_drop;
@@ -3494,6 +3495,7 @@ pub(super) fn popup_close_button(ui: &mut egui::Ui, rect: Option<egui::Rect>) ->
         let side = ui.text_style_height(&egui::TextStyle::Button).max(14.0);
         ui.add_sized([side + 4.0, side], button)
     };
+    dialog_focus::native(&response);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "\u{00d7}")
     });
@@ -3602,6 +3604,7 @@ impl ComboOpaque for egui::ComboBox {
         menu_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
         let shown = self.show_ui(ui, menu_contents);
+        dialog_focus::native(&shown.response);
         keep_opaque(ui.ctx(), shown.response.id.with("popup"));
         shown
     }

@@ -325,7 +325,9 @@ fn compact_rename_ui(
         if ui
             .put(
                 rect,
-                egui::Button::new(title).selected(selected_page == i).wrap(),
+                super::dialog_focus::Button::new(title)
+                    .selected(selected_page == i)
+                    .wrap(),
             )
             .clicked()
         {
@@ -665,7 +667,7 @@ fn compact_rename_ui(
                 button_width,
                 button_height,
             ),
-            egui::Button::new(&footer[1]).wrap(),
+            super::dialog_focus::Button::new(&footer[1]).wrap(),
         )
         .clicked()
     {
@@ -1221,7 +1223,7 @@ pub(super) fn rename_ui(
         if ui
             .put(
                 r,
-                egui::Button::new(&labels[i])
+                super::dialog_focus::Button::new(&labels[i])
                     .selected(form.editor.action == options[i].0)
                     .wrap(),
             )
