@@ -252,13 +252,14 @@ trait TransferStream: Read + Write {
     /// A failed transfer must close the actual data socket, not merely
     /// drop a TLS wrapper which may begin a graceful close handshake.
     fn abort(&mut self);
-    fn finish_write(&mut self) -> std::io::Result<()> {
+    fn finish_write(&mut self, cancel: &AtomicBool) -> std::io::Result<()> {
+        check_cancel_io(cancel)?;
         self.flush()
     }
 }
 struct SdkData<T> {
     stream: Option<T>,
-    finish: fn(T) -> std::io::Result<()>,
+    finish: fn(T, &AtomicBool) -> std::io::Result<()>,
     abort: fn(T),
     socket: fn(&T) -> &TcpStream,
 }
@@ -284,9 +285,10 @@ impl<T: Read + Write> TransferStream for SdkData<T> {
             (self.abort)(stream);
         }
     }
-    fn finish_write(&mut self) -> std::io::Result<()> {
+    fn finish_write(&mut self, cancel: &AtomicBool) -> std::io::Result<()> {
+        check_cancel_io(cancel)?;
         self.flush()?;
-        (self.finish)(self.stream.take().expect("live FTP data stream"))
+        (self.finish)(self.stream.take().expect("live FTP data stream"), cancel)
     }
 }
 
@@ -296,13 +298,22 @@ impl<T: Read + Write> TransferStream for SdkData<T> {
 // shutdown bytes under a fixed deadline/size cap. No received bytes are
 // accepted as file data; the authenticated FTP control reply and SIZE
 // check are still required before publication.
-fn finish_tls_transport(socket: &TcpStream) -> std::io::Result<()> {
+fn check_cancel_io(cancel: &AtomicBool) -> std::io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(std::io::Error::other("Transfer cancelled"))
+    } else {
+        Ok(())
+    }
+}
+fn finish_tls_transport(socket: &TcpStream, cancel: &AtomicBool) -> std::io::Result<()> {
+    check_cancel_io(cancel)?;
     socket.shutdown(Shutdown::Write)?;
     let deadline = Instant::now() + TIMEOUT;
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
     let mut reader = socket;
     loop {
+        check_cancel_io(cancel)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(std::io::Error::new(
@@ -310,9 +321,9 @@ fn finish_tls_transport(socket: &TcpStream) -> std::io::Result<()> {
                 "FTP TLS data close timed out",
             ));
         }
-        socket.set_read_timeout(Some(remaining))?;
+        socket.set_read_timeout(Some(remaining.min(DATA_CANCEL_POLL)))?;
         match reader.read(&mut buf) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return check_cancel_io(cancel),
             Ok(n) => {
                 total += n;
                 if total > 64 * 1024 {
@@ -322,7 +333,16 @@ fn finish_tls_transport(socket: &TcpStream) -> std::io::Result<()> {
                     ));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -378,13 +398,14 @@ impl TransferStream for Wire {
     fn abort(&mut self) {
         let _ = self.tcp().shutdown(Shutdown::Both);
     }
-    fn finish_write(&mut self) -> std::io::Result<()> {
+    fn finish_write(&mut self, cancel: &AtomicBool) -> std::io::Result<()> {
+        check_cancel_io(cancel)?;
         self.flush()?;
         if let Self::Secure(stream) = self {
             stream.shutdown()?;
-            finish_tls_transport(stream.get_ref())?;
+            finish_tls_transport(stream.get_ref(), cancel)?;
         }
-        Ok(())
+        check_cancel_io(cancel)
     }
 }
 
@@ -896,14 +917,18 @@ impl FtpControl {
                         let _ = data.get_ref().shutdown(Shutdown::Both);
                         drop(data);
                     },
-                    finish: |data: suppaftp::DataStream<_>| {
+                    finish: |data: suppaftp::DataStream<_>, cancel| {
                         if matches!(&data, suppaftp::DataStream::Ssl(_)) {
                             // The SDK's TLS wrapper sends close_notify in Drop.
                             // Retain a transport reference so dropping the wrapper
                             // cannot abort the socket before the peer closes.
                             let socket = data.get_ref().try_clone()?;
                             drop(data);
-                            finish_tls_transport(&socket)
+                            let result = finish_tls_transport(&socket, cancel);
+                            if result.is_err() {
+                                let _ = socket.shutdown(Shutdown::Both);
+                            }
+                            result
                         } else {
                             drop(data);
                             Ok(())
@@ -925,12 +950,17 @@ impl FtpControl {
                 .map(|_| ()),
         }
     }
-    fn finalize_put_stream(&mut self, mut data: Box<dyn TransferStream>) -> FtpResult<()> {
-        if let Err(error) = data.finish_write() {
+    fn finalize_put_stream(
+        &mut self,
+        mut data: Box<dyn TransferStream>,
+        cancel: &AtomicBool,
+    ) -> FtpResult<()> {
+        if let Err(error) = data.finish_write(cancel) {
             data.abort();
             return Err(FtpError::ConnectionError(error));
         }
         drop(data);
+        check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
         match self {
             Self::Utf8(ftp) => ftp.finalize_put_stream(std::io::sink()),
             Self::Encoded(ftp) => ftp
@@ -1218,7 +1248,6 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 /// the identical buffer until accepted. Never retry a terminal timeout
 /// or a partially completed write_all. Restore blocking mode before
 /// normal protocol/TLS completion. No duplicate sockets or helper threads.
-const INTERRUPTIBLE_DATA_MIN: u64 = 256 * 1024;
 const DATA_CANCEL_POLL: Duration = Duration::from_millis(20);
 /// Wait for the actual transport to become ready instead of sleeping
 /// through every short burst of backpressure. TLS may internally need
@@ -1321,13 +1350,15 @@ impl Write for PollData<'_> {
 fn with_data_cancel<T>(
     data: &mut Box<dyn TransferStream>,
     cancel: &AtomicBool,
-    size_hint: Option<u64>,
     run: impl FnOnce(&mut PollData<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     check_cancel(cancel)?;
-    let polling = size_hint.is_none_or(|n| n >= INTERRUPTIBLE_DATA_MIN);
+    // SIZE is only an advisory length: a tiny or zero-length file can
+    // stall before its first byte or EOF just as a large file can.
+    #[cfg(not(test))]
+    let polling = true;
     #[cfg(test)]
-    let polling = polling && std::env::var_os("NDR_REMOTE_BLOCKING_BASELINE").is_none();
+    let polling = std::env::var_os("NDR_REMOTE_BLOCKING_BASELINE").is_none();
     if polling {
         data.data_socket().set_nonblocking(true).map_err(err)?;
     }
@@ -1350,7 +1381,7 @@ fn copy_ftp_download(
     size_hint: Option<u64>,
     report: &mut dyn FnMut(u64),
 ) -> Result<u64, String> {
-    with_data_cancel(data, cancel, size_hint, |data| {
+    with_data_cancel(data, cancel, |data| {
         copy_cancel_reporting(data, output, cancel, offset, size_hint, report)
     })
     .map_err(|error| {
@@ -1367,7 +1398,7 @@ fn copy_ftp_upload(
     size_hint: Option<u64>,
     report: &mut dyn FnMut(u64),
 ) -> Result<u64, String> {
-    with_data_cancel(data, cancel, size_hint, |data| {
+    with_data_cancel(data, cancel, |data| {
         copy_cancel_reporting(input, data, cancel, offset, size_hint, report)
     })
     .map_err(|error| {
@@ -1567,6 +1598,88 @@ fn stalled_ftp_data_read_is_interrupted_and_normal_eof_releases_transport() {
         drop(data);
         assert_eq!(received.join().unwrap(), payload);
     });
+}
+
+#[test]
+fn small_ftp_data_and_tls_close_wait_are_cancellable() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    // A small advisory SIZE does not make a blocking read safe. Keep
+    // the peer idle and cancel; its eventual timeout is not the cause.
+    for hint in [Some(0), Some(1), Some(4096), Some(255 * 1024)] {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        set_timeout(&client).unwrap();
+        let mut data: Box<dyn TransferStream> = Box::new(Wire::Plain(client));
+        let cancel = AtomicBool::new(false);
+        let mut output = Vec::new();
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(80));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let error = copy_ftp_download(&mut data, &mut output, &cancel, 0, hint, &mut |_| {
+                panic!("no bytes should be reported")
+            })
+            .unwrap_err();
+            assert!(error.contains("cancelled"), "{error}");
+        });
+        assert!(output.is_empty());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(peer);
+        println!(
+            "SMALL_FTP_CANCEL hint={hint:?} elapsed_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    // TLS close_notify has already been sent before this helper. Test
+    // just the remaining raw socket drain; no TLS bytes are published.
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    set_timeout(&socket).unwrap();
+    set_timeout(&peer).unwrap();
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+            std::thread::sleep(Duration::from_millis(80));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let error = finish_tls_transport(&socket, &cancel).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    });
+    assert!(start.elapsed() < Duration::from_secs(2));
+    println!(
+        "TLS_CLOSE_DRAIN_CANCEL elapsed_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    // A delayed but successful peer close must continue across poll
+    // timeout boundaries, and oversized shutdown input must be rejected.
+    for n in [4096usize, 65537] {
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        set_timeout(&socket).unwrap();
+        set_timeout(&peer).unwrap();
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                let mut byte = [0];
+                assert_eq!(peer.read(&mut byte).unwrap(), 0);
+                std::thread::sleep(Duration::from_millis(65));
+                peer.write_all(&vec![7; n]).unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+            });
+            let result = finish_tls_transport(&socket, &cancel);
+            writer.join().unwrap();
+            if n > 65536 {
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            } else {
+                result.unwrap();
+            }
+        });
+    }
 }
 
 #[test]
@@ -3035,7 +3148,7 @@ impl Client {
                 )?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream
-                    .finalize_put_stream(data)
+                    .finalize_put_stream(data, cancel)
                     .map_err(|e| format!("FTP data completion: {e}"))?;
                 if offset + copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
@@ -3261,7 +3374,7 @@ impl Client {
                     copy_ftp_upload(&mut input, &mut data, cancel, 0, Some(meta.len()), report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream
-                    .finalize_put_stream(data)
+                    .finalize_put_stream(data, cancel)
                     .map_err(|e| format!("FTP data completion: {e}"))?;
                 if copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
