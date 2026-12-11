@@ -5182,6 +5182,16 @@ mod tests {
     #[test]
     #[ignore = "owned actual cache copy; prior versus optimized segmented proof restoration"]
     fn segmented_proof_restore_actual_ab_benchmark() {
+        segmented_proof_restore_actual_ab(false);
+    }
+
+    #[test]
+    #[ignore = "owned actual cache copy; redundant proof path validation A/B"]
+    fn segmented_admitted_path_restore_actual_ab_benchmark() {
+        segmented_proof_restore_actual_ab(true);
+    }
+
+    fn segmented_proof_restore_actual_ab(admitted: bool) {
         let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
         let cancel = AtomicBool::new(false);
         let data = binary::read_compatible(&fs::read(&old).unwrap(), &cancel).unwrap();
@@ -5205,17 +5215,19 @@ mod tests {
             for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
                 let t = Instant::now();
                 let mut hint_ms = 0.;
-                results[mode] = binary::with_legacy_proof_restore(mode == 0, || {
-                    binary::read_segmented(
-                        &file,
-                        &root,
-                        &options,
-                        &cancel,
-                        Some(&mut |tree| {
-                            hint_ms = t.elapsed().as_secs_f64() * 1000.;
-                            assert_eq!(tree.count(), nodes);
-                        }),
-                    )
+                results[mode] = binary::with_legacy_proof_restore(!admitted && mode == 0, || {
+                    binary::with_rechecked_proof_path(admitted && mode == 0, || {
+                        binary::read_segmented(
+                            &file,
+                            &root,
+                            &options,
+                            &cancel,
+                            Some(&mut |tree| {
+                                hint_ms = t.elapsed().as_secs_f64() * 1000.;
+                                assert_eq!(tree.count(), nodes);
+                            }),
+                        )
+                    })
                 });
                 let ms = t.elapsed().as_secs_f64() * 1000.;
                 times[mode].push(ms);
@@ -5224,7 +5236,7 @@ mod tests {
                 assert_eq!(restored.tree.count(), nodes);
                 assert_eq!(restored.state.stamps.len(), proofs);
                 println!(
-                    "F10_PROOF_RESTORE_AB round={round} mode={mode} nodes={nodes} proofs={proofs} known={known} hint_ms={hint_ms:.3} total_ms={ms:.3} retained_proof_budget={} table_capacity={}",
+                    "F10_PROOF_RESTORE_AB admitted={admitted} round={round} mode={mode} nodes={nodes} proofs={proofs} known={known} hint_ms={hint_ms:.3} total_ms={ms:.3} retained_proof_budget={} table_capacity={}",
                     restored.state.estimated_bytes(),
                     restored.state.stamps.capacity()
                 );
@@ -5244,7 +5256,7 @@ mod tests {
             group.sort_by(f64::total_cmp);
         }
         println!(
-            "F10_PROOF_RESTORE_MEDIAN prior_ms={:.3} optimized_ms={:.3} prior_hint_ms={:.3} optimized_hint_ms={:.3} prior_coverage_bytes={} compact_coverage_bytes={}",
+            "F10_PROOF_RESTORE_MEDIAN admitted={admitted} prior_ms={:.3} optimized_ms={:.3} prior_hint_ms={:.3} optimized_hint_ms={:.3} prior_coverage_bytes={} compact_coverage_bytes={}",
             times[0][2],
             times[1][2],
             hints[0][2],

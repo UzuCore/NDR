@@ -9,6 +9,7 @@ const MAX_STRING: usize = 256 * 1024;
 #[cfg(test)]
 thread_local! {
     static LEGACY_PROOF_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECHECK_PROOF_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[inline]
 fn legacy_proof_restore() -> bool {
@@ -30,6 +31,27 @@ pub(super) fn with_legacy_proof_restore<T>(legacy: bool, run: impl FnOnce() -> T
         }
     }
     let _restore = Restore(LEGACY_PROOF_RESTORE.with(|f| f.replace(legacy)));
+    run()
+}
+
+#[inline]
+fn recheck_proof_path() -> bool {
+    #[cfg(test)]
+    {
+        return RECHECK_PROOF_PATH.with(|flag| flag.get()) || legacy_proof_restore();
+    }
+    #[cfg(not(test))]
+    false
+}
+#[cfg(test)]
+pub(super) fn with_rechecked_proof_path<T>(recheck: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECHECK_PROOF_PATH.with(|f| f.set(self.0));
+        }
+    }
+    let _restore = Restore(RECHECK_PROOF_PATH.with(|f| f.replace(recheck)));
     run()
 }
 
@@ -1111,6 +1133,12 @@ fn read_proof_state(
     let mut items = tree.items.iter().enumerate();
     let mut cursor = ProofPath::default();
     let mut previous = None;
+    // read_segmented constructs this tree from individually admitted
+    // topology names. Its builder preserves the original record order,
+    // levels and names; only the sibling links may be sorted. This
+    // decoder must still check structure, path length and proof children.
+    let recheck = recheck_proof_path();
+    let mut conventional_root_admitted = false;
     for n in 0..count {
         if n & 255 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
@@ -1128,7 +1156,14 @@ fn read_proof_state(
             if node & 255 == 0 && cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            cursor.advance(node, item.level, &item.name)?;
+            cursor.advance_using(node, item.level, &item.name, recheck)?;
+            if node == 0 && !recheck {
+                // Only a conventional drive root and validated single
+                // components can use this proof. Other root syntaxes
+                // keep the original containment check for every path.
+                conventional_root_admitted =
+                    cursor.drive.is_some() && cursor.path().starts_with(root);
+            }
             if node == id {
                 break;
             }
@@ -1136,7 +1171,7 @@ fn read_proof_state(
                 return None;
             }
         }
-        if !cursor.path().starts_with(root)
+        if (!conventional_root_admitted && !cursor.path().starts_with(root))
             || stamp
                 .children
                 .iter()
@@ -1159,7 +1194,7 @@ fn read_proof_state(
         if node & 255 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
-        cursor.advance(node, item.level, &item.name)?;
+        cursor.advance_using(node, item.level, &item.name, recheck)?;
     }
     (!cancel.load(Ordering::Relaxed)).then_some(state)
 }
@@ -1217,6 +1252,15 @@ impl ProofPath {
             .map_or(self.path.as_path(), |path| Path::new(&path.text))
     }
     fn advance(&mut self, id: usize, level: usize, name: &str) -> Option<()> {
+        self.advance_using(id, level, name, true)
+    }
+    fn advance_using(
+        &mut self,
+        id: usize,
+        level: usize,
+        name: &str,
+        check_names: bool,
+    ) -> Option<()> {
         if id == 0 {
             if level != 0 || name.is_empty() {
                 return None;
@@ -1233,7 +1277,10 @@ impl ProofPath {
                 self.path.as_mut_os_string().push("\\");
             }
         } else {
-            if level == 0 || level > self.previous_level + 1 || !valid_child_name(name) {
+            if level == 0
+                || level > self.previous_level + 1
+                || (check_names && !valid_child_name(name))
+            {
                 return None;
             }
             if let Some(drive) = self.drive.as_mut() {
@@ -1849,6 +1896,8 @@ mod tests {
     fn drive_proof_cursor_exact_paths_and_bounds_match_legacy() {
         let mut old = ProofPath::default();
         let mut new = ProofPath::default();
+        let mut admitted = ProofPath::default();
+        let root = Path::new(r"D:\");
         let mut records = vec![(0, r"D:\".to_owned())];
         for i in 0..1000 {
             records.push((1, format!("folder-{i:05}-\u{d55c}\u{ae00}")));
@@ -1863,17 +1912,96 @@ mod tests {
                 new.advance(id, *level, name)
             );
             assert_eq!(old.path().as_os_str(), new.path().as_os_str());
+            assert!(valid_cache_name(root, id, *level, name));
+            admitted.advance_using(id, *level, name, false).unwrap();
+            assert_eq!(admitted.path().as_os_str(), new.path().as_os_str());
+            assert!(admitted.path().starts_with(root));
         }
         assert!(new.drive.is_some());
         for name in ["", ".", "..", "a/b", r"a\b", "d:x", "a\0b"] {
             assert!(new.advance(records.len(), 1, name).is_none());
+            assert!(!valid_cache_name(root, records.len(), 1, name));
         }
+        assert!(
+            admitted
+                .advance_using(records.len(), 0, "invalid-level", false)
+                .is_none()
+        );
+        assert!(
+            admitted
+                .advance_using(records.len(), 5, "skipped-level", false)
+                .is_none()
+        );
         let huge = "x".repeat(MAX_STRING);
         assert!(new.advance(records.len(), 1, &huge).is_none());
+        assert!(
+            admitted
+                .advance_using(records.len(), 1, &huge, false)
+                .is_none()
+        );
         let mut unc = ProofPath::default();
         assert!(unc.advance(0, 0, r"\\server\share").is_some());
         assert!(unc.drive.is_none());
         assert!(unc.advance(1, 1, "child").is_some());
+    }
+
+    #[test]
+    fn admitted_proof_paths_keep_non_drive_and_proof_child_checks() {
+        // For a UNC, verbatim or subdirectory root, both paths must still
+        // agree and the caller cannot infer containment from a drive root.
+        for root in [r"\\server\share", r"\\?\D:\", r"D:\folder"] {
+            let mut checked = ProofPath::default();
+            let mut admitted = ProofPath::default();
+            for (id, (level, name)) in [(0, root), (1, "child"), (2, "nested"), (1, "other")]
+                .into_iter()
+                .enumerate()
+            {
+                assert!(valid_cache_name(Path::new(root), id, level, name));
+                checked.advance(id, level, name).unwrap();
+                admitted.advance_using(id, level, name, false).unwrap();
+                assert_eq!(checked.path().as_os_str(), admitted.path().as_os_str());
+                assert_eq!(
+                    checked.path().starts_with(root),
+                    admitted.path().starts_with(root)
+                );
+            }
+            assert!(admitted.drive.is_none());
+        }
+        // Proof children are independent of the topology records. A
+        // correctly encoded proof may still contain an invalid name.
+        let mut disk = sample();
+        let tree = Tree::from_cache_lines(disk.lines.clone()).unwrap();
+        let root = disk.root.clone();
+        disk.stamps.truncate(1);
+        for invalid in ["", ".", "..", "a/b", r"a\b", "d:x", "a\0b"] {
+            let stamp = &mut disk.stamps[0].1;
+            stamp.children = shared_children::owned(vec![(invalid.into(), 16)]);
+            let mut wire = 1u32.to_le_bytes().to_vec();
+            wire.extend_from_slice(&proof_header(0, stamp).unwrap());
+            wire.extend_from_slice(&(invalid.len() as u32).to_le_bytes());
+            wire.extend_from_slice(invalid.as_bytes());
+            wire.extend_from_slice(&16u32.to_le_bytes());
+            let cancel = AtomicBool::new(false);
+            for recheck in [true, false] {
+                let mut input = Decoder {
+                    source: Source::Slice(&wire),
+                    remaining: wire.len(),
+                    cancel: &cancel,
+                };
+                assert!(
+                    with_rechecked_proof_path(recheck, || read_proof_state(
+                        &mut input,
+                        &disk,
+                        &tree,
+                        disk.root_identity,
+                        &root,
+                        &cancel,
+                        |id| id == 0
+                    ))
+                    .is_none()
+                );
+            }
+        }
     }
 
     #[test]
