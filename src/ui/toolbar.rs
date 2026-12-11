@@ -694,6 +694,16 @@ impl App {
                         );
                     }
                 }
+                // The ordinary Recycle Bin click keeps its original
+                // modifier-dependent delete command. Only a secondary
+                // click opens the two shell actions, without deleting
+                // the selection or dispatching the primary command.
+                if item.action == "deleteToolbar" && response.secondary_clicked() {
+                    // Anchor below the icon so the pointer does not
+                    // accidentally highlight the destructive menu row.
+                    self.show_recycle_toolbar_menu(slot.left_bottom());
+                    return;
+                }
                 if response
                     .on_hover_text(self.toolbar_hint(&item.action, &label))
                     .clicked()
@@ -763,6 +773,40 @@ impl App {
             return self.show_toolbar_container(index, None);
         }
         self.dispatch(action, ctx);
+    }
+
+    /// Use the same keyboard-operable, theme-aware popup renderer and
+    /// localized shell commands as the main Windows menu. Opening the
+    /// menu never calls either shell operation.
+    fn show_recycle_toolbar_menu(&mut self, position: egui::Pos2) {
+        use super::favorites_dialog::{PopupAction, PopupItem, PopupMenu, access_key};
+        let items = [
+            ("Menu.miRecycleBin", "Open Recycle Bin", "openRecycle"),
+            (
+                "Menu.miEmptyRecycleBin",
+                "Empty Recycle Bin...",
+                "emptyRecycle",
+            ),
+        ]
+        .into_iter()
+        .map(|(key, fallback, command)| {
+            let (label, access) = access_key(&self.language_pack.text(key, fallback));
+            PopupItem::Entry {
+                label,
+                access,
+                gesture: String::new(),
+                enabled: true,
+                checked: false,
+                action: PopupAction::Toolbar(command.into()),
+            }
+        })
+        .collect();
+        self.popup = Some(PopupMenu {
+            items,
+            position: Some(position),
+            highlight: Some(0),
+            opened: true,
+        });
     }
 
     /// Original pmToolBarPopup (FUN_00444e60): one menu row (name) per sub-item of a Container button, Separator as a separator.

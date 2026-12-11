@@ -1658,7 +1658,7 @@ impl App {
         if job.modeless_progress {
             // A real password/conflict/destination prompt takes precedence.
             // Temporarily hide progress; never change the running worker.
-            if !covered {
+            if !covered && self.delete_preparation.is_none() {
                 let offset = ctx
                     .data(|d| d.get_temp::<egui::Vec2>(progress_id.with("ndr-drag-offset")))
                     .unwrap_or_default()

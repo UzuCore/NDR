@@ -747,7 +747,10 @@ impl App {
     ) {
         // Suppress repeated Delete keypresses while a probe is active.
         // Escape explicitly cancels it, and stale scopes never execute.
-        if paths.is_empty() || self.delete_flow_busy() || !self.mutation_paths_available(&paths) {
+        if paths.is_empty()
+            || self.delete_flow_busy()
+            || !self.delete_paths_available(&paths, recycle)
+        {
             return;
         }
         let network = paths.iter().any(|p| fsops::is_network_delete_path(p));
@@ -890,7 +893,10 @@ impl App {
         available: bool,
         network: bool,
     ) {
-        if paths.is_empty() || self.delete_flow_busy() || !self.mutation_paths_available(&paths) {
+        if paths.is_empty()
+            || self.delete_flow_busy()
+            || !self.delete_paths_available(&paths, recycle)
+        {
             return;
         }
         let use_bin = recycle && available;
@@ -931,7 +937,7 @@ impl App {
         recycle: bool,
         tree_target: Option<PathBuf>,
     ) {
-        if !self.mutation_paths_available(&paths) {
+        if !self.delete_paths_available(&paths, recycle) {
             return;
         }
         if tree_target.is_none() {

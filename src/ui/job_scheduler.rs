@@ -94,7 +94,7 @@ impl App {
     fn native_reservation_available_inner(
         &mut self,
         reservation: Option<&file_operation::TransferReservation>,
-        independent_archive_copy: bool,
+        independent_archive_peer: bool,
     ) -> bool {
         if self.exclusive_io_busy() {
             self.status = self.language_pack.text(
@@ -110,9 +110,9 @@ impl App {
             .filter(|j| !j.finished);
         let count = active.clone().count();
         // A scoped archive stays the primary job, with at most one
-        // verified native copy as its background peer. Other unreserved
-        // workers and every mutation/delete preflight remain exclusive.
-        let shares_archive = independent_archive_copy
+        // verified native operation as its background peer. Other unreserved
+        // workers and synchronous mutations remain exclusive.
+        let shares_archive = independent_archive_peer
             && reservation.is_some()
             && count == 1
             && self.delete_preparation.is_none()
@@ -167,6 +167,30 @@ impl App {
         self.native_reservation_available(Some(&request))
     }
 
+    /// Permanent delete goes through its original warning, protected-item
+    /// scan and final worker admission. Read-only eligibility checks here
+    /// do not replace any of those steps. Shell recycling stays exclusive.
+    pub(super) fn delete_paths_available(&mut self, paths: &[PathBuf], recycle: bool) -> bool {
+        let reservation = file_operation::TransferReservation::deleting(paths);
+        let independent_archive_peer = !recycle
+            && self.archive_peer_scope().is_some_and(|scope| {
+                scope.allows_delete(paths, self.settings.flag("UseDescriptionFile", true))
+            });
+        self.native_reservation_available_inner(Some(&reservation), independent_archive_peer)
+    }
+    fn archive_peer_scope(&self) -> Option<&archive_concurrency::ArchiveCopyScope> {
+        if self.exclusive_io_busy()
+            || self.delete_preparation.is_some()
+            || self.delete_route_pending.is_some()
+            || self.background_jobs.iter().any(|j| !j.finished)
+        {
+            return None;
+        }
+        self.job
+            .as_ref()
+            .filter(|j| !j.finished)
+            .and_then(|j| j.archive_copy_scope.as_ref())
+    }
     pub(super) fn start_job(
         &mut self,
         title: String,
@@ -175,19 +199,10 @@ impl App {
         progress: Option<file_operation::ProgressInfo>,
     ) {
         let reservation = file_operation::TransferReservation::from_operation(&operation);
-        let independent_archive_copy = !self.exclusive_io_busy()
-            && self.delete_preparation.is_none()
-            && self.delete_route_pending.is_none()
-            && !self.background_jobs.iter().any(|j| !j.finished)
-            && self
-                .job
-                .as_ref()
-                .filter(|j| !j.finished)
-                .and_then(|j| j.archive_copy_scope.as_ref())
-                .is_some_and(|scope| {
-                    scope.allows_copy(&operation, self.settings.flag("UseDescriptionFile", true))
-                });
-        if !self.native_reservation_available_inner(reservation.as_ref(), independent_archive_copy)
+        let independent_archive_peer = self.archive_peer_scope().is_some_and(|scope| {
+            scope.allows_operation(&operation, self.settings.flag("UseDescriptionFile", true))
+        });
+        if !self.native_reservation_available_inner(reservation.as_ref(), independent_archive_peer)
         {
             return;
         }
@@ -237,7 +252,7 @@ impl App {
         }
         job.report = report;
         job.progress = progress;
-        if independent_archive_copy {
+        if independent_archive_peer {
             // Keep both cancel buttons visible by default, and preserve
             // user drag offsets. Tiny viewports can still drag the areas.
             let vertical = self.egui_ctx.content_rect().height() >= 420.0;

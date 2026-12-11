@@ -1918,6 +1918,39 @@ mod tests {
         };
         let request = || copy(vec![source.clone()], copy_out.clone(), false);
         assert!(scope.allows_copy(&request(), true));
+        let moving = || copy(vec![source.clone()], copy_out.clone(), true);
+        let deleting = |sources: Vec<PathBuf>| Operation::Delete {
+            sources,
+            recycle: false,
+        };
+        assert!(scope.allows_operation(&moving(), true));
+        assert!(scope.allows_operation(&deleting(vec![source.clone()]), true));
+        assert!(!scope.allows_operation(
+            &Operation::Delete {
+                sources: vec![source.clone()],
+                recycle: true
+            },
+            true
+        ));
+        assert!(!scope.allows_operation(&deleting(vec![archive_source.clone()]), true));
+        assert!(!scope.allows_operation(&deleting(vec![copy_in.clone()]), true));
+        assert!(
+            !scope.allows_operation(&copy(vec![copy_in.clone()], copy_out.clone(), true), true)
+        );
+        assert!(!scope.allows_operation(&deleting(vec![source.clone(), source.clone()]), true));
+        let alias_file = copy_in.join("hardlink-to-archive.bin");
+        fs::hard_link(&archive_source, &alias_file).unwrap();
+        assert!(!scope.allows_operation(&deleting(vec![alias_file.clone()]), true));
+        assert!(!scope.allows_operation(
+            &copy(vec![alias_file.clone()], copy_out.clone(), true),
+            true
+        ));
+        fs::remove_file(&alias_file).unwrap();
+        let sidecar = copy_in.join("descript.ion");
+        fs::write(&sidecar, b"copy-data.bin kept metadata").unwrap();
+        assert!(!scope.allows_operation(&moving(), true));
+        assert!(!scope.allows_operation(&deleting(vec![source.clone()]), true));
+        fs::remove_file(sidecar).unwrap();
         // An extended-length spelling of the same physical directory
         // must not defeat the identity-based reservation.
         let alternate = fs::canonicalize(&input).unwrap();
@@ -2069,6 +2102,95 @@ mod tests {
         assert_eq!(
             fs::read(copy_out.join("copy-data.bin")).unwrap(),
             b"independent payload"
+        );
+        // The same real archive worker is still held at its start gate.
+        // Run a native move via the ordinary transfer entry point, then
+        // verify a permanent delete through its actual confirmation flow.
+        let moving_file = copy_in.join("move-data.bin");
+        fs::write(&moving_file, b"move payload").unwrap();
+        app.local_transfer_native(
+            vec![moving_file.clone()],
+            copy_out.clone(),
+            true,
+            file_operation::TransferKind::OtherPane,
+            None,
+        );
+        assert_eq!(app.background_jobs.len(), 1);
+        wait(&mut app, &|a| a.background_jobs.is_empty());
+        assert!(!moving_file.exists());
+        assert_eq!(
+            fs::read(copy_out.join("move-data.bin")).unwrap(),
+            b"move payload"
+        );
+        assert!(!app.job.as_ref().unwrap().finished);
+        let deleting_file = copy_in.join("delete-data.bin");
+        fs::write(&deleting_file, b"delete payload").unwrap();
+        app.request_delete_paths(vec![archive_source.clone()], false, None);
+        assert!(app.original_dialogs.is_empty());
+        app.request_delete_paths(vec![deleting_file.clone()], true, None);
+        assert!(app.original_dialogs.is_empty());
+        app.request_delete_paths(vec![deleting_file.clone()], false, None);
+        assert!(matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(DialogKind::DeleteWarning { .. })
+        ));
+        app.answer_dialog(
+            DialogResult::DeleteWarning(super::super::original_dialogs::DeleteWarningChoice::No),
+            &ctx,
+        );
+        assert!(deleting_file.is_file());
+        app.request_delete_paths(vec![deleting_file.clone()], false, None);
+        app.answer_dialog(
+            DialogResult::DeleteWarning(super::super::original_dialogs::DeleteWarningChoice::Yes),
+            &ctx,
+        );
+        assert!(app.delete_preparation.is_some());
+        assert!(!app.delete_paths_available(&[source.clone()], false));
+        wait(&mut app, &|a| {
+            a.delete_preparation.is_none() && a.background_jobs.is_empty()
+        });
+        assert!(!deleting_file.exists());
+        assert!(!app.job.as_ref().unwrap().finished);
+        // Protected-item approval remains mandatory, and declining it
+        // leaves the file untouched even during another archive worker.
+        let protected = copy_in.join("protected.bin");
+        fs::write(&protected, b"protected payload").unwrap();
+        native::set_attributes(&protected, true, false).unwrap();
+        for approve in [false, true] {
+            app.request_delete_paths(vec![protected.clone()], false, None);
+            assert!(matches!(
+                app.original_dialogs.last().map(|d| &d.kind),
+                Some(DialogKind::DeleteWarning { .. })
+            ));
+            app.answer_dialog(
+                DialogResult::DeleteWarning(
+                    super::super::original_dialogs::DeleteWarningChoice::Yes,
+                ),
+                &ctx,
+            );
+            wait(&mut app, &|a| {
+                a.original_dialogs
+                    .last()
+                    .is_some_and(|d| matches!(d.kind, DialogKind::DeleteConfirm { .. }))
+            });
+            assert_eq!(fs::read(&protected).unwrap(), b"protected payload");
+            app.answer_dialog(
+                DialogResult::DeleteConfirm(if approve {
+                    super::super::original_dialogs::DeleteConfirmChoice::Yes
+                } else {
+                    super::super::original_dialogs::DeleteConfirmChoice::No
+                }),
+                &ctx,
+            );
+            wait(&mut app, &|a| {
+                a.delete_preparation.is_none() && a.background_jobs.is_empty()
+            });
+            assert_eq!(protected.exists(), !approve);
+        }
+        assert_eq!(fs::read(&archive_source).unwrap(), payload);
+        assert_eq!(
+            app.job.as_ref().unwrap().archive_focus,
+            Some((0, archive_output.clone()))
         );
         release.send(()).unwrap();
         wait(&mut app, &|a| {
@@ -2244,7 +2366,7 @@ mod tests {
         );
         assert_eq!(fs::read(&archive_source).unwrap(), payload);
         println!(
-            "ARCHIVE_COPY_CONTRACT independent=true overlap=false aliases=false focus=true separate_progress=true actual_zip_7z=true restored_bytes=true cancel_isolated=true"
+            "ARCHIVE_COPY_CONTRACT independent=true overlap=false aliases=false focus=true separate_progress=true actual_zip_7z=true restored_bytes=true cancel_isolated=true independent_move=true permanent_delete_confirmed=true hardlink_guard=true"
         );
         drop(app);
     }

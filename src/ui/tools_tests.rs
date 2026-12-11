@@ -4365,6 +4365,212 @@ fn skin_toolbar_favorites_drops_down_the_favorites_menu() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[test]
+fn recycle_toolbar_secondary_menu_opens_and_empties_only_on_explicit_choice() {
+    use super::favorites_dialog::{PopupAction, PopupItem, access_key};
+    static EMPTY_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn fake_empty() -> Result<(), String> {
+        EMPTY_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = super::resource_dir().join("Languages");
+    let codes = compat::available_codes(&directory);
+    assert_eq!(codes.len(), 40);
+    for code in codes {
+        let language = compat::Language::load(&directory, &code);
+        for key in ["Menu.miRecycleBin", "Menu.miEmptyRecycleBin"] {
+            let value = language
+                .primary_raw(key)
+                .unwrap_or_else(|| panic!("{code}: {key}"));
+            assert!(
+                !value.trim().is_empty() && !value.contains('\u{fffd}'),
+                "{code}: {key}"
+            );
+        }
+    }
+    EMPTY_CALLS.store(0, Ordering::SeqCst);
+    VERBS.with(|v| v.borrow_mut().clear());
+    for language in ["ko", "en"] {
+        let (root, ctx, mut app) = fixture("recycle-toolbar-menu", language);
+        let _cleanup = Cleanup(root.clone());
+        app.shell_recycle_emptier = fake_empty;
+        app.toolbar
+            .items
+            .retain(|item| item.action == "deleteToolbar");
+        assert_eq!(app.toolbar.items.len(), 1);
+        let skin = app.current_skin().expect("toolbar skin").clone();
+        for icon_size in [16, 24, 32] {
+            app.apply_toolbar_icon_size(icon_size, &ctx);
+            let button = icon_size as f32 + 8.0;
+            let frame = |app: &mut App, events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1000., 700.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::top("recycle-toolbar")
+                            .exact_height(app.toolbar_height())
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| app.skin_toolbar(ui, ctx, &skin));
+                        app.popup_menu_ui(ctx);
+                    },
+                )
+            };
+            let _ = frame(&mut app, vec![]);
+            let _ = frame(&mut app, vec![]);
+            let at = egui::pos2(1000. - 6. - 4. - button * 0.5, app.toolbar_height() * 0.5);
+            let click = |pressed, button| egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let key = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let right_click = |app: &mut App| {
+                let _ = frame(app, vec![egui::Event::PointerMoved(at)]);
+                let _ = frame(app, vec![click(true, egui::PointerButton::Secondary)]);
+                let _ = frame(app, vec![click(false, egui::PointerButton::Secondary)]);
+                let _ = frame(app, vec![egui::Event::PointerMoved(egui::pos2(10., 250.))]);
+            };
+            let before = EMPTY_CALLS.load(Ordering::SeqCst);
+            right_click(&mut app);
+            let popup = app.popup.as_ref().expect("right click opens menu");
+            assert_eq!(popup.items.len(), 2);
+            for (item, (command, key)) in popup.items.iter().zip([
+                ("openRecycle", "Menu.miRecycleBin"),
+                ("emptyRecycle", "Menu.miEmptyRecycleBin"),
+            ]) {
+                assert!(
+                    matches!(item,PopupItem::Entry{label,enabled:true,action:PopupAction::Toolbar(action),..} if action==command&&*label==access_key(&app.language_pack.text(key,"")).0&&!label.is_empty())
+                );
+            }
+            assert!(app.original_dialogs.is_empty());
+            assert!(app.job.is_none());
+            assert!(VERBS.with(|v| v.borrow().is_empty()));
+            assert_eq!(EMPTY_CALLS.load(Ordering::SeqCst), before);
+            let _ = frame(&mut app, vec![key(egui::Key::Escape)]);
+            assert!(app.popup.is_none());
+            assert_eq!(EMPTY_CALLS.load(Ordering::SeqCst), before);
+            right_click(&mut app);
+            assert_eq!(app.popup.as_ref().unwrap().highlight, Some(0));
+            let _ = frame(&mut app, vec![key(egui::Key::Enter)]);
+            assert!(app.popup.is_none());
+            assert_eq!(
+                VERBS.with(|v| std::mem::take(&mut *v.borrow_mut())),
+                vec![(PathBuf::from("shell:RecycleBinFolder"), "open".to_owned())]
+            );
+            assert_eq!(EMPTY_CALLS.load(Ordering::SeqCst), before);
+            right_click(&mut app);
+            assert_eq!(app.popup.as_ref().unwrap().highlight, Some(0));
+            let _ = frame(&mut app, vec![key(egui::Key::ArrowDown)]);
+            assert_eq!(app.popup.as_ref().unwrap().highlight, Some(1));
+            let _ = frame(&mut app, vec![key(egui::Key::Enter)]);
+            assert!(app.popup.is_none());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while EMPTY_CALLS.load(Ordering::SeqCst) == before {
+                assert!(Instant::now() < deadline, "empty command not dispatched");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(EMPTY_CALLS.load(Ordering::SeqCst), before + 1);
+            // Exercise actual row hit rectangles as well as the keyboard.
+            fn find_label(
+                shape: &egui::Shape,
+                label: &str,
+                area: egui::Rect,
+            ) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text().trim() == label.trim()
+                            && area.contains(text.visual_bounding_rect().center()) =>
+                    {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().find_map(|s| find_label(s, label, area))
+                    }
+                    _ => None,
+                }
+            }
+            for (index, key_name) in ["Menu.miRecycleBin", "Menu.miEmptyRecycleBin"]
+                .into_iter()
+                .enumerate()
+            {
+                right_click(&mut app);
+                let label = access_key(&app.language_pack.text(key_name, "")).0;
+                let output = frame(&mut app, vec![]);
+                let area = ctx
+                    .memory(|m| m.area_rect(egui::Id::new("ndr-popup-menu")))
+                    .unwrap();
+                let center = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| find_label(&s.shape, &label, area))
+                    .expect("visible recycle menu label");
+                assert!(ctx.content_rect().contains(center));
+                let mouse = |pressed| egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = frame(&mut app, vec![egui::Event::PointerMoved(center)]);
+                let _ = frame(&mut app, vec![mouse(true)]);
+                let _ = frame(&mut app, vec![mouse(false)]);
+                assert!(app.popup.is_none());
+                if index == 0 {
+                    assert_eq!(
+                        VERBS.with(|v| std::mem::take(&mut *v.borrow_mut())),
+                        vec![(PathBuf::from("shell:RecycleBinFolder"), "open".to_owned())]
+                    );
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while EMPTY_CALLS.load(Ordering::SeqCst) == before + 1 {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    assert_eq!(EMPTY_CALLS.load(Ordering::SeqCst), before + 2);
+                }
+            }
+            assert!(app.job.is_none());
+            assert!(app.original_dialogs.is_empty());
+            assert_eq!(fs::read(root.join("left/alpha.txt")).unwrap(), b"alpha.txt");
+            // Ordinary left click still invokes the deletion warning,
+            // not the context menu or the fake shell emptier.
+            app.panes[0].cursor = app.panes[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "alpha.txt")
+                .unwrap();
+            let _ = frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            let _ = frame(&mut app, vec![click(true, egui::PointerButton::Primary)]);
+            let _ = frame(&mut app, vec![click(false, egui::PointerButton::Primary)]);
+            assert!(app.popup.is_none());
+            assert!(matches!(
+                app.original_dialogs.last().map(|d| &d.kind),
+                Some(DialogKind::DeleteWarning { .. })
+            ));
+            app.original_dialogs.clear();
+        }
+    }
+}
+
 /// Original TNXLabel markup &lt;b&gt;: the "bold" family (Segoe UI Bold) is wider than the normal face.
 #[test]
 fn bold_markup_uses_a_bold_face() {

@@ -1,4 +1,4 @@
-//! Conservative admission for a copy while an ordinary archive is being
+//! Conservative admission for native file operations while an ordinary archive is being
 //! created. This is a scheduling guard for NDR jobs, not a replacement for
 //! the engines' fresh no-follow checks, staged writes or conflict handling.
 use super::*;
@@ -120,19 +120,94 @@ impl ArchiveCopyScope {
         scope.add(resources)?;
         Some(scope)
     }
-    /// Admit a single independent native copy to fresh names. In
-    /// particular, do not admit moving/deleting, existing target trees,
-    /// or changes to pre-existing description metadata (hardlink aliases).
-    /// No existing operation option or conflict policy is altered.
+    fn disjoint(&self, requested: &Self) -> bool {
+        requested.folders.iter().all(|folder| {
+            self.folders
+                .iter()
+                .all(|reserved| !reserved.overlaps(folder))
+        })
+    }
+    /// Admit only one independent peer. Copy to new names preserves the
+    /// existing directory-copy contract. Move/delete are deliberately
+    /// narrower: regular single-link files only, no existing sidecar
+    /// metadata changes, no shell recycling or cross-volume move.
+    pub(super) fn allows_operation(&self, operation: &Operation, use_descriptions: bool) -> bool {
+        match operation {
+            Operation::Copy {
+                sources,
+                destination,
+                move_files,
+            } => self.allows_transfer(sources, destination, *move_files, use_descriptions),
+            Operation::Delete {
+                sources,
+                recycle: false,
+            }
+            | Operation::DeleteSkipping { sources, .. } => {
+                self.allows_delete(sources, use_descriptions)
+            }
+            _ => false,
+        }
+    }
+    #[cfg(test)]
     pub(super) fn allows_copy(&self, operation: &Operation, use_descriptions: bool) -> bool {
-        let Operation::Copy {
-            sources,
-            destination,
-            move_files: false,
-        } = operation
-        else {
+        matches!(
+            operation,
+            Operation::Copy {
+                move_files: false,
+                ..
+            }
+        ) && self.allows_operation(operation, use_descriptions)
+    }
+    pub(super) fn allows_delete(&self, sources: &[PathBuf], use_descriptions: bool) -> bool {
+        let mut requested = Self::default();
+        requested.sources(sources).is_some()
+            && self.disjoint(&requested)
+            && requested.mutation_files(sources, None, use_descriptions)
+            && self.folders.iter().all(DirectoryScope::still_current)
+            && requested.folders.iter().all(DirectoryScope::still_current)
+    }
+    fn mutation_files(
+        &self,
+        sources: &[PathBuf],
+        destination_volume: Option<u32>,
+        use_descriptions: bool,
+    ) -> bool {
+        // A destructive job must not mutate metadata through an alias of
+        // an archive input. The metadata-only handle supplies the actual
+        // link count and file identity, not advisory directory attributes.
+        if use_descriptions
+            && self.folders.iter().any(|folder| {
+                ["descript.dat", "descript.ion"]
+                    .into_iter()
+                    .any(|name| !absent(&folder.path.join(name)))
+            })
+        {
             return false;
-        };
+        }
+        let mut seen = std::collections::HashSet::with_capacity(sources.len());
+        sources.iter().all(|path| {
+            let Some(folder) = self
+                .folders
+                .iter()
+                .find(|folder| Some(folder.path.as_path()) == path.parent())
+            else {
+                return false;
+            };
+            let Some(identity) = single_link_file(path) else {
+                return false;
+            };
+            identity.0 == folder.ancestors[0].0
+                && destination_volume.is_none_or(|volume| volume == identity.0)
+                && seen.insert(identity)
+        })
+    }
+    fn allows_transfer(
+        &self,
+        sources: &[PathBuf],
+        destination: &Path,
+        moving: bool,
+        use_descriptions: bool,
+    ) -> bool {
         if !ordinary_local(destination) || sources.is_empty() || sources.len() > MAX_SELECTION {
             return false;
         }
@@ -141,24 +216,28 @@ impl ArchiveCopyScope {
             return false;
         }
         // Reject overlapping folders before probing individual files.
-        if requested.folders.iter().any(|folder| {
-            self.folders
-                .iter()
-                .any(|reserved| reserved.overlaps(folder))
-        }) {
+        if !self.disjoint(&requested) {
             return false;
         }
-        if use_descriptions && !absent(&destination.join("descript.dat")) {
+        if use_descriptions
+            && (!absent(&destination.join("descript.dat"))
+                || moving && !absent(&destination.join("descript.ion")))
+        {
             return false;
         }
         if requested.sources(sources).is_none() {
             return false;
         }
-        if requested.folders.iter().any(|folder| {
-            self.folders
-                .iter()
-                .any(|reserved| reserved.overlaps(folder))
-        }) {
+        if !self.disjoint(&requested) {
+            return false;
+        }
+        if moving
+            && !requested.mutation_files(
+                sources,
+                Some(requested.folders[0].ancestors[0].0),
+                use_descriptions,
+            )
+        {
             return false;
         }
         let mut names: Vec<&str> = Vec::with_capacity(sources.len());
@@ -181,6 +260,33 @@ impl ArchiveCopyScope {
         self.folders.iter().all(DirectoryScope::still_current)
             && requested.folders.iter().all(DirectoryScope::still_current)
     }
+}
+fn single_link_file(path: &Path) -> Option<DirectoryId> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+    if !ndr::listing_cache::supported_local_path(path) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the file handle and output structure are valid for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return None;
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (id != 0).then_some((info.dwVolumeSerialNumber, id))
 }
 fn absent(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
