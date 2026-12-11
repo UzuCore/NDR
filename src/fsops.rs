@@ -591,6 +591,7 @@ pub fn run_with_locale(
                         &destination,
                         &entries,
                         workers,
+                        PARALLEL_COPY_MAX_FILE,
                         &cancel,
                         language.as_ref(),
                         |lanes| consume(Some(lanes)),
@@ -1810,12 +1811,20 @@ mod tests {
         // An existing target must not enter speculative staging.
         fs::write(destination.join(&entries[0].0), b"existing").unwrap();
         let cancel = AtomicBool::new(false);
-        let mut prepared =
-            with_copy_pipeline(&source, &destination, &entries, 4, &cancel, None, |lanes| {
+        let mut prepared = with_copy_pipeline(
+            &source,
+            &destination,
+            &entries,
+            4,
+            PARALLEL_COPY_MAX_FILE,
+            &cancel,
+            None,
+            |lanes| {
                 (0..entries.len())
                     .map(|i| lanes[i % 4].recv().ok().flatten())
                     .collect::<Vec<_>>()
-            });
+            },
+        );
         assert!(prepared[0].is_none());
         assert_eq!(prepared.iter().flatten().count(), 31);
         for (i, ((name, _), pending)) in entries.iter().zip(&prepared).enumerate().skip(1) {
@@ -1833,16 +1842,34 @@ mod tests {
         drop(staged);
         assert_eq!(fs::read(&conflict).unwrap(), b"late collision");
         cancel.store(true, Ordering::Relaxed);
-        with_copy_pipeline(&source, &destination, &entries, 4, &cancel, None, |lanes| {
-            assert!(lanes.iter().all(|lane| lane.recv().is_err()));
-        });
+        with_copy_pipeline(
+            &source,
+            &destination,
+            &entries,
+            4,
+            PARALLEL_COPY_MAX_FILE,
+            &cancel,
+            None,
+            |lanes| {
+                assert!(lanes.iter().all(|lane| lane.recv().is_err()));
+            },
+        );
         drop(prepared);
         cancel.store(false, Ordering::Relaxed);
-        with_copy_pipeline(&source, &destination, &entries, 4, &cancel, None, |lanes| {
-            let _ = lanes[0].recv();
-            // Stop without consuming the remaining results. Closing
-            // the receivers must unblock every producer and clean stages.
-        });
+        with_copy_pipeline(
+            &source,
+            &destination,
+            &entries,
+            4,
+            PARALLEL_COPY_MAX_FILE,
+            &cancel,
+            None,
+            |lanes| {
+                let _ = lanes[0].recv();
+                // Stop without consuming the remaining results. Closing
+                // the receivers must unblock every producer and clean stages.
+            },
+        );
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
         for (i, (name, _)) in entries.iter().enumerate() {
             assert_eq!(fs::read(source.join(name)).unwrap(), vec![i as u8; 2048]);
@@ -1953,6 +1980,280 @@ mod tests {
             println!(
                 "PARALLEL_COPY_MEDIAN selected={selected} serial_ms={:.3} parallel_ms={:.3}",
                 times[0][1], times[1][1]
+            );
+        }
+    }
+
+    #[test]
+    fn medium_copy_lookahead_requires_enough_known_eligible_files() {
+        let mut entries = Vec::new();
+        for n in [0, PARALLEL_COPY_MAX_FILE, PARALLEL_DIRECTORY_MAX_FILE + 1] {
+            for _ in 0..PARALLEL_COPY_MIN {
+                entries.push(("ordinary".into(), InventoryEntry::File(n)));
+            }
+        }
+        for _ in 0..PARALLEL_COPY_MIN {
+            entries.push(("unknown".into(), InventoryEntry::Unknown));
+        }
+        assert!(!medium_lookahead_candidate(&entries));
+        for _ in 1..PARALLEL_COPY_MIN {
+            entries.push((
+                "medium".into(),
+                InventoryEntry::File(PARALLEL_COPY_MAX_FILE + 1),
+            ));
+        }
+        assert!(!medium_lookahead_candidate(&entries));
+        entries.push((
+            "upper".into(),
+            InventoryEntry::File(PARALLEL_DIRECTORY_MAX_FILE),
+        ));
+        assert!(medium_lookahead_candidate(&entries));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn medium_copy_stages_keep_limits_conflicts_and_cancel_cleanup() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = fixture();
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let maximum = PARALLEL_DIRECTORY_MAX_FILE;
+        let mut entries = Vec::new();
+        for (i, (name, len, advisory)) in [
+            (
+                "lower.bin",
+                PARALLEL_COPY_MAX_FILE + 1,
+                PARALLEL_COPY_MAX_FILE + 1,
+            ),
+            ("upper.bin", maximum, maximum),
+            ("too-large.bin", maximum + 1, maximum + 1),
+            ("stale-size.bin", maximum + 1, 2048),
+            ("existing.bin", maximum / 2, maximum / 2),
+            (".ndr-copy-test.bin", maximum / 2, maximum / 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(source.join(name), vec![i as u8; len as usize]).unwrap();
+            entries.push((
+                std::ffi::OsString::from(name),
+                InventoryEntry::File(advisory),
+            ));
+        }
+        fs::write(target.join("existing.bin"), b"keep original target").unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut scratch = Vec::new();
+        for (i, (name, entry)) in entries.iter().enumerate() {
+            let stage = prepare_local_leaf(
+                &source,
+                &target,
+                name,
+                *entry,
+                maximum,
+                &mut scratch,
+                &cancel,
+                None,
+            );
+            assert_eq!(stage.is_some(), i < 2, "{name:?}");
+            if let Some(stage) = stage {
+                assert_eq!(stage.len, fs::metadata(source.join(name)).unwrap().len());
+                assert_eq!(
+                    fs::read(&stage.stage.path).unwrap(),
+                    fs::read(source.join(name)).unwrap()
+                );
+                assert!(!target.join(name).exists());
+                assert!(scratch.len() <= PARALLEL_COPY_MAX_FILE as usize);
+            }
+        }
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        let mut queued = Vec::new();
+        for i in 0..32 {
+            let name = format!("queue-{i:02}.bin");
+            let len = 384 * 1024;
+            fs::write(source.join(&name), vec![i as u8; len]).unwrap();
+            queued.push((
+                std::ffi::OsString::from(name),
+                InventoryEntry::File(len as u64),
+            ));
+        }
+        with_copy_pipeline(
+            &source,
+            &target,
+            &queued,
+            4,
+            maximum,
+            &cancel,
+            None,
+            |lanes| {
+                let ready = lanes[0].recv().unwrap().unwrap();
+                assert_eq!(ready.len, 384 * 1024);
+                cancel.store(true, Ordering::Relaxed);
+                drop(ready);
+            },
+        );
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(target.join("existing.bin")).unwrap(),
+            b"keep original target"
+        );
+        for (i, (name, _)) in queued.iter().enumerate() {
+            assert_eq!(
+                fs::read(source.join(name)).unwrap(),
+                vec![i as u8; 384 * 1024]
+            );
+        }
+        assert_eq!(
+            fs::read_dir(&source).unwrap().count(),
+            entries.len() + queued.len()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit actual mixed-size copy pipeline A/B"]
+    fn bounded_medium_file_pipeline_ab_benchmark() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COPY_PREPARE_LIMIT.with(|c| c.set(None));
+            }
+        }
+        let _reset = Reset;
+        let root = fixture();
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("mixed-payload");
+        fs::create_dir(&source).unwrap();
+        assert!(fixed_local_copy_path(&source));
+        assert_eq!(
+            crate::native::folder_size_media(&source),
+            crate::native::FolderSizeMedia::Fast,
+            "requires fast local fixture volume"
+        );
+        let count = 320usize;
+        let lengths: Vec<usize> = (0..count)
+            .map(|i| {
+                if i % 16 == 0 {
+                    1536 * 1024
+                } else {
+                    [2048, 384 * 1024, 768 * 1024, 64 * 1024][i % 4]
+                }
+            })
+            .collect();
+        let total: u64 = lengths.iter().map(|&n| n as u64).sum();
+        let paths: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let p = source.join(format!("mixed-{i:04}.bin"));
+                let mut bytes = vec![(i % 251) as u8; n];
+                bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                fs::write(&p, bytes).unwrap();
+                p
+            })
+            .collect();
+        for selected in [false, true] {
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let limit = if mode == 0 || selected {
+                        PARALLEL_COPY_MAX_FILE
+                    } else {
+                        PARALLEL_DIRECTORY_MAX_FILE
+                    };
+                    // Compare the previous admission with the production
+                    // rule, including the cost of classifying both volumes.
+                    COPY_PREPARE_LIMIT
+                        .with(|c| c.set((mode == 0).then_some(PARALLEL_COPY_MAX_FILE)));
+                    PARALLEL_COPY_PREPARED.with(|c| c.set(0));
+                    let target = root.join(format!("mixed-{selected}-{round}-{mode}"));
+                    let sources = if selected {
+                        paths.clone()
+                    } else {
+                        vec![source.clone()]
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    let start = Instant::now();
+                    run_with_options(
+                        Operation::Copy {
+                            sources,
+                            destination: target.clone(),
+                            move_files: false,
+                        },
+                        tx,
+                        Arc::new(AtomicBool::new(false)),
+                        OperationOptions {
+                            use_descriptions: false,
+                            incremental_progress: true,
+                            ..Default::default()
+                        },
+                    );
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let staged = PARALLEL_COPY_PREPARED.with(|n| n.get());
+                    assert_eq!(
+                        staged,
+                        lengths.iter().filter(|&&n| n as u64 <= limit).count()
+                    );
+                    let events: Vec<_> = rx.into_iter().collect();
+                    assert!(!events.iter().any(|e| matches!(
+                        e,
+                        Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. }
+                    )));
+                    assert!(
+                        matches!(events.last(),Some(Event::Finished{cancelled:false,files,bytes}) if *files==count as u64&&*bytes==total)
+                    );
+                    let inv = events
+                        .iter()
+                        .rev()
+                        .find_map(|e| {
+                            if let Event::Inventory(i) = e {
+                                Some(i)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap();
+                    assert!(inv.complete());
+                    assert_eq!((inv.files, inv.bytes), (count as u64, total));
+                    let output = if selected {
+                        target.clone()
+                    } else {
+                        target.join("mixed-payload")
+                    };
+                    assert_eq!(fs::read_dir(&output).unwrap().count(), count);
+                    for p in &paths {
+                        assert_eq!(
+                            fs::read(p).unwrap(),
+                            fs::read(output.join(p.file_name().unwrap())).unwrap()
+                        );
+                    }
+                    assert_eq!(fs::read_dir(&source).unwrap().count(), count);
+                    println!(
+                        "MEDIUM_COPY_AB selected={selected} round={round} mode={mode} files={count} bytes={total} staged={staged} ms={ms:.3}"
+                    );
+                    times[mode].push(ms);
+                    fs::remove_dir_all(target).unwrap();
+                }
+            }
+            for group in &mut times {
+                group.sort_by(f64::total_cmp);
+            }
+            println!(
+                "MEDIUM_COPY_MEDIAN selected={selected} old_ms={:.3} new_ms={:.3}",
+                times[0][2], times[1][2]
             );
         }
     }
@@ -4037,7 +4338,10 @@ fn prepare_regular_copy(
         committed: false,
     };
     let output = stage.output.as_mut().unwrap();
-    let buffer_len = metadata.len().clamp(4096, 1024 * 1024) as usize;
+    // Speculative workers retain their scratch buffers across files.
+    // Growing the eligible file size must not grow the worker RAM cap.
+    let buffer_cap = if pin_stage { 256 * 1024 } else { 1024 * 1024 };
+    let buffer_len = metadata.len().clamp(4096, buffer_cap) as usize;
     if buffer.len() < buffer_len {
         buffer.resize(buffer_len, 0);
     }
@@ -4091,6 +4395,37 @@ fn prepare_regular_copy(
 
 const PARALLEL_COPY_MIN: usize = 32;
 const PARALLEL_COPY_MAX_FILE: u64 = 256 * 1024;
+const PARALLEL_DIRECTORY_MAX_FILE: u64 = 1024 * 1024;
+
+/// A bounded count avoids probing the storage device for small directories
+/// and for workloads that cannot benefit from the medium-file pipeline.
+fn medium_lookahead_candidate(entries: &[(std::ffi::OsString, InventoryEntry)]) -> bool {
+    entries.iter().filter(|(_,entry)| matches!(entry,InventoryEntry::File(n) if *n>PARALLEL_COPY_MAX_FILE && *n<=PARALLEL_DIRECTORY_MAX_FILE)).take(PARALLEL_COPY_MIN).count()==PARALLEL_COPY_MIN
+}
+fn directory_copy_prepare_limit(
+    source: &Path,
+    target: &Path,
+    entries: &[(std::ffi::OsString, InventoryEntry)],
+) -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = COPY_PREPARE_LIMIT.with(|c| c.get()) {
+        return limit;
+    }
+    // Enumeration already supplied sizes here. Larger lookahead stages
+    // were beneficial for an entire mixed-size folder but not for a list
+    // of individually selected paths. Require a meaningful group of
+    // medium files and known fast media on both ends before widening.
+    #[cfg(windows)]
+    if medium_lookahead_candidate(entries)
+        && crate::native::folder_size_media(source) == crate::native::FolderSizeMedia::Fast
+        && crate::native::folder_size_media(target) == crate::native::FolderSizeMedia::Fast
+    {
+        return PARALLEL_DIRECTORY_MAX_FILE;
+    }
+    #[cfg(not(windows))]
+    let _ = (source, target, entries);
+    PARALLEL_COPY_MAX_FILE
+}
 static PARALLEL_COPY_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct ParallelCopyLease;
 impl ParallelCopyLease {
@@ -4109,6 +4444,7 @@ impl Drop for ParallelCopyLease {
 #[cfg(test)]
 thread_local! {
     static FORCE_SERIAL_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COPY_PREPARE_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static PARALLEL_COPY_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(windows)]
@@ -4186,12 +4522,13 @@ fn prepare_local_leaf(
     target: &Path,
     name: &std::ffi::OsStr,
     entry: InventoryEntry,
+    max_file: u64,
     scratch: &mut Vec<u8>,
     cancel: &AtomicBool,
     language: Option<&crate::compat::Language>,
 ) -> Option<PreparedCopy> {
     if cancel.load(Ordering::Relaxed)
-        || matches!(entry, InventoryEntry::File(n) if n > PARALLEL_COPY_MAX_FILE)
+        || matches!(entry, InventoryEntry::File(n) if n > max_file)
         || copy_stage_name(name)
     {
         return None;
@@ -4202,7 +4539,7 @@ fn prepare_local_leaf(
     // resolution, permission changes or source removal.
     let metadata = plain_metadata(&source).ok().flatten()?;
     if !metadata.is_file()
-        || metadata.len() > PARALLEL_COPY_MAX_FILE
+        || metadata.len() > max_file
         || !matches!(plain_metadata(&target), Ok(None))
     {
         return None;
@@ -4230,11 +4567,13 @@ fn with_copy_pipeline<T>(
     target: &Path,
     entries: &[(std::ffi::OsString, InventoryEntry)],
     workers: usize,
+    max_file: u64,
     cancel: &AtomicBool,
     language: Option<&crate::compat::Language>,
     consume: impl FnOnce(&[mpsc::Receiver<Option<PreparedCopy>>]) -> T,
 ) -> T {
     debug_assert!(workers >= 2);
+    debug_assert!(max_file <= PARALLEL_DIRECTORY_MAX_FILE);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         let mut receivers = Vec::with_capacity(workers);
@@ -4254,6 +4593,7 @@ fn with_copy_pipeline<T>(
                         target,
                         name,
                         *entry,
+                        max_file,
                         &mut scratch,
                         cancel,
                         language,
@@ -5031,6 +5371,7 @@ impl Job {
                     &d,
                     &files,
                     workers,
+                    directory_copy_prepare_limit(s, &d, &files),
                     &cancel,
                     language.as_ref(),
                     |lanes| {
