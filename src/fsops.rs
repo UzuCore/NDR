@@ -7243,11 +7243,25 @@ pub fn inspect_protected_delete_items(
     paths: &[PathBuf],
     cancel: &AtomicBool,
 ) -> Option<(Vec<(PathBuf, u32)>, Option<u64>)> {
+    inspect_protected_delete_items_using(paths, cancel, true)
+}
+#[cfg(all(windows, test))]
+thread_local! {
+    static PROTECTED_SCAN_SHARDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+fn inspect_protected_delete_items_using(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    parallel: bool,
+) -> Option<(Vec<(PathBuf, u32)>, Option<u64>)> {
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     const PROTECTED: u32 = 0x1 | 0x2 | 0x4;
-    let mut result = Vec::new();
-    let mut visited = std::collections::HashSet::new();
+    #[cfg(all(windows, test))]
+    PROTECTED_SCAN_SHARDS.with(|n| n.set(0));
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     // A normal multi-selection contains distinct siblings. Their traversals
     // are disjoint, so the same scan can also supply the progress denominator.
     // Arbitrary overlapping selections still use an unknown total.
@@ -7259,11 +7273,11 @@ pub fn inspect_protected_delete_items(
                 let parent = operation_path_key(parent);
                 let mut roots = std::collections::HashSet::with_capacity(paths.len());
                 paths.iter().all(|p| {
-                    p.parent().is_some_and(|p| operation_path_key(p) == parent)
+                    !cancel.load(Ordering::Relaxed)
+                        && p.parent().is_some_and(|p| operation_path_key(p) == parent)
                         && roots.insert(operation_path_key(p))
                 })
             });
-    let mut count = disjoint.then_some(0u64);
     fn walk(
         path: &Path,
         listed: Option<fs::Metadata>,
@@ -7344,22 +7358,115 @@ pub fn inspect_protected_delete_items(
             Err(_) => *count = None,
         }
     }
-    for path in paths {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        walk(
-            path,
-            None,
-            &mut result,
-            &mut visited,
-            0,
-            cancel,
-            is_wsl_unc(path),
-            &mut count,
-        );
+    struct Scan {
+        items: Vec<(PathBuf, u32)>,
+        visited: std::collections::HashSet<String>,
+        count: Option<u64>,
     }
-    (!cancel.load(Ordering::Relaxed)).then_some((result, count))
+    fn scan(paths: &[PathBuf], cancel: &AtomicBool, disjoint: bool) -> Option<Scan> {
+        let mut result = Scan {
+            items: Vec::new(),
+            visited: Default::default(),
+            count: disjoint.then_some(0),
+        };
+        for path in paths {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            walk(
+                path,
+                None,
+                &mut result.items,
+                &mut result.visited,
+                0,
+                cancel,
+                is_wsl_unc(path),
+                &mut result.count,
+            );
+        }
+        (!cancel.load(Ordering::Relaxed)).then_some(result)
+    }
+    // Workers only inspect independent selected siblings on confirmed
+    // fast local media. Each root keeps the original fresh metadata and
+    // depth-first walk, including reparse and protection checks. Preserve
+    // selection order by merging contiguous shards in their original order.
+    // An ambiguous alias, duplicate visited key or worker failure falls
+    // back to the original single walk. Nothing here mutates the files.
+    #[cfg(windows)]
+    {
+        static ACTIVE: AtomicBool = AtomicBool::new(false);
+        struct Lease;
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                ACTIVE.store(false, Ordering::Release);
+            }
+        }
+        let parent = paths.first().and_then(|p| p.parent());
+        if parallel
+            && disjoint
+            && paths.len() >= 64
+            && !cancel.load(Ordering::Relaxed)
+            && let Some(parent) = parent.filter(|p| p.is_absolute())
+            && paths
+                .iter()
+                .all(|p| p.is_absolute() && p.parent() == Some(parent))
+            && crate::native::direct_disk_hint(parent)
+            && crate::native::folder_size_media(parent) == crate::native::FolderSizeMedia::Fast
+            && ACTIVE
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _lease = Lease;
+            let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+            if workers >= 2 {
+                let result = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    let mut complete = true;
+                    for group in paths.chunks(paths.len().div_ceil(workers)) {
+                        match std::thread::Builder::new()
+                            .spawn_scoped(scope, move || scan(group, cancel, true))
+                        {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => complete = false,
+                        }
+                    }
+                    let mut combined: Option<Scan> = None;
+                    for handle in handles {
+                        let Ok(Some(mut part)) = handle.join() else {
+                            complete = false;
+                            continue;
+                        };
+                        if let Some(result) = combined.as_mut() {
+                            for key in part.visited.drain() {
+                                if !result.visited.insert(key) {
+                                    complete = false;
+                                }
+                            }
+                            result.items.append(&mut part.items);
+                            result.count = result
+                                .count
+                                .zip(part.count)
+                                .and_then(|(a, b)| a.checked_add(b));
+                        } else {
+                            combined = Some(part);
+                        }
+                    }
+                    if complete { combined } else { None }
+                });
+                if let Some(result) = result
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    #[cfg(test)]
+                    PROTECTED_SCAN_SHARDS
+                        .with(|n| n.set(paths.len().div_ceil(paths.len().div_ceil(workers))));
+                    return Some((result.items, result.count));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = parallel;
+    scan(paths, cancel, disjoint).map(|result| (result.items, result.count))
 }
 
 /// Metadata::is_dir() of a link is false, so whether a link is a directory is decided by FILE_ATTRIBUTE_DIRECTORY.
@@ -7378,6 +7485,219 @@ fn attribute_directory(m: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod optimized_delete_tests {
     use super::*;
+
+    #[cfg(windows)]
+    struct ProtectedScanFixture {
+        root: PathBuf,
+        attrs: Vec<PathBuf>,
+        link: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+        expected_count: u64,
+    }
+    #[cfg(windows)]
+    impl Drop for ProtectedScanFixture {
+        fn drop(&mut self) {
+            if let Some(link) = self.link.take() {
+                let _ = fs::remove_dir(link);
+            }
+            for p in &self.attrs {
+                let _ = crate::native::set_attributes(p, false, false);
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    #[cfg(windows)]
+    fn protected_scan_fixture(leaves: usize, with_link: bool) -> ProtectedScanFixture {
+        let root = super::tests::fixture();
+        let mut fixture = ProtectedScanFixture {
+            root: root.clone(),
+            attrs: Vec::new(),
+            link: None,
+            paths: Vec::new(),
+            expected_count: 0,
+        };
+        let selected = root.join("selection");
+        fs::create_dir(&selected).unwrap();
+        for i in 0..leaves {
+            let p = selected.join(format!("file-{i:05}.bin"));
+            fs::write(&p, (i as u64).to_le_bytes()).unwrap();
+            if i % 7 == 0 || i % 13 == 0 {
+                fixture.attrs.push(p.clone());
+                crate::native::set_attributes(&p, i % 7 == 0, i % 13 == 0).unwrap();
+            }
+            fixture.paths.push(p);
+            fixture.expected_count += 1;
+            if i % 128 == 0 {
+                let dir = selected.join(format!("folder-{i:05}"));
+                fs::create_dir_all(dir.join("nested")).unwrap();
+                fixture.attrs.push(dir.clone());
+                crate::native::set_attributes(&dir, false, true).unwrap();
+                let child = dir.join("nested/protected.bin");
+                fs::write(&child, b"keep child").unwrap();
+                fixture.attrs.push(child.clone());
+                crate::native::set_attributes(&child, true, true).unwrap();
+                fixture.paths.push(dir);
+                fixture.expected_count += 3;
+            }
+        }
+        if with_link {
+            let outside = root.join("outside");
+            fs::create_dir(&outside).unwrap();
+            let protected = outside.join("not-selected.txt");
+            fs::write(&protected, b"outside").unwrap();
+            fixture.attrs.push(protected.clone());
+            crate::native::set_attributes(&protected, true, true).unwrap();
+            let link = selected.join("junction");
+            let output = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "junction fixture failed");
+            fixture.link = Some(link.clone());
+            fixture.paths.push(link);
+            fixture.expected_count += 1;
+        }
+        fixture.paths.reverse();
+        fixture
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_parallel_scan_preserves_order_counts_aliases_and_links() {
+        let fixture = protected_scan_fixture(160, true);
+        let cancel = AtomicBool::new(false);
+        let serial = inspect_protected_delete_items_using(&fixture.paths, &cancel, false).unwrap();
+        let parallel = inspect_protected_delete_items(&fixture.paths, &cancel).unwrap();
+        assert_eq!(parallel, serial);
+        assert_eq!(parallel.1, Some(fixture.expected_count));
+        assert!(
+            !parallel
+                .0
+                .iter()
+                .any(|(p, _)| p.file_name().is_some_and(|n| n == "not-selected.txt"))
+        );
+        assert!(
+            parallel
+                .0
+                .iter()
+                .any(|(p, _)| p.file_name().is_some_and(|n| n == "protected.bin"))
+        );
+        let shards = PROTECTED_SCAN_SHARDS.with(|n| n.get());
+        println!(
+            "PROTECTED_SCAN_CONTRACT shards={shards} roots={} count={}",
+            fixture.paths.len(),
+            fixture.expected_count
+        );
+        let mut paths = fixture.paths.clone();
+        paths.push(fixture.paths.last().unwrap().clone());
+        assert_eq!(
+            inspect_protected_delete_items(&paths, &cancel),
+            inspect_protected_delete_items_using(&paths, &cancel, false)
+        );
+        assert_eq!(
+            inspect_protected_delete_items(&paths, &cancel).unwrap().1,
+            None
+        );
+        let mut overlapping = fixture.paths.clone();
+        overlapping.push(
+            fixture
+                .root
+                .join("selection/folder-00000/nested/protected.bin"),
+        );
+        assert_eq!(
+            inspect_protected_delete_items(&overlapping, &cancel),
+            inspect_protected_delete_items_using(&overlapping, &cancel, false)
+        );
+        assert_eq!(
+            inspect_protected_delete_items(&overlapping, &cancel)
+                .unwrap()
+                .1,
+            None
+        );
+        let mut missing = fixture.paths.clone();
+        missing.push(fixture.root.join("selection/missing.txt"));
+        assert_eq!(
+            inspect_protected_delete_items(&missing, &cancel),
+            inspect_protected_delete_items_using(&missing, &cancel, false)
+        );
+        assert_eq!(
+            inspect_protected_delete_items(&missing, &cancel).unwrap().1,
+            None
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(inspect_protected_delete_items(&fixture.paths, &cancel).is_none());
+        assert_eq!(
+            fs::read(fixture.root.join("outside/not-selected.txt")).unwrap(),
+            b"outside"
+        );
+        for i in 0..160 {
+            assert_eq!(
+                fs::read(
+                    fixture
+                        .root
+                        .join("selection")
+                        .join(format!("file-{i:05}.bin"))
+                )
+                .unwrap(),
+                (i as u64).to_le_bytes()
+            );
+        }
+        for p in &fixture.attrs {
+            assert_ne!(crate::native::attributes(p).unwrap() & 7, 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "owned real protected-selection preflight A/B on confirmed fast storage"]
+    fn protected_parallel_scan_actual_ab_benchmark() {
+        for size in [800, 3200] {
+            let fixture = protected_scan_fixture(size, false);
+            let cancel = AtomicBool::new(false);
+            let parent = fixture.paths[0].parent().unwrap();
+            assert!(crate::native::direct_disk_hint(parent));
+            assert_eq!(
+                crate::native::folder_size_media(parent),
+                crate::native::FolderSizeMedia::Fast
+            );
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..7 {
+                let mut outputs = [None, None];
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let start = Instant::now();
+                    outputs[mode] =
+                        inspect_protected_delete_items_using(&fixture.paths, &cancel, mode == 1);
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    let shards = PROTECTED_SCAN_SHARDS.with(|n| n.get());
+                    if mode == 1 {
+                        assert!(shards >= 2)
+                    } else {
+                        assert_eq!(shards, 0)
+                    };
+                    println!(
+                        "PROTECTED_SCAN_AB roots={} round={round} mode={mode} shards={shards} ms={ms:.3}",
+                        fixture.paths.len()
+                    );
+                    times[mode].push(ms);
+                }
+                assert_eq!(outputs[0], outputs[1]);
+                assert_eq!(outputs[1].as_ref().unwrap().1, Some(fixture.expected_count));
+            }
+            for group in &mut times {
+                group.sort_by(f64::total_cmp);
+            }
+            println!(
+                "PROTECTED_SCAN_MEDIAN roots={} files={} old_ms={:.3} new_ms={:.3}",
+                fixture.paths.len(),
+                fixture.expected_count,
+                times[0][3],
+                times[1][3]
+            );
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn batch1620_wsl_unc_classification_and_cancel() {
