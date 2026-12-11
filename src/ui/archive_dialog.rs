@@ -4,6 +4,7 @@
 //! cannot create, such as RAR and ARJ, cannot be chosen. The name field takes a name only; the archive is always created in the current pane folder.
 //! Difference (HANDOFF): C# writes "built-in" ZIP/7Z/TAR with SharpCompress, Rust uses the bundled 7-Zip (same output format). Adding to a multi-volume
 //! ZIP/7Z archive extracts a temporary snapshot and rebuilds the volume set; ordinary archive jobs use a progress window without pause.
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
@@ -312,7 +313,7 @@ fn compact_archive_create_ui(
                 )
                 .show_opaque(ui, |ui| {
                     for (index, label) in form.preset_labels.iter().enumerate() {
-                        ui.selectable_value(&mut form.preset, index, label);
+                        ui.combo_value(&mut form.preset, index, label);
                     }
                 });
             let (mut job, access) = access_job_colored(
@@ -508,7 +509,7 @@ pub(super) fn archive_create_ui(
                 .selected_text(current)
                 .show_opaque(ui, |ui| {
                     for (index, label) in form.preset_labels.iter().enumerate() {
-                        ui.selectable_value(&mut form.preset, index, label.as_str());
+                        ui.combo_value(&mut form.preset, index, label.as_str());
                     }
                 });
         },

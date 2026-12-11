@@ -1,4 +1,5 @@
 //! Structured export preview and asynchronous atomic save.
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::grid::{self, Column, GridState, GridView};
 use super::original_dialogs::{DialogKind, DialogResult};
@@ -330,9 +331,9 @@ fn body(
             ui.horizontal(|ui| {
                 egui::ComboBox::from_id_salt("list-export-edit-field")
                     .selected_text(field_caption(language, form.edit_field))
-                    .show_ui(ui, |ui| {
+                    .show_opaque(ui, |ui| {
                         for (&field, name) in fields.iter().zip(&names) {
-                            ui.selectable_value(&mut form.edit_field, field, name);
+                            ui.combo_value(&mut form.edit_field, field, name);
                         }
                     });
                 if ui

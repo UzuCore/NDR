@@ -4,6 +4,7 @@ mod archive_edit;
 mod audio_preview;
 mod auto_view;
 mod cell_rows;
+mod combo_focus;
 mod commands;
 mod compare_dialog;
 mod completion_toast;
@@ -3603,7 +3604,17 @@ impl ComboOpaque for egui::ComboBox {
         ui: &mut egui::Ui,
         menu_contents: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<Option<R>> {
-        let shown = self.show_ui(ui, menu_contents);
+        let keyboard = ui.is_enabled() && dialog_focus::active_layer(ui);
+        let shown = self.show_ui(ui, |ui| {
+            if keyboard {
+                combo_focus::show(ui, menu_contents)
+            } else {
+                menu_contents(ui)
+            }
+        });
+        if keyboard {
+            combo_focus::after(&shown.response);
+        }
         dialog_focus::native(&shown.response);
         keep_opaque(ui.ctx(), shown.response.id.with("popup"));
         shown

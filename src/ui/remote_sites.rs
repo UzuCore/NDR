@@ -5,6 +5,7 @@
 //! Add (TfGetText FTPSITE_ADD, FTPSITE_EXISTS for a duplicate name), delete (FTPSITE_DELCONFIRM yes/no), advanced settings (editor window), connect, OK, cancel.
 //! Original TfFTPSiteManager: the row check-and-store is FUN_00428438 (index < 0 passes; port through StrToIntDef FUN_0040c2a0), and btnAddClick
 //! (0x428048) first runs it on the selected row, then asks for the name (FUN_0040bea0 finds a duplicate) and adds the row (FUN_00427b00 refreshes).
+use super::combo_focus::ComboRowUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::remote_window::{
     SiteProfile, load_sites, net_template, parse_port, prepare_host, store_sites,
@@ -301,7 +302,7 @@ pub(super) fn sites_ui(
                     .selected_text(form.protocol.clone())
                     .show_opaque(ui, |ui| {
                         for name in MANAGER_PROTOCOLS {
-                            if ui.selectable_label(form.protocol == name, name).clicked()
+                            if ui.combo_label(form.protocol == name, name).clicked()
                                 && form.protocol != name
                             {
                                 form.protocol = name.into();
@@ -450,7 +451,7 @@ fn responsive_sites_ui(
                     .selected_text(form.protocol.clone())
                     .show_opaque(ui, |ui| {
                         for name in MANAGER_PROTOCOLS {
-                            if ui.selectable_label(form.protocol == name, name).clicked()
+                            if ui.combo_label(form.protocol == name, name).clicked()
                                 && form.protocol != name
                             {
                                 form.protocol = name.into();
@@ -668,7 +669,7 @@ pub(super) fn site_editor_ui(
                 .selected_text(form.protocol.clone())
                 .show_opaque(ui, |ui| {
                     for name in EDITOR_PROTOCOLS {
-                        if ui.selectable_label(form.protocol == name, name).clicked()
+                        if ui.combo_label(form.protocol == name, name).clicked()
                             && form.protocol != name
                         {
                             form.protocol = name.into();

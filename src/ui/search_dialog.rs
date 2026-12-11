@@ -1,6 +1,7 @@
 //! C# SearchWindow + SearchAsync (find files and folders): search location list (presets, browse, add, up/down/remove, save), name history,
 //! category, extension, content, size range, date range, date basis, options. Results become the active pane list like C# (F5 returns to the original list).
 //! Rules are ndr::tools::search_advanced. Difference: dates are typed as "yyyy-MM-dd" text instead of a calendar.
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::tools_dialog::network_share_code;
@@ -452,7 +453,7 @@ fn responsive_search_ui(
                         .selected_text("")
                         .show_opaque(ui, |ui| {
                             for (i, label) in presets.iter().enumerate() {
-                                if ui.selectable_label(false, label).clicked() {
+                                if ui.combo_label(false, label).clicked() {
                                     *action = Some(SearchAction::Preset(i));
                                 }
                             }
@@ -549,7 +550,7 @@ fn responsive_search_ui(
                         .selected_text(&categories[form.category.min(8)])
                         .show_opaque(ui, |ui| {
                             for (i, label) in categories.iter().enumerate() {
-                                ui.selectable_value(&mut form.category, i, label);
+                                ui.combo_value(&mut form.category, i, label);
                             }
                         });
                     field(
@@ -595,7 +596,7 @@ fn responsive_search_ui(
                             .selected_text(units[(*unit).min(3)])
                             .show_opaque(ui, |ui| {
                                 for (i, u) in units.iter().enumerate() {
-                                    ui.selectable_value(unit, i, *u);
+                                    ui.combo_value(unit, i, *u);
                                 }
                             });
                     });
@@ -644,7 +645,7 @@ fn responsive_search_ui(
                     .selected_text(&kinds[form.time_kind.min(3)])
                     .show_opaque(ui, |ui| {
                         for (i, label) in kinds.iter().enumerate() {
-                            ui.selectable_value(&mut form.time_kind, i, label);
+                            ui.combo_value(&mut form.time_kind, i, label);
                         }
                     });
                 ui.separator();

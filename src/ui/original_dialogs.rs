@@ -1,6 +1,7 @@
 //! Original dialog boxes: TfGetText (input), TfRename (rename), TfDelWarning (delete warning), TfDelConfirm (confirm deleting protected items).
 //! Same rules as C# NDR's InputDialog, RenameWindow, DeleteWarningWindow, DeleteConfirmationWindow.
 //! Drawn as egui modals; results are returned through a callback. Only the most recently opened (topmost) dialog is visible at a time (they can stack like an input box on top of a window).
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::*;
 use eframe::egui::{FontId, text::LayoutJob};
@@ -1518,7 +1519,7 @@ impl App {
                         .selected_text(current)
                         .show_opaque(ui, |ui| {
                             for (index, option) in form.options.iter().enumerate() {
-                                ui.selectable_value(&mut form.selected, index, option.as_str());
+                                ui.combo_value(&mut form.selected, index, option.as_str());
                             }
                         });
                     ui.add_space(24.0);

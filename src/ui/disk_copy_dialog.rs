@@ -7,6 +7,7 @@
 //! trying to close it (x, Esc, closing the main window) only requests cancel for image creation (C# OnClosing). On success the window closes (C# DialogResult = true).
 //! Difference (HANDOFF): an English UI shows all window text in English (C# reverse-looks-up ko.lang values, so only part is translated and the rest stays Korean),
 //! device errors are the English text of the Rust disk module, and its safety checks (protected disks, image on another physical disk, volume locks) are stricter than C#.
+use super::combo_focus::ComboRowUi as _;
 use super::original_dialogs::{DialogKind, DialogResult};
 use super::*;
 use ndr::disk::{PhysicalDisk, RemovableDrive};
@@ -602,7 +603,7 @@ fn combo_row(
                 .selected_text(text)
                 .show_opaque(ui, |ui| {
                     for (index, item) in items.iter().enumerate() {
-                        ui.selectable_value(selected, Some(index), item);
+                        ui.combo_value(selected, Some(index), item);
                     }
                 });
         });

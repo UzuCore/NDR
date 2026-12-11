@@ -1,5 +1,6 @@
 //! C# AdvancedRenameWindow (advanced rename): choose an action -> target and values -> add, the applied list (delete/up/down), macros (advrename.save),
 //! preview (first 500), rename after a confirmation box. Rules are compat::rename_with_rules (C# AdvancedRenameService.Preview).
+use super::combo_focus::ComboRowUi as _;
 use super::original_dialogs::{DialogKind, DialogResult, glyph_texture};
 use super::*;
 use compat::RenameRule;
@@ -110,10 +111,7 @@ fn combo(
         .truncate()
         .show_opaque(ui, |ui| {
             for (option, label) in options {
-                if ui
-                    .selectable_label(value.as_str() == *option, label)
-                    .clicked()
-                {
+                if ui.combo_label(value.as_str() == *option, label).clicked() {
                     *value = (*option).to_owned();
                     changed = true;
                 }
@@ -552,15 +550,12 @@ fn compact_rename_ui(
                             .selected_text(&shown)
                             .truncate()
                             .show_opaque(ui, |ui| {
-                                if ui
-                                    .selectable_label(form.macro_name.is_none(), &custom)
-                                    .clicked()
-                                {
+                                if ui.combo_label(form.macro_name.is_none(), &custom).clicked() {
                                     picked = Some(None);
                                 }
                                 for item in &form.macros {
                                     if ui
-                                        .selectable_label(
+                                        .combo_label(
                                             form.macro_name.as_deref() == Some(item.name.as_str()),
                                             &item.name,
                                         )
@@ -1391,15 +1386,12 @@ pub(super) fn rename_ui(
                 .selected_text(&shown)
                 .truncate()
                 .show_opaque(ui, |ui| {
-                    if ui
-                        .selectable_label(form.macro_name.is_none(), &custom)
-                        .clicked()
-                    {
+                    if ui.combo_label(form.macro_name.is_none(), &custom).clicked() {
                         picked = Some(None);
                     }
                     for item in &form.macros {
                         if ui
-                            .selectable_label(
+                            .combo_label(
                                 form.macro_name.as_deref() == Some(item.name.as_str()),
                                 &item.name,
                             )

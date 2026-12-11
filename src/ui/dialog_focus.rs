@@ -39,6 +39,14 @@ const LIMIT: usize = 8;
 fn active_id() -> egui::Id {
     egui::Id::new("ndr-active-dialog-focus")
 }
+pub(super) fn active_layer(ui: &egui::Ui) -> bool {
+    let layer = ui.layer_id();
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<Option<Active>>(active_id())
+            .as_ref()
+            .is_some_and(|a| a.layer == layer)
+    })
+}
 fn history_id() -> egui::Id {
     egui::Id::new("ndr-dialog-focus-history")
 }
@@ -761,6 +769,293 @@ mod tests {
                     })
                 );
             }
+        }
+    }
+    #[test]
+    fn popup_focus_combo_keyboard_commits_only_the_selected_row() {
+        use super::super::original_dialogs::ChoiceForm;
+        for size in [egui::vec2(1280., 900.), egui::vec2(480., 350.)] {
+            let (root, ctx, mut app) = super::super::tools_tests::fixture("popup-combo-keys", "en");
+            let _cleanup = Cleanup(root);
+            let result = Rc::new(Cell::new(None));
+            let answer = result.clone();
+            app.push_original_dialog(
+                "Choice".into(),
+                DialogKind::Choice(ChoiceForm {
+                    message: "Choose a value".into(),
+                    options: (0..64).map(|i| format!("Option {i:02}")).collect(),
+                    selected: 35,
+                }),
+                move |_, r, _| {
+                    if let DialogResult::Choice(value) = r {
+                        answer.set(value);
+                    }
+                },
+            );
+            let current = |app: &App| match &app
+                .original_dialogs
+                .last()
+                .expect("parent dialog remains open")
+                .kind
+            {
+                DialogKind::Choice(form) => form.selected,
+                _ => panic!("wrong form"),
+            };
+            warm(&mut app, &ctx, size);
+            let combo = history(&ctx)
+                .targets
+                .iter()
+                .find(|t| t.role == Role::Native)
+                .unwrap()
+                .id;
+            let primary = action_targets(&ctx)
+                .into_iter()
+                .find(|t| t.preferred)
+                .unwrap()
+                .id;
+            ctx.memory_mut(|m| m.request_focus(combo));
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            warm(&mut app, &ctx, size);
+            let popup = combo.with("popup");
+            assert!(
+                egui::Popup::is_id_open(&ctx, popup),
+                "Enter opens list, not parent OK"
+            );
+            let rows = super::super::combo_focus::drawn_rows(&ctx);
+            assert_eq!(rows.len(), 64);
+            assert_eq!(
+                focused(&ctx),
+                rows[35],
+                "selected row receives initial focus"
+            );
+            assert!(
+                super::super::combo_focus::row_visible(&ctx, rows[35]),
+                "opening reveals a scrolled selection"
+            );
+            frame(&mut app, &ctx, size, vec![key(egui::Key::ArrowDown)]);
+            assert_eq!(focused(&ctx), rows[36]);
+            assert_eq!(current(&app), 35);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::End)]);
+            assert_eq!(focused(&ctx), rows[63]);
+            warm(&mut app, &ctx, size);
+            assert!(
+                super::super::combo_focus::row_visible(&ctx, rows[63]),
+                "End reveals the last row"
+            );
+            frame(&mut app, &ctx, size, vec![key(egui::Key::PageUp)]);
+            let earlier = rows.iter().position(|id| *id == focused(&ctx)).unwrap();
+            assert!(earlier < 63);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::PageDown)]);
+            assert_eq!(focused(&ctx), rows[63]);
+            assert_eq!(current(&app), 35);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Escape)]);
+            assert!(!egui::Popup::is_id_open(&ctx, popup));
+            assert_eq!(focused(&ctx), combo);
+            assert_eq!(current(&app), 35);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            warm(&mut app, &ctx, size);
+            let rows = super::super::combo_focus::drawn_rows(&ctx);
+            assert_eq!(focused(&ctx), rows[35]);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Home)]);
+            assert_eq!(focused(&ctx), rows[0]);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Tab)]);
+            assert_eq!(focused(&ctx), rows[1]);
+            frame(
+                &mut app,
+                &ctx,
+                size,
+                vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+            );
+            assert_eq!(focused(&ctx), rows[0]);
+            frame(
+                &mut app,
+                &ctx,
+                size,
+                vec![
+                    key(egui::Key::ArrowDown),
+                    key(egui::Key::Enter),
+                    key(egui::Key::ArrowDown),
+                ],
+            );
+            assert!(!egui::Popup::is_id_open(&ctx, popup));
+            assert_eq!(current(&app), 1);
+            assert_eq!(focused(&ctx), combo);
+            assert_eq!(result.get(), None);
+            ctx.memory_mut(|m| m.request_focus(primary));
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            assert!(app.original_dialogs.is_empty());
+            assert_eq!(result.get(), Some(1));
+        }
+    }
+    #[test]
+    fn popup_focus_all_catalogs_compact_and_wide_decisions() {
+        let codes = ndr::compat::available_codes(&super::super::resource_dir().join("Languages"));
+        assert_eq!(codes.len(), 40);
+        let mut cases = 0;
+        for code in codes {
+            let (root, ctx, mut app) =
+                super::super::tools_tests::fixture("popup-language-matrix", &code);
+            let _cleanup = Cleanup(root.clone());
+            for size in [egui::vec2(1280., 900.), egui::vec2(480., 350.)] {
+                let result = open_conflict(&mut app, false);
+                warm(&mut app, &ctx, size);
+                let buttons = action_targets(&ctx);
+                assert_eq!(buttons.len(), 5, "{code} {size:?}");
+                assert!(buttons[0].preferred);
+                assert_eq!(focused(&ctx), buttons[0].id, "{code} conflict default");
+                let delta = buttons[1].rect.center() - buttons[0].rect.center();
+                let direction = if delta.x.abs() > delta.y.abs() {
+                    egui::Key::ArrowRight
+                } else {
+                    egui::Key::ArrowDown
+                };
+                frame(&mut app, &ctx, size, vec![key(direction)]);
+                assert_eq!(
+                    focused(&ctx),
+                    buttons[1].id,
+                    "{code} conflict skip {size:?}"
+                );
+                assert!(result.get().is_none());
+                frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+                assert_eq!(
+                    result.get(),
+                    Some(ndr::fsops::ConflictChoice::Skip),
+                    "{code} conflict enter"
+                );
+                let result = Rc::new(Cell::new(0));
+                let answer = result.clone();
+                app.system_box(
+                    "Confirm",
+                    "Choose",
+                    ndr::msgbox::MB_YESNO | 0x100,
+                    move |_, id, _| answer.set(id),
+                );
+                warm(&mut app, &ctx, size);
+                let slots = app.msgboxes[0].layout.as_ref().unwrap().slot_ids;
+                assert_eq!(focused(&ctx), slots[2].unwrap(), "{code} message default");
+                frame(&mut app, &ctx, size, vec![key(egui::Key::ArrowLeft)]);
+                assert_eq!(focused(&ctx), slots[1].unwrap(), "{code} message direction");
+                frame(&mut app, &ctx, size, vec![key(egui::Key::ArrowRight)]);
+                assert_eq!(focused(&ctx), slots[2].unwrap(), "{code} message return");
+                frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+                assert_eq!(result.get(), ndr::msgbox::IDNO, "{code} message answer");
+                app.panes[0].cursor = app.panes[0]
+                    .entries
+                    .iter()
+                    .position(|e| e.name == "alpha.txt")
+                    .unwrap();
+                app.dispatch("createArchive", &ctx);
+                warm(&mut app, &ctx, size);
+                let targets = action_targets(&ctx);
+                let primary = targets.iter().find(|t| t.preferred).unwrap();
+                assert_eq!(focused(&ctx), primary.id, "{code} archive default");
+                frame(&mut app, &ctx, size, vec![key(egui::Key::ArrowRight)]);
+                assert_ne!(focused(&ctx), primary.id, "{code} archive right");
+                frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+                assert!(
+                    app.original_dialogs.is_empty() && app.job.is_none(),
+                    "{code} archive cancel {size:?}"
+                );
+                assert!(root.join("left/alpha.txt").is_file());
+                cases += 3;
+            }
+        }
+        assert_eq!(cases, 240);
+        println!("POPUP_LOCALE_MATRIX cases={cases} languages=40 sizes=2");
+    }
+    #[test]
+    fn popup_focus_combo_archive_level_and_ftp_protocol() {
+        use super::super::ftp_pane::FtpQuickForm;
+        for size in [egui::vec2(1280., 900.), egui::vec2(480., 350.)] {
+            let (root, ctx, mut app) =
+                super::super::tools_tests::fixture("popup-combo-forms", "ko");
+            let _cleanup = Cleanup(root);
+            app.panes[0].cursor = app.panes[0]
+                .entries
+                .iter()
+                .position(|e| e.name == "alpha.txt")
+                .unwrap();
+            app.dispatch("createArchive", &ctx);
+            warm(&mut app, &ctx, size);
+            let (old_format, old_preset, last) = match &app.original_dialogs.last().unwrap().kind {
+                DialogKind::ArchiveCreate(f) => (f.format, f.preset, f.preset_labels.len() - 1),
+                _ => panic!("archive"),
+            };
+            let combo = history(&ctx)
+                .targets
+                .iter()
+                .find(|t| t.role == Role::Native)
+                .unwrap()
+                .id;
+            ctx.memory_mut(|m| m.request_focus(combo));
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            warm(&mut app, &ctx, size);
+            let rows = super::super::combo_focus::drawn_rows(&ctx);
+            assert_eq!(rows.len(), last + 1);
+            assert_eq!(focused(&ctx), rows[old_preset]);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::End)]);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Space)]);
+            assert!(!egui::Popup::is_id_open(&ctx, combo.with("popup")));
+            assert_eq!(focused(&ctx), combo);
+            let DialogKind::ArchiveCreate(f) = &app.original_dialogs.last().unwrap().kind else {
+                panic!("archive remains open")
+            };
+            assert_eq!((f.format, f.preset), (old_format, last));
+            assert!(app.job.is_none());
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Escape)]);
+            assert!(app.original_dialogs.is_empty());
+            let called = Rc::new(Cell::new(false));
+            let result = called.clone();
+            app.push_original_dialog(
+                "Connect".into(),
+                DialogKind::FtpQuickConnect(Box::new(FtpQuickForm {
+                    protocol: "FTP".into(),
+                    host: "localhost".into(),
+                    port: "21".into(),
+                    user: "test".into(),
+                    password: String::new(),
+                    passive: true,
+                    add_to_sites: false,
+                    recent_hosts: Vec::new(),
+                    pane: 0,
+                })),
+                move |_, _, _| result.set(true),
+            );
+            warm(&mut app, &ctx, size);
+            let combo = history(&ctx)
+                .targets
+                .iter()
+                .find(|t| t.role == Role::Native)
+                .unwrap()
+                .id;
+            ctx.memory_mut(|m| m.request_focus(combo));
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            warm(&mut app, &ctx, size);
+            let rows = super::super::combo_focus::drawn_rows(&ctx);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(focused(&ctx), rows[0]);
+            frame(
+                &mut app,
+                &ctx,
+                size,
+                vec![key(egui::Key::End), key(egui::Key::Enter)],
+            );
+            let DialogKind::FtpQuickConnect(f) = &app.original_dialogs.last().unwrap().kind else {
+                panic!("connect remains open")
+            };
+            assert_eq!(f.protocol, "SFTP");
+            assert_eq!(f.port, "22");
+            assert!(!called.get());
+            assert_eq!(focused(&ctx), combo);
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Escape)]);
+            assert!(app.original_dialogs.is_empty());
+            assert!(called.get());
         }
     }
 }

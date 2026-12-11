@@ -1,6 +1,7 @@
 //! C# FunctionKeyEditorWindow (function keys, 900x560: F1-F12 table with key/name/kind/command/arguments, edit and reset, OK and cancel) and
 //! FunctionKeyEditWindow ("edit function key - Fn", 660x430: name, internal/user command, command, arguments) + FunctionKeyBindingService.Get/InternalCommands.
 //! Internal command names are shown by reverse lookup of language file values (`Language::translate_pair`) like C# TranslateText.
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::grid::GridState;
 use super::original_dialogs::{DialogKind, DialogResult};
@@ -434,11 +435,7 @@ pub(super) fn function_key_edit_ui(
                         .selected_text(names[form.internal_command].as_str())
                         .show_opaque(ui, |ui| {
                             for (index, name) in names.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut form.internal_command,
-                                    index,
-                                    name.as_str(),
-                                );
+                                ui.combo_value(&mut form.internal_command, index, name.as_str());
                             }
                         });
                 } else {
@@ -589,7 +586,7 @@ pub(super) fn function_key_edit_ui(
                     .selected_text(names[form.internal_command].as_str())
                     .show_opaque(ui, |ui| {
                         for (index, name) in names.iter().enumerate() {
-                            ui.selectable_value(&mut form.internal_command, index, name.as_str());
+                            ui.combo_value(&mut form.internal_command, index, name.as_str());
                         }
                     });
             },

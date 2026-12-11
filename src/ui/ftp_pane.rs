@@ -9,6 +9,7 @@
 //! - Copy to the other pane (FUN_0042d518·FUN_0042d910): local→FTP uploads, FTP→local downloads (no destination prompt).
 //! - New folder in an FTP pane (miNewFolderClick 0x432378 → FUN_0045d0b4), rename (miRenameClick 0x4351cc → TfRename, FUN_0045d214),
 //!   delete (miDeleteClick 0x431c04 → FUN_0042c734: always a delete confirmation (no recycle bin) → FUN_0045de18).
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::original_dialogs::{DeleteWarningChoice, DeleteWarningMode, DialogKind, DialogResult};
 use super::remote_window::{
@@ -1336,9 +1337,9 @@ pub(super) fn ftp_quick_ui(
                 egui::ComboBox::from_id_salt(protocol_id)
                     .width((ui.available_width() - 8.0).max(40.0))
                     .selected_text(&form.protocol)
-                    .show_ui(ui, |ui| {
+                    .show_opaque(ui, |ui| {
                         for value in ["FTP", "FTPS", "SFTP"] {
-                            ui.selectable_value(&mut form.protocol, value.to_owned(), value);
+                            ui.combo_value(&mut form.protocol, value.to_owned(), value);
                         }
                     });
                 if old != form.protocol {
@@ -1471,9 +1472,9 @@ pub(super) fn ftp_quick_ui(
             egui::ComboBox::from_id_salt(protocol_id)
                 .selected_text(&form.protocol)
                 .width(136.0)
-                .show_ui(ui, |ui| {
+                .show_opaque(ui, |ui| {
                     for value in ["FTP", "FTPS", "SFTP"] {
-                        ui.selectable_value(&mut form.protocol, value.to_owned(), value);
+                        ui.combo_value(&mut form.protocol, value.to_owned(), value);
                     }
                 });
         },

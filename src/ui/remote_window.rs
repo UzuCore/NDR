@@ -5,6 +5,7 @@
 //! Transfers use a progress window (pause/resume, details/brief, abort). Closing the window disconnects, and if something was downloaded the opening pane moves to that local folder.
 //! Difference (HANDOFF): transfers use the Rust remote module (download to a temp name then rename, name checks), and the progress bar is indeterminate when the file size is unknown.
 //! FTP remote commands send only the Rust safe control command list. An English UI shows all window text in English (C# is partly Korean).
+use super::combo_focus::ComboRowUi as _;
 use super::dialog_focus::ButtonUi as _;
 use super::grid::{self, Column, GridState, GridView};
 use super::original_dialogs::{DeleteWarningChoice, DeleteWarningMode, DialogKind, DialogResult};
@@ -744,7 +745,7 @@ pub(super) fn remote_ui(
                 .selected_text(form.protocol_name())
                 .show_opaque(ui, |ui| {
                     for (index, name) in PROTOCOLS.iter().enumerate() {
-                        if ui.selectable_label(form.protocol == index, *name).clicked()
+                        if ui.combo_label(form.protocol == index, *name).clicked()
                             && form.protocol != index
                         {
                             action = Some(RemoteAction::Protocol(index));

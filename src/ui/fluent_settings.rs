@@ -1,5 +1,6 @@
 //! In-process preferences projection. Preserve the accepted Fluent geometry.
 //! SettingsForm is the only authoritative draft; no child process or IPC.
+use super::super::combo_focus::ComboRowUi as _;
 use super::*;
 #[path = "fluent_settings_layout.rs"]
 mod legacy_layout;
@@ -1589,7 +1590,7 @@ fn draw_item(
                     let response = combo
                         .show_opaque(ui, |ui| {
                             for (i, choice) in item.choices.iter().enumerate() {
-                                ui.selectable_value(&mut item.selected, i as i32, choice);
+                                ui.combo_value(&mut item.selected, i as i32, choice);
                             }
                         })
                         .response;
