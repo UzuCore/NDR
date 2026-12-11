@@ -176,6 +176,82 @@ impl Drop for Index {
     }
 }
 impl Index {
+    fn child(&self, parent: i64, name: &str) -> Option<&Item> {
+        let mut key = None;
+        self.items
+            .values()
+            .filter(|item| item.parent == parent)
+            .find(|item| {
+                if name.is_ascii() && item.name.is_ascii() {
+                    return name.eq_ignore_ascii_case(&item.name);
+                }
+                let key = key.get_or_insert_with(|| Zeroizing::new(name.to_lowercase()));
+                if item.name.is_ascii() {
+                    item.name.eq_ignore_ascii_case(key.as_str())
+                } else {
+                    *Zeroizing::new(item.name.to_lowercase()) == **key
+                }
+            })
+    }
+    /// Batch selection uses a bounded map of requested names, not a
+    /// retained decrypted directory index. Return the first missing name
+    /// in input order, and preserve duplicates for the caller's policy.
+    fn select_children<'a>(
+        &'a self,
+        parent: i64,
+        names: &[String],
+        mut missing: impl FnMut(&str) -> String,
+    ) -> Result<Vec<&'a Item>, String> {
+        let mut selected = Vec::with_capacity(names.len());
+        self.visit_children(parent, names, |name, item| {
+            selected.push(item.ok_or_else(|| missing(name))?);
+            Ok(())
+        })?;
+        Ok(selected)
+    }
+    fn visit_children<'a>(
+        &'a self,
+        parent: i64,
+        names: &[String],
+        mut visit: impl FnMut(&str, Option<&'a Item>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        const BATCH: usize = 8192;
+        for names in names.chunks(BATCH) {
+            if names.len() < 16 || self.items.len() < 256 {
+                for name in names {
+                    visit(name, self.child(parent, name))?;
+                }
+                continue;
+            }
+            let mut wanted = HashMap::with_capacity(names.len());
+            // Reuse the same zeroizing Unicode keys as listing and index
+            // validation. ASCII lowercase keys borrow input names.
+            for name in names {
+                wanted
+                    .entry(VaultListKey::new(name))
+                    .or_insert(None::<&Item>);
+            }
+            let mut remaining = wanted.len();
+            for item in self.items.values().filter(|item| item.parent == parent) {
+                if let Some(slot) = wanted.get_mut(&VaultListKey::new(&item.name))
+                    && slot.is_none()
+                {
+                    *slot = Some(item);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            for name in names {
+                visit(
+                    name,
+                    wanted.get(&VaultListKey::new(name)).and_then(|slot| *slot),
+                )?;
+            }
+        }
+        Ok(())
+    }
     fn empty() -> Self {
         let mut items = BTreeMap::new();
         items.insert(
@@ -1303,22 +1379,7 @@ impl Vault {
             .ok_or_else(|| "Encrypted item not found".into())
     }
     fn child(&self, parent: i64, name: &str) -> Option<&Item> {
-        let mut key = None;
-        self.index
-            .items
-            .values()
-            .filter(|item| item.parent == parent)
-            .find(|item| {
-                if name.is_ascii() && item.name.is_ascii() {
-                    return name.eq_ignore_ascii_case(&item.name);
-                }
-                let key = key.get_or_insert_with(|| Zeroizing::new(name.to_lowercase()));
-                if item.name.is_ascii() {
-                    item.name.eq_ignore_ascii_case(key.as_str())
-                } else {
-                    *Zeroizing::new(item.name.to_lowercase()) == **key
-                }
-            })
+        self.index.child(parent, name)
     }
     fn new_item(&mut self, parent: i64, name: &str, folder: bool) -> Result<i64, String> {
         valid_name(name)?;
@@ -1556,6 +1617,7 @@ impl Vault {
         name: &str,
         depth: usize,
         children: &HashMap<i64, Vec<i64>>,
+        root_prechecked: bool,
     ) -> Result<usize, String> {
         if depth > 64 {
             return Err("Encrypted folder depth exceeded".into());
@@ -1572,7 +1634,7 @@ impl Vault {
             source.last_write_time,
             source.change_time,
         );
-        let id = if depth == 0 {
+        let id = if depth == 0 && !root_prechecked {
             self.new_item(to, name, folder)?
         } else {
             self.insert_unique_item(to, name, folder)?
@@ -1593,7 +1655,7 @@ impl Vault {
         let mut count = 1;
         for &child in children.get(&source_id).into_iter().flatten() {
             let name = Zeroizing::new(self.item(child)?.name.clone());
-            count += self.clone_tree(child, id, &name, depth + 1, children)?;
+            count += self.clone_tree(child, id, &name, depth + 1, children, root_prechecked)?;
         }
         Ok(count)
     }
@@ -1656,23 +1718,54 @@ impl Vault {
         to: i64,
         moving: bool,
     ) -> Result<usize, String> {
+        self.transfer_items_using::<true>(from, names, to, moving)
+    }
+    fn transfer_items_using<const BATCH: bool>(
+        &mut self,
+        from: i64,
+        names: &[String],
+        to: i64,
+        moving: bool,
+    ) -> Result<usize, String> {
         if names.is_empty() {
             return Ok(0);
         }
         self.folder(from)?;
         self.folder(to)?;
-        let ids: Vec<_> = names
-            .iter()
-            .map(|name| {
-                self.child(from, name)
-                    .map(|i| i.id)
-                    .ok_or_else(|| format!("Encrypted source item is missing: {name}"))
-            })
-            .collect::<Result<_, _>>()?;
+        let ids: Vec<_> = if BATCH {
+            self.index
+                .select_children(from, names, |name| {
+                    format!("Encrypted source item is missing: {name}")
+                })?
+                .into_iter()
+                .map(|item| item.id)
+                .collect()
+        } else {
+            names
+                .iter()
+                .map(|name| {
+                    self.child(from, name)
+                        .map(|i| i.id)
+                        .ok_or_else(|| format!("Encrypted source item is missing: {name}"))
+                })
+                .collect::<Result<_, _>>()?
+        };
         if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err("Duplicate encrypted selection".into());
         }
         self.transaction(|this| {
+            // All selected IDs are distinct and the authenticated index
+            // enforces unique folded names within a parent. Hence none of
+            // these roots can become another selected root's collision.
+            // Keep this lookup and subsequent writes in the same exclusive
+            // metadata transaction; no long-lived decrypted-name index.
+            let mut occupied = Vec::new();
+            if BATCH && !(moving && from == to) {
+                this.index.visit_children(to, names, |_, item| {
+                    occupied.push(item.is_some());
+                    Ok(())
+                })?;
+            }
             let children = if !moving
                 && ids
                     .iter()
@@ -1683,11 +1776,16 @@ impl Vault {
                 HashMap::new()
             };
             let mut count = 0;
-            for (id, name) in ids.iter().zip(names) {
+            for (ordinal, (id, name)) in ids.iter().zip(names).enumerate() {
                 if moving && from == to {
                     continue;
                 }
-                if this.child(to, name).is_some() {
+                let exists = if BATCH {
+                    occupied[ordinal]
+                } else {
+                    this.child(to, name).is_some()
+                };
+                if exists {
                     return Err(format!("Destination already exists: {name}"));
                 }
                 if this.item(*id)?.folder && this.is_within(to, *id)? {
@@ -1698,7 +1796,7 @@ impl Vault {
                     item.parent = to;
                     count += 1;
                 } else {
-                    count += this.clone_tree(*id, to, name, 0, &children)?;
+                    count += this.clone_tree(*id, to, name, 0, &children, BATCH)?;
                 }
             }
             Ok(count)
@@ -1743,7 +1841,7 @@ impl Vault {
                 } else {
                     HashMap::new()
                 };
-                this.clone_tree(id, to, target_name, 0, &children)
+                this.clone_tree(id, to, target_name, 0, &children, false)
             }
         })
     }
@@ -1764,14 +1862,9 @@ impl Vault {
         }
         self.folder(to)?;
         source.folder(from)?;
-        let selected: Vec<_> = names
-            .iter()
-            .map(|name| {
-                source
-                    .child(from, name)
-                    .ok_or("Encrypted source item is missing")
-            })
-            .collect::<Result<_, _>>()?;
+        let selected = source
+            .index
+            .select_children(from, names, |_| "Encrypted source item is missing".into())?;
         let children = if selected.iter().any(|item| item.folder) {
             source.export_children()
         } else {
@@ -2274,13 +2367,9 @@ impl Vault {
     ) -> Result<usize, String> {
         self.folder(parent)?;
         ensure_real_dir(destination)?;
-        let selected: Vec<_> = names
-            .iter()
-            .map(|name| {
-                self.child(parent, name)
-                    .ok_or("Encrypted source item does not exist")
-            })
-            .collect::<Result<_, _>>()?;
+        let selected = self.index.select_children(parent, names, |_| {
+            "Encrypted source item does not exist".into()
+        })?;
         let children = if selected.iter().any(|item| item.folder) {
             self.export_children()
         } else {
@@ -2801,6 +2890,278 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         root
     }
+    #[test]
+    fn bounded_batch_selection_matches_linear_and_first_missing() {
+        let mut index = Index::empty();
+        let names = [
+            "Alpha",
+            "\u{0130}",
+            "\u{039f}\u{03a3}",
+            "k",
+            "\u{d55c}\u{ae00}",
+            "file.txt",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let id = i as i64 + 2;
+            let mut item = index.items[&1].clone();
+            item.id = id;
+            item.parent = 1;
+            item.name = (*name).into();
+            item.folder = false;
+            index.items.insert(id, item);
+        }
+        for id in 20..300 {
+            let mut item = index.items[&2].clone();
+            item.id = id;
+            item.parent = 9;
+            index.items.insert(id, item);
+        }
+        // A different directory must not be consulted, even when it
+        // contains the same name with a smaller id.
+        let mut item = index.items[&2].clone();
+        item.id = 0;
+        item.parent = 9;
+        index.items.insert(0, item);
+        let requested: Vec<String> = [
+            "ALPHA",
+            "i\u{0307}",
+            "\u{03bf}\u{03c2}",
+            "\u{212a}",
+            "\u{d55c}\u{ae00}",
+            "FILE.TXT",
+        ]
+        .iter()
+        .cycle()
+        .take(8215)
+        .map(|name| (*name).into())
+        .collect();
+        for count in [0, 1, 15, 16, 8192, 8215] {
+            let keys = &requested[..count];
+            let actual = index.select_children(1, keys, |s| s.to_owned()).unwrap();
+            assert!(
+                actual
+                    .iter()
+                    .map(|i| i.id)
+                    .eq(keys.iter().map(|s| index.child(1, s).unwrap().id))
+            );
+        }
+        let mut requested = requested;
+        requested[13] = "missing-first".into();
+        requested[8199] = "missing-later".into();
+        assert_eq!(
+            index
+                .select_children(1, &requested, |s| s.to_owned())
+                .unwrap_err(),
+            "missing-first"
+        );
+        requested[13] = "Alpha".into();
+        assert_eq!(
+            index
+                .select_children(1, &requested, |s| s.to_owned())
+                .unwrap_err(),
+            "missing-later"
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit encrypted container multi-selection lookup A/B"]
+    fn batch_selection_real_vault_ab_benchmark() {
+        let root = fixture("batch-selection-ab");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let container = root.join("data.ndr");
+        let mut vault = Vault::create(&container, "owned QA password".into()).unwrap();
+        let names: Vec<_> = (0..12000)
+            .map(|i| {
+                if i % 11 == 0 {
+                    format!("\u{d55c}\u{ae00}-{i:05}.txt")
+                } else {
+                    format!("File-{i:05}.txt")
+                }
+            })
+            .collect();
+        vault
+            .transaction(|v| {
+                for name in &names {
+                    v.insert_unique_item(1, name, false)?;
+                }
+                // A selected entry has authenticated nonempty data. The
+                // remaining entries model a directory-heavy index.
+                let id = v.child(1, names.last().unwrap()).unwrap().id;
+                let payload = b"owned batch payload";
+                let block = v.append_data(payload)?;
+                let item = v.index.items.get_mut(&id).unwrap();
+                item.size = payload.len() as u64;
+                item.blocks.push(block);
+                Ok(())
+            })
+            .unwrap();
+        drop(vault);
+        let mut vault = Vault::unlock(&container, "owned QA password".into()).unwrap();
+        let requested: Vec<_> = names
+            .iter()
+            .rev()
+            .step_by(7)
+            .map(|s| s.to_lowercase())
+            .take(1000)
+            .collect();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            let mut output = [Vec::new(), Vec::new()];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                output[mode] = if mode == 0 {
+                    requested
+                        .iter()
+                        .map(|s| vault.child(1, s).unwrap().id)
+                        .collect::<Vec<_>>()
+                } else {
+                    vault
+                        .index
+                        .select_children(1, &requested, |s| s.to_owned())
+                        .unwrap()
+                        .into_iter()
+                        .map(|i| i.id)
+                        .collect::<Vec<_>>()
+                };
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "VAULT_SELECTION_AB round={round} mode={mode} items={} selected={} ms={ms:.3}",
+                    names.len(),
+                    requested.len()
+                );
+            }
+            assert_eq!(output[0], output[1]);
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "VAULT_SELECTION_MEDIAN items={} selected={} old_ms={:.3} new_ms={:.3}",
+            names.len(),
+            requested.len(),
+            times[0][3],
+            times[1][3]
+        );
+        let target = vault.add_folder(1, "target-folder").unwrap();
+        for moving in [false, true] {
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let t = Instant::now();
+                    let count = if mode == 0 {
+                        vault.transfer_items_using::<false>(1, &requested, target, moving)
+                    } else {
+                        vault.transfer_items(1, &requested, target, moving)
+                    }
+                    .unwrap();
+                    let ms = t.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(count, requested.len());
+                    let copied = vault
+                        .index
+                        .select_children(target, &requested, |s| s.to_owned())
+                        .unwrap();
+                    let ids: Vec<_> = copied.iter().map(|i| i.id).collect();
+                    assert_eq!(vault.read_file(ids[0]).unwrap(), b"owned batch payload");
+                    if moving {
+                        assert_eq!(
+                            vault.transfer_items(target, &requested, 1, true).unwrap(),
+                            requested.len()
+                        );
+                    } else {
+                        vault.remove_many(&ids).unwrap();
+                    }
+                    assert!(vault.directory_is_empty(target).unwrap());
+                    times[mode].push(ms);
+                    println!(
+                        "VAULT_TRANSFER_AB moving={moving} round={round} mode={mode} selected={} ms={ms:.3}",
+                        requested.len()
+                    );
+                }
+            }
+            for t in &mut times {
+                t.sort_by(f64::total_cmp);
+            }
+            println!(
+                "VAULT_TRANSFER_MEDIAN moving={moving} selected={} old_ms={:.3} new_ms={:.3}",
+                requested.len(),
+                times[0][2],
+                times[1][2]
+            );
+        }
+        assert_eq!(
+            vault.transfer_items(1, &requested, target, true).unwrap(),
+            requested.len()
+        );
+        drop(vault);
+        let mut vault = Vault::unlock(&container, "owned QA password".into()).unwrap();
+        assert_eq!(vault.list(target).unwrap().len(), requested.len());
+        for name in &requested {
+            assert!(vault.child(1, name).is_none());
+            assert!(vault.child(target, name).is_some());
+        }
+        vault.verify_integrity().unwrap();
+        drop(vault);
+    }
+
+    #[test]
+    fn batch_transfer_keeps_transaction_rollback_and_casefolded_conflict_order() {
+        let root = fixture("batch-transfer-rollback");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("owned.ndr");
+        let mut v = Vault::create(&path, "owned QA password".into()).unwrap();
+        let dest = v.add_folder(1, "destination").unwrap();
+        let names: Vec<_> = (0..270).map(|i| format!("item-{i:04}.bin")).collect();
+        v.transaction(|v| {
+            for name in &names {
+                v.insert_unique_item(1, name, false)?;
+            }
+            v.insert_unique_item(dest, "ITEM-0019.BIN", false)?;
+            Ok(())
+        })
+        .unwrap();
+        let selection = &names[..32];
+        for moving in [false, true] {
+            let generation = v.generation;
+            let old = serde_json::to_vec(&v.index).unwrap();
+            let legacy = v
+                .transfer_items_using::<false>(1, selection, dest, moving)
+                .unwrap_err();
+            let current = v.transfer_items(1, selection, dest, moving).unwrap_err();
+            assert_eq!(legacy, current);
+            assert_eq!(current, "Destination already exists: item-0019.bin");
+            assert_eq!(generation, v.generation);
+            assert_eq!(serde_json::to_vec(&v.index).unwrap(), old);
+        }
+        let mut duplicate = selection.to_vec();
+        duplicate[31] = "ITEM-0000.BIN".into();
+        assert_eq!(
+            v.transfer_items(1, &duplicate, dest, false).unwrap_err(),
+            "Duplicate encrypted selection"
+        );
+        let export = root.join("export");
+        fs::create_dir(&export).unwrap();
+        assert_eq!(v.export_items(1, selection, &export).unwrap(), 32);
+        assert_eq!(fs::read_dir(&export).unwrap().count(), 32);
+        drop(v);
+        let mut v = Vault::unlock(&path, "owned QA password".into()).unwrap();
+        assert_eq!(v.list(dest).unwrap().len(), 1);
+        assert_eq!(v.list(1).unwrap().len(), 271);
+        v.verify_integrity().unwrap();
+    }
+
     #[test]
     fn batch661_vault_list_keys_preserve_unicode_order_and_ties() {
         let names = [
