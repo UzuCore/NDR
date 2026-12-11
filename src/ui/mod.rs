@@ -1,4 +1,5 @@
 mod archive_browse;
+mod archive_concurrency;
 mod archive_dialog;
 mod archive_edit;
 mod audio_preview;
@@ -912,8 +913,12 @@ struct Job {
     report: file_operation::JobReport,
     /// Some = C# FileOperationProgressWindow (delete/wipe are None; C# also has no window).
     progress: Option<file_operation::ProgressInfo>,
-    /// Archive workers retain exclusive write admission without blocking browsing.
+    /// Archive workers never block ordinary browsing.
     modeless_progress: bool,
+    archive_copy_scope: Option<archive_concurrency::ArchiveCopyScope>,
+    /// Focus belongs to the archive worker, not whichever job finishes first.
+    archive_focus: Option<(usize, PathBuf)>,
+    progress_offset: egui::Vec2,
     /// The most recent determinate ratio displayed for this active transfer.
     transfer_progress_shown: f64,
     /// Discovered work, not a complete denominator until the frontier closes.
@@ -954,6 +959,9 @@ impl Job {
             report: file_operation::JobReport::Generic,
             progress: Some(file_operation::ProgressInfo::default()),
             modeless_progress: false,
+            archive_copy_scope: None,
+            archive_focus: None,
+            progress_offset: egui::Vec2::ZERO,
             transfer_progress_shown: 0.0,
             inventory: None,
 
@@ -1469,8 +1477,6 @@ pub struct App {
     http_get: fn(&str, usize) -> Result<ndr::update::HttpResponse, ndr::update::HttpError>,
     /// Name to place the cursor on when the refreshed listing arrives (C# FocusPaneItemByName).
     pending_focus: [Option<String>; 2],
-    /// (panel, created archive file) to place the cursor on when an archive job finishes.
-    archive_focus: Option<(usize, PathBuf)>,
     /// ShellExecuteExW of open-with-arguments (replaceable so tests do not launch a real program).
     shell_runner: fn(&Path, &str, &Path) -> Result<(), String>,
     /// Run a program directly and wait for the exit code (external copy program). Swapped out in tests.
@@ -1875,7 +1881,6 @@ impl App {
             applied_alpha: -1.0,
             http_get: native::https_get,
             pending_focus: [None, None],
-            archive_focus: None,
             shell_runner: native::shell_execute,
             program_runner: file_operation::run_program,
             save_dialog: ndr::file_dialogs::save_file,

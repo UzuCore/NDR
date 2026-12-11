@@ -1019,7 +1019,7 @@ impl App {
         let family = archive::output_family(&output);
         if matches!(kind, ArchiveKind::Create | ArchiveKind::Zip) {
             if family.is_empty() {
-                return self.run_archive_task(kind, paths, output, choice);
+                return self.run_archive_task(kind, paths, output, choice, true);
             }
             let mut preview = family
                 .iter()
@@ -1050,7 +1050,7 @@ impl App {
                 MB_YESNO | MB_ICONEXCLAMATION,
                 move |app, answer, _| {
                     if answer == IDYES {
-                        app.run_archive_task(kind, paths, output, choice);
+                        app.run_archive_task(kind, paths, output, choice, false);
                     }
                 },
             );
@@ -1126,12 +1126,12 @@ impl App {
                 MB_YESNO | MB_ICONEXCLAMATION,
                 move |app, answer, _| {
                     if answer == IDYES {
-                        app.run_archive_task(kind, paths, output, choice);
+                        app.run_archive_task(kind, paths, output, choice, false);
                     }
                 },
             );
         }
-        self.run_archive_task(kind, paths, output, choice);
+        self.run_archive_task(kind, paths, output, choice, false);
     }
 
     /// Archive job (ordinary job window). When done the status bar shows the result text (ArchiveStatus).
@@ -1141,6 +1141,7 @@ impl App {
         paths: Vec<PathBuf>,
         output: PathBuf,
         choice: ArchiveChoice,
+        fresh_output: bool,
     ) {
         let options = ndr::commands::ArchiveOptions {
             extension: choice.format.extension.clone(),
@@ -1204,6 +1205,20 @@ impl App {
         let moving = kind == ArchiveKind::Move;
         let focus_output = output.clone();
         let rebuild = options.append && archive::output_family(&output).len() > 1;
+        // Only fresh single-volume ZIP/7z creation has the narrowly
+        // verified copy-sharing contract. All other archive jobs retain
+        // exclusive admission, including volume updates and extraction.
+        let copy_scope = if fresh_output
+            && !self.native_jobs_busy()
+            && !self.exclusive_io_busy()
+            && !options.append
+            && options.volume_bytes.is_none()
+            && matches!(options.extension.as_str(), "zip" | "7z")
+        {
+            archive_concurrency::ArchiveCopyScope::for_create(&paths, &output, &self.resources)
+        } else {
+            None
+        };
         let rebuild_cancelled = self.language_pack.text(
             "NDR.OP_ARCHIVE_THE_MULTI_VOLUME_ARCHIVE_UPDATE_WAS_CANCELLED_THE_EXISTING",
             "The multi-volume archive update was cancelled. The existing archive was kept.",
@@ -1300,6 +1315,7 @@ impl App {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
                 job.chime = kind == ArchiveKind::Create;
+                job.archive_copy_scope = copy_scope;
             }
             // After creating, put the cursor on the new archive (user request), in a pane that shows that folder (current pane first).
             let key = |p: &Path| {
@@ -1318,7 +1334,9 @@ impl App {
             } else {
                 (0..2).find(|&i| shows(i)).unwrap_or(self.active)
             };
-            self.archive_focus = Some((pane, focus_output));
+            if let Some(job) = self.job.as_mut() {
+                job.archive_focus = Some((pane, focus_output));
+            }
         }
     }
 
@@ -1825,6 +1843,411 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "owned actual ordinary-disk archive plus copy scheduling and alias checks"]
+    fn archive_and_independent_copy_actual_contract() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        use std::fs;
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "ndr-archive-copy-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let input = root.join("archive-input");
+        let output_dir = root.join("archive-output");
+        let copy_in = root.join("copy-input");
+        let copy_out = root.join("copy-output");
+        for folder in [&input, &output_dir, &copy_in, &copy_out] {
+            fs::create_dir(folder).unwrap();
+        }
+        let archive_source = input.join("archive-data.bin");
+        let archive_output = output_dir.join("created.zip");
+        let source = copy_in.join("copy-data.bin");
+        let payload: Vec<u8> = (0..8 * 1024 * 1024usize)
+            .map(|i| ((i * 31) ^ (i >> 12)) as u8)
+            .collect();
+        fs::write(&archive_source, &payload).unwrap();
+        fs::write(&source, b"independent payload").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::from_context(
+            &ctx,
+            Options {
+                profile: Some(root.join("profile")),
+                left: Some(output_dir.clone()),
+                right: Some(copy_out.clone()),
+                language: Some("en".into()),
+                ..Default::default()
+            },
+        );
+        app.settings
+            .values
+            .insert("PlayCompletionSound".into(), serde_json::Value::Bool(false));
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "job timeout: {}", app.status);
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut app, &|a| a.panes.iter().all(|p| !p.loading));
+        let scope = archive_concurrency::ArchiveCopyScope::for_create(
+            &[archive_source.clone()],
+            &archive_output,
+            &app.resources,
+        )
+        .expect("ordinary direct-volume fixture");
+        let copy = |sources: Vec<PathBuf>, destination: PathBuf, moving: bool| Operation::Copy {
+            sources,
+            destination,
+            move_files: moving,
+        };
+        let request = || copy(vec![source.clone()], copy_out.clone(), false);
+        assert!(scope.allows_copy(&request(), true));
+        // An extended-length spelling of the same physical directory
+        // must not defeat the identity-based reservation.
+        let alternate = fs::canonicalize(&input).unwrap();
+        assert!(!scope.allows_copy(&copy(vec![source.clone()], alternate, false), true));
+        for destination in [
+            &input,
+            &output_dir,
+            &root,
+            &std::env::temp_dir(),
+            &app.resources,
+        ] {
+            assert!(
+                !scope.allows_copy(
+                    &copy(vec![source.clone()], destination.clone(), false),
+                    true
+                ),
+                "{destination:?}"
+            );
+        }
+        assert!(!scope.allows_copy(
+            &copy(vec![archive_source.clone()], copy_out.clone(), false),
+            true
+        ));
+        assert!(!scope.allows_copy(&copy(vec![source.clone()], copy_out.clone(), true), true));
+        assert!(!scope.allows_copy(
+            &Operation::Delete {
+                sources: vec![source.clone()],
+                recycle: false
+            },
+            true
+        ));
+        assert!(!scope.allows_copy(
+            &copy(
+                vec![source.clone(), source.clone()],
+                copy_out.clone(),
+                false
+            ),
+            true
+        ));
+        fs::write(copy_out.join("copy-data.bin"), b"do not overwrite").unwrap();
+        assert!(!scope.allows_copy(&request(), true));
+        fs::remove_file(copy_out.join("copy-data.bin")).unwrap();
+        fs::write(copy_out.join("descript.dat"), b"metadata alias guard").unwrap();
+        assert!(!scope.allows_copy(&request(), true));
+        assert!(scope.allows_copy(&request(), false));
+        fs::remove_file(copy_out.join("descript.dat")).unwrap();
+        let junction = root.join("alias");
+        let alias = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(alias.status.success());
+        assert!(!scope.allows_copy(&copy(vec![source.clone()], junction.clone(), false), true));
+        fs::remove_dir(&junction).unwrap();
+        // A changed path identity must not admit a copy against stale reservations.
+        let renamed = root.join("renamed-output");
+        fs::rename(&output_dir, &renamed).unwrap();
+        fs::create_dir(&output_dir).unwrap();
+        assert!(!scope.allows_copy(&request(), true));
+        fs::remove_dir(&output_dir).unwrap();
+        fs::rename(&renamed, &output_dir).unwrap();
+        assert!(scope.allows_copy(&request(), true));
+        // Deterministic lifecycle: keep archive work pending while the real
+        // independent copy completes. Its completion must not consume the
+        // archive's focus. Exercise both modeless progress areas and the
+        // conservative rejection of additional/mutating jobs.
+        let (release, gate) = mpsc::channel();
+        let out = archive_output.clone();
+        let input_file = archive_source.clone();
+        let options = ndr::commands::ArchiveOptions {
+            extension: "zip".into(),
+            level: 2,
+            password: String::new(),
+            volume_bytes: None,
+            recursive: true,
+            append: false,
+        };
+        assert!(app.start_archive_progress_task(
+            "Archive".into(),
+            file_operation::ProgressInfo::default(),
+            move |_, cancel| {
+                gate.recv_timeout(Duration::from_secs(20))
+                    .map_err(|e| e.to_string())?;
+                archive::create_with_progress(&[input_file], &out, &options, &cancel, None)
+            }
+        ));
+        {
+            let j = app.job.as_mut().unwrap();
+            j.archive_copy_scope = Some(scope);
+            j.archive_focus = Some((0, archive_output.clone()));
+        }
+        let report = file_operation::JobReport::Transfer {
+            verb: ("copy", "copy"),
+            requested: 1,
+            clipboard_sequence: None,
+        };
+        let submit = |app: &mut App, operation: Operation| {
+            app.start_job(
+                "Copy".into(),
+                operation,
+                report.clone(),
+                Some(file_operation::ProgressInfo::default()),
+            )
+        };
+        submit(&mut app, copy(vec![source.clone()], input.clone(), false));
+        assert!(app.background_jobs.is_empty());
+        assert!(!app.mutation_paths_available(&[source.clone()]));
+        submit(&mut app, request());
+        assert_eq!(app.background_jobs.len(), 1, "independent copy admitted");
+        assert!(!Arc::ptr_eq(
+            &app.job.as_ref().unwrap().cancel,
+            &app.background_jobs[0].cancel
+        ));
+        assert!(!app.job.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+        let archive_id = egui::Id::new(("ndr-archive-progress", app.job.as_ref().unwrap().serial));
+        let copy_id = egui::Id::new(("ndr-transfer-progress", app.background_jobs[0].serial));
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.file_progress_ui(ctx);
+                    app.concurrent_transfers_ui(ctx);
+                },
+            );
+        }
+        let (a, b) = ctx.memory(|m| {
+            (
+                m.area_rect(archive_id).unwrap(),
+                m.area_rect(copy_id).unwrap(),
+            )
+        });
+        assert!(!a.intersects(b), "progress windows overlap: {a:?} {b:?}");
+        submit(&mut app, copy(vec![source.clone()], copy_out.clone(), true));
+        assert_eq!(app.background_jobs.len(), 1);
+        wait(&mut app, &|a| a.background_jobs.is_empty());
+        assert!(!app.job.as_ref().unwrap().finished);
+        assert_eq!(
+            app.job.as_ref().unwrap().archive_focus,
+            Some((0, archive_output.clone()))
+        );
+        assert_eq!(
+            fs::read(copy_out.join("copy-data.bin")).unwrap(),
+            b"independent payload"
+        );
+        release.send(()).unwrap();
+        wait(&mut app, &|a| {
+            a.job.as_ref().is_some_and(|j| j.finished) && a.panes.iter().all(|p| !p.loading)
+        });
+        assert!(app.job.as_ref().unwrap().errors.is_empty());
+        assert!(app.job.as_ref().unwrap().archive_focus.is_none());
+        assert_eq!(
+            app.panes[0].entries[app.panes[0].cursor].name,
+            "created.zip"
+        );
+        assert_eq!(fs::read(&archive_source).unwrap(), payload);
+        assert_eq!(
+            archive::list(&archive_output, None)
+                .unwrap()
+                .iter()
+                .filter(|e| !e.is_dir)
+                .count(),
+            1
+        );
+        // Production wiring: fresh ZIP and 7z creation through the
+        // actual form launch must carry the same guard. Verify the
+        // decompressed bytes, not just the member names.
+        for extension in ["zip", "7z"] {
+            let second = output_dir.join(format!("second.{extension}"));
+            fs::remove_file(copy_out.join("copy-data.bin")).unwrap();
+            let format = app
+                .archive_formats(false)
+                .into_iter()
+                .find(|f| f.extension == extension)
+                .unwrap();
+            app.run_archive_task(
+                ArchiveKind::Create,
+                vec![archive_source.clone()],
+                second.clone(),
+                ArchiveChoice {
+                    format,
+                    format_index: 0,
+                    preset: 1,
+                    level: 2,
+                    password: String::new(),
+                    volume: None,
+                    recursive: true,
+                    output: Some(second.clone()),
+                },
+                true,
+            );
+            assert!(app.job.as_ref().unwrap().archive_copy_scope.is_some());
+            submit(&mut app, request());
+            assert_eq!(app.background_jobs.len(), 1);
+            wait(&mut app, &|a| {
+                a.job.as_ref().is_some_and(|j| j.finished)
+                    && a.background_jobs.is_empty()
+                    && a.panes.iter().all(|p| !p.loading)
+            });
+            assert!(app.job.as_ref().unwrap().errors.is_empty());
+            let restored = root.join(format!("restored-{extension}"));
+            archive::extract(&second, &restored, None, &AtomicBool::new(false)).unwrap();
+            assert_eq!(
+                fs::read(restored.join("archive-data.bin")).unwrap(),
+                payload
+            );
+            assert_eq!(
+                fs::read(copy_out.join("copy-data.bin")).unwrap(),
+                b"independent payload"
+            );
+            assert_eq!(fs::read(&source).unwrap(), b"independent payload");
+            assert_eq!(fs::read(&archive_source).unwrap(), payload);
+        }
+        // An existing output family stays exclusive even if it is otherwise
+        // in an ordinary folder. A cancelled archive must not consume a
+        // concurrent copy's flag or publish its own output.
+        let cancelled_output = output_dir.join("cancelled.zip");
+        fs::remove_file(copy_out.join("copy-data.bin")).unwrap();
+        let scope = archive_concurrency::ArchiveCopyScope::for_create(
+            &[archive_source.clone()],
+            &cancelled_output,
+            &app.resources,
+        )
+        .unwrap();
+        let (release, gate) = mpsc::channel();
+        let out = cancelled_output.clone();
+        let input_file = archive_source.clone();
+        let options = ndr::commands::ArchiveOptions {
+            extension: "zip".into(),
+            level: 2,
+            password: String::new(),
+            volume_bytes: None,
+            recursive: true,
+            append: false,
+        };
+        assert!(app.start_archive_progress_task(
+            "Cancelled archive".into(),
+            file_operation::ProgressInfo::default(),
+            move |_, cancel| {
+                gate.recv_timeout(Duration::from_secs(20))
+                    .map_err(|e| e.to_string())?;
+                archive::create_with_progress(&[input_file], &out, &options, &cancel, None)
+            }
+        ));
+        app.job.as_mut().unwrap().archive_copy_scope = Some(scope);
+        submit(&mut app, request());
+        assert_eq!(app.background_jobs.len(), 1);
+        let archive_cancel = app.job.as_ref().unwrap().cancel.clone();
+        let copy_cancel = app.background_jobs[0].cancel.clone();
+        let archive_id = egui::Id::new(("ndr-archive-progress", app.job.as_ref().unwrap().serial));
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.file_progress_ui(ctx);
+                    app.concurrent_transfers_ui(ctx);
+                },
+            )
+        };
+        for _ in 0..2 {
+            let _ = frame(&mut app, vec![]);
+        }
+        let area = ctx.memory(|m| m.area_rect(archive_id)).unwrap();
+        let label = super::super::favorites_dialog::access_key(
+            &app.language_pack
+                .text("formProgress.Caption.btnCancel", "&Cancel"),
+        )
+        .0;
+        fn text_center(shape: &egui::Shape, label: &str, area: egui::Rect) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == label
+                        && area.contains(t.visual_bounding_rect().center()) =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| text_center(s, label, area)),
+                _ => None,
+            }
+        }
+        let output = frame(&mut app, vec![]);
+        let button = output
+            .shapes
+            .iter()
+            .find_map(|s| text_center(&s.shape, &label, area))
+            .unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(button), click(true)],
+        );
+        let _ = frame(&mut app, vec![click(false)]);
+        assert!(archive_cancel.load(Ordering::Relaxed));
+        assert!(!copy_cancel.load(Ordering::Relaxed));
+        release.send(()).unwrap();
+        wait(&mut app, &|a| {
+            a.job.as_ref().is_some_and(|j| j.finished)
+                && a.background_jobs.is_empty()
+                && a.panes.iter().all(|p| !p.loading)
+        });
+        assert!(!cancelled_output.exists());
+        assert_eq!(
+            fs::read(copy_out.join("copy-data.bin")).unwrap(),
+            b"independent payload"
+        );
+        assert_eq!(fs::read(&archive_source).unwrap(), payload);
+        println!(
+            "ARCHIVE_COPY_CONTRACT independent=true overlap=false aliases=false focus=true separate_progress=true actual_zip_7z=true restored_bytes=true cancel_isolated=true"
+        );
+        drop(app);
+    }
 
     #[test]
     fn archive_window_rules_follow_archivecreatewindow() {

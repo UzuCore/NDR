@@ -1661,7 +1661,8 @@ impl App {
             if !covered {
                 let offset = ctx
                     .data(|d| d.get_temp::<egui::Vec2>(progress_id.with("ndr-drag-offset")))
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    + job.progress_offset;
                 egui::Area::new(progress_id)
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::CENTER_CENTER, offset)
@@ -1800,7 +1801,8 @@ impl App {
             // so users can move overlapping windows without moving the others.
             let offset = ctx
                 .data(|d| d.get_temp::<egui::Vec2>(id.with("ndr-drag-offset")))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                + job.progress_offset;
             // Same popup frame and centered position as the original modal,
             // but as a normal Area: it can be dragged independently and does
             // not consume input in the file panes behind the progress dialog.
@@ -1883,7 +1885,8 @@ impl App {
     }
 
     pub(super) fn report_job(&mut self, cancelled: bool) {
-        let Some(job) = self.job.as_ref() else { return };
+        let Some(job) = self.job.as_mut() else { return };
+        let archive_focus = job.archive_focus.take();
         let report = job.report.clone();
         let errors = job.errors.clone();
         let fatal = job.fatal.clone();
@@ -1897,7 +1900,7 @@ impl App {
             .cloned()
             .collect();
         // After creating an archive, put the cursor on it in the new listing of the pane that shows it.
-        if let Some((pane, output)) = self.archive_focus.take() {
+        if let Some((pane, output)) = archive_focus {
             let in_pane = output.parent().is_some_and(|folder| {
                 ndr::names::equals_ignore_case(
                     &folder.to_string_lossy(),
@@ -1906,6 +1909,7 @@ impl App {
             });
             if !cancelled
                 && fatal.is_none()
+                && errors.is_empty()
                 && output.exists()
                 && in_pane
                 && self.panes[pane].archive.is_none()

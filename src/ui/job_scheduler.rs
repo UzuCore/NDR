@@ -89,6 +89,13 @@ impl App {
         &mut self,
         reservation: Option<&file_operation::TransferReservation>,
     ) -> bool {
+        self.native_reservation_available_inner(reservation, false)
+    }
+    fn native_reservation_available_inner(
+        &mut self,
+        reservation: Option<&file_operation::TransferReservation>,
+        independent_archive_copy: bool,
+    ) -> bool {
         if self.exclusive_io_busy() {
             self.status = self.language_pack.text(
                 "NDR.OP_JOB_FINISH_FIRST",
@@ -102,8 +109,20 @@ impl App {
             .chain(self.background_jobs.iter())
             .filter(|j| !j.finished);
         let count = active.clone().count();
+        // A scoped archive stays the primary job, with at most one
+        // verified native copy as its background peer. Other unreserved
+        // workers and every mutation/delete preflight remain exclusive.
+        let shares_archive = independent_archive_copy
+            && reservation.is_some()
+            && count == 1
+            && self.delete_preparation.is_none()
+            && self.delete_route_pending.is_none()
+            && self
+                .job
+                .as_ref()
+                .is_some_and(|j| !j.finished && j.archive_copy_scope.is_some());
         if (reservation.is_none() && (count > 0 || self.delete_preparation.is_some()))
-            || active.clone().any(|job| job.reservation.is_none())
+            || (active.clone().any(|job| job.reservation.is_none()) && !shares_archive)
         {
             self.status = self.catalog(
                 "NDR.OP_JOB_FINISH_FIRST",
@@ -156,7 +175,20 @@ impl App {
         progress: Option<file_operation::ProgressInfo>,
     ) {
         let reservation = file_operation::TransferReservation::from_operation(&operation);
-        if !self.native_reservation_available(reservation.as_ref()) {
+        let independent_archive_copy = !self.exclusive_io_busy()
+            && self.delete_preparation.is_none()
+            && self.delete_route_pending.is_none()
+            && !self.background_jobs.iter().any(|j| !j.finished)
+            && self
+                .job
+                .as_ref()
+                .filter(|j| !j.finished)
+                .and_then(|j| j.archive_copy_scope.as_ref())
+                .is_some_and(|scope| {
+                    scope.allows_copy(&operation, self.settings.flag("UseDescriptionFile", true))
+                });
+        if !self.native_reservation_available_inner(reservation.as_ref(), independent_archive_copy)
+        {
             return;
         }
         let active = self.job.as_ref().is_some_and(|j| !j.finished);
@@ -205,6 +237,20 @@ impl App {
         }
         job.report = report;
         job.progress = progress;
+        if independent_archive_copy {
+            // Keep both cancel buttons visible by default, and preserve
+            // user drag offsets. Tiny viewports can still drag the areas.
+            let vertical = self.egui_ctx.content_rect().height() >= 420.0;
+            let offset = if vertical {
+                egui::vec2(0.0, 100.0)
+            } else {
+                egui::vec2(35.0, 55.0)
+            };
+            if let Some(archive) = self.job.as_mut() {
+                archive.progress_offset = -offset;
+            }
+            job.progress_offset = offset;
+        }
         if active {
             self.background_jobs.push(job);
         } else {
