@@ -100,6 +100,35 @@ pub fn find_in_list(
     text: &str,
     prefix: bool,
 ) -> Option<usize> {
+    find_in_list_by(names, String::as_str, cursor, text, prefix)
+}
+
+/// Search the immutable row snapshot without cloning all filenames.
+/// Retain the original wraparound order, including the current row last.
+pub fn find_in_list_by<T>(
+    names: &[T],
+    name: impl Fn(&T) -> &str,
+    cursor: Option<usize>,
+    text: &str,
+    prefix: bool,
+) -> Option<usize> {
+    if names.is_empty() {
+        return None;
+    }
+    let start = cursor.unwrap_or(0).min(names.len() - 1);
+    let mut matcher = names::ListNameMatcher::new(text, prefix);
+    (start + 1..names.len())
+        .chain(0..=start)
+        .find(|&index| matcher.matches(name(&names[index])))
+}
+
+#[cfg(test)]
+fn legacy_find_in_list(
+    names: &[String],
+    cursor: Option<usize>,
+    text: &str,
+    prefix: bool,
+) -> Option<usize> {
     if names.is_empty() {
         return None;
     }
@@ -113,6 +142,128 @@ pub fn find_in_list(
                 names::contains_ignore_case(&names[index], text)
             }
         })
+}
+
+#[test]
+fn borrowed_find_preserves_native_comparison_and_wraparound() {
+    let mut names: Vec<String> = [
+        "",
+        "..",
+        "alpha",
+        "aLPHABET",
+        "xALPHA",
+        "\u{d55c}\u{ae00}",
+        "\u{0130}stanbul",
+        "i\u{0307}stanbul",
+        "\u{212a}ey",
+        "\u{03a3}",
+        "\u{03c2}",
+        "\u{1f680}",
+        "nul\0tail",
+        "\0",
+        "short",
+    ]
+    .iter()
+    .map(|s| (*s).into())
+    .collect();
+    names.push(format!("{}-end", "\u{1f680}".repeat(330)));
+    for n in 0..=names.len() {
+        let names = &names[..n];
+        for cursor in std::iter::once(None).chain((0..=n + 2).map(Some)) {
+            for prefix in [false, true] {
+                for text in [
+                    "",
+                    "\0",
+                    "a",
+                    "ALPHA",
+                    "bet",
+                    "\u{d55c}",
+                    "\u{0130}",
+                    "\u{03c2}",
+                    "\u{03c3}",
+                    "k",
+                    "\u{212a}",
+                    "\u{1f680}",
+                    "end",
+                    "missing",
+                    "nul\0tail",
+                ] {
+                    assert_eq!(
+                        find_in_list_by(names, String::as_str, cursor, text, prefix),
+                        legacy_find_in_list(names, cursor, text, prefix),
+                        "{cursor:?} {text:?} {prefix}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "explicit owned directory file-list search A/B"]
+fn borrowed_find_actual_directory_ab_benchmark() {
+    use std::time::Instant;
+    let root =
+        std::path::PathBuf::from(std::env::var_os("NDR_FIND_QA_DIR").expect("owned directory"));
+    let mut names: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|r| r.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert!(names.len() >= 20000);
+    let hit = names[1].clone();
+    for (label, text, prefix, cursor) in [
+        ("early_hit", hit.as_str(), true, Some(0)),
+        (
+            "substring_miss",
+            "absent-unique-search-marker-123884",
+            false,
+            Some(names.len() / 2),
+        ),
+        (
+            "prefix_miss",
+            "absent-unique-search-marker-123884",
+            true,
+            Some(names.len() / 2),
+        ),
+        (
+            "unicode_miss",
+            "\u{d55c}\u{ae00}-not-found-123884",
+            false,
+            Some(names.len() / 2),
+        ),
+    ] {
+        let expected = legacy_find_in_list(&names, cursor, text, prefix);
+        if label == "early_hit" {
+            assert_eq!(expected, Some(1));
+        } else {
+            assert_eq!(expected, None);
+        }
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                let actual = if mode == 0 {
+                    let snapshot = names.clone();
+                    legacy_find_in_list(&snapshot, cursor, text, prefix)
+                } else {
+                    find_in_list_by(&names, String::as_str, cursor, text, prefix)
+                };
+                let elapsed = t.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(actual, expected);
+                times[mode].push(elapsed);
+            }
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "FIND_LIST_AB case={label} rows={} old_ms={:.6} new_ms={:.6}",
+            names.len(),
+            times[0][3],
+            times[1][3]
+        );
+    }
 }
 
 /// miFindNextClick (0x437cd8, internal FindNext), the search C# `FindNextQuickSearchMatch` chooses:

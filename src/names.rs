@@ -84,6 +84,46 @@ pub fn starts_with_ignore_case(value: &str, prefix: &str) -> bool {
     unsafe { StrCmpNIW(prefix_wide.as_ptr(), value.as_ptr(), count) == 0 }
 }
 
+/// Reuse the UTF-16 buffers for one search while retaining the original
+/// shlwapi locale comparison and UTF-16 prefix length.
+pub(crate) struct ListNameMatcher {
+    query: zeroize::Zeroizing<Vec<u16>>,
+    name: zeroize::Zeroizing<Vec<u16>>,
+    prefix: bool,
+}
+impl ListNameMatcher {
+    pub(crate) fn new(query: &str, prefix: bool) -> Self {
+        Self {
+            query: zeroize::Zeroizing::new(wide(query)),
+            name: zeroize::Zeroizing::new(Vec::with_capacity(260)),
+            prefix,
+        }
+    }
+    pub(crate) fn matches(&mut self, name: &str) -> bool {
+        // UTF-8 byte count bounds the UTF-16 length. A larger allocation
+        // replaces (and scrubs) the old buffer instead of reallocating it.
+        let required = name.len().saturating_add(1);
+        if required > self.name.capacity() {
+            self.name = zeroize::Zeroizing::new(Vec::with_capacity(required));
+        }
+        self.name.clear();
+        self.name.extend(name.encode_utf16().chain(Some(0)));
+        // SAFETY: both buffers are NUL terminated and live through the
+        // call, with the same count as starts_with_ignore_case.
+        unsafe {
+            if self.prefix {
+                StrCmpNIW(
+                    self.query.as_ptr(),
+                    self.name.as_ptr(),
+                    (self.query.len() - 1) as i32,
+                ) == 0
+            } else {
+                !StrStrIW(self.name.as_ptr(), self.query.as_ptr()).is_null()
+            }
+        }
+    }
+}
+
 /// CompareStringOrdinal(a, b, TRUE) == CSTR_EQUAL: the same ordinal case-insensitive comparison as the file system (in place of C# OrdinalIgnoreCase).
 pub fn equals_ignore_case(a: &str, b: &str) -> bool {
     equals_ignore_case_native(OsStr::new(a), OsStr::new(b))
@@ -157,6 +197,32 @@ impl PartialEq for OrdinalName {
 
 impl Eq for OrdinalName {}
 
+/// The transient row lookup key never enters the set. Reuse its allocation
+/// throughout a refresh and scrub the buffer on growth or drop.
+struct OrdinalScratch(OrdinalName);
+impl OrdinalScratch {
+    fn new() -> Self {
+        Self(OrdinalName(Vec::with_capacity(260)))
+    }
+    fn encode(&mut self, name: &str) -> &OrdinalName {
+        use zeroize::Zeroize;
+        let words = &mut self.0.0;
+        if name.len() > words.capacity() {
+            words.zeroize();
+            *words = Vec::with_capacity(name.len());
+        }
+        words.clear();
+        words.extend(name.encode_utf16());
+        &self.0
+    }
+}
+impl Drop for OrdinalScratch {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.0.zeroize();
+    }
+}
+
 /// Restore selected rows after a listing is re-read/reordered, preserving the
 /// ORIGINAL Windows case-insensitive first-match rule. Instead of scanning
 /// every new row for each of M marks (O(N*M) plus repeated UTF-16 allocations),
@@ -173,8 +239,9 @@ pub fn restore_marked_rows<'a>(
     let mut remaining: BTreeSet<OrdinalName> =
         names.iter().map(|name| OrdinalName::new(name)).collect();
     let mut found = Vec::with_capacity(remaining.len());
+    let mut scratch = OrdinalScratch::new();
     for (index, name) in eligible_rows {
-        if remaining.remove(&OrdinalName::new(name)) {
+        if remaining.remove(scratch.encode(name)) {
             found.push(index);
             if remaining.is_empty() {
                 break;
@@ -182,6 +249,88 @@ pub fn restore_marked_rows<'a>(
         }
     }
     found
+}
+
+#[cfg(test)]
+#[test]
+fn reused_ordinal_scratch_matches_fresh_keys_after_long_and_short_names() {
+    let long = format!("{}-end", "\u{1f680}".repeat(330));
+    let mut scratch = OrdinalScratch::new();
+    for name in [
+        "",
+        "A",
+        "\u{d55c}\u{ae00}",
+        long.as_str(),
+        "\u{0130}",
+        "x\0Y",
+        "",
+        "\u{212a}",
+        long.as_str(),
+    ] {
+        assert_eq!(scratch.encode(name).0, OrdinalName::new(name).0);
+    }
+}
+
+#[test]
+#[ignore = "explicit owned directory selected-row restore A/B"]
+fn reused_ordinal_restore_actual_directory_ab_benchmark() {
+    use std::{collections::BTreeSet, time::Instant};
+    let path =
+        std::path::PathBuf::from(std::env::var_os("NDR_FIND_QA_DIR").expect("owned fixture"));
+    let mut names: Vec<_> = std::fs::read_dir(&path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert!(names.len() >= 20000);
+    for step in [4, 24, 240] {
+        let mut marks: Vec<_> = names
+            .iter()
+            .step_by(step)
+            .map(|s| s.to_uppercase())
+            .collect();
+        // Exercise full-scan misses, duplicates and exact first-match order.
+        marks.push("absent-owned-mark-123884".into());
+        marks.push(marks[0].clone());
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            let mut result = [Vec::new(), Vec::new()];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                result[mode] = if mode == 0 {
+                    let mut remaining: BTreeSet<_> =
+                        marks.iter().map(|s| OrdinalName::new(s)).collect();
+                    let mut found = Vec::with_capacity(remaining.len());
+                    for (i, s) in names.iter().enumerate() {
+                        if remaining.remove(&OrdinalName::new(s)) {
+                            found.push(i);
+                            if remaining.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    found
+                } else {
+                    restore_marked_rows(
+                        names.iter().enumerate().map(|(i, s)| (i, s.as_str())),
+                        &marks,
+                    )
+                };
+                times[mode].push(t.elapsed().as_secs_f64() * 1000.);
+            }
+            assert_eq!(result[0], result[1]);
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "MARK_RESTORE_MEDIAN rows={} marks={} old_ms={:.3} new_ms={:.3}",
+            names.len(),
+            marks.len(),
+            times[0][3],
+            times[1][3]
+        );
+    }
 }
 
 fn last_error() -> u32 {
