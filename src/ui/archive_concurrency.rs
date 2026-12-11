@@ -1,5 +1,5 @@
 //! Conservative admission for native file operations while an ordinary archive is being
-//! created. This is a scheduling guard for NDR jobs, not a replacement for
+//! created or extracted to a fresh folder. This is a scheduling guard for NDR jobs, not a replacement for
 //! the engines' fresh no-follow checks, staged writes or conflict handling.
 use super::*;
 use ndr::archive;
@@ -114,10 +114,46 @@ impl ArchiveCopyScope {
         let mut scope = Self::default();
         scope.sources(sources)?;
         scope.add(output.parent()?)?;
-        scope.add(&std::env::temp_dir())?;
-        scope.add(archive::seven_zip_path().ok()?.parent()?)?;
-        scope.add(std::env::current_exe().ok()?.parent()?)?;
-        scope.add(resources)?;
+        scope.runtime_folders(resources)?;
+        Some(scope)
+    }
+    fn runtime_folders(&mut self, resources: &Path) -> Option<()> {
+        self.add(&std::env::temp_dir())?;
+        self.add(archive::seven_zip_path().ok()?.parent()?)?;
+        self.add(std::env::current_exe().ok()?.parent()?)?;
+        self.add(resources)
+    }
+    /// Only complete ZIP/7z extraction into fresh numbered folders.
+    /// The input parents cover volume siblings and the output base covers
+    /// both dynamic destination names and all staging/rollback paths.
+    /// Keep split inputs, links, virtual paths and uncertain metadata
+    /// exclusive. Never create a destination or read archive contents here.
+    pub(super) fn for_extract(archives: &[PathBuf], base: &Path, resources: &Path) -> Option<Self> {
+        let mut scope = Self::default();
+        scope.sources(archives)?;
+        scope.add(base)?;
+        for path in archives {
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            if !matches!(ext.as_str(), "zip" | "7z") {
+                return None;
+            }
+            let mut first_part = path.as_os_str().to_os_string();
+            first_part.push(".001");
+            if !absent(Path::new(&first_part))
+                || ext == "zip" && !absent(&path.with_extension("z01"))
+            {
+                return None;
+            }
+            let identity = single_link_file(path)?;
+            let parent = scope
+                .folders
+                .iter()
+                .find(|f| Some(f.path.as_path()) == path.parent())?;
+            if identity.0 != parent.ancestors[0].0 {
+                return None;
+            }
+        }
+        scope.runtime_folders(resources)?;
         Some(scope)
     }
     fn disjoint(&self, requested: &Self) -> bool {

@@ -1206,9 +1206,10 @@ impl App {
         let focus_output = output.clone();
         let rebuild = options.append && archive::output_family(&output).len() > 1;
         // Only fresh single-volume ZIP/7z creation has the narrowly
-        // verified copy-sharing contract. All other archive jobs retain
-        // exclusive admission, including volume updates and extraction.
+        // verified copy-sharing contract for creation. Volume updates
+        // and archive moves retain exclusive admission.
         let copy_scope = if fresh_output
+            && matches!(kind, ArchiveKind::Create | ArchiveKind::Zip)
             && !self.native_jobs_busy()
             && !self.exclusive_io_busy()
             && !options.append
@@ -1566,6 +1567,18 @@ impl App {
             &[&base.display()],
         );
         let title = self.language_pack.text("NDR.OP_ARCHIVE_EXTRACT", "Extract");
+        // NewFolder/Each publish with a no-replace rename under base.
+        // Auto can merge a single-root archive into an existing folder;
+        // selected members and existing-folder merges stay exclusive.
+        let copy_scope = if matches!(mode, ExtractMode::NewFolder | ExtractMode::Each)
+            && keys.is_empty()
+            && !self.native_jobs_busy()
+            && !self.exclusive_io_busy()
+        {
+            archive_concurrency::ArchiveCopyScope::for_extract(&archives, &base, &self.resources)
+        } else {
+            None
+        };
         // C# RunArchiveExtractionWithProgress: the built-in path is FileOperationProgressWindow.Run (source = archive, destination, pausable),
         // Bundled decoding uses the progress task.
         let progress = super::file_operation::ProgressInfo {
@@ -1728,6 +1741,7 @@ impl App {
         if started {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
+                job.archive_copy_scope = copy_scope;
             }
         }
     }
@@ -2367,6 +2381,532 @@ mod tests {
         assert_eq!(fs::read(&archive_source).unwrap(), payload);
         println!(
             "ARCHIVE_COPY_CONTRACT independent=true overlap=false aliases=false focus=true separate_progress=true actual_zip_7z=true restored_bytes=true cancel_isolated=true independent_move=true permanent_delete_confirmed=true hardlink_guard=true"
+        );
+        drop(app);
+    }
+
+    #[test]
+    #[ignore = "owned real ZIP/7z extraction with independent native file operations"]
+    fn archive_extraction_peer_actual_contract() {
+        use sha2::{Digest, Sha256};
+        use std::fs;
+        use std::io::{Read, Write};
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "ndr-extract-peer-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        fs::create_dir(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        let input = root.join("original");
+        let archives = root.join("archives");
+        let base = root.join("extracted");
+        let peer_in = root.join("peer-in");
+        let peer_out = root.join("peer-out");
+        for dir in [&input, &archives, &base, &peer_in, &peer_out] {
+            fs::create_dir(dir).unwrap();
+        }
+        let payload = input.join("payload.bin");
+        let peer = peer_in.join("peer.bin");
+        let mut block = vec![0u8; 1024 * 1024];
+        let mut seed = 0x8a23_486fu32;
+        for byte in &mut block {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        let write_blocks = |path: &Path, count: usize| {
+            let mut file = fs::File::create(path).unwrap();
+            for _ in 0..count {
+                file.write_all(&block).unwrap();
+            }
+        };
+        let verify_blocks = |path: &Path, count: usize| {
+            let mut file = fs::File::open(path).unwrap();
+            let mut buf = vec![0; block.len()];
+            for _ in 0..count {
+                file.read_exact(&mut buf).unwrap();
+                assert!(buf == block, "decoded bytes differ: {path:?}");
+            }
+            assert_eq!(file.read(&mut buf).unwrap(), 0);
+        };
+        let digest = |path: &Path| {
+            let mut file = fs::File::open(path).unwrap();
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut hash = Sha256::new();
+            loop {
+                let n = file.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+            }
+            hash.finalize()
+        };
+        write_blocks(&payload, 256);
+        write_blocks(&peer, 64);
+        let expected = digest(&payload);
+        let peer_expected = digest(&peer);
+        let ctx = egui::Context::default();
+        let mut app = App::from_context(
+            &ctx,
+            Options {
+                profile: Some(root.join("profile")),
+                left: Some(base.clone()),
+                right: Some(peer_out.clone()),
+                language: Some("en".into()),
+                ..Default::default()
+            },
+        );
+        app.settings
+            .values
+            .insert("PlayCompletionSound".into(), serde_json::Value::Bool(false));
+        let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !done(app) {
+                assert!(Instant::now() < deadline, "job timeout: {}", app.status);
+                app.poll(&ctx);
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let idle = |a: &App| {
+            a.job.as_ref().is_some_and(|j| j.finished)
+                && a.background_jobs.is_empty()
+                && a.delete_preparation.is_none()
+        };
+        wait(&mut app, &|a| a.panes.iter().all(|p| !p.loading));
+        // Observe a real staging directory, rather than keeping an archive
+        // worker at a scheduler gate. It is created by the decoding engine
+        // immediately before launching 7-Zip and removed after publication.
+        let staging = || {
+            fs::read_dir(&base)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(".ndr-batch-extract-")
+                        && e.path().join("decoded").is_dir()
+                })
+        };
+        let wait_stage = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !staging() {
+                app.poll(&ctx);
+                assert!(
+                    !app.job.as_ref().unwrap().finished,
+                    "decode ended before staging was observed"
+                );
+                assert!(Instant::now() < deadline, "staging timeout");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let transfer = |app: &mut App, source: PathBuf, destination: PathBuf, moving: bool| {
+            app.local_transfer_native(
+                vec![source],
+                destination,
+                moving,
+                file_operation::TransferKind::OtherPane,
+                None,
+            );
+        };
+        for (extension, mode) in [("zip", ExtractMode::NewFolder), ("7z", ExtractMode::Each)] {
+            let archive_file = archives.join(format!("sample.{extension}"));
+            let options = ndr::commands::ArchiveOptions {
+                extension: extension.into(),
+                level: 0,
+                password: String::new(),
+                volume_bytes: None,
+                recursive: true,
+                append: false,
+            };
+            archive::create_with_progress(
+                &[payload.clone()],
+                &archive_file,
+                &options,
+                &AtomicBool::new(false),
+                None,
+            )
+            .unwrap();
+            let archive_hash = digest(&archive_file);
+            let scope = || {
+                archive_concurrency::ArchiveCopyScope::for_extract(
+                    &[archive_file.clone()],
+                    &base,
+                    &app.resources,
+                )
+            };
+            assert!(scope().is_some());
+            let part = archive_file.with_file_name(format!("sample.{extension}.001"));
+            fs::write(&part, b"split sibling").unwrap();
+            assert!(scope().is_none());
+            fs::remove_file(&part).unwrap();
+            if extension == "zip" {
+                let split = archive_file.with_extension("z01");
+                fs::write(&split, b"split sibling").unwrap();
+                assert!(scope().is_none());
+                fs::remove_file(split).unwrap();
+            }
+            let alias = peer_in.join("archive-alias");
+            fs::hard_link(&archive_file, &alias).unwrap();
+            assert!(scope().is_none());
+            fs::remove_file(alias).unwrap();
+            let reserved = scope().unwrap();
+            let copy_request = |source: PathBuf, destination: PathBuf| Operation::Copy {
+                sources: vec![source],
+                destination,
+                move_files: false,
+            };
+            assert!(!reserved.allows_operation(&copy_request(peer.clone(), base.clone()), true));
+            assert!(
+                !reserved
+                    .allows_operation(&copy_request(archive_file.clone(), peer_out.clone()), true)
+            );
+            assert!(!reserved.allows_operation(
+                &copy_request(peer.clone(), fs::canonicalize(&archives).unwrap()),
+                true
+            ));
+            assert!(!reserved.allows_delete(&[archive_file.clone()], true));
+            assert!(!reserved.allows_delete(&[peer_in.clone()], true));
+            assert!(reserved.allows_operation(&copy_request(peer.clone(), peer_out.clone()), true));
+            let foreign = base.join("sample");
+            if !foreign.exists() {
+                fs::create_dir(&foreign).unwrap();
+                fs::write(foreign.join("keep"), b"foreign").unwrap();
+            }
+            let restored = archive::available_extract_folder(&base, "sample").unwrap();
+            let begin = Instant::now();
+            app.run_extract(
+                vec![archive_file.clone()],
+                vec![],
+                String::new(),
+                base.clone(),
+                mode,
+            );
+            assert!(app.job.as_ref().unwrap().archive_copy_scope.is_some());
+            wait_stage(&mut app);
+            let decode_started = begin.elapsed();
+            transfer(&mut app, peer.clone(), base.clone(), false);
+            assert!(
+                app.background_jobs.is_empty(),
+                "staging parent must be reserved"
+            );
+            transfer(&mut app, peer.clone(), peer_out.clone(), false);
+            assert_eq!(app.background_jobs.len(), 1);
+            let peer_started = begin.elapsed();
+            let stage_after_admission = staging();
+            let archive_flag = app.job.as_ref().unwrap().cancel.clone();
+            let peer_flag = app.background_jobs[0].cancel.clone();
+            assert!(!Arc::ptr_eq(&archive_flag, &peer_flag));
+            // The second peer must wait even if its source is independent.
+            transfer(&mut app, peer.clone(), peer_out.clone(), true);
+            assert_eq!(app.background_jobs.len(), 1);
+            let mut archive_done = None;
+            let mut peer_done = None;
+            while !idle(&app) {
+                assert!(
+                    begin.elapsed() < Duration::from_secs(30),
+                    "concurrent decode timeout: {}",
+                    app.status
+                );
+                app.poll(&ctx);
+                if app.job.as_ref().unwrap().finished {
+                    archive_done.get_or_insert_with(|| begin.elapsed());
+                }
+                if app.background_jobs.is_empty() {
+                    peer_done.get_or_insert_with(|| begin.elapsed());
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.job.as_ref().unwrap().errors.is_empty());
+            assert!(!archive_flag.load(Ordering::Relaxed));
+            assert!(!peer_flag.load(Ordering::Relaxed));
+            assert!(!staging());
+            println!(
+                "EXTRACT_PEER format={extension} decode_stage_ms={:.3} peer_admitted_ms={:.3} staging_after_admission={} archive_done_ms={:.3} peer_done_ms={:.3}",
+                decode_started.as_secs_f64() * 1000.0,
+                peer_started.as_secs_f64() * 1000.0,
+                stage_after_admission,
+                archive_done.unwrap().as_secs_f64() * 1000.0,
+                peer_done.unwrap().as_secs_f64() * 1000.0
+            );
+            assert_eq!(digest(&restored.join("payload.bin")), expected);
+            assert_eq!(digest(&peer_out.join("peer.bin")), peer_expected);
+            assert_eq!(digest(&peer), peer_expected);
+            assert_eq!(digest(&archive_file), archive_hash);
+            assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"foreign");
+            fs::remove_file(peer_out.join("peer.bin")).unwrap();
+            fs::remove_dir_all(restored).unwrap();
+
+            // Real destructive peer, still using the ordinary confirmation
+            // and protected-item admission rather than a privileged test path.
+            let peer_mutation = peer_in.join("mutation.bin");
+            fs::write(&peer_mutation, b"owned mutation").unwrap();
+            let restored = archive::available_extract_folder(&base, "sample").unwrap();
+            let begin = Instant::now();
+            app.run_extract(
+                vec![archive_file.clone()],
+                vec![],
+                String::new(),
+                base.clone(),
+                mode,
+            );
+            wait_stage(&mut app);
+            if extension == "zip" {
+                transfer(&mut app, peer_mutation.clone(), peer_out.clone(), true);
+                assert_eq!(app.background_jobs.len(), 1);
+                // The minimum supported viewport has room for both
+                // modeless progress areas without hiding either cancel button.
+                let a = egui::Id::new(("ndr-archive-progress", app.job.as_ref().unwrap().serial));
+                let b = egui::Id::new(("ndr-transfer-progress", app.background_jobs[0].serial));
+                for _ in 0..3 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(960.0, 720.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            app.file_progress_ui(ctx);
+                            app.concurrent_transfers_ui(ctx);
+                        },
+                    );
+                }
+                let (a, b) = ctx.memory(|m| (m.area_rect(a).unwrap(), m.area_rect(b).unwrap()));
+                assert!(
+                    !a.intersects(b),
+                    "minimum viewport progress overlap: {a:?} {b:?}"
+                );
+            } else {
+                app.request_delete_paths(vec![peer_mutation.clone()], true, None);
+                assert!(
+                    app.original_dialogs.is_empty(),
+                    "shell recycling is still exclusive"
+                );
+                app.request_delete_paths(vec![peer_mutation.clone()], false, None);
+                assert!(matches!(
+                    app.original_dialogs.last().map(|d| &d.kind),
+                    Some(DialogKind::DeleteWarning { .. })
+                ));
+                app.answer_dialog(
+                    DialogResult::DeleteWarning(
+                        super::super::original_dialogs::DeleteWarningChoice::No,
+                    ),
+                    &ctx,
+                );
+                assert!(peer_mutation.exists());
+                app.request_delete_paths(vec![peer_mutation.clone()], false, None);
+                app.answer_dialog(
+                    DialogResult::DeleteWarning(
+                        super::super::original_dialogs::DeleteWarningChoice::Yes,
+                    ),
+                    &ctx,
+                );
+                assert!(app.delete_preparation.is_some());
+            }
+            wait(&mut app, &idle);
+            let mutation_elapsed = begin.elapsed();
+            assert!(app.job.as_ref().unwrap().errors.is_empty());
+            assert!(!peer_mutation.exists());
+            if extension == "zip" {
+                assert_eq!(
+                    fs::read(peer_out.join("mutation.bin")).unwrap(),
+                    b"owned mutation"
+                );
+                fs::remove_file(peer_out.join("mutation.bin")).unwrap();
+            }
+            verify_blocks(&restored.join("payload.bin"), 256);
+            fs::remove_dir_all(restored).unwrap();
+            println!(
+                "EXTRACT_MUTATION format={extension} kind={} finished_ms={:.3}",
+                if extension == "zip" {
+                    "move"
+                } else {
+                    "confirmed_delete"
+                },
+                mutation_elapsed.as_secs_f64() * 1000.0
+            );
+
+            // Cancellation and a no-replace publication race must not
+            // consume the independent transfer's cancellation state.
+            let restored = archive::available_extract_folder(&base, "sample").unwrap();
+            app.run_extract(
+                vec![archive_file.clone()],
+                vec![],
+                String::new(),
+                base.clone(),
+                mode,
+            );
+            wait_stage(&mut app);
+            transfer(&mut app, peer.clone(), peer_out.clone(), false);
+            assert_eq!(app.background_jobs.len(), 1);
+            let peer_flag = app.background_jobs[0].cancel.clone();
+            if extension == "zip" {
+                app.job
+                    .as_ref()
+                    .unwrap()
+                    .cancel
+                    .store(true, Ordering::Relaxed);
+            } else {
+                fs::create_dir(&restored).unwrap();
+                fs::write(restored.join("foreign-marker"), b"do not replace").unwrap();
+            }
+            wait(&mut app, &idle);
+            assert!(!peer_flag.load(Ordering::Relaxed));
+            verify_blocks(&peer_out.join("peer.bin"), 64);
+            fs::remove_file(peer_out.join("peer.bin")).unwrap();
+            assert!(!staging());
+            if extension == "zip" {
+                assert!(!restored.exists(), "cancelled decode must not publish");
+            } else {
+                assert_eq!(
+                    fs::read(restored.join("foreign-marker")).unwrap(),
+                    b"do not replace"
+                );
+                assert!(!restored.join("payload.bin").exists());
+                assert!(
+                    !app.job.as_ref().unwrap().errors.is_empty(),
+                    "publication conflict must be reported"
+                );
+                fs::remove_dir_all(restored).unwrap();
+            }
+            assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"foreign");
+            println!(
+                "EXTRACT_ISOLATION format={extension} cancel_or_collision_preserved_peer=true"
+            );
+
+            if extension == "zip" {
+                // Five paired measurements, alternating order. Time the
+                // whole pair of real jobs; validate all output outside
+                // the timed interval. This is not a decoder-only speedup.
+                let mut sequential = Vec::new();
+                let mut concurrent = Vec::new();
+                for trial in 0..5 {
+                    for parallel in [trial % 2 == 1, trial % 2 == 0] {
+                        wait(&mut app, &|a| a.panes.iter().all(|p| !p.loading));
+                        let restored = archive::available_extract_folder(&base, "sample").unwrap();
+                        let started = Instant::now();
+                        app.run_extract(
+                            vec![archive_file.clone()],
+                            vec![],
+                            String::new(),
+                            base.clone(),
+                            mode,
+                        );
+                        wait_stage(&mut app);
+                        if !parallel {
+                            wait(&mut app, &idle);
+                        }
+                        transfer(&mut app, peer.clone(), peer_out.clone(), false);
+                        if parallel {
+                            assert_eq!(app.background_jobs.len(), 1);
+                        }
+                        wait(&mut app, &idle);
+                        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                        if parallel {
+                            concurrent.push(elapsed);
+                        } else {
+                            sequential.push(elapsed);
+                        }
+                        verify_blocks(&restored.join("payload.bin"), 256);
+                        verify_blocks(&peer_out.join("peer.bin"), 64);
+                        fs::remove_dir_all(restored).unwrap();
+                        fs::remove_file(peer_out.join("peer.bin")).unwrap();
+                    }
+                }
+                sequential.sort_by(f64::total_cmp);
+                concurrent.sort_by(f64::total_cmp);
+                println!(
+                    "EXTRACT_PEER_AB pairs=5 sequential_ms={:.3} concurrent_ms={:.3} samples_sequential={sequential:?} samples_concurrent={concurrent:?}",
+                    sequential[2], concurrent[2]
+                );
+                for exclusive in [
+                    ExtractMode::Auto,
+                    ExtractMode::CurrentFolder,
+                    ExtractMode::Selected,
+                ] {
+                    app.run_extract(
+                        vec![archive_file.clone()],
+                        vec![],
+                        String::new(),
+                        base.clone(),
+                        exclusive,
+                    );
+                    assert!(app.job.as_ref().unwrap().archive_copy_scope.is_none());
+                    app.job
+                        .as_ref()
+                        .unwrap()
+                        .cancel
+                        .store(true, Ordering::Relaxed);
+                    wait(&mut app, &idle);
+                }
+            }
+            assert_eq!(digest(&archive_file), archive_hash);
+        }
+        // A small archive and a much larger peer exercise the opposite
+        // completion order without a worker gate. The finished archive
+        // must not cancel or consume the remaining transfer.
+        let tiny = input.join("tiny.bin");
+        write_blocks(&tiny, 1);
+        let tiny_archive = archives.join("tiny.zip");
+        archive::create_with_progress(
+            &[tiny],
+            &tiny_archive,
+            &ndr::commands::ArchiveOptions {
+                extension: "zip".into(),
+                level: 0,
+                password: String::new(),
+                volume_bytes: None,
+                recursive: true,
+                append: false,
+            },
+            &AtomicBool::new(false),
+            None,
+        )
+        .unwrap();
+        let large_peer = peer_in.join("large.bin");
+        write_blocks(&large_peer, 512);
+        let started = Instant::now();
+        app.run_extract(
+            vec![tiny_archive],
+            vec![],
+            String::new(),
+            base.clone(),
+            ExtractMode::NewFolder,
+        );
+        transfer(&mut app, large_peer.clone(), peer_out.clone(), false);
+        assert_eq!(app.background_jobs.len(), 1);
+        let flag = app.background_jobs[0].cancel.clone();
+        let mut archive_finished_with_peer = false;
+        while !idle(&app) {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            app.poll(&ctx);
+            archive_finished_with_peer |=
+                app.job.as_ref().unwrap().finished && !app.background_jobs.is_empty();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(app.job.as_ref().unwrap().errors.is_empty());
+        verify_blocks(&base.join("tiny").join("tiny.bin"), 1);
+        verify_blocks(&peer_out.join("large.bin"), 512);
+        println!(
+            "EXTRACT_REVERSE archive_finished_with_peer_pending={archive_finished_with_peer} total_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.0
         );
         drop(app);
     }
