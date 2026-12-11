@@ -733,7 +733,7 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        if self.start_progress_task(title, progress, work) {
+        if self.start_archive_progress_task(title, progress, work) {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
                 job.chime = true;
@@ -1290,7 +1290,7 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        let started = self.start_progress_task(title, progress_info, work);
+        let started = self.start_archive_progress_task(title, progress_info, work);
         if started {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;
@@ -1698,7 +1698,7 @@ impl App {
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
-        let started = self.start_progress_task(title, progress, work);
+        let started = self.start_archive_progress_task(title, progress, work);
         if mode == ExtractMode::Auto {
             self.trace_auto_extract("start", &format!("started={started}"));
         }

@@ -70,6 +70,11 @@ impl App {
     /// CF_HDROP, and retain the archive origin for a later paste inside NDR.
     /// The work runs off the UI thread, so large archives don't freeze the UI.
     pub(super) fn copy_archive_to_clipboard(&mut self, pane: usize, moving: bool) {
+        // Modeless archive jobs permit clipboard shortcuts. Do not mark an
+        // already-running job as a clipboard extraction if admission fails.
+        if !self.exclusive_io_available() {
+            return;
+        }
         self.archive_clipboard_notice = None;
         let Some(location) = self.panes[pane].archive.clone() else {
             return;
@@ -164,6 +169,7 @@ impl App {
         });
         if let Some(job) = self.job.as_mut().filter(|job| !job.finished) {
             job.archive_clipboard_started = Some(Instant::now());
+            job.modeless_progress = false;
         }
     }
 
@@ -300,7 +306,7 @@ impl App {
             caption: Some(title.clone()),
             ..Default::default()
         };
-        self.start_progress_task(title, progress, move |events, cancel| {
+        self.start_archive_progress_task(title, progress, move |events, cancel| {
             task(&events, &cancel)
         });
     }

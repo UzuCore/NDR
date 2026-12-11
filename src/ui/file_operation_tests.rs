@@ -592,6 +592,131 @@ fn parallel_progress_keeps_original_center_and_drags_independently() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn archive_progress_leaves_main_window_interactive_and_cancels_explicitly() {
+    let (root, ctx, mut app) = fixture("modeless-archive-progress");
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut job = Job::new(rx, cancel.clone(), "Compress".into());
+    job.serial = 912;
+    job.modeless_progress = true;
+    app.job = Some(job);
+    let id = egui::Id::new(("ndr-archive-progress", 912u64));
+    let button = egui::Id::new("owned-main-input");
+    let label = super::favorites_dialog::access_key(
+        &app.language_pack
+            .text("formProgress.Caption.btnCancel", "&Cancel"),
+    )
+    .0;
+    fn text_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| text_center(s, label)),
+            _ => None,
+        }
+    }
+    let mut clicks = 0;
+    let mut rect = egui::Rect::NOTHING;
+    let mut run = |app: &mut App, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 850.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.interact(
+                    egui::Rect::from_min_size(egui::pos2(30.0, 80.0), egui::vec2(120.0, 35.0)),
+                    button,
+                    egui::Sense::click(),
+                );
+                rect = response.rect;
+                clicks += usize::from(response.clicked());
+            });
+            app.file_progress_ui(ctx);
+            app.original_dialog_ui(ctx);
+            app.msgbox_ui(ctx);
+        });
+        output
+            .shapes
+            .iter()
+            .find_map(|s| text_center(&s.shape, &label))
+    };
+    run(&mut app, vec![]);
+    run(&mut app, vec![]);
+    assert!(!app.modal_keyboard_blocked());
+    assert!(app.native_jobs_busy());
+    assert!(!app.mutation_paths_available(&[root.join("left/a.txt")]));
+    assert!(!app.start_task("blocked".into(), |_, _| panic!("must not start")));
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let main = egui::pos2(70.0, 95.0);
+    run(
+        &mut app,
+        vec![egui::Event::PointerMoved(main), click(main, true)],
+    );
+    run(&mut app, vec![click(main, false)]);
+    run(&mut app, press(egui::Key::Escape, egui::Modifiers::NONE));
+    assert!(
+        !cancel.load(Ordering::Relaxed),
+        "Escape in main window must not cancel archive"
+    );
+    // A real modal prompt retains focus and must not cancel the worker.
+    app.system_box(
+        "Conflict",
+        "Choose an answer",
+        ndr::msgbox::MB_OK,
+        |_, _, _| {},
+    );
+    assert!(app.modal_keyboard_blocked());
+    run(&mut app, vec![]);
+    assert!(!cancel.load(Ordering::Relaxed));
+    app.answer_message_box(ndr::msgbox::IDOK, &ctx);
+    run(&mut app, vec![]);
+    let cancel_pos = run(&mut app, vec![]).expect("visible Cancel label");
+    assert!(!app.modal_keyboard_blocked());
+    let progress = ctx.memory(|m| m.area_rect(id)).unwrap();
+    assert!(progress.contains(cancel_pos), "{progress:?} {cancel_pos:?}");
+    run(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(cancel_pos),
+            click(cancel_pos, true),
+        ],
+    );
+    run(&mut app, vec![click(cancel_pos, false)]);
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "the visible Cancel button must stop the worker"
+    );
+    drop(run);
+    assert_eq!(
+        clicks, 1,
+        "main window receives clicks outside archive progress"
+    );
+    assert!(rect.contains(main));
+    tx.send(Event::Finished {
+        cancelled: true,
+        files: 0,
+        bytes: 0,
+    })
+    .unwrap();
+    app.poll_active_job_events();
+    assert!(app.job.as_ref().unwrap().finished);
+    assert!(!app.modal_keyboard_blocked());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Original 0x412308 lTo = folder of the current destination file: the real destination reported by the file job (name changed by a conflict) first, otherwise computed from the relative path.
 #[test]
 fn progress_target_line_uses_the_reported_destination_like_the_original() {

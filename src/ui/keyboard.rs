@@ -834,7 +834,11 @@ impl App {
     /// State where the list does not take keys (a dialog, message box, progress window or menu is open). Same as the first check in keyboard.
     pub(super) fn modal_keyboard_blocked(&self) -> bool {
         self.job.as_ref().is_some_and(|j| {
-            j.modal.is_some() || (!j.finished && j.progress.is_some() && j.reservation.is_none())
+            j.modal.is_some()
+                || (!j.finished
+                    && j.progress.is_some()
+                    && j.reservation.is_none()
+                    && !j.modeless_progress)
         }) || !self.msgboxes.is_empty()
             || !self.original_dialogs.is_empty()
             || self.vault_dialog.is_some()

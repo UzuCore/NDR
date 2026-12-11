@@ -2094,6 +2094,24 @@ impl App {
         }
         true
     }
+    /// Archive output volumes and extracted members may not be known in advance.
+    /// Keep exclusive write admission, but never disable normal file navigation.
+    pub(super) fn start_archive_progress_task(
+        &mut self,
+        title: String,
+        progress: super::file_operation::ProgressInfo,
+        task: impl FnOnce(Sender<Event>, Arc<AtomicBool>) -> Result<(), String> + Send + 'static,
+    ) -> bool {
+        if !self.start_progress_task(title, progress, task) {
+            return false;
+        }
+        self.next_job_serial = self.next_job_serial.wrapping_add(1);
+        if let Some(job) = self.job.as_mut() {
+            job.modeless_progress = true;
+            job.serial = self.next_job_serial;
+        }
+        true
+    }
 }
 /// Original Recycle Bin button FUN_0042f13c (GetKeyState): no key = Recycle Bin (FUN_0042c734 mode 0), Shift only = delete (1),
 /// Shift+Ctrl = shred (2), Ctrl+Alt = open the Recycle Bin (FUN_00432fe4). Other combinations do nothing.

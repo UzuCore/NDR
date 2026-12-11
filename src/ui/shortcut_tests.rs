@@ -1123,7 +1123,8 @@ fn archive_each_compress_menu_dispatch_creates_separate_zip_archives() {
     app.active = 0;
     app.panes[0].selected = [a, b, dir].into_iter().collect();
     app.dispatch("compressEach", &ctx);
-    assert!(app.job.is_some());
+    assert!(app.job.as_ref().is_some_and(|j| j.modeless_progress));
+    assert!(!app.modal_keyboard_blocked());
     finish_archive_clipboard_job(&mut app, &ctx);
     for (name, key) in [
         ("a.zip", "a.txt"),
@@ -1179,7 +1180,8 @@ fn archive_each_extract_uses_unique_named_folders_even_for_single_root() {
         .collect();
     assert_eq!(app.panes[0].selected.len(), 2);
     app.dispatch("extractEach", &ctx);
-    assert!(app.job.is_some());
+    assert!(app.job.as_ref().is_some_and(|j| j.modeless_progress));
+    assert!(!app.modal_keyboard_blocked());
     finish_archive_clipboard_job(&mut app, &ctx);
     let folders = [left.join("same(2)"), left.join("same(3)")];
     assert_eq!(

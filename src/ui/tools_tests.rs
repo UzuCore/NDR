@@ -1180,6 +1180,12 @@ fn archive_create_add_move_and_extract_follow_the_csharp_flows() {
     app.active = 1;
     app.submit_archive_create(0, &ctx);
     app.active = 0;
+    assert!(
+        app.job
+            .as_ref()
+            .is_some_and(|j| j.modeless_progress && !j.finished)
+    );
+    assert!(!app.modal_keyboard_blocked());
     wait_job(&mut app, &ctx);
     assert_eq!(app.status, "ZIP 압축 파일을 만들었습니다.");
     assert_eq!(archive_keys(&pack), ["alpha.txt", "folder1/inner.txt"]);

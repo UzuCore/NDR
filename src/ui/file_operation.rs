@@ -1461,7 +1461,11 @@ impl App {
             return;
         }
         use super::original_dialogs::{path_ellipsis, put_enabled, put_left};
-        let covered = !self.msgboxes.is_empty() || !self.original_dialogs.is_empty();
+        let covered = !self.msgboxes.is_empty()
+            || !self.original_dialogs.is_empty()
+            || self.password_request.is_some()
+            || self.vault_dialog.is_some()
+            || self.vault_transfer.is_some();
 
         let cancel_label = super::favorites_dialog::access_key(
             &self
@@ -1550,7 +1554,9 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| job.path.clone())
         };
-        let mut cancel = !covered && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Escape belongs to the main list for a modeless archive operation.
+        let mut cancel =
+            !job.modeless_progress && !covered && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         // Original progress window caption (FUN_00411cbc by kind): COPYING / MOVING / DELETING / RECYCLING. Other jobs use the C# title.
         let caption = match &job.report {
             _ if info.caption.is_some() => info.caption.clone().unwrap_or_default(),
@@ -1566,9 +1572,13 @@ impl App {
             }
             _ => job.title.clone(),
         };
-        super::keep_opaque(ctx, egui::Id::new("ndr-file-progress"));
-        let progress_id = egui::Id::new("ndr-file-progress");
-        super::movable_modal(ctx, progress_id).show(ctx, |ui| {
+        let progress_id = if job.modeless_progress {
+            egui::Id::new(("ndr-archive-progress", job.serial))
+        } else {
+            egui::Id::new("ndr-file-progress")
+        };
+        super::keep_opaque(ctx, progress_id);
+        let mut contents = |ui: &mut egui::Ui| {
             ui.set_width(441.0);
             if super::modal_title_bar(ui, progress_id, &caption, None) {
                 cancel = true;
@@ -1621,7 +1631,25 @@ impl App {
                 egui::FontId::proportional(12.0),
                 ui.visuals().text_color(),
             );
-        });
+        };
+        if job.modeless_progress {
+            // A real password/conflict/destination prompt takes precedence.
+            // Temporarily hide progress; never change the running worker.
+            if !covered {
+                let offset = ctx
+                    .data(|d| d.get_temp::<egui::Vec2>(progress_id.with("ndr-drag-offset")))
+                    .unwrap_or_default();
+                egui::Area::new(progress_id)
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, offset)
+                    .movable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, &mut contents);
+                    });
+            }
+        } else {
+            super::movable_modal(ctx, progress_id).show(ctx, contents);
+        }
         if covered {
             return;
         }

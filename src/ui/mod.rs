@@ -910,6 +910,8 @@ struct Job {
     report: file_operation::JobReport,
     /// Some = C# FileOperationProgressWindow (delete/wipe are None; C# also has no window).
     progress: Option<file_operation::ProgressInfo>,
+    /// Archive workers retain exclusive write admission without blocking browsing.
+    modeless_progress: bool,
     /// The most recent determinate ratio displayed for this active transfer.
     transfer_progress_shown: f64,
     /// Discovered work, not a complete denominator until the frontier closes.
@@ -949,6 +951,7 @@ impl Job {
             custom_status: false,
             report: file_operation::JobReport::Generic,
             progress: Some(file_operation::ProgressInfo::default()),
+            modeless_progress: false,
             transfer_progress_shown: 0.0,
             inventory: None,
 
