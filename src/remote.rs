@@ -3805,34 +3805,36 @@ fn parse_mlsd(line: &str) -> Result<Option<RemoteEntry>, String> {
     for fact in facts.split(';') {
         if let Some((key, value)) = fact.split_once('=') {
             if key.eq_ignore_ascii_case("type") {
-                kind = Some(value.to_ascii_lowercase());
-            }
-            if key.eq_ignore_ascii_case("size") {
+                kind = Some(value);
+            } else if key.eq_ignore_ascii_case("size") {
                 size = value.parse::<u64>().map_err(err)?;
-            }
-            if key.eq_ignore_ascii_case("modify") {
+            } else if key.eq_ignore_ascii_case("modify") {
                 modified = parse_mlsd_time(value);
-            }
-            if key.eq_ignore_ascii_case("unix.mode") {
+            } else if key.eq_ignore_ascii_case("unix.mode") {
                 mode = u32::from_str_radix(value, 8).ok().map(|m| m & 0o7777);
-            }
-            if key.eq_ignore_ascii_case("perm") {
-                permission = Some(value.to_owned());
+            } else if key.eq_ignore_ascii_case("perm") {
+                permission = Some(value);
             }
         }
     }
-    match kind.as_deref() {
-        Some("cdir" | "pdir") => Ok(None),
+    match kind {
+        Some(kind) if kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir") => {
+            Ok(None)
+        }
         Some(kind) => {
             validate_name(name)?;
             Ok(Some(RemoteEntry {
                 name: name.to_owned(),
-                is_dir: kind == "dir",
+                is_dir: kind.eq_ignore_ascii_case("dir"),
                 size,
-                is_symlink: kind == "link" || kind.contains("slink"),
+                is_symlink: kind.eq_ignore_ascii_case("link")
+                    || kind
+                        .as_bytes()
+                        .windows(5)
+                        .any(|part| part.eq_ignore_ascii_case(b"slink")),
                 modified,
                 mode,
-                permission,
+                permission: permission.map(str::to_owned),
             }))
         }
         None => Err("MLSD entry has no type".into()),
@@ -3849,29 +3851,127 @@ fn parse_posix(line: &str) -> Result<RemoteEntry, String> {
 
 /// One `ls -l` line. A time of "Mon DD HH:MM" is this year (relative to now); if that is more than a day in the future, last year.
 fn parse_posix_at(line: &str, now: i64) -> Result<RemoteEntry, String> {
+    if let Some(fields) = ascii_posix_fields(line) {
+        return posix_entry(fields, now);
+    }
+    parse_posix_regex(line, now)
+}
+
+/// Common LIST rows have ASCII metadata and an arbitrary Unicode name.
+/// Recognize only this exact subset of the reference regex. Anything
+/// ambiguous or using Unicode separators/digits falls back to the regex.
+struct PosixFields<'a> {
+    permissions: &'a str,
+    size: &'a str,
+    month: &'a str,
+    day: &'a str,
+    clock: &'a str,
+    name: &'a str,
+}
+
+fn ascii_posix_fields(line: &str) -> Option<PosixFields<'_>> {
+    let bytes = line.as_bytes();
+    let mode = bytes.get(..10)?;
+    if !matches!(mode[0], b'd' | b'l' | b'-') || !mode[1..].iter().all(|b| b"rwxstST-".contains(b))
+    {
+        return None;
+    }
+    let mut at = 10;
+    if matches!(bytes.get(at), Some(b'+' | b'@' | b'.')) {
+        at += 1;
+    }
+    fn field<'a>(line: &'a str, at: &mut usize) -> Option<&'a str> {
+        let bytes = line.as_bytes();
+        let start = *at;
+        while matches!(bytes.get(*at), Some(b' ' | b'\t')) {
+            *at += 1;
+        }
+        if start == *at {
+            return None;
+        }
+        let begin = *at;
+        while bytes.get(*at).is_some_and(|b| b.is_ascii_graphic()) {
+            *at += 1;
+        }
+        if begin == *at {
+            return None;
+        }
+        Some(&line[begin..*at])
+    }
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let count = field(line, &mut at)?;
+    if !digits(count) {
+        return None;
+    }
+    let _user = field(line, &mut at)?;
+    let _group = field(line, &mut at)?;
+    let size = field(line, &mut at)?;
+    let month = field(line, &mut at)?;
+    let day = field(line, &mut at)?;
+    let clock = field(line, &mut at)?;
+    if !digits(size)
+        || !digits(day)
+        || !(clock.len() == 4 && digits(clock)
+            || clock.len() == 5
+                && clock.as_bytes()[2] == b':'
+                && digits(&clock[..2])
+                && digits(&clock[3..]))
+        || bytes.get(at) != Some(&b' ')
+    {
+        return None;
+    }
+    let name = &line[at + 1..];
+    if name.contains('\n') {
+        return None;
+    }
+    Some(PosixFields {
+        permissions: &line[..10],
+        size,
+        month,
+        day,
+        clock,
+        name,
+    })
+}
+
+fn parse_posix_regex(line: &str, now: i64) -> Result<RemoteEntry, String> {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let pattern = PATTERN.get_or_init(|| regex::Regex::new(r"^([dl-])([rwxstST-]{9})[+@.]?\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d{2}:\d{2}|\d{4}) (.*)$").unwrap());
     let caps = pattern
         .captures(line)
         .ok_or("Unsupported or ambiguous POSIX FTP listing")?;
-    let link = &caps[1] == "l";
+    posix_entry(
+        PosixFields {
+            permissions: &line[..10],
+            size: &caps[3],
+            month: &caps[4],
+            day: &caps[5],
+            clock: &caps[6],
+            name: &caps[7],
+        },
+        now,
+    )
+}
+
+fn posix_entry(fields: PosixFields<'_>, now: i64) -> Result<RemoteEntry, String> {
+    let link = fields.permissions.as_bytes()[0] == b'l';
     let name = if link {
-        if caps[7].matches(" -> ").count() != 1 {
+        if fields.name.matches(" -> ").count() != 1 {
             return Err("Ambiguous FTP symbolic-link name".into());
         }
-        caps[7].split_once(" -> ").unwrap().0
+        fields.name.split_once(" -> ").unwrap().0
     } else {
-        &caps[7]
+        fields.name
     };
     validate_name(name)?;
     Ok(RemoteEntry {
         name: name.to_owned(),
-        is_dir: &caps[1] == "d",
-        size: caps[3].parse().map_err(err)?,
+        is_dir: fields.permissions.as_bytes()[0] == b'd',
+        size: fields.size.parse().map_err(err)?,
         is_symlink: link,
-        modified: posix_listing_time(&caps[4], &caps[5], &caps[6], now),
-        mode: Some(posix_mode(&caps[2])),
-        permission: Some(format!("{}{}", &caps[1], &caps[2])),
+        modified: posix_listing_time(fields.month, fields.day, fields.clock, now),
+        mode: Some(posix_mode(&fields.permissions[1..])),
+        permission: Some(fields.permissions.to_owned()),
     })
 }
 
@@ -3937,18 +4037,25 @@ fn year_of(seconds: i64) -> i64 {
 
 /// MLSD modify=YYYYMMDDHHMMSS[.sss](UTC).
 fn parse_mlsd_time(value: &str) -> Option<i64> {
-    let digits = value.split('.').next()?;
-    if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    // The first fourteen bytes must be ASCII digits. The optional suffix
+    // starts with a dot; retain the existing fractional-part semantics.
+    // Avoid six general-purpose integer parses and repeated UTF-8 scans.
+    let raw = value.as_bytes();
+    if raw.len() < 14 || (raw.len() > 14 && raw[14] != b'.') {
         return None;
     }
-    let n = |range: std::ops::Range<usize>| digits[range].parse::<i64>().ok();
+    let digits = &raw[..14];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let two = |i: usize| i64::from((digits[i] - b'0') * 10 + digits[i + 1] - b'0');
     unix_seconds(
-        n(0..4)?,
-        n(4..6)?,
-        n(6..8)?,
-        n(8..10)?,
-        n(10..12)?,
-        n(12..14)?,
+        two(0) * 100 + two(2),
+        two(4),
+        two(6),
+        two(8),
+        two(10),
+        two(12),
     )
 }
 
@@ -3974,6 +4081,280 @@ fn posix_listing_time(month: &str, day: &str, clock_or_year: &str, now: i64) -> 
 #[cfg(test)]
 mod listing_tests {
     use super::*;
+
+    // Reference parser from before the allocation and timestamp changes.
+    fn legacy_mlsd(line: &str) -> Result<Option<RemoteEntry>, String> {
+        let (facts, name) = line.split_once(' ').ok_or("Invalid MLSD line")?;
+        let mut kind = None;
+        let mut size = 0;
+        let mut modified = None;
+        let mut mode = None;
+        let mut permission = None;
+        for fact in facts.split(';') {
+            if let Some((key, value)) = fact.split_once('=') {
+                if key.eq_ignore_ascii_case("type") {
+                    kind = Some(value.to_ascii_lowercase());
+                }
+                if key.eq_ignore_ascii_case("size") {
+                    size = value.parse::<u64>().map_err(err)?;
+                }
+                if key.eq_ignore_ascii_case("modify") {
+                    modified = legacy_mlsd_time(value);
+                }
+                if key.eq_ignore_ascii_case("unix.mode") {
+                    mode = u32::from_str_radix(value, 8).ok().map(|m| m & 0o7777);
+                }
+                if key.eq_ignore_ascii_case("perm") {
+                    permission = Some(value.to_owned());
+                }
+            }
+        }
+        match kind.as_deref() {
+            Some("cdir" | "pdir") => Ok(None),
+            Some(kind) => {
+                validate_name(name)?;
+                Ok(Some(RemoteEntry {
+                    name: name.to_owned(),
+                    is_dir: kind == "dir",
+                    size,
+                    is_symlink: kind == "link" || kind.contains("slink"),
+                    modified,
+                    mode,
+                    permission,
+                }))
+            }
+            None => Err("MLSD entry has no type".into()),
+        }
+    }
+    fn legacy_mlsd_time(value: &str) -> Option<i64> {
+        let digits = value.split('.').next()?;
+        if digits.len() != 14 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = |range: std::ops::Range<usize>| digits[range].parse::<i64>().ok();
+        unix_seconds(
+            n(0..4)?,
+            n(4..6)?,
+            n(6..8)?,
+            n(8..10)?,
+            n(10..12)?,
+            n(12..14)?,
+        )
+    }
+
+    #[test]
+    fn mlsd_borrowed_facts_match_legacy_including_malformed_and_duplicate_values() {
+        let dates = [
+            "20240229123456",
+            "20240229123456.789",
+            "20240229123456.",
+            "20240229123456.\u{2603}",
+            "00000101000000",
+            "20241301121212",
+            "20240101240000",
+            "20240101000060",
+            "20240101000061",
+            "2024022912345",
+            "20240229123456x",
+            "20240229123456\u{e9}",
+            "202402291234.56",
+            "\u{ff12}0240229123456",
+            "",
+        ];
+        for date in dates {
+            assert_eq!(parse_mlsd_time(date), legacy_mlsd_time(date), "{date:?}");
+        }
+        for kind in [
+            "file",
+            "DIR",
+            "cDiR",
+            "PDIR",
+            "LiNk",
+            "OS.unix=sLiNk:/a",
+            "\u{e9}SLINK",
+            "",
+            "custom",
+            "slink",
+        ] {
+            for name in [
+                "normal.txt",
+                " name.txt ",
+                "\u{d55c}\u{ae00}.txt",
+                ".",
+                "..",
+                "",
+                "bad/name",
+                "line\nfeed",
+            ] {
+                for date in dates {
+                    let line = format!(
+                        "TYPE={kind};size=42;Modify={date};UNIX.mode=0754;perm=radfw; {name}"
+                    );
+                    assert_eq!(parse_mlsd(&line), legacy_mlsd(&line), "{line:?}");
+                }
+            }
+        }
+        for line in [
+            "no separator",
+            "size=12; orphan",
+            "type=file;type=dir;perm=old;perm=new; item",
+            "type=dir;size=no;type=cdir; .",
+            "type=dir;size=18446744073709551616; item",
+            "type=dir;UNIX.mode=invalid; item",
+            "type=dir;modify=20240101000000;modify=invalid; item",
+            "type=cdir;size=0;perm=a; .",
+        ] {
+            assert_eq!(parse_mlsd(line), legacy_mlsd(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit 100k MLSD listing parsing A/B"]
+    fn mlsd_listing_parser_ab_benchmark() {
+        let lines: Vec<_> = (0..100_000).map(|i| {
+            let kind = match i % 13 {0=>"dir",1=>"OS.unix=SLINK:/folder",2=>"cdir",_=>"file"};
+            format!("type={kind};size={};modify=20261211123456.120;UNIX.mode=0755;perm=radfw; folder-{:06}-\u{d55c}\u{ae00}", i * 271, i)
+        }).collect();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            let mut result = [Vec::new(), Vec::new()];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let parse = if mode == 0 { legacy_mlsd } else { parse_mlsd };
+                let start = Instant::now();
+                result[mode] = lines
+                    .iter()
+                    .map(|line| parse(line).unwrap())
+                    .collect::<Vec<_>>();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "MLSD_PARSE_AB round={round} mode={mode} rows={} ms={ms:.3}",
+                    lines.len()
+                );
+            }
+            assert_eq!(result[0], result[1]);
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "MLSD_PARSE_MEDIAN rows={} old_ms={:.3} new_ms={:.3}",
+            lines.len(),
+            times[0][3],
+            times[1][3]
+        );
+    }
+
+    #[test]
+    fn posix_ascii_metadata_matches_regex_and_preserves_link_validation() {
+        let now = unix_seconds(2026, 12, 11, 0, 0, 0).unwrap();
+        for mode in [
+            "-rw-r--r--",
+            "drwxr-x---",
+            "lrwxrwxrwx",
+            "-rwsr-xr-T",
+            "-wwwwwwwww",
+            "xrw-r--r--",
+            "-rwxrwxrw?",
+            "drwxr-x---+",
+            "-rw-r--r--@",
+            "-rw-r--r--.",
+        ] {
+            for sep in [" ", "  ", "\t", "\u{a0}", "\r\n", ""] {
+                for clock in ["13:07", "2024", "9:09", "99:99", "\u{ff12}024", "20244"] {
+                    for name in [
+                        "file.txt",
+                        " leading  trailing ",
+                        "\u{d55c}\u{ae00}",
+                        "bad/name",
+                        ".",
+                        "",
+                        "link -> target",
+                        "x -> y -> z",
+                        "line\nfeed",
+                        "tab\tname",
+                    ] {
+                        let line = format!(
+                            "{mode}{sep}1{sep}user{sep}group{sep}42{sep}Dec{sep}11{sep}{clock} {name}"
+                        );
+                        assert_eq!(
+                            parse_posix_at(&line, now),
+                            parse_posix_regex(&line, now),
+                            "{line:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let base = b"-rw-r--r-- 12 user group 123456 Dec 11 13:07 file.txt";
+        // Mutating every ASCII metadata position also covers malformed
+        // boundaries, special characters and numeric overflows.
+        for i in 0..base.len() {
+            for b in [b' ', b'\t', b'\r', b'\n', b'9', b'a', b':', b'/', 0, 127] {
+                let mut mutated = base.to_vec();
+                mutated[i] = b;
+                let line = std::str::from_utf8(&mutated).unwrap();
+                assert_eq!(
+                    parse_posix_at(line, now),
+                    parse_posix_regex(line, now),
+                    "{line:?}"
+                );
+            }
+        }
+        let line = "-rw-r--r-- 1 user group 18446744073709551616 Dec 11 2024 overflow";
+        assert_eq!(parse_posix_at(line, now), parse_posix_regex(line, now));
+        assert!(
+            ascii_posix_fields("-rw-r--r-- 1 u g 12 Dec 11 13:07 \u{d55c}\u{ae00}.txt").is_some()
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit 100k POSIX LIST parsing A/B"]
+    fn posix_listing_parser_ab_benchmark() {
+        let now = unix_seconds(2026, 12, 11, 0, 0, 0).unwrap();
+        let lines: Vec<_> = (0..100_000)
+            .map(|i| {
+                let (mode, name) = match i % 13 {
+                    0 => ("drwxr-xr-x+", format!("folder-{i:06}")),
+                    1 => ("lrwxrwxrwx", format!("link-{i:06} -> /folder")),
+                    _ => ("-rw-r--r--", format!("file-{i:06}-\u{d55c}\u{ae00}.txt")),
+                };
+                format!("{mode} 1 user group {} Dec 11 13:07 {name}", i * 271)
+            })
+            .collect();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            let mut results = [Vec::new(), Vec::new()];
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let parse = if mode == 0 {
+                    parse_posix_regex
+                } else {
+                    parse_posix_at
+                };
+                let t = Instant::now();
+                results[mode] = lines
+                    .iter()
+                    .map(|line| parse(line, now).unwrap())
+                    .collect::<Vec<_>>();
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                times[mode].push(ms);
+                println!(
+                    "POSIX_PARSE_AB round={round} mode={mode} rows={} ms={ms:.3}",
+                    lines.len()
+                );
+            }
+            assert_eq!(results[0], results[1]);
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "POSIX_PARSE_MEDIAN rows={} old_ms={:.3} new_ms={:.3}",
+            lines.len(),
+            times[0][3],
+            times[1][3]
+        );
+    }
 
     #[test]
     fn listings_carry_times_and_permission_modes() {
