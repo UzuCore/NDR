@@ -11,6 +11,8 @@ winfsp-vault = ["dep:winfsp", "dep:widestring"]
 layout-audit = []
 # QA-only live Rust allocation accounting; never enabled in release packages.
 allocation-audit = []
+# Opt-in owned loopback FTPS fixture; absent from release packages.
+remote-fixture-audit = []
 
 [dependencies]
 memchr = "=2.8.3"

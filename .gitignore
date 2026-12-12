@@ -18,6 +18,9 @@
 !/tests/archive_local_bk3.rs
 !/tests/ndr_catalog_resources.rs
 !/tests/wsl_io_contract.rs
+!/tests/support/
+/tests/support/*
+!/tests/support/remote_fixture.py
 /.cargo/
 /THIRD-PARTY-NOTICES.txt
 /Resources/*

@@ -1428,10 +1428,41 @@ mod tests {
     #[test]
     #[ignore = "real WinFsp deletion admission and stale object handles"]
     fn mounted_delete_admission_and_replaced_path() {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{
+                DELETE, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FileRenameInfo, SetFileInformationByHandle,
+            },
         };
+        fn rename_handle(file: &std::fs::File, target: &std::path::Path) -> std::io::Result<()> {
+            let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+            let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+            let bytes = (offset + name.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
+            let mut buffer = vec![0u64; bytes.div_ceil(8)];
+            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+            // The aligned, zeroed allocation includes the variable-length UTF-16 tail.
+            unsafe {
+                (*info).FileNameLength = (name.len() * 2) as u32;
+                std::ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                    name.len(),
+                );
+                if SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileRenameInfo,
+                    info.cast(),
+                    bytes as u32,
+                ) == 0
+                {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+        }
         let owned = OwnedMountTest::new("delete-admission");
         let path = owned.0.join("data.ndr");
         let mut db = Vault::create(&path, "owned delete test".into()).unwrap();
@@ -1458,17 +1489,34 @@ mod tests {
             "delete reported success although a transfer owns the writer"
         );
         assert_eq!(std::fs::read(drive.join("busy.txt")).unwrap(), b"retain");
-        let old = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .open(drive.join("replaced.txt"))
-            .unwrap();
+        let open_rename = |name: &str| {
+            std::fs::OpenOptions::new()
+                .access_mode(GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(drive.join(name))
+                .unwrap()
+        };
+        // A positive control proves the handle-based rename request is valid.
+        std::fs::write(drive.join("rename-control.txt"), b"control").unwrap();
+        let control = open_rename("rename-control.txt");
+        rename_handle(&control, &drive.join("renamed-control.txt")).unwrap();
+        drop(control);
+        assert_eq!(
+            std::fs::read(drive.join("renamed-control.txt")).unwrap(),
+            b"control"
+        );
+        let old = open_rename("replaced.txt");
         {
             let _writer = gate.lock().unwrap();
             db.reload_after_mount().unwrap();
             db.remove(original).unwrap();
             db.add_file(1, "replaced.txt", b"new data").unwrap();
         }
+        assert!(
+            rename_handle(&old, &drive.join("wrong-rename.txt")).is_err(),
+            "a stale handle renamed the replacement object"
+        );
+        assert!(!drive.join("wrong-rename.txt").exists());
         // A second open must never reuse the first object's stale cached
         // state. Rejecting while the old handle is alive is also safe.
         if let Ok(bytes) = std::fs::read(drive.join("replaced.txt")) {
@@ -1501,6 +1549,79 @@ mod tests {
         let current = db.find_child(1, "replaced.txt").unwrap().unwrap().id;
         assert_eq!(db.read_file(current).unwrap(), b"new data");
         db.verify_integrity().unwrap();
+    }
+
+    #[test]
+    #[ignore = "real WinFsp multiple directory handles and delete cancellation"]
+    fn mounted_directory_delete_with_multiple_handles() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
+            SetFileInformationByHandle,
+        };
+        let owned = OwnedMountTest::new("directory-delete-handles");
+        let path = owned.0.join("data.ndr");
+        let password = "owned multi directory handle test";
+        let db = Vault::create(&path, password.into()).unwrap();
+        let mut mount =
+            VaultTreeMount::start(path.clone(), &db, Arc::new(Mutex::new(())), &[]).unwrap();
+        let folder = mount.mount_root.join("empty");
+        std::fs::create_dir(&folder).unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&folder)
+                .unwrap()
+        };
+        let first = open();
+        let second = open();
+        let disposition = |file: &std::fs::File, delete: bool| {
+            let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&info as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                )
+            } == 0
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        disposition(&first, true).unwrap();
+        assert!(mount.reserve_transfer().is_err());
+        disposition(&first, false).unwrap();
+        drop(mount.reserve_transfer().unwrap());
+        disposition(&second, true).unwrap();
+        assert!(mount.reserve_transfer().is_err());
+        disposition(&second, false).unwrap();
+        drop(first);
+        drop(second);
+        assert!(folder.is_dir());
+        std::fs::write(folder.join("keep.txt"), b"kept").unwrap();
+        assert!(std::fs::remove_dir(&folder).is_err());
+        assert_eq!(std::fs::read(folder.join("keep.txt")).unwrap(), b"kept");
+        std::fs::remove_file(folder.join("keep.txt")).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mount.take_save_error().is_none());
+        drop(mount.reserve_transfer().unwrap());
+        mount.finish().unwrap();
+        drop(mount);
+        drop(db);
+        let reopened = Vault::unlock(&path, password.into()).unwrap();
+        reopened.verify_integrity().unwrap();
+        assert!(reopened.find_child(1, "empty").unwrap().is_none());
     }
 
     #[test]
@@ -1634,6 +1755,23 @@ mod tests {
     #[test]
     #[ignore = "real WinFsp source to owned localhost FTP, requires pyftpdlib"]
     fn mounted_ftp_move_preserves_changed_items_and_late_children() {
+        mounted_remote_move_preserves_changed_items_and_late_children("ftp");
+    }
+
+    #[test]
+    #[ignore = "real WinFsp source to owned localhost SFTP, requires paramiko"]
+    fn mounted_sftp_move_preserves_changed_items_and_late_children() {
+        mounted_remote_move_preserves_changed_items_and_late_children("sftp");
+    }
+
+    #[cfg(feature = "remote-fixture-audit")]
+    #[test]
+    #[ignore = "real WinFsp source to owned localhost FTPS, requires pyOpenSSL"]
+    fn mounted_ftps_move_preserves_changed_items_and_late_children() {
+        mounted_remote_move_preserves_changed_items_and_late_children("ftps");
+    }
+
+    fn mounted_remote_move_preserves_changed_items_and_late_children(protocol: &str) {
         use ndr::{
             fsops::ConflictChoice,
             remote::{Client, Config, UploadedSources},
@@ -1649,27 +1787,16 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
-        let owned = OwnedMountTest::new("ftp-move");
-        let remote_root = owned.0.join("ftp-root");
+        let owned = OwnedMountTest::new("remote-move");
+        let remote_root = owned.0.join("remote-root");
         std::fs::create_dir(&remote_root).unwrap();
         let mut server = Server(
             Command::new("python")
                 .args([
                     "-u",
                     "-c",
-                    r#"
-import sys,logging
-logging.disable(logging.CRITICAL)
-from pyftpdlib.authorizers import DummyAuthorizer
-from pyftpdlib.handlers import FTPHandler
-from pyftpdlib.servers import FTPServer
-auth=DummyAuthorizer()
-auth.add_user('fixture','owned-vault-fixture',sys.argv[1],perm='elradfmwMT')
-FTPHandler.authorizer=auth
-server=FTPServer(('127.0.0.1',0),FTPHandler)
-print(server.socket.getsockname()[1],flush=True)
-server.serve_forever(timeout=0.05,blocking=True,handle_exit=False)
-"#,
+                    include_str!("../../../tests/support/remote_fixture.py"),
+                    protocol,
                 ])
                 .arg(&remote_root)
                 .stdout(Stdio::piped())
@@ -1681,9 +1808,9 @@ server.serve_forever(timeout=0.05,blocking=True,handle_exit=False)
         BufReader::new(server.0.stdout.take().unwrap())
             .read_line(&mut ready)
             .unwrap();
-        let port = ready.trim().parse().expect("owned FTP server port");
+        let port = ready.trim().parse().expect("owned remote server port");
         let path = owned.0.join("data.ndr");
-        let password = "owned FTP vault move";
+        let password = "owned remote vault move";
         let mut db = Vault::create(&path, password.into()).unwrap();
         let payload: Vec<u8> = (0..2 * 1024 * 1024u32)
             .map(|i| (i.wrapping_mul(31) % 251) as u8)
@@ -1702,15 +1829,39 @@ server.serve_forever(timeout=0.05,blocking=True,handle_exit=False)
         let drive = mount.mount_root.clone();
         let cancel = AtomicBool::new(false);
         let config = Config {
-            host: "127.0.0.1".into(),
+            host: if protocol == "ftps" {
+                "localhost".into()
+            } else {
+                "127.0.0.1".into()
+            },
             port,
             user: "fixture".into(),
-            password: "owned-vault-fixture".into(),
-            protocol: "ftp".into(),
+            password: "owned-test-only".into(),
+            protocol: protocol.into(),
+            fingerprint: if protocol == "sftp" {
+                std::fs::read_to_string(remote_root.join("host-fingerprint.txt")).unwrap()
+            } else {
+                String::new()
+            },
             passive: true,
             encoding_name: "UTF-8".into(),
             ..Config::default()
         };
+        #[cfg(feature = "remote-fixture-audit")]
+        let mut client = if protocol == "ftps" {
+            assert!(
+                Client::connect(&config).is_err(),
+                "untrusted fixture certificate must be rejected by the normal client"
+            );
+            Client::connect_owned_ftps_fixture(
+                &config,
+                &std::fs::read(remote_root.join("fixture-cert.pem")).unwrap(),
+            )
+            .unwrap()
+        } else {
+            Client::connect(&config).unwrap()
+        };
+        #[cfg(not(feature = "remote-fixture-audit"))]
         let mut client = Client::connect(&config).unwrap();
         let mut upload = |name: &str, proofs: &mut UploadedSources| {
             client.upload_tree_for_move(
@@ -1791,7 +1942,7 @@ server.serve_forever(timeout=0.05,blocking=True,handle_exit=False)
             let id = reopened.find_child(1, name).unwrap().unwrap().id;
             assert_eq!(reopened.read_file(id).unwrap(), expected);
         }
-        println!("MOUNT_FTP_MOVE_PASS exact_payload_late_child_edit_cancel");
+        println!("MOUNT_REMOTE_MOVE_PASS {protocol} exact_payload_late_child_edit_cancel");
     }
 
     #[test]

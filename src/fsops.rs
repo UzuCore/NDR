@@ -5044,6 +5044,39 @@ struct ReplaceReceipt {
     file: Option<(u64, Option<SystemTime>, Option<i64>)>,
 }
 
+type ReplacementLinkGroups = std::collections::HashMap<(u32, u64, u64), Vec<usize>>;
+
+// Keep only actual alias groups during cleanup. The first-seen index is
+// enough for ordinary files, which do not need a per-file heap allocation.
+fn replacement_link_groups(
+    receipts: &[ReplaceReceipt],
+    cancel: &AtomicBool,
+) -> Result<ReplacementLinkGroups, String> {
+    use std::collections::hash_map::Entry;
+    let mut first = std::collections::HashMap::new();
+    let mut groups = ReplacementLinkGroups::new();
+    for (index, receipt) in receipts.iter().enumerate() {
+        if index % 1024 == 0 {
+            check_cancel(cancel)?;
+        }
+        if receipt.file.is_some() {
+            match first.entry(receipt.identity) {
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                Entry::Occupied(entry) => {
+                    groups
+                        .entry(receipt.identity)
+                        .or_insert_with(|| vec![*entry.get()])
+                        .push(index);
+                }
+            }
+        }
+    }
+    check_cancel(cancel)?;
+    Ok(groups)
+}
+
 fn replacement_metadata_handle(path: &Path, pin: bool) -> Result<File, String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -6996,15 +7029,7 @@ impl Job {
         // Reverse preorder: only original recorded leaves and then empty
         // directories may be removed. Never enumerate a live tree as a
         // new deletion authority after publication.
-        let mut remaining_links = std::collections::HashMap::<_, Vec<usize>>::new();
-        for (index, receipt) in inventory.receipts.iter().enumerate() {
-            if receipt.file.is_some() {
-                remaining_links
-                    .entry(receipt.identity)
-                    .or_default()
-                    .push(index);
-            }
-        }
+        let mut remaining_links = replacement_link_groups(&inventory.receipts, &self.cancel)?;
         for index in (0..inventory.receipts.len()).rev() {
             let receipt = inventory.receipts[index].clone();
             check_cancel(&self.cancel)?;
@@ -7060,40 +7085,42 @@ impl Job {
                     pinned_target = Some(target);
                 }
                 check_cancel(&self.cancel)?;
-                let links = remaining_links.get_mut(&receipt.identity).unwrap();
-                if links.pop() != Some(index) {
+                let mut links = remaining_links.get_mut(&receipt.identity);
+                if let Some(group) = links.as_mut()
+                    && group.pop() != Some(index)
+                {
                     return Err("Replacement link inventory changed".into());
                 }
                 // Unlinking one NTFS name updates the shared object's change
                 // time. Hold a surviving name open without write sharing
                 // across our own unlink, then refresh only that timestamp.
-                let sibling = if let Some(&next) = links.last() {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                let sibling =
+                    if let Some(next) = links.as_ref().and_then(|group| group.last()).copied() {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        use windows_sys::Win32::Storage::FileSystem::{
+                            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                        };
+                        let expected = &inventory.receipts[next];
+                        let path = root.join(&expected.relative);
+                        ensure_plain_path(&path)?;
+                        let handle = OpenOptions::new()
+                            .read(true)
+                            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .open(path)
+                            .map_err(|e| e.to_string())?;
+                        if replacement_receipt(&handle, expected.relative.clone(), inventory.wsl)?
+                            != *expected
+                        {
+                            return Err(changed());
+                        }
+                        Some((handle, next))
+                    } else {
+                        None
                     };
-                    let expected = &inventory.receipts[next];
-                    let path = root.join(&expected.relative);
-                    ensure_plain_path(&path)?;
-                    let handle = OpenOptions::new()
-                        .read(true)
-                        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                        .open(path)
-                        .map_err(|e| e.to_string())?;
-                    if replacement_receipt(&handle, expected.relative.clone(), inventory.wsl)?
-                        != *expected
-                    {
-                        return Err(changed());
-                    }
-                    Some(handle)
-                } else {
-                    None
-                };
                 inventory.release_pin(index, &input)?;
                 finish_replacement_file(input, &source, right)?;
-                if let Some(handle) = sibling {
-                    let next = *links.last().unwrap();
+                if let Some((handle, next)) = sibling {
                     let expected = &inventory.receipts[next];
                     let actual =
                         replacement_receipt(&handle, expected.relative.clone(), inventory.wsl)?;
@@ -7103,7 +7130,7 @@ impl Job {
                     {
                         return Err(changed());
                     }
-                    for &other in links.iter() {
+                    for &other in links.as_ref().unwrap().iter() {
                         let file = inventory.receipts[other].file.as_mut().unwrap();
                         file.2 = change;
                     }
@@ -7896,6 +7923,184 @@ mod safety_tests {
         assert_eq!(fs::read(p.join("out/source/nested/new")).unwrap(), b"new");
         fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn replacement_link_groups_match_full_index_and_cancel() {
+        let receipts: Vec<_> = (0..4097usize)
+            .map(|i| ReplaceReceipt {
+                relative: PathBuf::from(format!("entry-{i}")),
+                identity: (1 + (i % 3) as u32, (i % 47) as u64, (i % 5) as u64),
+                file: (i % 17 != 0).then_some((i as u64, None, None)),
+            })
+            .collect();
+        let mut expected = ReplacementLinkGroups::new();
+        for (index, receipt) in receipts.iter().enumerate() {
+            if receipt.file.is_some() {
+                expected.entry(receipt.identity).or_default().push(index);
+            }
+        }
+        expected.retain(|_, group| group.len() > 1);
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            replacement_link_groups(&receipts, &cancel).unwrap(),
+            expected
+        );
+        assert!(replacement_link_groups(&[], &cancel).unwrap().is_empty());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(replacement_link_groups(&receipts, &cancel).is_err());
+        assert!(replacement_link_groups(&[], &cancel).is_err());
+    }
+
+    #[test]
+    #[ignore = "isolated replacement-link index allocation A/B benchmark"]
+    fn replacement_link_index_allocation_ab() {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        let memory = || {
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            m.cb = std::mem::size_of_val(&m) as u32;
+            assert_ne!(
+                unsafe {
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        m.cb,
+                    )
+                },
+                0
+            );
+            (m.PrivateUsage, m.PeakPagefileUsage)
+        };
+        let count = 500_000usize;
+        let receipts: Vec<_> = (0..count)
+            .map(|i| ReplaceReceipt {
+                relative: PathBuf::new(),
+                identity: (1, (if i % 100 == 99 { i - 1 } else { i }) as u64 + 1, 1),
+                file: Some((4096, None, None)),
+            })
+            .collect();
+        let mode = std::env::var("NDR_REPLACE_LINK_INDEX_AB").unwrap();
+        let before = memory();
+        let started = Instant::now();
+        let groups = match mode.as_str() {
+            "full" => {
+                let mut all = ReplacementLinkGroups::new();
+                for (index, receipt) in receipts.iter().enumerate() {
+                    all.entry(receipt.identity).or_default().push(index);
+                }
+                all
+            }
+            "aliases" => replacement_link_groups(&receipts, &AtomicBool::new(false)).unwrap(),
+            _ => panic!("unknown mode"),
+        };
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        let after = memory();
+        assert_eq!(groups.len(), if mode == "full" { 495_000 } else { 5_000 });
+        assert_eq!(
+            groups.values().filter(|group| group.len() == 2).count(),
+            5_000
+        );
+        eprintln!(
+            "REPLACE_LINK_INDEX mode={mode} entries={count} groups={} private_delta={} peak_commit_delta={} elapsed_ms={elapsed:.3}",
+            groups.len(),
+            after.0 as i64 - before.0 as i64,
+            after.1 as i64 - before.1 as i64
+        );
+        std::hint::black_box(groups);
+    }
+
+    #[test]
+    #[ignore = "owned local large replacement tree, mixed hardlinks and exact byte verification"]
+    fn replacement_move_large_tree_contract() {
+        let p = tests::fixture();
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Owned(p.clone());
+        let source = p.join("source");
+        let destination = p.join("out");
+        let target = destination.join("source");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(target.join("obsolete"), b"old target").unwrap();
+        fs::hard_link(target.join("obsolete"), p.join("external-old")).unwrap();
+        for dir in 0..32 {
+            let folder = source.join(format!("dir-{dir:02}"));
+            fs::create_dir(&folder).unwrap();
+            for i in 0..256u32 {
+                fs::write(
+                    folder.join(format!("file-{i:04}")),
+                    [dir as u8, (i % 251) as u8, (i >> 8) as u8],
+                )
+                .unwrap();
+            }
+            fs::hard_link(folder.join("file-0000"), folder.join("z-alias")).unwrap();
+            fs::hard_link(
+                folder.join("file-0000"),
+                p.join(format!("external-{dir:02}")),
+            )
+            .unwrap();
+        }
+        let (tx, rx) = mpsc::channel();
+        let s = source.clone();
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            run(
+                Operation::Copy {
+                    sources: vec![s],
+                    destination,
+                    move_files: true,
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+        });
+        let mut errors = Vec::new();
+        let mut finished = false;
+        for event in rx {
+            match event {
+                Event::Conflict { reply, .. } => reply.send(ConflictChoice::ReplaceFolder).unwrap(),
+                Event::Error { message, .. } | Event::Fatal(message) => errors.push(message),
+                Event::Failure { .. } => errors.push("transfer failure".into()),
+                Event::Finished { cancelled, .. } => {
+                    assert!(!cancelled);
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        worker.join().unwrap();
+        let elapsed = started.elapsed();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(finished && !source.exists());
+        assert!(!target.join("obsolete").exists());
+        assert_eq!(fs::read(p.join("external-old")).unwrap(), b"old target");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 32);
+        for dir in 0..32 {
+            let folder = target.join(format!("dir-{dir:02}"));
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 257);
+            for i in 0..256u32 {
+                assert_eq!(
+                    fs::read(folder.join(format!("file-{i:04}"))).unwrap(),
+                    [dir as u8, (i % 251) as u8, (i >> 8) as u8]
+                );
+            }
+            assert_eq!(fs::read(folder.join("z-alias")).unwrap(), [dir as u8, 0, 0]);
+            assert_eq!(
+                fs::read(p.join(format!("external-{dir:02}"))).unwrap(),
+                [dir as u8, 0, 0]
+            );
+        }
+        println!(
+            "REPLACE_LARGE_TREE files=8224 dirs=32 external_aliases=33 elapsed_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+
     #[test]
     fn replacement_move_hardlinks_preserve_external_aliases() {
         replacement_move_hardlinks_case(false);
