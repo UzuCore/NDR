@@ -2561,6 +2561,12 @@ impl Vault {
         self.compact_impl(|_| Ok(()))
     }
     fn compact_impl(
+        self,
+        before_replace: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        self.compact_impl_using::<false>(before_replace)
+    }
+    fn compact_impl_using<const PREVERIFY: bool>(
         mut self,
         before_replace: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<Self, String> {
@@ -2570,7 +2576,17 @@ impl Vault {
         // A stopped WinFsp writer may have committed after the pane's last
         // refresh. Reauthenticate its latest index before choosing live blocks.
         self.reload_after_mount()?;
-        self.verify_integrity()?;
+        // Validate the logical index before creating any stage. The
+        // re-encryption loop authenticates every distinct live source
+        // record before using its plaintext; no record is copied blindly.
+        // A second full source read before that loop is redundant.
+        // Keep complete verification of the rebuilt container before
+        // replacement, and the original file untouched on any error.
+        if PREVERIFY {
+            self.verify_integrity()?;
+        } else {
+            self.index.check()?;
+        }
         self.check_compaction_file_safety()?;
         let original = self.file.clone();
         let name_guard = protect_backing_name(&self.handle, &original)?;
@@ -4680,6 +4696,116 @@ mod tests {
         drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn compaction_rejects_late_corrupt_source_and_preserves_original() {
+        let root = fixture("compact-corrupt-source");
+        let path = root.join("single.ndr");
+        let password = "long passphrase for test";
+        let mut vault = Vault::create(&path, password.into()).unwrap();
+        vault
+            .add_file(1, "first.bin", b"valid first block")
+            .unwrap();
+        let id = vault
+            .add_file(1, "last.bin", b"corrupt last block")
+            .unwrap();
+        let offset = vault.item(id).unwrap().blocks[0].offset + 17;
+        vault.handle.seek(SeekFrom::Start(offset)).unwrap();
+        let mut tag = [0u8; 1];
+        vault.handle.read_exact(&mut tag).unwrap();
+        tag[0] ^= 1;
+        vault.handle.seek(SeekFrom::Start(offset)).unwrap();
+        vault.handle.write_all(&tag).unwrap();
+        vault.handle.sync_all().unwrap();
+        let before = fs::read(&path).unwrap();
+        let result = vault.compact_impl(|_| panic!("corrupt source must never reach replacement"));
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let mut reopened = Vault::unlock(&path, password.into()).unwrap();
+        let first = reopened.child(1, "first.bin").unwrap().id;
+        assert_eq!(reopened.read_file(first).unwrap(), b"valid first block");
+        assert!(reopened.read_file(id).is_err());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "owned actual 64 MiB shared-block compaction A/B"]
+    fn compact_authenticated_source_pass_ab_benchmark() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = fixture("compact-source-pass-ab");
+        let _cleanup = Cleanup(root.clone());
+        let original = root.join("original.ndr");
+        let password = "owned benchmark password";
+        let mut vault = Vault::create(&original, password.into()).unwrap();
+        let payload: Vec<u8> = (0..64 * 1024 * 1024u32)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 10)) % 251) as u8)
+            .collect();
+        let id = vault.add_file(1, "payload.bin", &payload).unwrap();
+        vault
+            .transfer_one(1, "payload.bin", 1, "clone.bin", false, false)
+            .unwrap();
+        let clone_id = vault.child(1, "clone.bin").unwrap().id;
+        vault.stage_chunk(&vec![0x7a; STREAM_CHUNK_SIZE]).unwrap();
+        drop(vault);
+        let original_sha = openssl::sha::sha256(&fs::read(&original).unwrap());
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            for mode in [round % 2, (round + 1) % 2] {
+                let path = root.join(format!("trial-{round}-{mode}.ndr"));
+                fs::copy(&original, &path).unwrap();
+                let initial_size = fs::metadata(&path).unwrap().len();
+                let vault = Vault::unlock(&path, password.into()).unwrap();
+                let start = Instant::now();
+                let mut compacted = if mode == 0 {
+                    vault.compact_impl_using::<true>(|_| Ok(())).unwrap()
+                } else {
+                    vault.compact().unwrap()
+                };
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert!(
+                    initial_size - fs::metadata(&path).unwrap().len() >= STREAM_CHUNK_SIZE as u64
+                );
+                let blocks = |id| {
+                    compacted
+                        .item(id)
+                        .unwrap()
+                        .blocks
+                        .iter()
+                        .map(|b| (b.offset, b.size))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(blocks(id), blocks(clone_id));
+                assert_eq!(compacted.read_file(id).unwrap(), payload);
+                assert_eq!(compacted.read_file(clone_id).unwrap(), payload);
+                compacted.verify_integrity().unwrap();
+                drop(compacted);
+                fs::remove_file(&path).unwrap();
+                assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+                samples[mode].push(ms);
+                println!(
+                    "COMPACT_SOURCE_AB round={round} mode={mode} physical_mib=64 logical_mib=128 ms={ms:.3}"
+                );
+            }
+        }
+        for group in &mut samples {
+            group.sort_by(f64::total_cmp);
+        }
+        assert_eq!(
+            openssl::sha::sha256(&fs::read(&original).unwrap()),
+            original_sha
+        );
+        println!(
+            "COMPACT_SOURCE_MEDIAN prior_ms={:.3} new_ms={:.3} samples={samples:?}",
+            samples[0][2], samples[1][2]
+        );
+    }
+
     #[test]
     fn interrupted_compaction_keeps_original_and_cleans_encrypted_temp() {
         let root = fixture("compact-failure");

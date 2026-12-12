@@ -924,6 +924,16 @@ impl SaveMapping {
         options: &ScanOptions,
         cached_known: Option<&SaveKnown>,
     ) -> Option<SaveRecords<'a>> {
+        self.reuse_with_known_using::<true>(tree, partial, state, options, cached_known)
+    }
+    fn reuse_with_known_using<'a, const ORDINAL: bool>(
+        &self,
+        tree: &Tree,
+        partial: Option<&CoverageSet>,
+        state: &'a State,
+        options: &ScanOptions,
+        cached_known: Option<&SaveKnown>,
+    ) -> Option<SaveRecords<'a>> {
         if !self.membership.matches(tree) || !state.stamps.matches_keys(&self.keys) {
             return None;
         }
@@ -948,9 +958,27 @@ impl SaveMapping {
             SaveKnown::Sparse(Arc::new(known))
         };
         let mut stamps = Vec::with_capacity(self.rows.len().min(known.len()));
+        // Both the exact coverage ordinals and the mapped proof rows
+        // are in current preorder. Consume that already validated
+        // coverage once instead of probing a tree page/coverage set
+        // again for each proof. A coverage change builds new ordinals
+        // above; key membership and current stamp lookup remain exact.
+        let mut sparse = match &known {
+            SaveKnown::Sparse(ids) => ids.as_slice(),
+            SaveKnown::All(_) => &[],
+        };
         for row in &self.rows {
-            let id = row.item as usize;
-            if save_covered(tree, id, partial, options) {
+            let covered = if !ORDINAL {
+                save_covered(tree, row.item as usize, partial, options)
+            } else if matches!(known, SaveKnown::All(_)) {
+                true
+            } else {
+                while sparse.first().is_some_and(|&id| id < row.ordinal) {
+                    sparse = &sparse[1..];
+                }
+                sparse.first() == Some(&row.ordinal)
+            };
+            if covered {
                 // Always retrieve the CURRENT stamp, even if its key is
                 // unchanged. A missing locator abandons the optimization.
                 stamps.push((row.ordinal as usize, state.stamps.located(row.key)?));
@@ -4247,6 +4275,84 @@ mod tests {
             times[1][0][3],
             times[0][1][3],
             times[1][1][3]
+        );
+    }
+
+    #[test]
+    #[ignore = "owned actual cache copy; exact warm proof coverage ordinal merge A/B"]
+    fn actual_proof_ordinal_merge_ab_benchmark() {
+        let old = PathBuf::from(std::env::var_os("NDR_F10_QA_COVERAGE").expect("owned cache copy"));
+        let cancel = AtomicBool::new(false);
+        let bytes = fs::read(&old).unwrap();
+        let data = binary::read_compatible(&bytes, &cancel).unwrap();
+        let options = ScanOptions {
+            show_hidden: data.show_hidden,
+            excluded: data.excluded.clone(),
+            max_level: data.max_level,
+        };
+        let root = data.root.clone();
+        drop(data);
+        let restored = decode_payload(bytes, &root, &options, &cancel).unwrap();
+        let mut mapping = None;
+        let mut coverage = None;
+        let reference = collect_save_records_with_known(
+            &restored.tree,
+            restored.partial.as_ref(),
+            &restored.state,
+            &options,
+            Some(&mut mapping),
+            Some(&mut coverage),
+        );
+        let mapping = mapping.expect("actual proof mapping budget");
+        let known = reference.known.clone();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for mode in [round % 2, (round + 1) % 2] {
+                let start = Instant::now();
+                let result = if mode == 0 {
+                    mapping.reuse_with_known_using::<false>(
+                        &restored.tree,
+                        restored.partial.as_ref(),
+                        &restored.state,
+                        &options,
+                        Some(&known),
+                    )
+                } else {
+                    mapping.reuse_with_known_using::<true>(
+                        &restored.tree,
+                        restored.partial.as_ref(),
+                        &restored.state,
+                        &options,
+                        Some(&known),
+                    )
+                }
+                .unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                assert_eq!(result.line_count, reference.line_count);
+                assert_eq!(result.known.len(), reference.known.len());
+                assert_eq!(result.stamps.len(), reference.stamps.len());
+                for ((id, stamp), (expected_id, expected_stamp)) in
+                    result.stamps.iter().zip(&reference.stamps)
+                {
+                    assert_eq!(id, expected_id);
+                    assert!(std::ptr::eq(*stamp, *expected_stamp));
+                }
+                times[mode].push(ms);
+                println!(
+                    "PROOF_ORDINAL_AB nodes={} stamps={} round={round} mode={mode} ms={ms:.3}",
+                    restored.tree.count(),
+                    reference.stamps.len()
+                );
+            }
+        }
+        for group in &mut times {
+            group.sort_by(f64::total_cmp);
+        }
+        println!(
+            "PROOF_ORDINAL_MEDIAN nodes={} prior_ms={:.3} merge_ms={:.3} samples={times:?}",
+            restored.tree.count(),
+            times[0][3],
+            times[1][3]
         );
     }
 

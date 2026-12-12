@@ -1243,6 +1243,77 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     }
 }
 
+/// Active FTP may wait for a server callback before any payload I/O
+/// exists. Keep that wait cancellable, including the TLS handshake.
+/// Control-channel commands and passive SDK setup retain their own
+/// existing deadlines.
+fn accept_active_peer(
+    listener: &TcpListener,
+    peer: std::net::IpAddr,
+    cancel: Option<&AtomicBool>,
+) -> Result<TcpStream, BrowseFailure> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(cancel) = cancel {
+            check_cancel(cancel)?;
+        }
+        match listener.accept() {
+            Ok((stream, address)) if address.ip() == peer => return Ok(stream),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(BrowseFailure::io(e)),
+        }
+        if Instant::now() >= deadline {
+            return Err(BrowseFailure::disconnected(
+                "Active FTP data accept timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn connect_active_tls(
+    connector: &native_tls::TlsConnector,
+    host: &str,
+    socket: TcpStream,
+    cancel: Option<&AtomicBool>,
+) -> Result<native_tls::TlsStream<TcpStream>, BrowseFailure> {
+    let Some(cancel) = cancel else {
+        return connector
+            .connect(host, socket)
+            .map_err(err)
+            .map_err(Into::into);
+    };
+    check_cancel(cancel)?;
+    socket.set_nonblocking(true).map_err(BrowseFailure::io)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let mut result = connector.connect(host, socket);
+    loop {
+        check_cancel(cancel)?;
+        match result {
+            Ok(stream) => {
+                set_timeout(stream.get_ref())?;
+                return Ok(stream);
+            }
+            Err(native_tls::HandshakeError::WouldBlock(handshake)) => {
+                if Instant::now() >= deadline {
+                    return Err(BrowseFailure::disconnected(
+                        "Active FTPS data handshake timed out",
+                    ));
+                }
+                // Either direction may be pending inside TLS. Retry the
+                // same state machine after a bounded wait, never restart
+                // certificate verification or create a second connection.
+                std::thread::sleep(Duration::from_millis(10));
+                check_cancel(cancel)?;
+                result = handshake.handshake();
+            }
+            Err(error) => return Err(err(error).into()),
+        }
+    }
+}
+
 /// Poll the established data transport, not the FTP control channel.
 /// SChannel retains pending encrypted output across WouldBlock; retry
 /// the identical buffer until accepted. Never retry a terminal timeout
@@ -1598,6 +1669,66 @@ fn stalled_ftp_data_read_is_interrupted_and_normal_eof_releases_transport() {
         drop(data);
         assert_eq!(received.join().unwrap(), payload);
     });
+}
+
+#[test]
+fn active_ftp_callback_and_tls_handshake_are_cancellable() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let peer_ip = listener.local_addr().unwrap().ip();
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let failure = accept_active_peer(&listener, peer_ip, Some(&cancel)).unwrap_err();
+        assert!(failure.message.contains("cancelled"));
+    });
+    assert!(start.elapsed() < Duration::from_secs(2));
+    println!(
+        "ACTIVE_ACCEPT_CANCEL elapsed_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    // A new attempt can still accept the expected peer. The previous
+    // attempt did not consume a connection or publish any file.
+    cancel.store(false, Ordering::Relaxed);
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let accepted = accept_active_peer(&listener, peer_ip, Some(&cancel))
+        .map_err(|e| e.message)
+        .unwrap();
+    assert_eq!(accepted.peer_addr().unwrap().ip(), peer_ip);
+    drop(accepted);
+    drop(client);
+
+    // Real TLS ClientHello against an owned peer that never answers.
+    // Leave the peer alive past cancellation; do not manufacture an EOF.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    set_timeout(&client).unwrap();
+    set_timeout(&server).unwrap();
+    let connector = native_tls::TlsConnector::new().unwrap();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut hello = [0u8; 4096];
+            assert!(server.read(&mut hello).unwrap() > 0);
+            std::thread::sleep(Duration::from_millis(80));
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let failure = connect_active_tls(&connector, "localhost", client, Some(&cancel))
+            .err()
+            .expect("idle TLS peer must not complete");
+        assert!(failure.message.contains("cancelled"), "{}", failure.message);
+    });
+    assert!(start.elapsed() < Duration::from_secs(2));
+    println!(
+        "ACTIVE_TLS_HANDSHAKE_CANCEL elapsed_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    drop(server);
 }
 
 #[test]
@@ -3022,7 +3153,7 @@ impl Client {
                     Err(error) => return Err(err(error)),
                 }
                 ftp.stream.rest(offset).map_err(err)?;
-                let mut data = ftp.data("RETR", remote)?;
+                let mut data = ftp.data("RETR", remote, cancel)?;
                 let copied = copy_ftp_download(
                     &mut data,
                     &mut output,
@@ -3137,7 +3268,7 @@ impl Client {
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 ftp.stream.rest(offset).map_err(err)?;
-                let mut data = ftp.data("STOR", remote)?;
+                let mut data = ftp.data("STOR", remote, cancel)?;
                 let copied = copy_ftp_upload(
                     &mut input,
                     &mut data,
@@ -3264,7 +3395,7 @@ impl Client {
                     }
                     Err(error) => return Err(err(error)),
                 }
-                let mut data = ftp.data("RETR", remote)?;
+                let mut data = ftp.data("RETR", remote, cancel)?;
                 let copied = copy_ftp_download(&mut data, &mut output, cancel, 0, size, report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream.finalize_retr_stream(data).map_err(err)?;
@@ -3369,7 +3500,7 @@ impl Client {
         let mut transferred = 0u64;
         let result = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
-                let mut data = ftp.data("STOR", &temporary)?;
+                let mut data = ftp.data("STOR", &temporary, cancel)?;
                 let copied =
                     copy_ftp_upload(&mut input, &mut data, cancel, 0, Some(meta.len()), report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
@@ -3814,22 +3945,34 @@ impl Ftp {
 
     // suppaftp does not set timeouts on accepted active-listing sockets. Accept
     // and read these explicitly so active FTP/FTPS listings are bounded as well.
-    fn data(&mut self, verb: &str, path: &str) -> Result<Box<dyn TransferStream>, String> {
+    fn data(
+        &mut self,
+        verb: &str,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn TransferStream>, String> {
+        check_cancel(cancel)?;
         if self.passive {
-            self.stream.data(verb, path)
+            let mut data = self.stream.data(verb, path)?;
+            if let Err(error) = check_cancel(cancel) {
+                data.abort();
+                return Err(error);
+            }
+            Ok(data)
         } else {
-            self.active_data(&format!("{verb} {path}"))
+            self.active_data_checked(&format!("{verb} {path}"), Some(cancel))
+                .map_err(|e| e.message)
         }
-    }
-
-    fn active_data(&mut self, command: &str) -> Result<Box<dyn TransferStream>, String> {
-        self.active_data_checked(command).map_err(|e| e.message)
     }
 
     fn active_data_checked(
         &mut self,
         command: &str,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Box<dyn TransferStream>, BrowseFailure> {
+        if let Some(cancel) = cancel {
+            check_cancel(cancel)?;
+        }
         let control = self.stream.get_ref();
         let listener =
             TcpListener::bind((control.local_addr().map_err(BrowseFailure::io)?.ip(), 0))
@@ -3857,27 +4000,19 @@ impl Ftp {
                 return Err(BrowseFailure::ftp(error));
             }
         }
+        if let Some(cancel) = cancel {
+            check_cancel(cancel)?;
+        }
         self.stream
             .custom_command(command, &[Status::AboutToSend, Status::AlreadyOpen])
             .map_err(BrowseFailure::ftp)?;
-        let deadline = Instant::now() + TIMEOUT;
-        let data = loop {
-            match listener.accept() {
-                Ok((stream, address)) if address.ip() == peer => break stream,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(BrowseFailure::io(e)),
-            }
-            if Instant::now() >= deadline {
-                return Err(BrowseFailure::disconnected(
-                    "Active FTP data accept timed out",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let data = accept_active_peer(&listener, peer, cancel)?;
         set_timeout(&data)?;
+        if let Some(cancel) = cancel {
+            check_cancel(cancel)?;
+        }
         if let Some(connector) = &self.tls {
-            let secure = connector.connect(&self.host, data).map_err(err)?;
+            let secure = connect_active_tls(connector, &self.host, data, cancel)?;
             Ok(Box::new(Wire::Secure(Box::new(secure))))
         } else {
             Ok(Box::new(Wire::Plain(data)))
@@ -3889,7 +4024,7 @@ impl Ftp {
     }
 
     fn active_listing_checked(&mut self, command: &str) -> Result<Vec<String>, BrowseFailure> {
-        let mut data = self.active_data_checked(command)?;
+        let mut data = self.active_data_checked(command, None)?;
         let mut bytes = Vec::new();
         data.read_to_end(&mut bytes).map_err(BrowseFailure::io)?;
         drop(data);
