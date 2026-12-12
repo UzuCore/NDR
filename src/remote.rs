@@ -1144,6 +1144,282 @@ fn local_regular_metadata(path: &Path) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
+/// Proofs belong only to successfully committed uploads. A cut never
+/// authorizes recursive deletion of a live local tree, nor deletion after
+/// a skipped or unverified resumed transfer.
+#[derive(Default)]
+pub struct UploadedSources {
+    entries: Vec<UploadedSource>,
+    incomplete: bool,
+    // A later overwrite must not authorize deleting two sources that
+    // were uploaded to the same destination in one cut queue.
+    destinations: std::collections::BTreeMap<String, (usize, bool)>,
+    upload_id: usize,
+}
+
+struct UploadedSource {
+    path: PathBuf,
+    identity: (u32, u64, u64),
+    file: Option<UploadedFile>,
+}
+
+struct UploadedFile {
+    len: u64,
+    modified: Option<SystemTime>,
+    digest: [u8; 32],
+}
+
+/// For a destructive upload, hash the actual bytes read by the transfer
+/// while holding a single no-follow, read-only sharing handle.
+pub struct MoveUploadReader {
+    input: File,
+    path: PathBuf,
+    identity: (u32, u64, u64),
+    len: u64,
+    modified: Option<SystemTime>,
+    count: u64,
+    digest: Sha256,
+}
+
+impl MoveUploadReader {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ,
+        };
+        crate::fsops::ensure_plain_path(path)?;
+        let input = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+            .map_err(err)?;
+        let meta = input.metadata().map_err(err)?;
+        if !meta.is_file() || crate::fsops::is_reparse(&meta) {
+            return Err("Move upload source must be an ordinary file".into());
+        }
+        let identity = crate::fsops::file_object_identity(&input)
+            .ok_or("Move upload source identity is unavailable; use Copy instead")?;
+        Ok(Self {
+            input,
+            path: path.to_owned(),
+            identity,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            count: 0,
+            digest: Sha256::new(),
+        })
+    }
+
+    /// Call only after the remote payload has been successfully committed.
+    pub fn committed(self, proofs: &mut UploadedSources) -> Result<(), String> {
+        let meta = self.input.metadata().map_err(err)?;
+        if self.count != self.len
+            || meta.len() != self.len
+            || meta.modified().ok() != self.modified
+            || crate::fsops::file_object_identity(&self.input) != Some(self.identity)
+        {
+            return Err(format!(
+                "Uploaded source changed; original retained: {}",
+                self.path.display()
+            ));
+        }
+        proofs.entries.push(UploadedSource {
+            path: self.path,
+            identity: self.identity,
+            file: Some(UploadedFile {
+                len: self.len,
+                modified: self.modified,
+                digest: self.digest.finalize().into(),
+            }),
+        });
+        Ok(())
+    }
+}
+
+impl Read for MoveUploadReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.input.read(buf)?;
+        self.count = self
+            .count
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("Move upload size overflow"))?;
+        self.digest.update(&buf[..count]);
+        Ok(count)
+    }
+}
+
+enum UploadInput {
+    Copy(File),
+    Move(MoveUploadReader),
+}
+impl Read for UploadInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Copy(file) => file.read(buf),
+            Self::Move(file) => file.read(buf),
+        }
+    }
+}
+
+fn move_directory_handle(path: &Path, deleting: bool) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    crate::fsops::ensure_plain_path(path)?;
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | if deleting { DELETE } else { 0 })
+        .share_mode(
+            FILE_SHARE_READ | FILE_SHARE_WRITE | if deleting { 0 } else { FILE_SHARE_DELETE },
+        )
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(err)?;
+    let meta = handle.metadata().map_err(err)?;
+    if !meta.is_dir() || crate::fsops::is_reparse(&meta) {
+        return Err(format!("Move upload directory changed: {}", path.display()));
+    }
+    Ok(handle)
+}
+
+impl UploadedSources {
+    fn begin_upload(&mut self) -> Result<(), String> {
+        self.upload_id = self
+            .upload_id
+            .checked_add(1)
+            .ok_or("Upload queue overflow")?;
+        Ok(())
+    }
+
+    fn claim_destination(&mut self, path: &str, merged_directory: bool) -> Result<(), String> {
+        let mut key = String::new();
+        for component in path.split('/').filter(|part| !part.is_empty()) {
+            if matches!(component, "." | "..") || component.ends_with([' ', '.']) {
+                return Err("Ambiguous move upload destination".into());
+            }
+            key.push('/');
+            key.push_str(&component.to_lowercase());
+        }
+        if key.is_empty() {
+            return Err("Move upload destination has no name".into());
+        }
+        let conflict =
+            || format!("Move upload destinations overlap; original cut items retained: {path}");
+        if self.destinations.contains_key(&key) {
+            return Err(conflict());
+        }
+        let descendant = format!("{key}/");
+        if self
+            .destinations
+            .range(descendant.clone()..)
+            .next()
+            .is_some_and(|(candidate, _)| candidate.starts_with(&descendant))
+        {
+            return Err(conflict());
+        }
+        let mut parent = key.as_str();
+        while let Some((ancestor, _)) = parent.rsplit_once('/') {
+            if ancestor.is_empty() {
+                break;
+            }
+            if let Some((owner, merged)) = self.destinations.get(ancestor) {
+                if *owner != self.upload_id || !merged {
+                    return Err(conflict());
+                }
+            }
+            parent = ancestor;
+        }
+        self.destinations
+            .insert(key, (self.upload_id, merged_directory));
+        Ok(())
+    }
+
+    pub fn retain_sources(&mut self) {
+        self.incomplete = true;
+    }
+
+    pub fn record_directory(&mut self, path: &Path) -> Result<(), String> {
+        let dir = move_directory_handle(path, false)?;
+        let identity = crate::fsops::file_object_identity(&dir)
+            .ok_or("Move upload directory identity is unavailable; use Copy instead")?;
+        self.entries.push(UploadedSource {
+            path: path.to_owned(),
+            identity,
+            file: None,
+        });
+        Ok(())
+    }
+
+    /// All uploads must succeed before removal starts. Check directory
+    /// identity first; delete leaves by their verified locked handles and
+    /// remove directories only when empty. Newly created children survive.
+    pub fn remove_after_upload(self, cancel: &AtomicBool) -> Result<(), String> {
+        if self.incomplete {
+            return Err("Upload was skipped or resumed without verifying its prefix; original cut items preserved".into());
+        }
+        let changed = |path: &Path| {
+            format!(
+                "Uploaded source changed; original retained: {}",
+                path.display()
+            )
+        };
+        for entry in self.entries.iter().filter(|entry| entry.file.is_none()) {
+            check_cancel(cancel)?;
+            let dir = move_directory_handle(&entry.path, false)?;
+            if crate::fsops::file_object_identity(&dir) != Some(entry.identity) {
+                return Err(changed(&entry.path));
+            }
+        }
+        let mut buffer = Vec::new();
+        for entry in self.entries.into_iter().rev() {
+            check_cancel(cancel)?;
+            crate::fsops::ensure_plain_path(&entry.path)?;
+            if let Some(proof) = entry.file {
+                let (mut input, delete_right) =
+                    crate::fsops::open_transfer_source(&entry.path, proof.len, true)?;
+                delete_right.as_ref().map_err(Clone::clone)?;
+                let meta = input.metadata().map_err(err)?;
+                if crate::fsops::file_object_identity(&input) != Some(entry.identity)
+                    || meta.len() != proof.len
+                    || meta.modified().ok() != proof.modified
+                {
+                    return Err(changed(&entry.path));
+                }
+                let capacity = proof.len.clamp(1, 1024 * 1024) as usize;
+                if buffer.len() < capacity {
+                    buffer.resize(capacity, 0);
+                }
+                let mut digest = Sha256::new();
+                let mut remaining = proof.len;
+                while remaining != 0 {
+                    check_cancel(cancel)?;
+                    let count = remaining.min(capacity as u64) as usize;
+                    input.read_exact(&mut buffer[..count]).map_err(err)?;
+                    digest.update(&buffer[..count]);
+                    remaining -= count as u64;
+                }
+                let actual: [u8; 32] = digest.finalize().into();
+                if actual != proof.digest {
+                    return Err(changed(&entry.path));
+                }
+                check_cancel(cancel)?;
+                crate::fsops::finish_transfer_source(input, &entry.path, delete_right)?;
+            } else {
+                let dir = move_directory_handle(&entry.path, true)?;
+                if crate::fsops::file_object_identity(&dir) != Some(entry.identity) {
+                    return Err(changed(&entry.path));
+                }
+                check_cancel(cancel)?;
+                // Windows rejects disposition of a nonempty directory.
+                crate::fsops::finish_transfer_source(dir, &entry.path, Ok(()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct LocalTree(PathBuf);
 impl Drop for LocalTree {
     fn drop(&mut self) {
@@ -2440,6 +2716,42 @@ impl Client {
         resolve: &mut dyn FnMut(&str, &str, &ConflictInfo) -> crate::fsops::ConflictChoice,
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<(), String> {
+        self.upload_tree_with_conflicts_impl(local, remote, cancel, resolve, progress, None)
+    }
+
+    pub fn upload_tree_for_move(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        resolve: &mut dyn FnMut(&str, &str, &ConflictInfo) -> crate::fsops::ConflictChoice,
+        progress: &mut dyn FnMut(TransferProgress),
+        proofs: &mut UploadedSources,
+    ) -> Result<(), String> {
+        proofs.begin_upload()?;
+        let result = self.upload_tree_with_conflicts_impl(
+            local,
+            remote,
+            cancel,
+            resolve,
+            progress,
+            Some(proofs),
+        );
+        if result.is_err() {
+            proofs.retain_sources();
+        }
+        result
+    }
+
+    fn upload_tree_with_conflicts_impl(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        resolve: &mut dyn FnMut(&str, &str, &ConflictInfo) -> crate::fsops::ConflictChoice,
+        progress: &mut dyn FnMut(TransferProgress),
+        mut proofs: Option<&mut UploadedSources>,
+    ) -> Result<(), String> {
         use crate::fsops::ConflictChoice;
         let mut pending = vec![(local.to_owned(), remote.to_owned())];
         let mut merged_directory_times = Vec::new();
@@ -2478,6 +2790,13 @@ impl Client {
                 if choice == ConflictChoice::Resume {
                     // Original FUN_0087c2f0 (Synapse StoreFile Restore) and SFTP PutFile (resume): appends the rest after the remote partial file.
                     if can_resume && entry.size < meta.len() {
+                        // The server's existing prefix has not been
+                        // compared against the local bytes. Resume remains
+                        // available, but cannot authorize source deletion.
+                        if let Some(proofs) = proofs.as_deref_mut() {
+                            proofs.claim_destination(&destination, false)?;
+                            proofs.retain_sources();
+                        }
                         let count = self.upload_resume_reporting(
                             &source,
                             &destination,
@@ -2503,7 +2822,12 @@ impl Client {
                 }
                 match choice {
                     ConflictChoice::Cancel => return Err("Transfer cancelled".into()),
-                    ConflictChoice::Skip => continue,
+                    ConflictChoice::Skip => {
+                        if let Some(proofs) = proofs.as_deref_mut() {
+                            proofs.retain_sources();
+                        }
+                        continue;
+                    }
                     ConflictChoice::OverwriteNewer | ConflictChoice::Resume => {
                         unreachable!("handled above")
                     }
@@ -2513,6 +2837,10 @@ impl Client {
                     ConflictChoice::Overwrite
                         if meta.is_dir() && entry.is_dir && !entry.is_symlink =>
                     {
+                        if let Some(proofs) = proofs.as_deref_mut() {
+                            proofs.claim_destination(&destination, true)?;
+                            proofs.record_directory(&source)?;
+                        }
                         merged_directory_times.push((destination.clone(), meta));
                         for child in fs::read_dir(&source).map_err(err)? {
                             let child = child.map_err(err)?;
@@ -2527,14 +2855,22 @@ impl Client {
                         continue;
                     }
                     ConflictChoice::Overwrite if meta.is_file() && !entry.is_dir => {
-                        let count =
-                            self.upload_reporting(&source, &destination, cancel, &mut |count| {
+                        if let Some(proofs) = proofs.as_deref_mut() {
+                            proofs.claim_destination(&destination, false)?;
+                        }
+                        let count = self.upload_reporting_impl(
+                            &source,
+                            &destination,
+                            cancel,
+                            &mut |count| {
                                 progress(TransferProgress {
                                     path: destination.clone(),
                                     bytes: bytes.saturating_add(count),
                                     files,
                                 });
-                            })?;
+                            },
+                            proofs.as_deref_mut(),
+                        )?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
                         progress(TransferProgress {
@@ -2548,17 +2884,26 @@ impl Client {
                         return Err("File/directory type conflict requires ReplaceFolder".into());
                     }
                     ConflictChoice::ReplaceFolder => {
+                        if let Some(proofs) = proofs.as_deref_mut() {
+                            proofs.claim_destination(&destination, false)?;
+                        }
                         let stage = remote_temp(&destination);
                         let start = (bytes, files);
                         let mut delta = (0, 0);
-                        self.upload_tree_with_progress(&source, &stage, cancel, &mut |p| {
-                            delta = (p.bytes, p.files);
-                            progress(TransferProgress {
-                                path: p.path,
-                                bytes: start.0 + p.bytes,
-                                files: start.1 + p.files,
-                            });
-                        })?;
+                        self.upload_tree_with_progress_impl(
+                            &source,
+                            &stage,
+                            cancel,
+                            &mut |p| {
+                                delta = (p.bytes, p.files);
+                                progress(TransferProgress {
+                                    path: p.path,
+                                    bytes: start.0 + p.bytes,
+                                    files: start.1 + p.files,
+                                });
+                            },
+                            proofs.as_deref_mut(),
+                        )?;
                         let backup = remote_temp(&destination);
                         let commit = (|| {
                             check_cancel(cancel)?;
@@ -2585,14 +2930,23 @@ impl Client {
             }
             let start = (bytes, files);
             let mut delta = (0, 0);
-            self.upload_tree_with_progress(&source, &destination, cancel, &mut |p| {
-                delta = (p.bytes, p.files);
-                progress(TransferProgress {
-                    path: p.path,
-                    bytes: start.0 + p.bytes,
-                    files: start.1 + p.files,
-                });
-            })?;
+            if let Some(proofs) = proofs.as_deref_mut() {
+                proofs.claim_destination(&destination, false)?;
+            }
+            self.upload_tree_with_progress_impl(
+                &source,
+                &destination,
+                cancel,
+                &mut |p| {
+                    delta = (p.bytes, p.files);
+                    progress(TransferProgress {
+                        path: p.path,
+                        bytes: start.0 + p.bytes,
+                        files: start.1 + p.files,
+                    });
+                },
+                proofs.as_deref_mut(),
+            )?;
             bytes += delta.0;
             files += delta.1;
         }
@@ -2790,19 +3144,36 @@ impl Client {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<(), String> {
+        self.upload_tree_with_progress_impl(local, remote, cancel, progress, None)
+    }
+
+    fn upload_tree_with_progress_impl(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(TransferProgress),
+        mut proofs: Option<&mut UploadedSources>,
+    ) -> Result<(), String> {
         check_cancel(cancel)?;
         let meta = local_regular_metadata(local)?;
         if self.remote_entry(remote)?.is_some() {
             return Err("Tree upload destination already exists".into());
         }
         if meta.is_file() {
-            let count = self.upload_reporting(local, remote, cancel, &mut |count| {
-                progress(TransferProgress {
-                    path: remote.into(),
-                    bytes: count,
-                    files: 0,
-                });
-            })?;
+            let count = self.upload_reporting_impl(
+                local,
+                remote,
+                cancel,
+                &mut |count| {
+                    progress(TransferProgress {
+                        path: remote.into(),
+                        bytes: count,
+                        files: 0,
+                    });
+                },
+                proofs.as_deref_mut(),
+            )?;
             progress(TransferProgress {
                 path: remote.into(),
                 bytes: count,
@@ -2825,7 +3196,11 @@ impl Client {
                 if !meta.is_dir() {
                     return Err("Local directory changed type during transfer".into());
                 }
+                if let Some(proofs) = proofs.as_deref_mut() {
+                    proofs.record_directory(&source)?;
+                }
                 directory_times.push((destination.clone(), meta));
+                let mut move_names = std::collections::HashSet::new();
                 for entry in fs::read_dir(&source).map_err(err)? {
                     check_cancel(cancel)?;
                     let entry = entry.map_err(err)?;
@@ -2834,20 +3209,32 @@ impl Client {
                         .into_string()
                         .map_err(|_| "Non-Unicode local filename")?;
                     validate_name(&name)?;
+                    if proofs.is_some()
+                        && (name.ends_with([' ', '.']) || !move_names.insert(name.to_lowercase()))
+                    {
+                        return Err(
+                            "Ambiguous move upload names; original cut items retained".into()
+                        );
+                    }
                     let target = remote_child(&destination, &name);
                     let meta = local_regular_metadata(&entry.path())?;
                     if meta.is_dir() {
                         self.mkdir(&target)?;
                         stack.push((entry.path(), target));
                     } else if meta.is_file() {
-                        let count =
-                            self.upload_reporting(&entry.path(), &target, cancel, &mut |count| {
+                        let count = self.upload_reporting_impl(
+                            &entry.path(),
+                            &target,
+                            cancel,
+                            &mut |count| {
                                 progress(TransferProgress {
                                     path: target.clone(),
                                     bytes: bytes.saturating_add(count),
                                     files,
                                 });
-                            })?;
+                            },
+                            proofs.as_deref_mut(),
+                        )?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
                         progress(TransferProgress {
@@ -3771,6 +4158,17 @@ impl Client {
         cancel: &AtomicBool,
         report: &mut dyn FnMut(u64),
     ) -> Result<u64, String> {
+        self.upload_reporting_impl(local, remote, cancel, report, None)
+    }
+
+    fn upload_reporting_impl(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        report: &mut dyn FnMut(u64),
+        proofs: Option<&mut UploadedSources>,
+    ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
         let meta = fs::symlink_metadata(local).map_err(err)?;
@@ -3784,7 +4182,15 @@ impl Client {
                 return Err("Upload source cannot be a reparse point".into());
             }
         }
-        let mut input = File::open(local).map_err(err)?;
+        let mut input = if proofs.is_some() {
+            let reader = MoveUploadReader::open(local)?;
+            if reader.len != meta.len() || reader.modified != meta.modified().ok() {
+                return Err("Move upload source changed before opening".into());
+            }
+            UploadInput::Move(reader)
+        } else {
+            UploadInput::Copy(File::open(local).map_err(err)?)
+        };
         let temporary = remote_temp(remote);
         let source_mtime = filetime::FileTime::from_last_modification_time(&meta).unix_seconds();
         let source_atime = filetime::FileTime::from_last_access_time(&meta).unix_seconds();
@@ -3949,7 +4355,11 @@ impl Client {
         if result.is_err() {
             let _ = self.delete(&temporary, false);
         }
-        result.map(|_| transferred)
+        result?;
+        if let (UploadInput::Move(reader), Some(proofs)) = (input, proofs) {
+            reader.committed(proofs)?;
+        }
+        Ok(transferred)
     }
 
     fn upload_destination_exists(
@@ -5438,6 +5848,319 @@ else:
         }
         for name in ["COM0.txt", "COM10.txt", "LPT⁴.txt"] {
             assert!(validate_local_name(name).is_ok());
+        }
+    }
+
+    #[test]
+    fn uploaded_source_proofs_preserve_replaced_and_edited_objects() {
+        let root = LocalTree(std::env::temp_dir().join(temp_name()));
+        fs::create_dir(&root.0).unwrap();
+        let cancel = AtomicBool::new(false);
+        for mode in ["edited", "replaced", "cancelled", "unchanged"] {
+            let path = root.0.join(mode);
+            fs::write(&path, b"before").unwrap();
+            let time =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&path).unwrap());
+            let mut reader = MoveUploadReader::open(&path).unwrap();
+            assert!(
+                OpenOptions::new().write(true).open(&path).is_err(),
+                "upload handle excludes writes"
+            );
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"before");
+            let mut proofs = UploadedSources::default();
+            reader.committed(&mut proofs).unwrap();
+            match mode {
+                "edited" => {
+                    fs::write(&path, b"edited").unwrap();
+                    filetime::set_file_mtime(&path, time).unwrap();
+                    assert!(proofs.remove_after_upload(&cancel).is_err());
+                    assert_eq!(fs::read(&path).unwrap(), b"edited");
+                }
+                "replaced" => {
+                    let held = root.0.join("held-original");
+                    fs::rename(&path, &held).unwrap();
+                    fs::write(&path, b"before").unwrap();
+                    filetime::set_file_mtime(&path, time).unwrap();
+                    assert!(proofs.remove_after_upload(&cancel).is_err());
+                    assert_eq!(fs::read(&path).unwrap(), b"before");
+                    assert_eq!(fs::read(&held).unwrap(), b"before");
+                }
+                "cancelled" => {
+                    cancel.store(true, Ordering::Relaxed);
+                    assert!(proofs.remove_after_upload(&cancel).is_err());
+                    assert_eq!(fs::read(&path).unwrap(), b"before");
+                    cancel.store(false, Ordering::Relaxed);
+                }
+                _ => {
+                    proofs.remove_after_upload(&cancel).unwrap();
+                    assert!(!path.exists());
+                }
+            }
+        }
+        let mut proofs = UploadedSources::default();
+        proofs.begin_upload().unwrap();
+        proofs.claim_destination("/root", true).unwrap();
+        proofs.claim_destination("/root/nested", true).unwrap();
+        proofs.claim_destination("/root/nested/a", false).unwrap();
+        assert!(proofs.claim_destination("/root/nested/A", false).is_err());
+        assert!(
+            proofs
+                .claim_destination("/root/nested/a/child", false)
+                .is_err()
+        );
+        proofs.claim_destination("/other/item", false).unwrap();
+        assert!(proofs.claim_destination("/other", false).is_err());
+        proofs.begin_upload().unwrap();
+        assert!(proofs.claim_destination("/root/b", false).is_err());
+        assert!(proofs.claim_destination("/new/name.", false).is_err());
+    }
+
+    #[test]
+    #[ignore = "owned localhost move upload; requires Python, pyftpdlib, paramiko, cryptography and pyOpenSSL"]
+    fn owned_move_upload_proofs_fixture() {
+        use crate::fsops::ConflictChoice;
+        let cancel = AtomicBool::new(false);
+        let data: Vec<u8> = (0..2 * 1024 * 1024u32)
+            .map(|i| (i.wrapping_mul(17) % 251) as u8)
+            .collect();
+        for protocol in ["ftp", "ftps", "sftp"] {
+            let fixture = Fixture::start(protocol);
+            let mut config = fixture.config(protocol);
+            let mut client = if protocol == "ftps" {
+                config.host = "localhost".into();
+                let cert = native_tls::Certificate::from_pem(
+                    &fs::read(fixture.root.join("fixture-cert.pem")).unwrap(),
+                )
+                .unwrap();
+                let mut builder = native_tls::TlsConnector::builder();
+                builder.add_root_certificate(cert);
+                let ftp = Ftp::connect(
+                    &config,
+                    socket(&config.host, config.port).unwrap(),
+                    encoding_rs::UTF_8,
+                    Some(builder.build().unwrap()),
+                )
+                .unwrap();
+                Client {
+                    backend: Some(Backend::Ftp(Box::new(ftp))),
+                    warnings: Vec::new(),
+                    browse_config: None,
+                    browse_epoch: 0,
+                    browse_cwd: None,
+                }
+            } else {
+                if protocol == "sftp" {
+                    config.fingerprint =
+                        fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+                }
+                Client::connect(&config).unwrap()
+            };
+            let home = client.pwd().unwrap();
+            let remote = |name: &str| format!("{}/{name}", home.trim_end_matches('/'));
+            let local = fixture.root.join("local-sources");
+            fs::create_dir(&local).unwrap();
+            let start = Instant::now();
+            let source = local.join("tree");
+            fs::create_dir_all(source.join("nested/empty")).unwrap();
+            fs::write(source.join("nested/payload.bin"), &data).unwrap();
+            fs::write(source.join("zero"), b"").unwrap();
+            let mut proofs = UploadedSources::default();
+            client
+                .upload_tree_for_move(
+                    &source,
+                    &remote("move-tree"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Overwrite,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap();
+            assert_eq!(
+                fs::read(fixture.root.join("move-tree/nested/payload.bin")).unwrap(),
+                data
+            );
+            assert!(fixture.root.join("move-tree/nested/empty").is_dir());
+            assert_eq!(fs::read(fixture.root.join("move-tree/zero")).unwrap(), b"");
+            proofs.remove_after_upload(&cancel).unwrap();
+            assert!(!source.exists());
+            for replaced in [false, true] {
+                let source = local.join(if replaced {
+                    "replace-tree"
+                } else {
+                    "late-tree"
+                });
+                let name = source.file_name().unwrap().to_str().unwrap();
+                fs::create_dir(&source).unwrap();
+                fs::write(source.join("uploaded"), b"copied").unwrap();
+                let target = format!("remote-{name}");
+                let mut proofs = UploadedSources::default();
+                client
+                    .upload_tree_for_move(
+                        &source,
+                        &remote(&target),
+                        &cancel,
+                        &mut |_, _, _| ConflictChoice::Overwrite,
+                        &mut |_| {},
+                        &mut proofs,
+                    )
+                    .unwrap();
+                if replaced {
+                    fs::rename(&source, local.join("held-tree")).unwrap();
+                    fs::create_dir(&source).unwrap();
+                    fs::write(source.join("uploaded"), b"new object").unwrap();
+                }
+                fs::write(source.join("new-child"), b"not uploaded").unwrap();
+                assert!(proofs.remove_after_upload(&cancel).is_err());
+                assert_eq!(fs::read(source.join("new-child")).unwrap(), b"not uploaded");
+                assert_eq!(
+                    fs::read(fixture.root.join(&target).join("uploaded")).unwrap(),
+                    b"copied"
+                );
+                assert!(!fixture.root.join(&target).join("new-child").exists());
+                if replaced {
+                    assert_eq!(fs::read(source.join("uploaded")).unwrap(), b"new object");
+                    assert_eq!(
+                        fs::read(local.join("held-tree/uploaded")).unwrap(),
+                        b"copied"
+                    );
+                } else {
+                    assert!(!source.join("uploaded").exists());
+                }
+            }
+            let edited = local.join("edited");
+            fs::write(&edited, b"before").unwrap();
+            let time =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&edited).unwrap());
+            let mut proofs = UploadedSources::default();
+            client
+                .upload_tree_for_move(
+                    &edited,
+                    &remote("edit-target"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Overwrite,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap();
+            fs::write(&edited, b"edited").unwrap();
+            filetime::set_file_mtime(&edited, time).unwrap();
+            assert!(proofs.remove_after_upload(&cancel).is_err());
+            assert_eq!(fs::read(&edited).unwrap(), b"edited");
+            assert_eq!(
+                fs::read(fixture.root.join("edit-target")).unwrap(),
+                b"before"
+            );
+            let a = local.join("one");
+            let b = local.join("two");
+            fs::write(&a, b"first").unwrap();
+            fs::write(&b, b"second").unwrap();
+            let mut proofs = UploadedSources::default();
+            client
+                .upload_tree_for_move(
+                    &a,
+                    &remote("same-target"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Overwrite,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap();
+            let error = client
+                .upload_tree_for_move(
+                    &b,
+                    &remote("same-target"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Overwrite,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap_err();
+            assert!(
+                error.contains("destinations overlap"),
+                "{protocol}: {error}"
+            );
+            assert!(proofs.remove_after_upload(&cancel).is_err());
+            assert_eq!(fs::read(&a).unwrap(), b"first");
+            assert_eq!(fs::read(&b).unwrap(), b"second");
+            assert_eq!(
+                fs::read(fixture.root.join("same-target")).unwrap(),
+                b"first"
+            );
+            let mut proofs = UploadedSources::default();
+            client
+                .upload_tree_for_move(
+                    &b,
+                    &remote("same-target"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Skip,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap();
+            assert!(proofs.remove_after_upload(&cancel).is_err());
+            assert_eq!(fs::read(&b).unwrap(), b"second");
+            if protocol != "ftps" {
+                fs::write(fixture.root.join("resume-target"), b"BAD").unwrap();
+                let mut proofs = UploadedSources::default();
+                client
+                    .upload_tree_for_move(
+                        &b,
+                        &remote("resume-target"),
+                        &cancel,
+                        &mut |_, _, info| {
+                            assert!(info.can_resume);
+                            ConflictChoice::Resume
+                        },
+                        &mut |_| {},
+                        &mut proofs,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fs::read(fixture.root.join("resume-target")).unwrap(),
+                    b"BADond"
+                );
+                assert!(proofs.remove_after_upload(&cancel).is_err());
+                assert_eq!(fs::read(&b).unwrap(), b"second");
+            }
+            // Existing destination folder: merged subtree proofs must
+            // authorize distinct child paths within that same upload only.
+            let merge = local.join("merge");
+            fs::create_dir_all(merge.join("nested")).unwrap();
+            fs::write(merge.join("nested/new"), b"merge bytes").unwrap();
+            fs::create_dir_all(fixture.root.join("merge-target/nested")).unwrap();
+            fs::write(
+                fixture.root.join("merge-target/nested/sentinel"),
+                b"unrelated",
+            )
+            .unwrap();
+            let mut proofs = UploadedSources::default();
+            client
+                .upload_tree_for_move(
+                    &merge,
+                    &remote("merge-target"),
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Overwrite,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap();
+            proofs.remove_after_upload(&cancel).unwrap();
+            assert!(!merge.exists());
+            assert_eq!(
+                fs::read(fixture.root.join("merge-target/nested/new")).unwrap(),
+                b"merge bytes"
+            );
+            assert_eq!(
+                fs::read(fixture.root.join("merge-target/nested/sentinel")).unwrap(),
+                b"unrelated"
+            );
+            println!(
+                "MOVE_UPLOAD_PROOF {protocol} verified elapsed_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            client.close().unwrap();
         }
     }
 

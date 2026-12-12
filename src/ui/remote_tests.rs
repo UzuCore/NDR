@@ -1011,6 +1011,41 @@ impl super::ftp_pane::PaneFs for FakeFtp {
             .insert(remote.to_owned(), (false, data));
         Ok(())
     }
+    fn upload_for_move(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        _resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice,
+        progress: &mut dyn FnMut(ndr::remote::TransferProgress),
+        proofs: &mut ndr::remote::UploadedSources,
+    ) -> Result<(), String> {
+        use std::io::Read;
+        if cancel.load(Ordering::Relaxed) || remote.ends_with("/reject-cut.txt") {
+            return Err("Fixture intentionally rejected FTP clipboard upload".into());
+        }
+        let mut input = ndr::remote::MoveUploadReader::open(local)?;
+        let mut data = Vec::new();
+        input.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        let count = data.len() as u64;
+        FAKE_FTP
+            .lock()
+            .unwrap()
+            .insert(remote.to_owned(), (false, data));
+        input.committed(proofs)?;
+        if remote.ends_with("/changed-after-upload.txt") {
+            let time =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(local).unwrap());
+            fs::write(local, b"edited").unwrap();
+            filetime::set_file_mtime(local, time).unwrap();
+        }
+        progress(ndr::remote::TransferProgress {
+            path: remote.to_owned(),
+            bytes: count,
+            files: 1,
+        });
+        Ok(())
+    }
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
         let mut store = FAKE_FTP.lock().unwrap();
         if store.contains_key(path) {
@@ -1418,6 +1453,33 @@ fn ctrl_v_to_ftp_uploads_clipboard_file_and_moves_only_after_success() {
         !cut.exists(),
         "successful FTP cut paste removes only the uploaded source"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ftp_cut_preserves_same_length_edit_after_upload() {
+    let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, ctx, mut app) = ftp_clipboard_fixture("ftp-cut-late-edit");
+    let source = root.join("left/changed-after-upload.txt");
+    fs::write(&source, b"before").unwrap();
+    app.active = 0;
+    app.refresh(0);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "changed-after-upload.txt")
+        .unwrap();
+    app.dispatch("cut", &ctx);
+    app.active = 1;
+    app.dispatch("paste", &ctx);
+    wait_ftp_clipboard(&mut app, &ctx);
+    assert_eq!(
+        FAKE_FTP.lock().unwrap()["/pub/changed-after-upload.txt"].1,
+        b"before"
+    );
+    assert_eq!(fs::read(&source).unwrap(), b"edited");
+    assert!(app.clipboard.as_ref().is_some_and(|(_, moving)| *moving));
     fs::remove_dir_all(root).unwrap();
 }
 

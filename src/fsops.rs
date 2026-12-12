@@ -4385,6 +4385,25 @@ pub(crate) fn open_transfer_source(
     Ok((open_read_sequential(path, bytes)?, Ok(())))
 }
 
+/// Identity of the opened ordinary object, not a separate path lookup.
+/// A zero file index or a reparse point cannot authorize later deletion.
+pub(crate) fn file_object_identity(file: &File) -> Option<(u32, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    (index != 0).then_some((info.dwVolumeSerialNumber, index, created))
+}
+
 pub(crate) fn finish_transfer_source(
     file: File,
     source: &Path,

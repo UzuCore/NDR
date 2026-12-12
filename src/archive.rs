@@ -1523,23 +1523,6 @@ struct MoveReceipt {
     file: Option<(PathBuf, u64, Option<std::time::SystemTime>)>,
 }
 
-fn move_identity(file: &fs::File) -> Option<MoveIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
-    };
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return None;
-    }
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
-        | u64::from(info.ftCreationTime.dwLowDateTime);
-    (index != 0).then_some((info.dwVolumeSerialNumber, index, created))
-}
-
 fn record_move_directory(source: &Path, receipts: &mut Option<Vec<MoveReceipt>>) {
     if let Some(receipts) = receipts {
         receipts.push(MoveReceipt {
@@ -1579,7 +1562,7 @@ fn remove_moved_sources(
             let (mut input, delete_right) = crate::fsops::open_transfer_source(source, len, true)?;
             delete_right.as_ref().map_err(Clone::clone)?;
             let metadata = input.metadata().map_err(|e| e.to_string())?;
-            if move_identity(&input) != Some(identity)
+            if crate::fsops::file_object_identity(&input) != Some(identity)
                 || !metadata.is_file()
                 || metadata.len() != len
                 || metadata.modified().ok() != modified
@@ -1624,7 +1607,7 @@ fn remove_moved_sources(
                 .open(source)
                 .map_err(|e| e.to_string())?;
             let meta = directory.metadata().map_err(|e| e.to_string())?;
-            if !meta.is_dir() || move_identity(&directory) != Some(identity) {
+            if !meta.is_dir() || crate::fsops::file_object_identity(&directory) != Some(identity) {
                 return Err(changed());
             }
             check_cancel(cancel)?;
@@ -1733,7 +1716,7 @@ fn copy_tree_recorded(
         if let Some(receipts) = receipts {
             receipts.push(MoveReceipt {
                 source: source.to_owned(),
-                identity: move_identity(&input),
+                identity: crate::fsops::file_object_identity(&input),
                 file: Some((target.to_owned(), metadata.len(), metadata.modified().ok())),
             });
         }
@@ -2670,7 +2653,7 @@ fn archive_handle_revision(file: &fs::File) -> Result<ArchiveEditRevision, Strin
         modified: metadata.modified().ok(),
         created: metadata.created().ok(),
         readonly: metadata.permissions().readonly(),
-        identity: move_identity(file).map(|(volume, id, _)| (volume, id)),
+        identity: crate::fsops::file_object_identity(file).map(|(volume, id, _)| (volume, id)),
         change_time,
     })
 }

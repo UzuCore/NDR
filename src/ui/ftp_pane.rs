@@ -176,6 +176,17 @@ pub(super) trait PaneFs: Send {
         resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice,
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<(), String>;
+    fn upload_for_move(
+        &mut self,
+        _local: &Path,
+        _remote: &str,
+        _cancel: &AtomicBool,
+        _resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice,
+        _progress: &mut dyn FnMut(TransferProgress),
+        _proofs: &mut ndr::remote::UploadedSources,
+    ) -> Result<(), String> {
+        Err("This upload backend cannot verify source removal; use Copy instead".into())
+    }
     /// Original FTP engine FUN_0045d0b4 (new folder), FUN_0045d214 (rename), FUN_0045de18 (delete folder/file list).
     fn mkdir(&mut self, path: &str) -> Result<(), String>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
@@ -231,6 +242,17 @@ impl PaneFs for Client {
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<(), String> {
         self.upload_tree_with_conflicts(local, remote, cancel, resolve, progress)
+    }
+    fn upload_for_move(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice,
+        progress: &mut dyn FnMut(TransferProgress),
+        proofs: &mut ndr::remote::UploadedSources,
+    ) -> Result<(), String> {
+        self.upload_tree_for_move(local, remote, cancel, resolve, progress, proofs)
     }
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
         Client::mkdir(self, path)
@@ -348,6 +370,17 @@ impl PaneFs for LoggedFs {
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<(), String> {
         self.run(|fs| fs.upload(local, remote, cancel, resolve, progress))
+    }
+    fn upload_for_move(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice,
+        progress: &mut dyn FnMut(TransferProgress),
+        proofs: &mut ndr::remote::UploadedSources,
+    ) -> Result<(), String> {
+        self.run(|fs| fs.upload_for_move(local, remote, cancel, resolve, progress, proofs))
     }
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
         self.run(|fs| fs.mkdir(path))
@@ -649,6 +682,19 @@ impl PaneFs for CachedPaneFs {
     ) -> Result<(), String> {
         self.clear();
         self.inner.upload(local, remote, cancel, resolve, progress)
+    }
+    fn upload_for_move(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        resolve: &mut dyn FnMut(&str, &str, &ndr::remote::ConflictInfo) -> ConflictChoice,
+        progress: &mut dyn FnMut(TransferProgress),
+        proofs: &mut ndr::remote::UploadedSources,
+    ) -> Result<(), String> {
+        self.clear();
+        self.inner
+            .upload_for_move(local, remote, cancel, resolve, progress, proofs)
     }
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
         self.clear();
@@ -3008,6 +3054,8 @@ impl App {
                 let mut fs = remote.fs.lock().map_err(|_| "FTP connection is unavailable".to_owned())?;
                 let mut last_event = None::<std::time::Instant>;
                 let mut skipped_any = false;
+                let moving_paste = paste.as_ref().is_some_and(|p| p.moving);
+                let mut proofs = ndr::remote::UploadedSources::default();
                 // A small flat preflight on the worker gives normal queues
                 // useful totals; large/slow queues start without a full scan.
                 let prepared=prepare_upload_sizes(&items,&cancel,|row,size|set_row(&rows,row,|r|r.size=size));
@@ -3029,7 +3077,7 @@ impl App {
                         let choice = ask_remote_conflict(&events, &cancel, src, dst, info);
                         // OverwriteNewer can skip an item based on timestamps;
                         // conservatively preserve the source of an entire cut.
-                        if matches!(choice, ConflictChoice::Skip | ConflictChoice::OverwriteNewer | ConflictChoice::Cancel) {
+                        if matches!(choice, ConflictChoice::Skip | ConflictChoice::OverwriteNewer | ConflictChoice::Resume | ConflictChoice::Cancel) {
                             skipped_any = true;
                         }
                         choice
@@ -3043,7 +3091,12 @@ impl App {
                         }
                         super::commands::wait_while_paused(&pause, &cancel);
                     };
-                    match fs.upload(local, &destination, &cancel, &mut resolve, &mut progress) {
+                    let transferred = if moving_paste {
+                        fs.upload_for_move(local, &destination, &cancel, &mut resolve, &mut progress, &mut proofs)
+                    } else {
+                        fs.upload(local, &destination, &cancel, &mut resolve, &mut progress)
+                    };
+                    match transferred {
                         Ok(()) => set_row(&rows, row, |r| { if r.size.is_none() { r.size = Some(r.done); } r.state = RowState::Done; }),
                         Err(error) => {
                             let state = if cancel.load(Ordering::Relaxed) { RowState::Cancelled } else { RowState::Failed(error.clone()) };
@@ -3054,8 +3107,13 @@ impl App {
                 }
                 if let Some(paste) = paste.filter(|p| p.moving) {
                     if skipped_any || cancel.load(Ordering::Relaxed) {
-                        return Err("Some remote items were skipped or canceled. Original cut items were preserved.".into());
+                        return Err("Some remote items were skipped, resumed without prefix verification, or canceled. Original cut items were preserved.".into());
                     }
+                    // For an archive cut, these are the private extracted
+                    // roots, never the original archive or CF_HDROP stage.
+                    // Their proof must also succeed before deleting members.
+                    proofs.remove_after_upload(&cancel)
+                        .map_err(|error| format!("Remote upload committed; source removal incomplete: {error}"))?;
                     if let Some(clip) = paste.archive {
                         let archive = ndr::archive::first_volume_path(&clip.location.file);
                         let password = (!clip.location.password.is_empty()).then_some(clip.location.password.as_str());
@@ -3063,16 +3121,6 @@ impl App {
                             clip.revision.as_ref().ok_or("Missing archive cut source revision")?, false)?;
                         let _ = completion.send(AsyncResult::ArchiveClipboardMoveDone { archive, sequence: clip.sequence, remaining: vec![], revision: None });
                     } else {
-                        for local in items {
-                            // Never follow a reparse point while removing a
-                            // source that was just uploaded.
-                            let meta = std::fs::symlink_metadata(local).map_err(|e| e.to_string())?;
-                            if meta.file_type().is_symlink() {
-                                return Err(format!("Refusing to delete changed/symlink source: {}", local.display()));
-                            }
-                            if meta.is_dir() { std::fs::remove_dir_all(local) } else { std::fs::remove_file(local) }
-                                .map_err(|e| format!("{}: {e}", local.display()))?;
-                        }
                         let _ = completion.send(AsyncResult::FtpPasteMovedLocal { sequence: paste.sequence });
                     }
                 }
