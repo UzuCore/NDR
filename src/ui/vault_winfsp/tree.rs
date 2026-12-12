@@ -11,6 +11,7 @@ const NOT_EMPTY: i32 = 0xC0000101u32 as i32;
 const NAME_COLLISION: i32 = 0xC0000035u32 as i32;
 const FILE_IS_DIRECTORY: i32 = 0xC00000BAu32 as i32;
 const SHARING_VIOLATION: i32 = 0xC0000043u32 as i32;
+const DELETE_ON_CLOSE: u32 = 0x00001000;
 
 fn key_for(path: &str) -> String {
     path.replace('/', "\\").to_lowercase()
@@ -33,6 +34,7 @@ struct TreeData {
     files: HashMap<String, Arc<Mutex<MountData>>>,
     revision: u64,
     open_handles: usize,
+    pending_deletes: usize,
     last_error: Option<String>,
 }
 
@@ -134,10 +136,18 @@ impl TreeData {
         parent: i64,
     ) -> winfsp::Result<Arc<Mutex<MountData>>> {
         if let Some(file) = self.files.get(&key) {
-            file.lock()
-                .map_err(|_| fs_error(INTERNAL_ERROR))?
-                .open_files += 1;
-            return Ok(Arc::clone(file));
+            let mut cached = file.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
+            if cached.id == node.id {
+                cached.open_files += 1;
+                return Ok(Arc::clone(file));
+            }
+            // A panel-side replacement must never attach a new open
+            // to the old file object's cached plaintext.
+            if cached.open_files != 0 || cached.dirty || cached.last_error.is_some() {
+                return Err(fs_error(SHARING_VIOLATION));
+            }
+            drop(cached);
+            self.files.remove(&key);
         }
         let vault = self
             .vault
@@ -170,11 +180,19 @@ impl TreeData {
         &mut self,
         f: impl FnOnce(&mut Vault) -> Result<T, String>,
     ) -> winfsp::Result<T> {
+        self.metadata_write_impl(false, f)
+    }
+
+    fn metadata_write_impl<T>(
+        &mut self,
+        admitted_delete: bool,
+        f: impl FnOnce(&mut Vault) -> Result<T, String>,
+    ) -> winfsp::Result<T> {
         let gate = Arc::clone(&self.gate);
         let transfer = Arc::clone(&self.transfer_active);
         let result = {
             let _writer = gate.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
-            if self.revoked.load(Ordering::Acquire) {
+            if self.revoked.load(Ordering::Acquire) && !admitted_delete {
                 return Err(fs_error(ACCESS_DENIED));
             }
             // We already own the TreeData mutex here. Waiting on an NDR
@@ -197,14 +215,42 @@ impl TreeData {
         self.revision = self.revision.wrapping_add(1);
         Ok(result)
     }
+
+    fn check_delete_admission(&self) -> winfsp::Result<()> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(fs_error(ACCESS_DENIED));
+        }
+        if self.transfer_active.load(Ordering::Acquire) {
+            return Err(fs_error(SHARING_VIOLATION));
+        }
+        Ok(())
+    }
+
+    fn set_delete_pending(&mut self, handle: &TreeHandle, pending: bool) {
+        let was_pending = handle.delete_pending().swap(pending, Ordering::AcqRel);
+        match (was_pending, pending) {
+            (false, true) => self.pending_deletes += 1,
+            (true, false) => self.pending_deletes = self.pending_deletes.saturating_sub(1),
+            _ => {}
+        }
+    }
 }
 
 enum TreeHandle {
-    Directory(i64),
+    Directory(i64, AtomicBool),
     File {
         state: Arc<Mutex<MountData>>,
         deleted: AtomicBool,
+        delete_pending: AtomicBool,
     },
+}
+impl TreeHandle {
+    fn delete_pending(&self) -> &AtomicBool {
+        match self {
+            Self::Directory(_, pending) => pending,
+            Self::File { delete_pending, .. } => delete_pending,
+        }
+    }
 }
 
 struct TreeFs {
@@ -238,7 +284,7 @@ impl TreeFs {
 
     fn stat_handle(&self, handle: &TreeHandle) -> winfsp::Result<FileInfo> {
         let (id, size) = match handle {
-            TreeHandle::Directory(id) => (*id, 0),
+            TreeHandle::Directory(id, _) => (*id, 0),
             TreeHandle::File { state, .. } => {
                 let file = state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
                 (file.id, file.size)
@@ -262,7 +308,7 @@ impl TreeFs {
         context: &TreeHandle,
         f: impl FnOnce(&mut MountData) -> winfsp::Result<R>,
     ) -> winfsp::Result<R> {
-        let TreeHandle::File { state, deleted } = context else {
+        let TreeHandle::File { state, deleted, .. } = context else {
             return Err(fs_error(FILE_IS_DIRECTORY));
         };
         if deleted.load(Ordering::Acquire) {
@@ -273,10 +319,16 @@ impl TreeFs {
     }
 
     fn flush_file(&self, context: &TreeHandle) -> winfsp::Result<()> {
-        let TreeHandle::File { state, deleted } = context else {
+        let TreeHandle::File { state, deleted, .. } = context else {
             return Ok(());
         };
         if deleted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Clean read handles do not need a writer reservation at all.
+        // Otherwise their Close callback can wait for an unrelated
+        // multi-frame import, despite having nothing to flush.
+        if !state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?.dirty {
             return Ok(());
         }
         let shared = self.state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
@@ -347,7 +399,7 @@ impl FileSystemContext for TreeFs {
     fn open(
         &self,
         file_name: &U16CStr,
-        _options: u32,
+        options: u32,
         _access: u32,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<TreeHandle> {
@@ -358,24 +410,49 @@ impl FileSystemContext for TreeFs {
         }
         shared.refresh()?;
         let node = shared.lookup(&path)?;
+        let delete_on_close = options & DELETE_ON_CLOSE != 0;
+        if delete_on_close {
+            shared.check_delete_admission()?;
+            if node.folder {
+                if node.id == 1 {
+                    return Err(fs_error(ACCESS_DENIED));
+                }
+                if !shared
+                    .vault
+                    .directory_is_empty(node.id)
+                    .map_err(|_| fs_error(INTERNAL_ERROR))?
+                {
+                    return Err(fs_error(NOT_EMPTY));
+                }
+            } else if shared.files.values().any(|file| {
+                file.lock()
+                    .is_ok_and(|f| f.id == node.id && f.open_files != 0)
+            }) {
+                return Err(fs_error(SHARING_VIOLATION));
+            }
+        }
         let handle = if node.folder {
-            TreeHandle::Directory(node.id)
+            TreeHandle::Directory(node.id, AtomicBool::new(false))
         } else {
             let (parent, _) = shared.parent_name(&path)?;
             let file = shared.create_file(&node, key_for(&path), parent)?;
             TreeHandle::File {
                 state: file,
                 deleted: AtomicBool::new(false),
+                delete_pending: AtomicBool::new(false),
             }
         };
         let info = match &handle {
-            TreeHandle::Directory(_) => Self::info_item(&node, 0),
+            TreeHandle::Directory(..) => Self::info_item(&node, 0),
             TreeHandle::File { state, .. } => {
                 let file = state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
                 Self::info_item(&node, file.size)
             }
         };
         shared.open_handles += 1;
+        if delete_on_close {
+            shared.set_delete_pending(&handle, true);
+        }
         *file_info.as_mut() = info;
         Ok(handle)
     }
@@ -416,7 +493,7 @@ impl FileSystemContext for TreeFs {
         let id =
             shared.metadata_write(|vault| vault.add_mounted_entry(parent, &name, folder, attrs))?;
         let handle = if folder {
-            TreeHandle::Directory(id)
+            TreeHandle::Directory(id, AtomicBool::new(false))
         } else {
             let item = shared
                 .vault
@@ -427,9 +504,13 @@ impl FileSystemContext for TreeFs {
             TreeHandle::File {
                 state: data,
                 deleted: AtomicBool::new(false),
+                delete_pending: AtomicBool::new(false),
             }
         };
         shared.open_handles += 1;
+        if create_options & DELETE_ON_CLOSE != 0 {
+            shared.set_delete_pending(&handle, true);
+        }
         let item = shared
             .vault
             .entry_info(id)
@@ -445,6 +526,7 @@ impl FileSystemContext for TreeFs {
             let _ = self.flush_file(&handle);
         }
         if let Ok(mut shared) = self.state.lock() {
+            shared.set_delete_pending(&handle, false);
             // Match open's tree-then-file lock order, so a concurrent open
             // cannot reuse this file state between the last close and removal.
             if let TreeHandle::File { state, .. } = &handle
@@ -564,8 +646,8 @@ impl FileSystemContext for TreeFs {
         out: &mut FileInfo,
     ) -> winfsp::Result<()> {
         let id = match handle {
-            TreeHandle::Directory(id) => *id,
-            TreeHandle::File { state, deleted } => {
+            TreeHandle::Directory(id, _) => *id,
+            TreeHandle::File { state, deleted, .. } => {
                 if deleted.load(Ordering::Acquire) {
                     return Err(fs_error(NOT_FOUND));
                 }
@@ -591,7 +673,7 @@ impl FileSystemContext for TreeFs {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        let TreeHandle::Directory(id) = handle else {
+        let TreeHandle::Directory(id, _) = handle else {
             return Err(fs_error(ACCESS_DENIED));
         };
         let mut shared = self.state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
@@ -674,16 +756,21 @@ impl FileSystemContext for TreeFs {
     }
 
     fn set_delete(&self, handle: &TreeHandle, _name: &U16CStr, delete: bool) -> winfsp::Result<()> {
+        let mut shared = self.state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
         if !delete {
+            shared.set_delete_pending(handle, false);
             return Ok(());
         }
+        if handle.delete_pending().load(Ordering::Acquire) {
+            return Ok(());
+        }
+        shared.check_delete_admission()?;
+        shared.refresh()?;
         match handle {
-            TreeHandle::Directory(id) => {
+            TreeHandle::Directory(id, _) => {
                 if *id == 1 {
                     return Err(fs_error(ACCESS_DENIED));
                 }
-                let mut shared = self.state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
-                shared.refresh()?;
                 if !shared
                     .vault
                     .directory_is_empty(*id)
@@ -692,39 +779,51 @@ impl FileSystemContext for TreeFs {
                     return Err(fs_error(NOT_EMPTY));
                 }
             }
-            TreeHandle::File { state, deleted } => {
+            TreeHandle::File { state, deleted, .. } => {
                 let file = state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
                 if file.open_files > 1 {
                     return Err(fs_error(SHARING_VIOLATION));
                 }
+                shared
+                    .vault
+                    .entry_info(file.id)
+                    .map_err(|_| fs_error(NOT_FOUND))?;
                 deleted.store(false, Ordering::Release);
             }
         }
+        shared.set_delete_pending(handle, true);
         Ok(())
     }
 
     fn cleanup(&self, handle: &TreeHandle, _file_name: Option<&U16CStr>, flags: u32) {
-        if flags & 1 == 0 {
-            return;
-        }
         let result: winfsp::Result<()> = (|| {
             let mut shared = self.state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
+            let admitted = handle.delete_pending().load(Ordering::Acquire);
+            // The state mutex serializes release and actual cleanup
+            // against reserve_transfer, including an already revoked
+            // session. An approved deletion is not a new access.
+            shared.set_delete_pending(handle, false);
+            if flags & 1 == 0 {
+                return Ok(());
+            }
+            if !admitted {
+                shared.check_delete_admission()?;
+            }
             match handle {
-                TreeHandle::Directory(id) => {
+                TreeHandle::Directory(id, _) => {
                     if *id == 1 {
                         return Err(fs_error(ACCESS_DENIED));
                     }
-                    shared.refresh()?;
-                    if !shared
-                        .vault
-                        .directory_is_empty(*id)
-                        .map_err(|_| fs_error(INTERNAL_ERROR))?
-                    {
-                        return Err(fs_error(NOT_EMPTY));
-                    }
-                    shared.metadata_write(|v| v.remove(*id))?;
+                    shared.metadata_write_impl(admitted, |v| {
+                        // Recheck emptiness on the refreshed index under
+                        // the writer lease, not before acquiring it.
+                        if !v.directory_is_empty(*id)? {
+                            return Err("Encrypted directory is not empty".into());
+                        }
+                        v.remove(*id)
+                    })?;
                 }
-                TreeHandle::File { state, deleted } => {
+                TreeHandle::File { state, deleted, .. } => {
                     let file = state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
                     if file.open_files > 1 {
                         return Err(fs_error(SHARING_VIOLATION));
@@ -733,7 +832,7 @@ impl FileSystemContext for TreeFs {
                     drop(file);
                     // A Windows handle identifies an item, not whichever
                     // file happens to occupy its former name after a change.
-                    shared.metadata_write(|v| v.remove(id))?;
+                    shared.metadata_write_impl(admitted, |v| v.remove(id))?;
                     deleted.store(true, Ordering::Release);
                     shared.files.retain(|_, f| !Arc::ptr_eq(f, state));
                 }
@@ -766,18 +865,57 @@ impl FileSystemContext for TreeFs {
         let mut shared = self.state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?;
         shared.refresh()?;
         let original = shared.lookup(&old)?;
+        let handle_id = match handle {
+            TreeHandle::Directory(id, _) => *id,
+            TreeHandle::File { state, deleted, .. } => {
+                if deleted.load(Ordering::Acquire) {
+                    return Err(fs_error(NOT_FOUND));
+                }
+                state.lock().map_err(|_| fs_error(INTERNAL_ERROR))?.id
+            }
+        };
+        if original.id != handle_id {
+            return Err(fs_error(NOT_FOUND));
+        }
         let (from_parent, from_name) = shared.parent_name(&old)?;
         let (to_parent, to_name) = shared.parent_name(&new)?;
         if from_parent == to_parent && ndr::vault::names_equal(&from_name, &to_name) {
-            shared.metadata_write(|v| v.rename(original.id, &to_name))?;
+            shared.metadata_write(|v| {
+                if v.find_child(from_parent, &from_name)?
+                    .is_none_or(|item| item.id != handle_id)
+                {
+                    return Err("Encrypted rename source changed".into());
+                }
+                v.rename(handle_id, &to_name)
+            })?;
         } else {
-            if let Some(existing) = shared
+            // A stale cached editor must not be evicted by inserting
+            // another object at the same destination pathname.
+            if shared.files.get(&key_for(&new)).is_some_and(|cached| {
+                cached.lock().map_or(true, |file| {
+                    file.open_files != 0 || file.dirty || file.last_error.is_some()
+                })
+            }) {
+                return Err(fs_error(SHARING_VIOLATION));
+            }
+            let existing = shared
                 .vault
                 .find_child(to_parent, &to_name)
-                .map_err(|_| fs_error(INTERNAL_ERROR))?
-            {
+                .map_err(|_| fs_error(INTERNAL_ERROR))?;
+            if let Some(existing) = &existing {
                 if !replace {
                     return Err(fs_error(NAME_COLLISION));
+                }
+                if existing.folder != original.folder {
+                    return Err(fs_error(ACCESS_DENIED));
+                }
+                if existing.folder
+                    && !shared
+                        .vault
+                        .directory_is_empty(existing.id)
+                        .map_err(|_| fs_error(INTERNAL_ERROR))?
+                {
+                    return Err(fs_error(NOT_EMPTY));
                 }
                 if shared.files.values().any(|item| {
                     item.lock()
@@ -795,6 +933,21 @@ impl FileSystemContext for TreeFs {
                 return Err(fs_error(SHARING_VIOLATION));
             }
             shared.metadata_write(|v| {
+                if v.find_child(from_parent, &from_name)?
+                    .is_none_or(|item| item.id != handle_id)
+                    || v.find_child(to_parent, &to_name)?
+                        .as_ref()
+                        .map(|item| item.id)
+                        != existing.as_ref().map(|item| item.id)
+                {
+                    return Err("Encrypted rename source or destination changed".into());
+                }
+                if let Some(item) = &existing
+                    && item.folder
+                    && !v.directory_is_empty(item.id)?
+                {
+                    return Err("Encrypted rename destination is not empty".into());
+                }
                 v.transfer_one(from_parent, &from_name, to_parent, &to_name, true, replace)
                     .map(|_| ())
             })?;
@@ -852,6 +1005,7 @@ impl VaultTreeMount {
             files: HashMap::new(),
             revision: 0,
             open_handles: 0,
+            pending_deletes: 0,
             last_error: None,
         }));
         let mut params = VolumeParams::new();
@@ -910,9 +1064,11 @@ impl VaultTreeMount {
     }
     pub fn reserve_transfer(&self) -> Result<TransferReservation, String> {
         let state = self.state.lock().map_err(|e| e.to_string())?;
+        if state.revoked.load(Ordering::Acquire) || state.pending_deletes != 0 {
+            return Err("Encrypted drive is closing or has a pending deletion".into());
+        }
         let busy = Arc::clone(&state.transfer_active);
         let gate = Arc::clone(&state.gate);
-        drop(state);
         let _g = gate.lock().map_err(|e| e.to_string())?;
         if busy.swap(true, Ordering::AcqRel) {
             return Err("An encrypted file transfer is already underway".into());
@@ -998,6 +1154,526 @@ impl VaultTreeMount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct OwnedMountTest(std::path::PathBuf);
+    impl OwnedMountTest {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "ndr-vault-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for OwnedMountTest {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "real WinFsp mounted source/archive move, owned encrypted fixture"]
+    fn mounted_archive_move_and_verified_receipts() {
+        use ndr::archive::{self, AddConflict};
+        use std::io::Read;
+        let owned = OwnedMountTest::new("archive-move");
+        let path = owned.0.join("data.ndr");
+        let password = "owned mounted move test";
+        let mut db = Vault::create(&path, password.into()).unwrap();
+        db.add_file(1, "keep.txt", b"sentinel").unwrap();
+        let folder = db.add_folder(1, "move-folder").unwrap();
+        let nested = db.add_folder(folder, "nested").unwrap();
+        db.add_folder(folder, "empty").unwrap();
+        let payload: Vec<u8> = (0..2 * 1024 * 1024u32)
+            .map(|i| (i.wrapping_mul(17) % 251) as u8)
+            .collect();
+        db.add_file(nested, "payload.bin", &payload).unwrap();
+        db.add_file(folder, "zero.bin", b"").unwrap();
+        db.add_file(1, "remote-proof.bin", &payload).unwrap();
+        db.add_file(1, "remote-change.bin", b"before").unwrap();
+        db.add_file(1, "cancel.txt", b"cancelled move").unwrap();
+        let mut mount =
+            VaultTreeMount::start(path.clone(), &db, Arc::new(Mutex::new(())), &[]).unwrap();
+        let drive = mount.mount_root.clone();
+        let cancel = AtomicBool::new(false);
+        let seed = owned.0.join("seed.txt");
+        std::fs::write(&seed, b"seed").unwrap();
+        let zip = owned.0.join("result.zip");
+        archive::create(&[seed], &zip, None, &cancel).unwrap();
+        let start = std::time::Instant::now();
+        archive::move_entries_with(
+            &zip,
+            "",
+            &[drive.join("move-folder")],
+            None,
+            &cancel,
+            &mut |_, _| AddConflict::Merge,
+        )
+        .unwrap();
+        assert!(
+            !drive.join("move-folder").exists(),
+            "mounted folder was not removed after archive commit"
+        );
+        let extract = owned.0.join("extracted");
+        archive::extract(&zip, &extract, None, &cancel).unwrap();
+        assert_eq!(
+            std::fs::read(extract.join("move-folder/nested/payload.bin")).unwrap(),
+            payload
+        );
+        assert!(extract.join("move-folder/empty").is_dir());
+        assert_eq!(
+            std::fs::metadata(extract.join("move-folder/zero.bin"))
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(std::fs::read(extract.join("seed.txt")).unwrap(), b"seed");
+        // Exercise the exact remote-move receipt implementation on a real
+        // mounted handle. Actual protocol fixtures test server commits separately.
+        let source = drive.join("remote-proof.bin");
+        let mut proofs = ndr::remote::UploadedSources::default();
+        let mut reader = ndr::remote::MoveUploadReader::open(&source).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, payload);
+        reader.committed(&mut proofs).unwrap();
+        proofs.remove_after_upload(&cancel).unwrap();
+        assert!(!source.exists());
+        let changed = drive.join("remote-change.bin");
+        let mut proofs = ndr::remote::UploadedSources::default();
+        let mut reader = ndr::remote::MoveUploadReader::open(&changed).unwrap();
+        let mut old = Vec::new();
+        reader.read_to_end(&mut old).unwrap();
+        reader.committed(&mut proofs).unwrap();
+        std::fs::write(&changed, b"edited").unwrap();
+        assert!(proofs.remove_after_upload(&cancel).is_err());
+        assert_eq!(std::fs::read(&changed).unwrap(), b"edited");
+        let original = std::fs::read(&zip).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            archive::move_entries_with(
+                &zip,
+                "",
+                &[drive.join("cancel.txt")],
+                None,
+                &cancel,
+                &mut |_, _| AddConflict::Merge
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&zip).unwrap(), original);
+        assert_eq!(
+            std::fs::read(drive.join("cancel.txt")).unwrap(),
+            b"cancelled move"
+        );
+        assert_eq!(std::fs::read(drive.join("keep.txt")).unwrap(), b"sentinel");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mount.take_save_error().is_none());
+        mount.finish().unwrap();
+        drop(mount);
+        drop(db);
+        assert!(!drive.exists());
+        let mut reopened = Vault::unlock(&path, password.into()).unwrap();
+        reopened.verify_integrity().unwrap();
+        assert!(reopened.find_child(1, "move-folder").unwrap().is_none());
+        assert!(
+            reopened
+                .find_child(1, "remote-proof.bin")
+                .unwrap()
+                .is_none()
+        );
+        for (name, expected) in [
+            ("keep.txt", b"sentinel".as_slice()),
+            ("remote-change.bin", b"edited"),
+            ("cancel.txt", b"cancelled move"),
+        ] {
+            let id = reopened.find_child(1, name).unwrap().unwrap().id;
+            assert_eq!(reopened.read_file(id).unwrap(), expected);
+        }
+        println!(
+            "MOUNT_ARCHIVE_MOVE_RECEIPTS_PASS elapsed_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+    }
+
+    #[test]
+    #[ignore = "real WinFsp deletion admission and stale object handles"]
+    fn mounted_delete_admission_and_replaced_path() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let owned = OwnedMountTest::new("delete-admission");
+        let path = owned.0.join("data.ndr");
+        let mut db = Vault::create(&path, "owned delete test".into()).unwrap();
+        db.add_file(1, "busy.txt", b"retain").unwrap();
+        let original = db.add_file(1, "replaced.txt", b"old data").unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let mut mount = VaultTreeMount::start(path.clone(), &db, Arc::clone(&gate), &[]).unwrap();
+        let drive = mount.mount_root.clone();
+        let busy = drive.join("busy.txt");
+        let reservation = mount.reserve_transfer().unwrap();
+        let result = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = std::fs::remove_file(busy);
+                let _ = tx.send(result);
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(reservation);
+            result
+        })
+        .expect("delete during reservation must not hang");
+        assert!(
+            result.is_err(),
+            "delete reported success although a transfer owns the writer"
+        );
+        assert_eq!(std::fs::read(drive.join("busy.txt")).unwrap(), b"retain");
+        let old = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(drive.join("replaced.txt"))
+            .unwrap();
+        {
+            let _writer = gate.lock().unwrap();
+            db.reload_after_mount().unwrap();
+            db.remove(original).unwrap();
+            db.add_file(1, "replaced.txt", b"new data").unwrap();
+        }
+        // A second open must never reuse the first object's stale cached
+        // state. Rejecting while the old handle is alive is also safe.
+        if let Ok(bytes) = std::fs::read(drive.join("replaced.txt")) {
+            assert_eq!(
+                bytes, b"new data",
+                "new open returned the old object's contents"
+            );
+        }
+        drop(old);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read(drive.join("replaced.txt")).unwrap(),
+            b"new data"
+        );
+        assert!(mount.take_save_error().is_none());
+        std::fs::remove_file(drive.join("busy.txt")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        mount.finish().unwrap();
+        drop(mount);
+        db.reload_after_mount().unwrap();
+        assert!(db.find_child(1, "busy.txt").unwrap().is_none());
+        let current = db.find_child(1, "replaced.txt").unwrap().unwrap().id;
+        assert_eq!(db.read_file(current).unwrap(), b"new data");
+        db.verify_integrity().unwrap();
+    }
+
+    #[test]
+    #[ignore = "real WinFsp pending delete cancellation, delete-on-close, and revocation"]
+    fn mounted_pending_delete_blocks_transfer_and_survives_revocation() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{
+                DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ,
+                FileDispositionInfo, SetFileInformationByHandle,
+            },
+        };
+        let owned = OwnedMountTest::new("pending-delete");
+        let path = owned.0.join("data.ndr");
+        let password = "owned pending delete test";
+        let mut db = Vault::create(&path, password.into()).unwrap();
+        for name in [
+            "keep.txt",
+            "cancel-delete.txt",
+            "delete-on-close.txt",
+            "revoked-delete.txt",
+        ] {
+            db.add_file(1, name, b"test content").unwrap();
+        }
+        let mut mount =
+            VaultTreeMount::start(path.clone(), &db, Arc::new(Mutex::new(())), &[]).unwrap();
+        let drive = mount.mount_root.clone();
+        let open_delete = |name: &str| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .access_mode(GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ)
+                .open(drive.join(name))
+                .unwrap()
+        };
+        let disposition = |file: &std::fs::File, delete: bool| {
+            let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&info as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                )
+            } == 0
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        };
+        let file = open_delete("cancel-delete.txt");
+        disposition(&file, true).unwrap();
+        assert!(
+            mount.reserve_transfer().is_err(),
+            "approved deletion must reserve its commit"
+        );
+        disposition(&file, false).unwrap();
+        let reservation = mount.reserve_transfer().unwrap();
+        let doc = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(drive.join("delete-on-close.txt"));
+        assert!(
+            doc.is_err(),
+            "delete-on-close must not be admitted during transfer"
+        );
+        let result = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                drop(file);
+                let _ = tx.send(());
+            });
+            let closed = rx.recv_timeout(Duration::from_secs(2));
+            drop(reservation);
+            closed
+        });
+        result.expect("clean read handle close must not wait for encrypted transfer");
+        assert_eq!(
+            std::fs::read(drive.join("cancel-delete.txt")).unwrap(),
+            b"test content"
+        );
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(drive.join("delete-on-close.txt"))
+            .unwrap();
+        assert!(mount.reserve_transfer().is_err());
+        drop(file);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!drive.join("delete-on-close.txt").exists());
+        drop(mount.reserve_transfer().unwrap());
+        let file = open_delete("revoked-delete.txt");
+        disposition(&file, true).unwrap();
+        mount.revoke();
+        assert!(std::fs::File::open(drive.join("keep.txt")).is_err());
+        drop(file);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mount.take_save_error().is_none());
+        mount.finish().unwrap();
+        drop(mount);
+        drop(db);
+        let mut reopened = Vault::unlock(&path, password.into()).unwrap();
+        reopened.verify_integrity().unwrap();
+        for name in ["delete-on-close.txt", "revoked-delete.txt"] {
+            assert!(
+                reopened.find_child(1, name).unwrap().is_none(),
+                "{name} should be deleted"
+            );
+        }
+        for name in ["cancel-delete.txt", "keep.txt"] {
+            let id = reopened.find_child(1, name).unwrap().unwrap().id;
+            assert_eq!(reopened.read_file(id).unwrap(), b"test content");
+        }
+        println!("MOUNT_DELETE_RESERVATION_PASS");
+    }
+
+    #[test]
+    #[ignore = "real WinFsp source to owned localhost FTP, requires pyftpdlib"]
+    fn mounted_ftp_move_preserves_changed_items_and_late_children() {
+        use ndr::{
+            fsops::ConflictChoice,
+            remote::{Client, Config, UploadedSources},
+        };
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Child, Command, Stdio},
+        };
+        struct Server(Child);
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let owned = OwnedMountTest::new("ftp-move");
+        let remote_root = owned.0.join("ftp-root");
+        std::fs::create_dir(&remote_root).unwrap();
+        let mut server = Server(
+            Command::new("python")
+                .args([
+                    "-u",
+                    "-c",
+                    r#"
+import sys,logging
+logging.disable(logging.CRITICAL)
+from pyftpdlib.authorizers import DummyAuthorizer
+from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.servers import FTPServer
+auth=DummyAuthorizer()
+auth.add_user('fixture','owned-vault-fixture',sys.argv[1],perm='elradfmwMT')
+FTPHandler.authorizer=auth
+server=FTPServer(('127.0.0.1',0),FTPHandler)
+print(server.socket.getsockname()[1],flush=True)
+server.serve_forever(timeout=0.05,blocking=True,handle_exit=False)
+"#,
+                ])
+                .arg(&remote_root)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let port = ready.trim().parse().expect("owned FTP server port");
+        let path = owned.0.join("data.ndr");
+        let password = "owned FTP vault move";
+        let mut db = Vault::create(&path, password.into()).unwrap();
+        let payload: Vec<u8> = (0..2 * 1024 * 1024u32)
+            .map(|i| (i.wrapping_mul(31) % 251) as u8)
+            .collect();
+        let folder = db.add_folder(1, "complete").unwrap();
+        let nested = db.add_folder(folder, "nested").unwrap();
+        db.add_file(nested, "payload.bin", &payload).unwrap();
+        db.add_folder(folder, "empty").unwrap();
+        db.add_file(folder, "zero.bin", b"").unwrap();
+        let late = db.add_folder(1, "late").unwrap();
+        db.add_file(late, "old.txt", b"old").unwrap();
+        db.add_file(1, "edit.bin", b"before").unwrap();
+        db.add_file(1, "cancel.bin", b"cancel").unwrap();
+        let mut mount =
+            VaultTreeMount::start(path.clone(), &db, Arc::new(Mutex::new(())), &[]).unwrap();
+        let drive = mount.mount_root.clone();
+        let cancel = AtomicBool::new(false);
+        let config = Config {
+            host: "127.0.0.1".into(),
+            port,
+            user: "fixture".into(),
+            password: "owned-vault-fixture".into(),
+            protocol: "ftp".into(),
+            passive: true,
+            encoding_name: "UTF-8".into(),
+            ..Config::default()
+        };
+        let mut client = Client::connect(&config).unwrap();
+        let mut upload = |name: &str, proofs: &mut UploadedSources| {
+            client.upload_tree_for_move(
+                &drive.join(name),
+                &format!("/{name}"),
+                &cancel,
+                &mut |_, _, _| ConflictChoice::Overwrite,
+                &mut |_| {},
+                proofs,
+            )
+        };
+        let mut proofs = UploadedSources::default();
+        upload("complete", &mut proofs).unwrap();
+        assert_eq!(
+            std::fs::read(remote_root.join("complete/nested/payload.bin")).unwrap(),
+            payload
+        );
+        assert!(remote_root.join("complete/empty").is_dir());
+        assert_eq!(
+            std::fs::metadata(remote_root.join("complete/zero.bin"))
+                .unwrap()
+                .len(),
+            0
+        );
+        proofs.remove_after_upload(&cancel).unwrap();
+        assert!(!drive.join("complete").exists());
+        let mut proofs = UploadedSources::default();
+        upload("late", &mut proofs).unwrap();
+        std::fs::write(drive.join("late/new.txt"), b"late child").unwrap();
+        assert!(proofs.remove_after_upload(&cancel).is_err());
+        assert_eq!(
+            std::fs::read(drive.join("late/new.txt")).unwrap(),
+            b"late child"
+        );
+        assert_eq!(
+            std::fs::read(remote_root.join("late/old.txt")).unwrap(),
+            b"old"
+        );
+        assert!(!remote_root.join("late/new.txt").exists());
+        let mut proofs = UploadedSources::default();
+        upload("edit.bin", &mut proofs).unwrap();
+        std::fs::write(drive.join("edit.bin"), b"edited").unwrap();
+        assert!(proofs.remove_after_upload(&cancel).is_err());
+        assert_eq!(std::fs::read(drive.join("edit.bin")).unwrap(), b"edited");
+        assert_eq!(
+            std::fs::read(remote_root.join("edit.bin")).unwrap(),
+            b"before"
+        );
+        let mut proofs = UploadedSources::default();
+        upload("cancel.bin", &mut proofs).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(proofs.remove_after_upload(&cancel).is_err());
+        assert_eq!(std::fs::read(drive.join("cancel.bin")).unwrap(), b"cancel");
+        assert_eq!(
+            std::fs::read(remote_root.join("cancel.bin")).unwrap(),
+            b"cancel"
+        );
+        client.close().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mount.take_save_error().is_none());
+        mount.finish().unwrap();
+        drop(mount);
+        drop(db);
+        let mut reopened = Vault::unlock(&path, password.into()).unwrap();
+        reopened.verify_integrity().unwrap();
+        assert!(reopened.find_child(1, "complete").unwrap().is_none());
+        let folder = reopened.find_child(1, "late").unwrap().unwrap().id;
+        let child = reopened.find_child(folder, "new.txt").unwrap().unwrap().id;
+        assert_eq!(reopened.read_file(child).unwrap(), b"late child");
+        for (name, expected) in [
+            ("edit.bin", b"edited".as_slice()),
+            ("cancel.bin", b"cancel"),
+        ] {
+            let id = reopened.find_child(1, name).unwrap().unwrap().id;
+            assert_eq!(reopened.read_file(id).unwrap(), expected);
+        }
+        println!("MOUNT_FTP_MOVE_PASS exact_payload_late_child_edit_cancel");
+    }
+
     #[test]
     #[ignore = "Real WinFsp: external backing rename with uncommitted mounted data"]
     fn batch391_renamed_backing_retains_open_writer_edits() {
