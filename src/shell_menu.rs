@@ -607,6 +607,111 @@ pub fn install_paste_key_hook(hwnd: isize) -> Result<(), String> {
         Err("SetWindowSubclass failed".into())
     }
 }
+// Only the isolated, non-taskbar rendering probe uses this subclass.
+// winit rewrites the entire extended style on flag changes and calls
+// ShowWindow(SW_SHOW) on later transitions, so a one-time NOACTIVATE
+// assignment in the creation callback is not sufficient.
+const SMOKE_NO_ACTIVATE_ID: usize = 0x4E44_534D;
+static SMOKE_DEFAULT: std::sync::OnceLock<DefaultSubclass> = std::sync::OnceLock::new();
+static SMOKE_REMOVE: std::sync::OnceLock<RemoveSubclass> = std::sync::OnceLock::new();
+static SMOKE_FOREGROUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+unsafe extern "system" fn smoke_no_activate_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_STYLECHANGING if wparam.0 as i32 == wm::GWL_EXSTYLE && lparam.0 != 0 => {
+            // The system supplies a writable STYLESTRUCT for this synchronous
+            // message. Preserve every requested bit except NOACTIVATE.
+            unsafe {
+                (*(lparam.0 as *mut wm::STYLESTRUCT)).styleNew |= wm::WS_EX_NOACTIVATE;
+            }
+        }
+        WM_WINDOWPOSCHANGING if lparam.0 != 0 => unsafe {
+            (*(lparam.0 as *mut wm::WINDOWPOS)).flags |= wm::SWP_NOACTIVATE;
+        },
+        WM_NCDESTROY => {
+            if let Some(remove) = SMOKE_REMOVE.get() {
+                let _ = unsafe { remove(hwnd, Some(smoke_no_activate_proc), id) };
+            }
+        }
+        _ => {}
+    }
+    let result = match SMOKE_DEFAULT.get() {
+        Some(default) => unsafe { default(hwnd, message, wparam, lparam) },
+        None => LRESULT(0),
+    };
+    // Latch transient foreground acquisition during startup as well as
+    // during frames. Do not steal focus back or hide a failed probe.
+    if matches!(message, WM_ACTIVATE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGED)
+        && crate::native::is_foreground(hwnd.0 as isize)
+    {
+        SMOKE_FOREGROUND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    }
+    result
+}
+
+pub fn install_smoke_no_activate(hwnd: isize) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let window = HWND(hwnd as *mut core::ffi::c_void);
+    if hwnd == 0
+        || unsafe { GetWindowThreadProcessId(window, None) } != unsafe { GetCurrentThreadId() }
+    {
+        return Err("Smoke window must belong to this UI thread".into());
+    }
+    let api = SubclassApi::load()?;
+    let _ = SMOKE_DEFAULT.set(api.default);
+    let _ = SMOKE_REMOVE.set(api.remove);
+    let installed = unsafe {
+        (api.set)(
+            window,
+            Some(smoke_no_activate_proc),
+            SMOKE_NO_ACTIVATE_ID,
+            0,
+        )
+    };
+    // As with the keyboard subclass, keep the DLL loaded for callback
+    // lifetime. No heap pointer or borrowed application state is retained.
+    std::mem::forget(api);
+    if !installed.as_bool() {
+        return Err("Could not install smoke activation guard".into());
+    }
+    let _ = SMOKE_FOREGROUND.compare_exchange(
+        hwnd,
+        0,
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    unsafe {
+        let style = wm::GetWindowLongPtrW(window.0, wm::GWL_EXSTYLE);
+        wm::SetWindowLongPtrW(
+            window.0,
+            wm::GWL_EXSTYLE,
+            style | wm::WS_EX_NOACTIVATE as isize,
+        );
+    }
+    if unsafe { wm::GetWindowLongPtrW(window.0, wm::GWL_EXSTYLE) } & wm::WS_EX_NOACTIVATE as isize
+        == 0
+    {
+        return Err("Could not set the smoke window non-activating style".into());
+    }
+    if crate::native::is_foreground(hwnd) {
+        SMOKE_FOREGROUND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub fn smoke_foreground_seen(hwnd: isize) -> bool {
+    hwnd != 0 && SMOKE_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed) == hwnd
+}
+
 /// Apps key (VK_APPS) press count (take_context_keys).
 static CONTEXT_KEYS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Apps key presses since the last call.

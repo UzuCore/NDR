@@ -4471,7 +4471,10 @@ impl eframe::App for App {
             }
             self.shot_step(ctx);
             // The startup check must run behind other windows (if it becomes the foreground window, the report records it and the release script stops).
-            if self.hwnd != 0 && native::is_foreground(self.hwnd) {
+            if self.hwnd != 0
+                && (native::is_foreground(self.hwnd)
+                    || ndr::shell_menu::smoke_foreground_seen(self.hwnd))
+            {
                 self.smoke_foreground = true;
             }
             // Diagnostics: what requested this frame's repaint (egui RepaintCause, file:line). Used to find continuous repaints while idle.

@@ -234,6 +234,7 @@ struct Pending {
     painted: bool,
     presentation: StartupPresentation,
     cloak: Option<native::StartupWindowCloak>,
+    smoke_activation_guard: Option<bool>,
     placed_restore: Option<(f32, f32, f32, f32)>,
     created: Instant,
     shell_ms: u64,
@@ -320,19 +321,18 @@ impl StartupApp {
         let palette = system_commands::theme_palette(&theme);
         ctx.set_theme(palette.egui_theme());
         ctx.set_visuals(system_commands::palette_visuals(&palette));
+        let mut smoke_activation_guard =
+            (options.smoke_seconds.is_some() && !options.smoke_taskbar).then_some(false);
         // Style the hidden native window before eframe reveals the loading frame.
         if let Some(hwnd) = hwnd {
             // Off-screen QA windows must never activate another desktop
             // session's foreground. winit's initial active=false does not
             // cover the later native show operation on Windows.
             // This is intentionally limited to non-taskbar smoke runs.
-            if options.smoke_seconds.is_some() && !options.smoke_taskbar {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
-                };
-                unsafe {
-                    let style = GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE);
-                    SetWindowLongPtrW(hwnd as _, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
+            if smoke_activation_guard.is_some() {
+                match ndr::shell_menu::install_smoke_no_activate(hwnd) {
+                    Ok(()) => smoke_activation_guard = Some(true),
+                    Err(error) => log::warn!("Smoke activation guard unavailable: {error}"),
                 }
             }
             // egui-winit sets ICON_SMALL from the viewport PNG, but not
@@ -387,6 +387,7 @@ impl StartupApp {
                 painted: false,
                 presentation: StartupPresentation::default(),
                 cloak,
+                smoke_activation_guard,
                 placed_restore: None,
                 created,
                 shell_ms: 0,
@@ -483,7 +484,8 @@ impl eframe::App for StartupApp {
                     app.window_maximized = Some(true);
                 }
                 app.smoke_startup = serde_json::json!({"shellSubmittedMs":pending.shell_ms,
-                    "workerPrepareMs":prepare_ms,"handoffMs":pending.created.elapsed().as_millis() as u64});
+                    "workerPrepareMs":prepare_ms,"handoffMs":pending.created.elapsed().as_millis() as u64,
+                    "noActivateGuard":pending.smoke_activation_guard});
                 app.update(ctx, frame);
                 self.phase = StartupPhase::Ready(app);
             }
@@ -527,6 +529,77 @@ mod tests {
         assert_eq!(fallback.next(1, true), PresentationStep::Maximize);
         assert_eq!(fallback.next(2, true), PresentationStep::Paint);
         assert_eq!(fallback.next(3, true), PresentationStep::Reveal);
+    }
+
+    #[test]
+    fn smoke_activation_guard_survives_native_style_and_position_changes() {
+        use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging as wm};
+        struct Owned(HWND);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                unsafe {
+                    wm::DestroyWindow(self.0);
+                }
+            }
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let make = || {
+            Owned(unsafe {
+                wm::CreateWindowExW(
+                    wm::WS_EX_TOOLWINDOW,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    wm::WS_OVERLAPPEDWINDOW,
+                    -30000,
+                    -30000,
+                    320,
+                    240,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            })
+        };
+        let guarded = make();
+        let plain = make();
+        assert!(!guarded.0.is_null() && !plain.0.is_null());
+        ndr::shell_menu::install_smoke_no_activate(guarded.0 as isize).unwrap();
+        // Model winit's full replacement of the extended style, not just
+        // a request to toggle the NOACTIVATE bit. Other bits must survive.
+        let replacement = (wm::WS_EX_TOOLWINDOW | wm::WS_EX_ACCEPTFILES) as isize;
+        for window in [&guarded, &plain] {
+            unsafe {
+                wm::SetWindowLongPtrW(window.0, wm::GWL_EXSTYLE, replacement);
+            }
+        }
+        let guarded_style = unsafe { wm::GetWindowLongPtrW(guarded.0, wm::GWL_EXSTYLE) };
+        let plain_style = unsafe { wm::GetWindowLongPtrW(plain.0, wm::GWL_EXSTYLE) };
+        assert_eq!(guarded_style & replacement, replacement);
+        assert_ne!(guarded_style & wm::WS_EX_NOACTIVATE as isize, 0);
+        assert_eq!(plain_style & wm::WS_EX_NOACTIVATE as isize, 0);
+        let mut position = wm::WINDOWPOS {
+            hwnd: guarded.0,
+            flags: wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER,
+            ..Default::default()
+        };
+        let original = position.flags;
+        unsafe {
+            wm::SendMessageW(
+                guarded.0,
+                wm::WM_WINDOWPOSCHANGING,
+                0,
+                (&mut position as *mut wm::WINDOWPOS) as isize,
+            );
+        }
+        assert_eq!(position.flags & original, original);
+        assert_ne!(position.flags & wm::SWP_NOACTIVATE, 0);
+        assert_eq!(
+            unsafe { wm::SendMessageW(guarded.0, wm::WM_MOUSEACTIVATE, 0, 0) },
+            wm::MA_NOACTIVATE as isize
+        );
+        // Hidden fixture windows never receive genuine activation.
+        assert!(!ndr::shell_menu::smoke_foreground_seen(guarded.0 as isize));
     }
 
     #[test]

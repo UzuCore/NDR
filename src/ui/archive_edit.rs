@@ -8,12 +8,94 @@ use ndr::names;
 /// Archive to modify: (first volume file, inner path "folder/" or "", known password).
 pub(super) type EditableArchive = (PathBuf, String, Option<String>);
 
+/// A clipboard snapshot owns only a directory it created exclusively.
+/// Windows clock resolution and concurrent jobs cannot be used as
+/// proof that a time-derived name is unique.
+fn create_clipboard_stage(
+    parent: &Path,
+    nonce: u128,
+    serial: &std::sync::atomic::AtomicU64,
+) -> std::io::Result<PathBuf> {
+    loop {
+        let id = serial.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("ndr-clipboard-{}-{nonce}-{id}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// A skipped child means the selected parent folder must remain in the source.
 /// Conversely, skipping a destination folder keeps all selected items below it.
 fn skipped_path_intersects(skipped: &[PathBuf], target: &Path) -> bool {
     skipped.iter().any(|path| {
         ndr::fsops::same_or_inside(path, target) || ndr::fsops::same_or_inside(target, path)
     })
+}
+
+#[test]
+fn clipboard_stages_are_exclusive_even_with_identical_clock_values() {
+    use std::sync::atomic::AtomicU64;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "ndr-clipboard-stage-test-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let serial = AtomicU64::new(0);
+    let occupied = root.join(format!("ndr-clipboard-{}-{nonce}-0", std::process::id()));
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("sentinel"), b"unowned").unwrap();
+    let occupied_file = root.join(format!("ndr-clipboard-{}-{nonce}-1", std::process::id()));
+    std::fs::write(&occupied_file, b"unowned file").unwrap();
+    let allocated = std::thread::scope(|scope| {
+        let jobs = (0..32u8)
+            .map(|i| {
+                let root = &root;
+                let serial = &serial;
+                scope.spawn(move || {
+                    let stage = create_clipboard_stage(root, nonce, serial).unwrap();
+                    std::fs::write(stage.join("a.txt"), [i]).unwrap();
+                    (stage, i)
+                })
+            })
+            .collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        allocated
+            .iter()
+            .map(|(p, _)| p)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        32
+    );
+    for (path, i) in &allocated {
+        assert_eq!(std::fs::read(path.join("a.txt")).unwrap(), [*i]);
+    }
+    std::fs::remove_dir_all(&allocated[0].0).unwrap();
+    for (path, i) in &allocated[1..] {
+        assert_eq!(std::fs::read(path.join("a.txt")).unwrap(), [*i]);
+    }
+    assert_eq!(
+        std::fs::read(occupied.join("sentinel")).unwrap(),
+        b"unowned"
+    );
+    assert_eq!(std::fs::read(occupied_file).unwrap(), b"unowned file");
 }
 
 /// Only record OverwriteNewer as skipped when the archive extractor actually
@@ -94,13 +176,6 @@ impl App {
             return;
         }
         let sequence_before = native::clipboard_sequence_number();
-        let stage = std::env::temp_dir().join(format!(
-            "ndr-clipboard-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
         let tx = self.async_tx.clone();
         let password = (!location.password.is_empty()).then(|| location.password.clone());
         let title = if moving {
@@ -111,7 +186,13 @@ impl App {
                 .text("NDR.OP_ARCHIVE_COPY_FROM_ARCHIVE", "Copy from archive")
         };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
-            std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+            static STAGE_SERIAL: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let stage = create_clipboard_stage(&std::env::temp_dir(), nonce, &STAGE_SERIAL)
+                .map_err(|e| e.to_string())?;
             let prepared = (|| {
                 // An empty staging directory should never ask to overwrite a
                 // file. Treat duplicate archive entries as a failure instead.
