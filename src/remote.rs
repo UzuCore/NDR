@@ -3791,6 +3791,9 @@ impl Client {
         let mut metadata_warning = None;
         let mut transferred = 0u64;
         let mut sftp_broken = false;
+        // A failed exclusive open is not ownership of the remote name.
+        // Never unlink a pre-existing object after an open collision.
+        let mut owns_sftp_temporary = false;
         let result = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 let mut data = ftp.data("STOR", &temporary, cancel)?;
@@ -3832,6 +3835,7 @@ impl Client {
                             OpenType::File,
                         )
                     })?;
+                owns_sftp_temporary = true;
                 let copied = with_sftp_data_cancel(
                     output,
                     session,
@@ -3902,27 +3906,58 @@ impl Client {
                     "{error}; temporary remote file may remain: {temporary}"
                 ));
             }
+            if !owns_sftp_temporary {
+                // No successful exclusive open. Even if the server
+                // created something before reporting failure, its
+                // ownership is unknown; leave that name untouched.
+                return Err(format!(
+                    "{error}; temporary remote file was not exclusively opened: {temporary}"
+                ));
+            }
             let cleanup = self.delete(&temporary, false);
             return Err(match cleanup {
                 Ok(()) => error,
                 Err(e) => format!("{error}; cleanup failed for {temporary}: {e}"),
             });
         }
-        if let Err(error) = check_cancel(cancel) {
-            let cleanup = self.delete(&temporary, false);
-            return Err(match cleanup {
-                Ok(()) => error,
-                Err(e) => format!("{error}; cleanup failed for {temporary}: {e}"),
+        // Destination admission is read-only. It must remain cancellable
+        // even after all temporary payload bytes have been verified.
+        // The first rename below is the transaction boundary.
+        let admission = check_cancel(cancel)
+            .and_then(|_| self.upload_destination_exists(remote, cancel, &mut sftp_broken))
+            .and_then(|exists| {
+                check_cancel(cancel)?;
+                Ok(exists)
             });
-        }
-        let result = self.commit_upload(&temporary, remote);
+        let exists = match admission {
+            Ok(exists) => exists,
+            Err(error) => {
+                if sftp_broken {
+                    self.invalidate();
+                    return Err(format!(
+                        "{error}; temporary remote file may remain: {temporary}"
+                    ));
+                }
+                let cleanup = self.delete(&temporary, false);
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(e) => format!("{error}; cleanup failed for {temporary}: {e}"),
+                });
+            }
+        };
+        let result = self.commit_upload(&temporary, remote, exists);
         if result.is_err() {
             let _ = self.delete(&temporary, false);
         }
         result.map(|_| transferred)
     }
 
-    fn commit_upload(&mut self, temporary: &str, remote: &str) -> Result<(), String> {
+    fn upload_destination_exists(
+        &mut self,
+        remote: &str,
+        cancel: &AtomicBool,
+        broken: &mut bool,
+    ) -> Result<bool, String> {
         let exists = match self.backend()? {
             Backend::Ftp(ftp) => match ftp.stream.size(remote) {
                 Ok(_) => true,
@@ -3933,17 +3968,30 @@ impl Client {
                 }
                 Err(e) => return Err(err(e)),
             },
-            Backend::Sftp { sftp, .. } => match sftp.lstat(sftp_path(remote)?) {
-                Ok(stat) => {
-                    if stat.is_dir() {
-                        return Err("Upload destination is a directory".into());
+            Backend::Sftp {
+                sftp,
+                session,
+                transport,
+            } => {
+                let path = sftp_path(remote)?;
+                match sftp_request_cancel_typed(session, transport, cancel, broken, || {
+                    sftp.lstat(path)
+                })? {
+                    Ok(stat) => {
+                        if stat.is_dir() {
+                            return Err("Upload destination is a directory".into());
+                        }
+                        true
                     }
-                    true
+                    Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(2 | 10)) => false,
+                    Err(e) => return Err(err(e)),
                 }
-                Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(2 | 10)) => false,
-                Err(e) => return Err(err(e)),
-            },
+            }
         };
+        Ok(exists)
+    }
+
+    fn commit_upload(&mut self, temporary: &str, remote: &str, exists: bool) -> Result<(), String> {
         if !exists {
             return self.rename(temporary, remote);
         }
@@ -5204,6 +5252,8 @@ else:
             except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         def lstat(self,p):
             try:
+                if os.path.basename(p) == 'commit-destination.bin' and os.path.exists(os.path.join(root,'inject-commit-stat-stall')):
+                    open(os.path.join(root,'commit-stat-started'),'wb').close(); time.sleep(2.5)
                 if os.path.basename(p) == 'stalled-stat.bin':
                     open(os.path.join(root,'stall-stat-started'),'wb').close(); time.sleep(2.5)
                 attr = SFTPAttributes.from_stat(os.lstat(self.path(p)))
@@ -5224,6 +5274,11 @@ else:
             except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         def open(self,p,flags,attr):
             try:
+                marker=os.path.join(root,'inject-upload-name-collision')
+                if flags & os.O_EXCL and os.path.basename(p).startswith('.ndr-transfer-') and os.path.exists(marker):
+                    os.unlink(marker)
+                    with open(self.path(p),'xb') as f: f.write(b'pre-existing remote object')
+                    with open(os.path.join(root,'upload-name-collision-path'),'w') as f: f.write(p)
                 if os.path.basename(p) == 'stalled-open.bin' or (flags & os.O_WRONLY and os.path.exists(os.path.join(root,'inject-open-stall'))):
                     open(os.path.join(root,'stall-open-started'),'wb').close(); time.sleep(2.5)
                 if os.path.basename(p) == 'virtual-link': open(os.path.join(root,'link-followed'),'wb').close()
@@ -5253,6 +5308,10 @@ else:
                 marker=os.path.join(root,'inject-rename-failure')
                 if os.path.basename(b) == 'remote-tree' and os.path.exists(marker):
                     os.unlink(marker); return paramiko.SFTP_FAILURE
+                if os.path.basename(a) == 'commit-destination.bin' and os.path.exists(os.path.join(root,'inject-commit-rename-stall')):
+                    open(os.path.join(root,'commit-rename-started'),'wb').close(); time.sleep(0.4)
+                if os.path.basename(b) == 'commit-destination.bin' and os.path.exists(os.path.join(root,'inject-commit-replace-failure')):
+                    os.unlink(os.path.join(root,'inject-commit-replace-failure')); return paramiko.SFTP_FAILURE
                 if os.path.exists(self.path(b)): return paramiko.SFTP_FAILURE
                 os.rename(self.path(a),self.path(b)); return SFTP_OK
             except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
@@ -5898,6 +5957,168 @@ else:
                 client.close().unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "owned localhost SFTP with an exclusive temporary-name collision"]
+    fn owned_sftp_upload_collision_preserves_unowned_object() {
+        let fixture = Fixture::start("sftp");
+        let mut config = fixture.config("sftp");
+        config.fingerprint = fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+        let source = fixture.root.join("source.bin");
+        let destination = fixture.root.join("upload.bin");
+        let payload = vec![0x5a; 65536];
+        fs::write(&source, &payload).unwrap();
+        fs::write(&destination, b"previous committed bytes").unwrap();
+        fs::write(fixture.root.join("inject-upload-name-collision"), b"1").unwrap();
+        let mut client = Client::connect(&config).unwrap();
+        let cancel = AtomicBool::new(false);
+        let error = client.upload(&source, "/upload.bin", &cancel).unwrap_err();
+        let retained = fs::read_to_string(fixture.root.join("upload-name-collision-path")).unwrap();
+        assert!(retained.starts_with("/.ndr-transfer-") && !retained[1..].contains('/'));
+        assert!(
+            error.contains("temporary remote file was not exclusively opened:")
+                && error.ends_with(&retained),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(fixture.root.join(&retained[1..])).unwrap(),
+            b"pre-existing remote object"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"previous committed bytes");
+        assert!(client.backend.is_some());
+        client.upload(&source, "/upload.bin", &cancel).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), payload);
+        assert_eq!(
+            fs::read(fixture.root.join(&retained[1..])).unwrap(),
+            b"pre-existing remote object"
+        );
+        client.close().unwrap();
+        println!("SFTP_EXCLUSIVE_NAME_COLLISION preserved=true retry=verified");
+    }
+
+    #[test]
+    #[ignore = "owned localhost SFTP; cancel before commit, preserve commit and rollback after rename"]
+    fn owned_sftp_commit_boundary_cancellation() {
+        let fixture = Fixture::start("sftp");
+        let mut config = fixture.config("sftp");
+        config.fingerprint = fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+        let payload: Vec<u8> = (0..262144u32).map(|i| (i % 251) as u8).collect();
+        let source = fixture.root.join("source.bin");
+        let destination = fixture.root.join("commit-destination.bin");
+        let downloaded = fixture.root.join("downloaded.bin");
+        fs::write(&source, &payload).unwrap();
+        let previous = b"previous committed bytes";
+        let remote = "/commit-destination.bin";
+        let mut independent = Client::connect(&config).unwrap();
+        for exists in [true, false] {
+            if exists {
+                fs::write(&destination, previous).unwrap();
+            } else {
+                fs::remove_file(&destination).unwrap();
+            }
+            let mut client = Client::connect(&config).unwrap();
+            let inject = fixture.root.join("inject-commit-stat-stall");
+            let signal = fixture.root.join("commit-stat-started");
+            fs::write(&inject, b"1").unwrap();
+            let cancel = AtomicBool::new(false);
+            let at = std::sync::Mutex::new(None);
+            let error = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !signal.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    *at.lock().unwrap() = Some(Instant::now());
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                client.upload(&source, remote, &cancel)
+            })
+            .unwrap_err();
+            let elapsed = at.lock().unwrap().unwrap().elapsed();
+            assert!(signal.exists(), "destination lstat was not reached");
+            assert!(error.contains("cancelled"), "{error}");
+            assert!(elapsed < Duration::from_millis(1000), "{elapsed:?}");
+            assert!(client.backend.is_none());
+            if exists {
+                assert_eq!(fs::read(&destination).unwrap(), previous);
+            } else {
+                assert!(!destination.exists());
+            }
+            let retained = error
+                .split_once("temporary remote file may remain: ")
+                .unwrap()
+                .1;
+            assert!(retained.starts_with('/') && !retained[1..].contains('/'));
+            assert_eq!(
+                fs::read(fixture.root.join(&retained[1..])).unwrap(),
+                payload
+            );
+            fs::remove_file(&inject).unwrap();
+            fs::remove_file(&signal).unwrap();
+            independent
+                .download("/source.bin", &downloaded, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(fs::read(&downloaded).unwrap(), payload);
+            independent.delete(retained, false).unwrap();
+            let mut retry = Client::connect(&config).unwrap();
+            retry
+                .upload(&source, remote, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), payload);
+            retry.close().unwrap();
+            println!(
+                "SFTP_COMMIT_ADMISSION_CANCEL exists={exists} ms={:.3}",
+                elapsed.as_secs_f64() * 1000.
+            );
+        }
+        for fail_replace in [false, true] {
+            fs::write(&destination, previous).unwrap();
+            let mut client = Client::connect(&config).unwrap();
+            let inject = fixture.root.join("inject-commit-rename-stall");
+            let signal = fixture.root.join("commit-rename-started");
+            fs::write(&inject, b"1").unwrap();
+            if fail_replace {
+                fs::write(fixture.root.join("inject-commit-replace-failure"), b"1").unwrap();
+            }
+            let cancel = AtomicBool::new(false);
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !signal.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                client.upload(&source, remote, &cancel)
+            });
+            assert!(signal.exists());
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(client.backend.is_some());
+            if fail_replace {
+                assert!(result.is_err());
+                assert_eq!(fs::read(&destination).unwrap(), previous);
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&destination).unwrap(), payload);
+            }
+            fs::remove_file(&inject).unwrap();
+            fs::remove_file(&signal).unwrap();
+            assert_eq!(
+                fs::read_dir(&fixture.root)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".ndr-transfer-"))
+                    .count(),
+                0
+            );
+            client.close().unwrap();
+            println!("SFTP_COMMIT_BOUNDARY fail_replace={fail_replace} verified=true");
+        }
+        independent.close().unwrap();
     }
 
     #[test]
