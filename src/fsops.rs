@@ -4338,7 +4338,7 @@ fn open_resume_target(path: &Path) -> Result<(File, fs::Permissions), String> {
 /// Acquire DELETE on the same source handle used for copying. If a
 /// competing reader or filesystem denies it, copy without deleting the
 /// source rather than later deleting an unverified path.
-fn open_transfer_source(
+pub(crate) fn open_transfer_source(
     path: &Path,
     bytes: u64,
     moving: bool,
@@ -4385,7 +4385,7 @@ fn open_transfer_source(
     Ok((open_read_sequential(path, bytes)?, Ok(())))
 }
 
-fn finish_transfer_source(
+pub(crate) fn finish_transfer_source(
     file: File,
     source: &Path,
     delete_right: Result<(), String>,

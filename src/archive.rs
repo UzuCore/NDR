@@ -1511,6 +1511,129 @@ fn batch8521_native_archive_copy_cancels_in_callback_and_retains_readonly_source
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Receipts are collected only for move-into-archive operations. An
+/// archive publication may take arbitrarily long after a file was copied.
+/// Never recursively delete a live source tree on the strength of that
+/// earlier copy. Verify the actual copied objects again after publication.
+type MoveIdentity = (u32, u64, u64);
+
+struct MoveReceipt {
+    source: PathBuf,
+    identity: Option<MoveIdentity>,
+    file: Option<(PathBuf, u64, Option<std::time::SystemTime>)>,
+}
+
+fn move_identity(file: &fs::File) -> Option<MoveIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    (index != 0).then_some((info.dwVolumeSerialNumber, index, created))
+}
+
+fn record_move_directory(source: &Path, receipts: &mut Option<Vec<MoveReceipt>>) {
+    if let Some(receipts) = receipts {
+        receipts.push(MoveReceipt {
+            source: source.to_owned(),
+            identity: crate::native::folder_size_identity(source).filter(|(_, id, _)| *id != 0),
+            file: None,
+        });
+    }
+}
+
+/// After a successful archive commit, delete only the exact, unchanged
+/// file represented by the snapshot. Keep a single locked source handle
+/// at a time, and compare bytes as well as identity/length/time so a
+/// same-size edit with restored timestamps cannot be lost.
+fn remove_moved_sources(
+    receipts: Vec<MoveReceipt>,
+    cancel: &AtomicBool,
+    buffers: &mut (Vec<u8>, Vec<u8>),
+) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    for receipt in receipts.into_iter().rev() {
+        check_cancel(cancel)?;
+        let source = &receipt.source;
+        ensure_plain_path(source)?;
+        let changed = || {
+            format!(
+                "Archive committed; source retained because it changed or cannot be verified: {}",
+                source.display()
+            )
+        };
+        let identity = receipt.identity.ok_or_else(changed)?;
+        if let Some((stage, len, modified)) = receipt.file {
+            let (mut input, delete_right) = crate::fsops::open_transfer_source(source, len, true)?;
+            delete_right.as_ref().map_err(Clone::clone)?;
+            let metadata = input.metadata().map_err(|e| e.to_string())?;
+            if move_identity(&input) != Some(identity)
+                || !metadata.is_file()
+                || metadata.len() != len
+                || metadata.modified().ok() != modified
+            {
+                return Err(changed());
+            }
+            let mut snapshot = crate::fsops::open_read(&stage)?;
+            if snapshot.metadata().map_err(|e| e.to_string())?.len() != len {
+                return Err(changed());
+            }
+            let capacity = len.min(1024 * 1024) as usize;
+            let (a, b) = buffers;
+            if a.len() < capacity {
+                a.resize(capacity, 0);
+                b.resize(capacity, 0);
+            }
+            let mut remaining = len;
+            while remaining > 0 {
+                check_cancel(cancel)?;
+                let count = remaining.min(capacity as u64) as usize;
+                input
+                    .read_exact(&mut a[..count])
+                    .map_err(|e| e.to_string())?;
+                snapshot
+                    .read_exact(&mut b[..count])
+                    .map_err(|e| e.to_string())?;
+                if a[..count] != b[..count] {
+                    return Err(changed());
+                }
+                remaining -= count as u64;
+            }
+            check_cancel(cancel)?;
+            crate::fsops::finish_transfer_source(input, source, delete_right)?;
+        } else {
+            // The directory is removed by handle only if it is still the
+            // same directory and empty. Never consume newly added children,
+            // even if they appear after the last metadata check.
+            let directory = fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(source)
+                .map_err(|e| e.to_string())?;
+            let meta = directory.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_dir() || move_identity(&directory) != Some(identity) {
+                return Err(changed());
+            }
+            check_cancel(cancel)?;
+            crate::fsops::finish_transfer_source(directory, source, Ok(()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The snapshot owns its destination and never changes the original.
 /// Depth-first iteration avoids queuing every file/path pair in wide
 /// directories; restore directory metadata immediately after its children.
@@ -1519,6 +1642,16 @@ fn copy_tree(
     target: &Path,
     cancel: &AtomicBool,
     buffer: &mut Vec<u8>,
+) -> Result<(), String> {
+    copy_tree_recorded(source, target, cancel, buffer, &mut None)
+}
+
+fn copy_tree_recorded(
+    source: &Path,
+    target: &Path,
+    cancel: &AtomicBool,
+    buffer: &mut Vec<u8>,
+    receipts: &mut Option<Vec<MoveReceipt>>,
 ) -> Result<(), String> {
     struct Frame {
         target: PathBuf,
@@ -1530,6 +1663,7 @@ fn copy_tree(
         target: &Path,
         cancel: &AtomicBool,
         buffer: &mut Vec<u8>,
+        receipts: &mut Option<Vec<MoveReceipt>>,
     ) -> Result<Option<Frame>, String> {
         use std::io::Write;
         check_cancel(cancel)?;
@@ -1539,6 +1673,7 @@ fn copy_tree(
             return Err("Archive source links are rejected".into());
         }
         if metadata.is_dir() {
+            record_move_directory(source, receipts);
             fs::create_dir(target).map_err(|e| e.to_string())?;
             let children = fs::read_dir(source).map_err(|e| e.to_string())?;
             return Ok(Some(Frame {
@@ -1595,9 +1730,16 @@ fn copy_tree(
         output
             .set_permissions(metadata.permissions())
             .map_err(|e| e.to_string())?;
+        if let Some(receipts) = receipts {
+            receipts.push(MoveReceipt {
+                source: source.to_owned(),
+                identity: move_identity(&input),
+                file: Some((target.to_owned(), metadata.len(), metadata.modified().ok())),
+            });
+        }
         Ok(None)
     }
-    let Some(root) = enter(source, target, cancel, buffer)? else {
+    let Some(root) = enter(source, target, cancel, buffer, receipts)? else {
         return Ok(());
     };
     let mut stack = vec![root];
@@ -1607,7 +1749,7 @@ fn copy_tree(
             let child = child.map_err(|e| e.to_string())?;
             let target = frame.target.join(child.file_name());
             let source = child.path();
-            if let Some(next) = enter(&source, &target, cancel, buffer)? {
+            if let Some(next) = enter(&source, &target, cancel, buffer, receipts)? {
                 if stack.len() >= 256 {
                     return Err("Archive source exceeds supported directory depth".into());
                 }
@@ -2503,9 +2645,20 @@ fn verify_archive_edit_revision(path: &Path, expected: &ArchiveEditRevision) -> 
 }
 
 /// Copies the archive to a staging folder in the same folder, modifies the copy with 7-Zip, then swaps it with the original when done (on failure or cancel the original stays).
+#[cfg(test)]
 fn modify_archive(
     archive: &Path,
     cancel: &AtomicBool,
+    run: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let revision = archive_edit_revision(archive)?;
+    modify_archive_from_revision(archive, cancel, &revision, run)
+}
+
+fn modify_archive_from_revision(
+    archive: &Path,
+    cancel: &AtomicBool,
+    source_revision: &ArchiveEditRevision,
     run: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
@@ -2513,7 +2666,9 @@ fn modify_archive(
         return Err("This archive format cannot be changed in place".into());
     }
     let archive = resolve_archive_path(archive).map_err(|e| e.to_string())?;
-    let source_revision = archive_edit_revision(&archive)?;
+    // Listing and conflict decisions belong to the same archive
+    // revision as the staged mutation, including long conflict prompts.
+    verify_archive_edit_revision(&archive, source_revision)?;
     let parent = archive
         .parent()
         .ok_or("Archive has no folder")?
@@ -2524,7 +2679,7 @@ fn modify_archive(
     let result = (|| {
         let copy = stage.join(&name);
         copy_existing_archive(&archive, &copy, cancel)?;
-        verify_archive_edit_revision(&archive, &source_revision)?;
+        verify_archive_edit_revision(&archive, source_revision)?;
         let mut permissions = fs::metadata(&copy)
             .map_err(|e| e.to_string())?
             .permissions();
@@ -2533,7 +2688,7 @@ fn modify_archive(
         fs::set_permissions(&copy, permissions).map_err(|e| e.to_string())?;
         run(&copy)?;
         check_cancel(cancel)?;
-        verify_archive_edit_revision(&archive, &source_revision)?;
+        verify_archive_edit_revision(&archive, source_revision)?;
         check_cancel(cancel)?;
         fs::rename(&copy, &archive).map_err(|e| e.to_string())
     })();
@@ -2574,6 +2729,7 @@ pub fn delete_entries(
         .iter()
         .map(|k| entry_arg(k))
         .collect::<Result<Vec<_>, _>>()?;
+    let revision = archive_edit_revision(archive)?;
     let (before, _, _, skipped_devices) = list_details(archive, password, cancel)?;
     reject_edit_if_device_entries(&skipped_devices)?;
     let before_index = ExistingArchiveIndex::new(&before);
@@ -2584,7 +2740,7 @@ pub fn delete_entries(
             ));
         }
     }
-    modify_archive(archive, cancel, |copy| {
+    modify_archive_from_revision(archive, cancel, &revision, |copy| {
         let mut command = edit_command("d", copy, password)?;
         command.args(&arguments);
         execute(command, cancel)?;
@@ -2633,6 +2789,7 @@ pub fn rename_entries(
             Ok::<_, String>((from.clone(), to.clone(), from_arg, to_arg))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let revision = archive_edit_revision(archive)?;
     let (entries, _, _, skipped_devices) = list_details(archive, password, cancel)?;
     reject_edit_if_device_entries(&skipped_devices)?;
     let index = ExistingArchiveIndex::new(&entries);
@@ -2665,7 +2822,7 @@ pub fn rename_entries(
             ));
         }
     }
-    modify_archive(archive, cancel, |copy| {
+    modify_archive_from_revision(archive, cancel, &revision, |copy| {
         for (source, target, from_arg, to_arg) in &validated {
             let mut command = edit_command("rn", copy, password)?;
             command.arg(from_arg).arg(to_arg);
@@ -2800,6 +2957,7 @@ fn stage_merged_archive_folder(
     skipped: &mut Vec<PathBuf>,
     removals: &mut Vec<String>,
     copy_buffer: &mut Vec<u8>,
+    receipts: &mut Option<Vec<MoveReceipt>>,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     ensure_plain_path(source)?;
@@ -2810,6 +2968,7 @@ fn stage_merged_archive_folder(
             source.display()
         ));
     }
+    record_move_directory(source, receipts);
     fs::create_dir(target).map_err(|e| e.to_string())?;
     for child in fs::read_dir(source).map_err(|e| e.to_string())? {
         check_cancel(cancel)?;
@@ -2881,9 +3040,10 @@ fn stage_merged_archive_folder(
                 skipped,
                 removals,
                 copy_buffer,
+                receipts,
             )?;
         } else {
-            copy_tree(&child_path, &staged, cancel, copy_buffer)?;
+            copy_tree_recorded(&child_path, &staged, cancel, copy_buffer, receipts)?;
         }
     }
     Ok(())
@@ -2899,6 +3059,31 @@ pub fn add_entries_with(
     cancel: &AtomicBool,
     conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
 ) -> Result<Vec<PathBuf>, String> {
+    add_entries_with_impl(archive, prefix, sources, password, cancel, conflicts, false)
+}
+
+/// Move uses the same archive transaction as copy, but removes only the
+/// exact source objects captured in its successful staging operation.
+pub fn move_entries_with(
+    archive: &Path,
+    prefix: &str,
+    sources: &[PathBuf],
+    password: Option<&str>,
+    cancel: &AtomicBool,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+) -> Result<Vec<PathBuf>, String> {
+    add_entries_with_impl(archive, prefix, sources, password, cancel, conflicts, true)
+}
+
+fn add_entries_with_impl(
+    archive: &Path,
+    prefix: &str,
+    sources: &[PathBuf],
+    password: Option<&str>,
+    cancel: &AtomicBool,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+    moving: bool,
+) -> Result<Vec<PathBuf>, String> {
     if sources.is_empty() {
         return Ok(Vec::new());
     }
@@ -2907,6 +3092,7 @@ pub fn add_entries_with(
         validate_key(prefix)?;
     }
     // Existing items (a folder counts even without a separate folder entry when items below it exist).
+    let revision = archive_edit_revision(archive)?;
     let (existing, _, _, skipped_devices) = list_details(archive, password, cancel)?;
     reject_edit_if_device_entries(&skipped_devices)?;
     let existing = ExistingArchiveIndex::new(&existing);
@@ -2924,6 +3110,7 @@ pub fn add_entries_with(
         let mut removals = Vec::new();
         let mut skipped = Vec::new();
         let mut copy_buffer = Vec::new();
+        let mut moved_roots = Vec::new();
         for source in sources {
             let name = source.file_name().ok_or("Cannot add a filesystem root")?;
             let mut text = name
@@ -2971,6 +3158,7 @@ pub fn add_entries_with(
             if !names.insert(text.to_lowercase()) {
                 return Err("Duplicate archive source names".into());
             }
+            let mut receipts = moving.then(Vec::new);
             if merge_folder {
                 let key = if prefix.is_empty() {
                     text.clone()
@@ -2987,9 +3175,19 @@ pub fn add_entries_with(
                     &mut skipped,
                     &mut removals,
                     &mut copy_buffer,
+                    &mut receipts,
                 )?;
             } else {
-                copy_tree(source, &base.join(&text), cancel, &mut copy_buffer)?;
+                copy_tree_recorded(
+                    source,
+                    &base.join(&text),
+                    cancel,
+                    &mut copy_buffer,
+                    &mut receipts,
+                )?;
+            }
+            if let Some(receipts) = receipts {
+                moved_roots.push((source, receipts));
             }
         }
         if names.is_empty() {
@@ -3005,7 +3203,7 @@ pub fn add_entries_with(
             .iter()
             .map(|k| entry_arg(k))
             .collect::<Result<Vec<_>, _>>()?;
-        modify_archive(archive, cancel, |copy| {
+        modify_archive_from_revision(archive, cancel, &revision, |copy| {
             if !removals.is_empty() {
                 let mut command = edit_command("d", copy, password)?;
                 command.args(&removals);
@@ -3015,6 +3213,24 @@ pub fn add_entries_with(
             command.current_dir(&snapshot_abs).args(&tops);
             execute(command, cancel).map(|_| ())
         })?;
+        // A partial conflict within a selected root keeps that whole
+        // source root, just as before. For complete roots, remove recorded
+        // leaves before their parents without recursing into live additions.
+        if !moved_roots.is_empty() {
+            let mut buffers = (copy_buffer, Vec::new());
+            buffers.1.resize(buffers.0.len(), 0);
+            for (source, receipts) in moved_roots {
+                if skipped.iter().any(|path| {
+                    crate::fsops::same_or_inside(path, source)
+                        || crate::fsops::same_or_inside(source, path)
+                }) {
+                    continue;
+                }
+                remove_moved_sources(receipts, cancel, &mut buffers).map_err(|error| {
+                    format!("Archive committed; source removal incomplete: {error}")
+                })?;
+            }
+        }
         Ok(skipped)
     })();
     let _ = fs::remove_dir_all(&snapshot);
@@ -3044,9 +3260,15 @@ pub fn add_folder(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     validate_key(name)?;
+    if name.contains(['/', '\\']) {
+        return Err(format!("Unsafe archive folder name: {name:?}"));
+    }
     let holder = unique_path(&std::env::temp_dir(), "archive-folder");
-    fs::create_dir_all(holder.join(name)).map_err(|e| e.to_string())?;
-    let result = add_entries(archive, prefix, &[holder.join(name)], password, cancel);
+    fs::create_dir(&holder).map_err(|e| e.to_string())?;
+    let result = (|| {
+        fs::create_dir(holder.join(name)).map_err(|e| e.to_string())?;
+        add_entries(archive, prefix, &[holder.join(name)], password, cancel)
+    })();
     let _ = fs::remove_dir_all(&holder);
     result
 }
@@ -3054,11 +3276,14 @@ pub fn add_folder(
 /// C# GetArchiveFirstVolumePath: .partN.rar -> .part1.rar, .rNN -> .rar, .zNN -> .zip, .aNN -> .arj, .NNN -> .00...1 (only when it exists).
 pub fn first_volume_path(path: &Path) -> PathBuf {
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = full
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let lower = name.to_lowercase();
+    // Only ASCII volume suffixes are recognized. Unicode case folding
+    // changes byte lengths (e.g. Kelvin sign and dotted capital I), so
+    // offsets from a fully folded name cannot index the original name.
+    // Do not synthesize a different native filename from lossy UTF-8.
+    let Some(name) = full.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return full;
+    };
+    let lower = name.to_ascii_lowercase();
     let digits_after = |s: &str, prefix: char| {
         s.len() >= 3 && s.starts_with(prefix) && s[1..].chars().all(|c| c.is_ascii_digit())
     };
@@ -4670,6 +4895,212 @@ mod tests {
     }
     fn batch_process_count() -> usize {
         ARCHIVE_PROCESS_COUNT.with(|n| n.get())
+    }
+
+    #[test]
+    fn first_volume_preserves_unicode_and_native_spelling() {
+        let root = fixture();
+        for stem in [
+            "\u{d55c}\u{212a}",
+            "\u{0130}\u{2699}",
+            "\u{1f600}\u{212a}",
+            "MiXeD",
+        ] {
+            for (first, second) in [
+                (format!("{stem}.part1.rar"), format!("{stem}.PART2.RAR")),
+                (format!("{stem}.zip"), format!("{stem}.Z02")),
+                (format!("{stem}.7z.001"), format!("{stem}.7z.002")),
+            ] {
+                let first = root.join(first);
+                let second = root.join(second);
+                fs::write(&first, b"first").unwrap();
+                fs::write(&second, b"second").unwrap();
+                assert_eq!(first_volume_path(&second), first);
+                assert_eq!(fs::read(&first).unwrap(), b"first");
+                fs::remove_file(&first).unwrap();
+                assert_eq!(first_volume_path(&second), second);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_move_rejects_changed_destination_during_conflict_prompt() {
+        let root = fixture();
+        let cancel = AtomicBool::new(false);
+        let source = root.join("file.bin");
+        fs::write(&source, b"original").unwrap();
+        let archive = root.join("target.zip");
+        create(std::slice::from_ref(&source), &archive, None, &cancel).unwrap();
+        fs::write(&source, b"move source").unwrap();
+        let external = root.join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("file.bin"), b"external edit").unwrap();
+        fs::write(external.join("new.bin"), b"external new file").unwrap();
+        let replacement = root.join("replacement.zip");
+        create(
+            &[external.join("file.bin"), external.join("new.bin")],
+            &replacement,
+            None,
+            &cancel,
+        )
+        .unwrap();
+        let expected = fs::read(&replacement).unwrap();
+        let mut called = false;
+        let error = move_entries_with(
+            &archive,
+            "",
+            std::slice::from_ref(&source),
+            None,
+            &cancel,
+            &mut |_, _| {
+                fs::copy(&replacement, &archive).unwrap();
+                called = true;
+                AddConflict::Merge
+            },
+        )
+        .unwrap_err();
+        assert!(called);
+        assert!(
+            error.contains("Archive source changed during staged edit"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&archive).unwrap(), expected);
+        assert_eq!(fs::read(&source).unwrap(), b"move source");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_move_preserves_late_edits_and_new_children() {
+        for edit in [false, true] {
+            let root = fixture();
+            let cancel = AtomicBool::new(false);
+            let folder = root.join("folder");
+            fs::create_dir(&folder).unwrap();
+            let original = folder.join("original.bin");
+            fs::write(&original, b"before").unwrap();
+            let original_time =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&original).unwrap());
+            let trigger = root.join("trigger.bin");
+            fs::write(&trigger, b"trigger").unwrap();
+            let zip = root.join("target.zip");
+            create(std::slice::from_ref(&trigger), &zip, None, &cancel).unwrap();
+            let mut called = false;
+            let result = move_entries_with(
+                &zip,
+                "",
+                &[folder.clone(), trigger.clone()],
+                None,
+                &cancel,
+                &mut |source, _| {
+                    assert_eq!(source, &trigger);
+                    called = true;
+                    // The first source has already been copied into the
+                    // archive snapshot, but has not yet been published.
+                    fs::write(folder.join("new.bin"), b"not archived").unwrap();
+                    if edit {
+                        fs::write(&original, b"edited").unwrap();
+                        filetime::set_file_mtime(&original, original_time).unwrap();
+                    }
+                    AddConflict::Skip
+                },
+            );
+            assert!(called);
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("Archive committed; source removal incomplete"),
+                "{error}"
+            );
+            assert_eq!(fs::read(folder.join("new.bin")).unwrap(), b"not archived");
+            assert_eq!(fs::read(&trigger).unwrap(), b"trigger");
+            if edit {
+                assert_eq!(fs::read(&original).unwrap(), b"edited");
+            } else {
+                assert!(!original.exists());
+            }
+            let out = root.join("out");
+            extract_entries(
+                &zip,
+                &out,
+                &["folder".into()],
+                None,
+                &cancel,
+                &mut |_, _| ConflictChoice::Overwrite,
+                &mut |_, _| None,
+                &mut |_, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(out.join("folder/original.bin")).unwrap(),
+                b"before"
+            );
+            assert!(!out.join("folder/new.bin").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn archive_move_verified_tree_and_skipped_merge() {
+        let root = fixture();
+        let cancel = AtomicBool::new(false);
+        let seed = root.join("seed");
+        fs::create_dir_all(seed.join("folder")).unwrap();
+        fs::write(seed.join("folder/conflict.txt"), b"archive old").unwrap();
+        let zip = root.join("target.zip");
+        create(&[seed.join("folder")], &zip, None, &cancel).unwrap();
+        let source = root.join("folder");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("conflict.txt"), b"source").unwrap();
+        fs::write(source.join("nested/new.txt"), b"new").unwrap();
+        let skipped = move_entries_with(
+            &zip,
+            "",
+            std::slice::from_ref(&source),
+            None,
+            &cancel,
+            &mut |_, entry| {
+                if entry.is_dir {
+                    AddConflict::Merge
+                } else {
+                    AddConflict::Skip
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(skipped, [source.join("conflict.txt")]);
+        assert_eq!(fs::read(source.join("conflict.txt")).unwrap(), b"source");
+        assert_eq!(fs::read(source.join("nested/new.txt")).unwrap(), b"new");
+        // Rename the entire source root at the next conflict, verifying
+        // that its unchanged nested objects and empty parents are removed.
+        move_entries_with(
+            &zip,
+            "",
+            std::slice::from_ref(&source),
+            None,
+            &cancel,
+            &mut |_, _| AddConflict::Rename("moved".into()),
+        )
+        .unwrap();
+        assert!(!source.exists());
+        let out = root.join("out");
+        extract_entries(
+            &zip,
+            &out,
+            &["moved".into()],
+            None,
+            &cancel,
+            &mut |_, _| ConflictChoice::Overwrite,
+            &mut |_, _| None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(out.join("moved/conflict.txt")).unwrap(), b"source");
+        assert_eq!(fs::read(out.join("moved/nested/new.txt")).unwrap(), b"new");
+        assert_eq!(
+            fs::read(seed.join("folder/conflict.txt")).unwrap(),
+            b"archive old"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -8,23 +8,33 @@ use ndr::names;
 /// Archive to modify: (first volume file, inner path "folder/" or "", known password).
 pub(super) type EditableArchive = (PathBuf, String, Option<String>);
 
-/// A clipboard snapshot owns only a directory it created exclusively.
+/// An archive operation owns only a directory it created exclusively.
 /// Windows clock resolution and concurrent jobs cannot be used as
 /// proof that a time-derived name is unique.
-fn create_clipboard_stage(
+fn create_archive_stage_at(
     parent: &Path,
+    prefix: &str,
     nonce: u128,
     serial: &std::sync::atomic::AtomicU64,
 ) -> std::io::Result<PathBuf> {
     loop {
         let id = serial.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!("ndr-clipboard-{}-{nonce}-{id}", std::process::id()));
+        let path = parent.join(format!("ndr-{prefix}-{}-{nonce}-{id}", std::process::id()));
         match std::fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
+}
+
+fn create_archive_stage(prefix: &str) -> Result<PathBuf, String> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    create_archive_stage_at(&std::env::temp_dir(), prefix, nonce, &SERIAL)
+        .map_err(|e| e.to_string())
 }
 
 /// A skipped child means the selected parent folder must remain in the source.
@@ -66,7 +76,7 @@ fn clipboard_stages_are_exclusive_even_with_identical_clock_values() {
                 let root = &root;
                 let serial = &serial;
                 scope.spawn(move || {
-                    let stage = create_clipboard_stage(root, nonce, serial).unwrap();
+                    let stage = create_archive_stage_at(root, "clipboard", nonce, serial).unwrap();
                     std::fs::write(stage.join("a.txt"), [i]).unwrap();
                     (stage, i)
                 })
@@ -186,13 +196,7 @@ impl App {
                 .text("NDR.OP_ARCHIVE_COPY_FROM_ARCHIVE", "Copy from archive")
         };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
-            static STAGE_SERIAL: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let stage = create_clipboard_stage(&std::env::temp_dir(), nonce, &STAGE_SERIAL)
-                .map_err(|e| e.to_string())?;
+            let stage = create_archive_stage("clipboard")?;
             let prepared = (|| {
                 // An empty staging directory should never ask to overwrite a
                 // file. Treat duplicate archive entries as a failure instead.
@@ -550,17 +554,14 @@ impl App {
                 "Empty file in archive",
             );
             app.archive_edit_task(title, &file.clone(), move |_, cancel| {
-                let holder = std::env::temp_dir().join(format!(
-                    "ndr-empty-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_nanos())
-                ));
-                std::fs::create_dir_all(&holder).map_err(|e| e.to_string())?;
-                let result = std::fs::write(holder.join(&name), b"")
+                let holder = create_archive_stage("empty")?;
+                let result = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(holder.join(&name))
                     .map_err(|e| e.to_string())
-                    .and_then(|()| {
+                    .and_then(|created| {
+                        drop(created);
                         ndr::archive::add_entries(
                             &file,
                             &prefix,
@@ -623,7 +624,12 @@ impl App {
             let mut conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry| {
                 ask_add_conflict(events, cancel, &file, source, entry)
             };
-            let skipped = ndr::archive::add_entries_with(
+            let transfer = if moving {
+                ndr::archive::move_entries_with
+            } else {
+                ndr::archive::add_entries_with
+            };
+            transfer(
                 &file,
                 &prefix,
                 &sources,
@@ -631,20 +637,6 @@ impl App {
                 cancel,
                 &mut conflicts,
             )?;
-            if moving {
-                // Sources skipped at a name conflict are kept.
-                for source in sources
-                    .iter()
-                    .filter(|s| !skipped_path_intersects(&skipped, s))
-                {
-                    let removed = if source.is_dir() {
-                        std::fs::remove_dir_all(source)
-                    } else {
-                        std::fs::remove_file(source)
-                    };
-                    removed.map_err(|e| format!("{}: {e}", source.display()))?;
-                }
-            }
             Ok(())
         });
     }
@@ -717,14 +709,7 @@ impl App {
             let name_of = |k: &String| k.rsplit('/').next().unwrap_or(k).to_owned();
             let kept: Vec<String> = match &into {
                 Some((target_file, target_prefix, target_password)) => {
-                    let stage = std::env::temp_dir().join(format!(
-                        "ndr-archive-move-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_nanos())
-                    ));
-                    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+                    let stage = create_archive_stage("archive-move")?;
                     let result = (|| {
                         ndr::archive::extract_entries(
                             &file,
@@ -736,12 +721,17 @@ impl App {
                             &mut passwords,
                             &mut |_, _, _| {},
                         )?;
-                        // Chosen items are extracted by name only, without their parent path.
-                        let extracted: Vec<PathBuf> = keys
-                            .iter()
-                            .map(|k| stage.join(name_of(k)))
-                            .filter(|p| p.exists())
-                            .collect();
+                        // Every selected root must exist in our empty stage.
+                        // Never silently omit a root before a move can delete
+                        // its original archive entry.
+                        let extracted: Vec<PathBuf> =
+                            keys.iter().map(|k| stage.join(name_of(k))).collect();
+                        if let Some(missing) = extracted.iter().find(|p| !p.exists()) {
+                            return Err(format!(
+                                "Archive transfer entry was not extracted: {}",
+                                missing.display()
+                            ));
+                        }
                         let mut add_conflicts =
                             |source: &Path, entry: &ndr::archive::ArchiveEntry| {
                                 ask_add_conflict(events, cancel, target_file, source, entry)
