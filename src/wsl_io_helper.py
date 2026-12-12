@@ -68,10 +68,12 @@ def verify(chain):
 
 
 def mount_id(fd):
-    with open('/proc/self/fdinfo/%d' % fd, 'r', encoding='ascii') as info:
+    # fdinfo is an ASCII kernel interface. Keep it in bytes; no text
+    # decoder is needed for the mount ID of each visited directory.
+    with open('/proc/self/fdinfo/%d' % fd, 'rb') as info:
         for line in info:
-            if line.startswith('mnt_id:'):
-                return int(line.split(':', 1)[1])
+            if line.startswith(b'mnt_id:'):
+                return int(line.split(b':', 1)[1])
     raise Decline('No mount identity')
 
 
@@ -338,12 +340,15 @@ def clear_stage(fd):
             os.unlink(name, dir_fd=fd)
 
 
-def count_entry(parent, name, chain, mount, depth):
+def count_entry(parent, name, chain, mount, depth, listed=None):
     global files, folders, size
     if depth > 256:
         raise OSError('Directory nesting exceeds 256')
     verify(chain)
-    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    # The caller's no-follow DirEntry stat came from this same opened
+    # directory. Retain the full ancestry check, no-follow open, mount
+    # check and final signature check rather than repeating that stat.
+    info = listed if listed is not None else os.stat(name, dir_fd=parent, follow_symlinks=False)
     if stat.S_ISDIR(info.st_mode):
         fd = open_dir(parent, name, info, mount)
         try:
@@ -357,7 +362,7 @@ def count_entry(parent, name, chain, mount, depth):
                     check()
                     child_info = child.stat(follow_symlinks=False)
                     if stat.S_ISDIR(child_info.st_mode):
-                        count_entry(fd, child.name, inside, mount, depth + 1)
+                        count_entry(fd, child.name, inside, mount, depth + 1, child_info)
                     elif stat.S_ISREG(child_info.st_mode):
                         if depth + 1 > 256:
                             raise OSError('Directory nesting exceeds 256')

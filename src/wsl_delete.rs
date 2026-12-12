@@ -476,6 +476,102 @@ fn run_helper(
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires explicitly owned Ubuntu WSL I/O fixture"]
+    fn owned_wsl_nested_directory_size_contract() {
+        let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("owned fixture"));
+        assert_eq!(
+            root.parent(),
+            Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+        );
+        let name = root.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("ndr-wsl-io-qa-")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+            "ndr-wsl-io-owned-qa"
+        );
+        let id = format!(
+            "size-tree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let linux = format!("/tmp/{name}");
+        let python = |script: &str| {
+            let result = Command::new("wsl.exe")
+                .args([
+                    "--distribution",
+                    "Ubuntu",
+                    "--exec",
+                    "/usr/bin/python3",
+                    "-I",
+                    "-S",
+                    "-c",
+                    script,
+                    &linux,
+                    &id,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        python(
+            r#"import pathlib,os,sys
+r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
+p=r/sys.argv[2];p.mkdir();s=p/'tree';s.mkdir();(p/'outside').write_bytes(b'unchanged')
+for i in range(100):
+ d=s/('dir-%03d'%i);d.mkdir()
+ for j in range(5):
+  q=d/('nested-%02d'%j);q.mkdir();(q/'Case').write_bytes(b'A'*31);(q/'case').write_bytes(b'B'*17)
+os.link(s/'dir-000'/'nested-00'/'Case',s/'linked')
+os.symlink(p/'outside',s/'link');os.mkfifo(s/'fifo')"#,
+        );
+        let tree = root.join(&id).join("tree");
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let result = try_size(&tree, &cancel)
+            .expect("native WSL helper must be available")
+            .unwrap();
+        assert_eq!(
+            (result.files, result.folders, result.bytes),
+            (1001, 601, 24031)
+        );
+        assert_eq!(result.state, "scanned");
+        assert!(result.warning.is_none());
+        assert!(
+            try_size(&tree, &AtomicBool::new(true))
+                .expect("cancelled native request")
+                .is_err()
+        );
+        println!(
+            "WSL_SIZE_CONTRACT files={} dirs={} bytes={} elapsed_ms={:.3}",
+            result.files,
+            result.folders,
+            result.bytes,
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        python(
+            r#"import pathlib,os,sys,stat
+r=pathlib.Path(sys.argv[1]);assert (r/'.ndr-fixture-owner').read_text()=='ndr-wsl-io-owned-qa'
+p=r/sys.argv[2];s=p/'tree'
+assert (p/'outside').read_bytes()==b'unchanged' and (s/'link').is_symlink() and stat.S_ISFIFO((s/'fifo').lstat().st_mode)
+assert (s/'linked').stat().st_ino==(s/'dir-000'/'nested-00'/'Case').stat().st_ino
+for i in range(100):
+ for j in range(5):
+  q=s/('dir-%03d'%i)/('nested-%02d'%j);assert (q/'Case').read_bytes()==b'A'*31 and (q/'case').read_bytes()==b'B'*17"#,
+        );
+    }
+    #[test]
     fn wsl_delete_request_guards_root_traversal_and_exact_names() {
         assert_eq!(
             parts(Path::new(r"\\wsl.localhost\Ubuntu\tmp\Case File")),
