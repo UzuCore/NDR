@@ -3077,7 +3077,7 @@ impl App {
                         let choice = ask_remote_conflict(&events, &cancel, src, dst, info);
                         // OverwriteNewer can skip an item based on timestamps;
                         // conservatively preserve the source of an entire cut.
-                        if matches!(choice, ConflictChoice::Skip | ConflictChoice::OverwriteNewer | ConflictChoice::Resume | ConflictChoice::Cancel) {
+                        if matches!(choice, ConflictChoice::Skip | ConflictChoice::OverwriteNewer | ConflictChoice::Cancel) {
                             skipped_any = true;
                         }
                         choice
@@ -3107,7 +3107,7 @@ impl App {
                 }
                 if let Some(paste) = paste.filter(|p| p.moving) {
                     if skipped_any || cancel.load(Ordering::Relaxed) {
-                        return Err("Some remote items were skipped, resumed without prefix verification, or canceled. Original cut items were preserved.".into());
+                        return Err("Some remote items were skipped or canceled. Original cut items were preserved.".into());
                     }
                     // For an archive cut, these are the private extracted
                     // roots, never the original archive or CF_HDROP stage.

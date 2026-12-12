@@ -1183,21 +1183,8 @@ pub struct MoveUploadReader {
 
 impl MoveUploadReader {
     pub fn open(path: &Path) -> Result<Self, String> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ,
-        };
-        crate::fsops::ensure_plain_path(path)?;
-        let input = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(path)
-            .map_err(err)?;
+        let input = open_resume_local(path, false)?;
         let meta = input.metadata().map_err(err)?;
-        if !meta.is_file() || crate::fsops::is_reparse(&meta) {
-            return Err("Move upload source must be an ordinary file".into());
-        }
         let identity = crate::fsops::file_object_identity(&input)
             .ok_or("Move upload source identity is unavailable; use Copy instead")?;
         Ok(Self {
@@ -1259,6 +1246,135 @@ impl Read for UploadInput {
             Self::Copy(file) => file.read(buf),
             Self::Move(file) => file.read(buf),
         }
+    }
+}
+
+/// Keep the ordinary local file pinned throughout the resumed transfer.
+fn open_resume_local(path: &Path, writing: bool) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ,
+    };
+    crate::fsops::ensure_plain_path(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writing)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+        .open(path)
+        .map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() || crate::fsops::is_reparse(&meta) {
+        return Err("Resume requires an ordinary local file".into());
+    }
+    Ok(file)
+}
+
+/// Compare the actual existing prefix, leaving both streams at the
+/// first missing byte. No writes happen until every byte matches.
+fn verify_resume_prefix(
+    local: &mut impl Read,
+    remote: &mut impl Read,
+    length: u64,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    check_cancel(cancel)?;
+    let capacity = length.clamp(1, 128 * 1024) as usize;
+    let mut local_bytes = vec![0; capacity];
+    let mut remote_bytes = vec![0; capacity];
+    let mut remaining = length;
+    let mut last_report = None::<Instant>;
+    while remaining != 0 {
+        check_cancel(cancel)?;
+        let count = remaining.min(capacity as u64) as usize;
+        local.read_exact(&mut local_bytes[..count]).map_err(err)?;
+        remote.read_exact(&mut remote_bytes[..count]).map_err(err)?;
+        if local_bytes[..count] != remote_bytes[..count] {
+            return Err("Resume prefix differs; existing partial file was not changed. Choose Overwrite to restart.".into());
+        }
+        remaining -= count as u64;
+        let now = Instant::now();
+        if last_report.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100))
+            || remaining == 0
+        {
+            report(length - remaining);
+            check_cancel(cancel)?;
+            last_report = Some(now);
+        }
+    }
+    check_cancel(cancel)
+}
+
+/// An upload partial must end exactly at the verified offset.
+fn verify_upload_prefix(
+    local: &mut impl Read,
+    remote: &mut impl Read,
+    length: u64,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    verify_resume_prefix(local, remote, length, cancel, report)?;
+    if resume_stream_eof(remote, cancel)? {
+        Ok(())
+    } else {
+        Err("Remote partial file grew during prefix verification; no bytes appended".into())
+    }
+}
+
+fn resume_stream_eof(remote: &mut impl Read, cancel: &AtomicBool) -> Result<bool, String> {
+    let mut extra = [0];
+    loop {
+        check_cancel(cancel)?;
+        match remote.read(&mut extra) {
+            Ok(count) => {
+                check_cancel(cancel)?;
+                return Ok(count == 0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(err(e)),
+        }
+    }
+}
+
+/// Bound writes by the advertised size; restore the previous length
+/// when a clean data stream contradicts its size. Interrupted transfers
+/// retain received partial bytes, which the next resume must verify.
+fn resume_download_stream(
+    remote: &mut impl Read,
+    output: &mut File,
+    offset: u64,
+    size: Option<u64>,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(u64),
+) -> Result<u64, String> {
+    verify_resume_prefix(output, remote, offset, cancel, report)?;
+    if let Some(size) = size {
+        let remaining = size
+            .checked_sub(offset)
+            .ok_or("Local partial file is larger than the remote file")?;
+        let copied = copy_cancel_reporting(
+            &mut (&mut *remote).take(remaining),
+            output,
+            cancel,
+            offset,
+            Some(remaining),
+            report,
+        )?;
+        if copied != remaining || !resume_stream_eof(remote, cancel)? {
+            let message = "Resumed download size did not match remote file";
+            return Err(
+                match output.set_len(offset).and_then(|_| output.sync_all()) {
+                    Ok(()) => format!("{message}; original partial length restored"),
+                    Err(error) => {
+                        format!("{message}; restoring original partial length failed: {error}")
+                    }
+                },
+            );
+        }
+        Ok(copied)
+    } else {
+        copy_cancel_reporting(remote, output, cancel, offset, None, report)
     }
 }
 
@@ -1357,7 +1473,7 @@ impl UploadedSources {
     /// remove directories only when empty. Newly created children survive.
     pub fn remove_after_upload(self, cancel: &AtomicBool) -> Result<(), String> {
         if self.incomplete {
-            return Err("Upload was skipped or resumed without verifying its prefix; original cut items preserved".into());
+            return Err("Upload was skipped or incomplete; original cut items preserved".into());
         }
         let changed = |path: &Path| {
             format!(
@@ -2575,8 +2691,9 @@ impl Client {
                     choice = newer_wins(entry.modified, local_seconds(&meta));
                 }
                 if choice == ConflictChoice::Resume {
-                    // Original FUN_00467f0c (+0x40): receives from the size of the local partial file and appends. Overwrites when resuming is impossible.
-                    if can_resume && meta.len() < entry.size {
+                    // Explicit Resume is never permission to overwrite an
+                    // unrelated, equal-size or oversized partial file.
+                    if can_resume {
                         let count = self.download_resume_reporting(
                             &source,
                             &destination,
@@ -2598,7 +2715,10 @@ impl Client {
                         });
                         continue;
                     }
-                    choice = ConflictChoice::Overwrite;
+                    return Err(
+                        "Resume is unavailable for these items. Choose Overwrite to restart."
+                            .into(),
+                    );
                 }
                 match choice {
                     ConflictChoice::Cancel => return Err("Transfer cancelled".into()),
@@ -2789,15 +2909,11 @@ impl Client {
                 }
                 if choice == ConflictChoice::Resume {
                     // Original FUN_0087c2f0 (Synapse StoreFile Restore) and SFTP PutFile (resume): appends the rest after the remote partial file.
-                    if can_resume && entry.size < meta.len() {
-                        // The server's existing prefix has not been
-                        // compared against the local bytes. Resume remains
-                        // available, but cannot authorize source deletion.
+                    if can_resume {
                         if let Some(proofs) = proofs.as_deref_mut() {
                             proofs.claim_destination(&destination, false)?;
-                            proofs.retain_sources();
                         }
-                        let count = self.upload_resume_reporting(
+                        let count = self.upload_resume_reporting_impl(
                             &source,
                             &destination,
                             cancel,
@@ -2808,6 +2924,7 @@ impl Client {
                                     files,
                                 });
                             },
+                            proofs.as_deref_mut(),
                         )?;
                         bytes = bytes.saturating_add(count);
                         files += 1;
@@ -2818,7 +2935,10 @@ impl Client {
                         });
                         continue;
                     }
-                    choice = ConflictChoice::Overwrite;
+                    return Err(
+                        "Resume is unavailable for these items. Choose Overwrite to restart."
+                            .into(),
+                    );
                 }
                 match choice {
                     ConflictChoice::Cancel => return Err("Transfer cancelled".into()),
@@ -3730,33 +3850,44 @@ impl Client {
     ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
-        let meta = local_regular_metadata(local)?;
-        if !meta.is_file() {
-            return Err("Resume target must be a regular local file".into());
+        if matches!(self.backend, Some(Backend::Ftp(_))) {
+            let entry = self
+                .remote_entry(remote)?
+                .ok_or("Remote resume source does not exist")?;
+            if entry.is_dir || entry.is_symlink {
+                return Err(
+                    "Download source must be a regular file; symbolic links are not followed"
+                        .into(),
+                );
+            }
         }
-        let offset = meta.len();
-        let mut output = OpenOptions::new().append(true).open(local).map_err(err)?;
+        let mut output = open_resume_local(local, true)?;
+        let offset = output.metadata().map_err(err)?.len();
         let mut remote_times = None;
         let mut transferred = 0u64;
         let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 let size = ftp.stream.size(remote).ok().map(|n| n as u64);
+                if size.is_some_and(|size| size < offset) {
+                    return Err("Local partial file is larger than the remote file".into());
+                }
                 match ftp.stream.mtime(remote) {
                     Ok(mtime) => remote_times = Some((mtime, mtime)),
                     Err(FtpError::UnexpectedResponse(_)) => {}
                     Err(error) => return Err(err(error)),
                 }
-                ftp.stream.rest(offset).map_err(err)?;
+                // Compare and continue on one RETR stream, rather than
+                // reopening a potentially changed source after checking it.
+                ftp.stream.rest(0).map_err(err)?;
                 let mut data = ftp.data("RETR", remote, cancel)?;
-                let copied = copy_ftp_download(
-                    &mut data,
-                    &mut output,
-                    cancel,
-                    offset,
-                    size.map(|n| n.saturating_sub(offset)),
-                    report,
-                )?;
+                let copied = with_data_cancel(&mut data, cancel, |stream| {
+                    resume_download_stream(stream, &mut output, offset, size, cancel, report)
+                })
+                .map_err(|error| {
+                    data.abort();
+                    error
+                })?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 ftp.stream.finalize_retr_stream(data).map_err(err)?;
                 if size.is_some_and(|size| size != offset + copied) {
@@ -3768,65 +3899,60 @@ impl Client {
                 sftp,
                 session,
                 transport,
-            } => {
-                (|| {
-                    let path = sftp_path(remote)?;
-                    let stat =
-                        sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
-                            sftp.lstat(path)
-                        })?;
-                    if !stat.is_file() {
-                        return Err("Download source must be a regular file; symbolic links are not followed".into());
-                    }
-                    if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
-                        remote_times = Some((
-                            stat.atime
-                                .and_then(|time| i64::try_from(time).ok())
-                                .unwrap_or(mtime),
-                            mtime,
-                        ));
-                    }
-                    let mut input =
-                        sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
-                            sftp.open(path)
-                        })?;
-                    input.seek(SeekFrom::Start(offset)).map_err(err)?;
-                    let copied = with_sftp_data_cancel(
-                        input,
-                        session,
-                        transport,
-                        cancel,
-                        &mut sftp_broken,
-                        |data| {
-                            copy_cancel_reporting(
-                                data,
-                                &mut output,
-                                cancel,
-                                offset,
-                                stat.size.map(|n| n.saturating_sub(offset)),
-                                report,
-                            )
-                        },
-                    )?;
-                    transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                    if stat.size.is_some_and(|size| size != offset + copied) {
-                        return Err("Resumed download size did not match remote file".into());
-                    }
-                    Ok(())
-                })()
-            }
+            } => (|| {
+                let path = sftp_path(remote)?;
+                let stat =
+                    sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
+                        sftp.lstat(path)
+                    })?;
+                if !stat.is_file() {
+                    return Err(
+                        "Download source must be a regular file; symbolic links are not followed"
+                            .into(),
+                    );
+                }
+                if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
+                    remote_times = Some((
+                        stat.atime
+                            .and_then(|time| i64::try_from(time).ok())
+                            .unwrap_or(mtime),
+                        mtime,
+                    ));
+                }
+                if stat.size.is_some_and(|size| size < offset) {
+                    return Err("Local partial file is larger than the remote file".into());
+                }
+                let input =
+                    sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
+                        sftp.open(path)
+                    })?;
+                let copied = with_sftp_data_cancel(
+                    input,
+                    session,
+                    transport,
+                    cancel,
+                    &mut sftp_broken,
+                    |data| {
+                        resume_download_stream(data, &mut output, offset, stat.size, cancel, report)
+                    },
+                )?;
+                transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
+                if stat.size.is_some_and(|size| size != offset + copied) {
+                    return Err("Resumed download size did not match remote file".into());
+                }
+                Ok(())
+            })(),
         };
         if sftp_broken || (result.is_err() && matches!(self.backend, Some(Backend::Ftp(_)))) {
             self.invalidate();
         }
         result?;
         output.sync_all().map_err(err)?;
-        drop(output);
         if let Some((atime, mtime)) = remote_times
-            && let Err(error) = filetime::set_file_times(
-                local,
-                filetime::FileTime::from_unix_time(atime, 0),
-                filetime::FileTime::from_unix_time(mtime, 0),
+            && let Err(error) = filetime::set_file_handle_times(
+                &output,
+                Some(filetime::FileTime::from_unix_time(atime, 0)),
+                Some(filetime::FileTime::from_unix_time(mtime, 0)),
             )
         {
             self.warnings.push(format!(
@@ -3856,12 +3982,29 @@ impl Client {
         cancel: &AtomicBool,
         report: &mut dyn FnMut(u64),
     ) -> Result<u64, String> {
+        self.upload_resume_reporting_impl(local, remote, cancel, report, None)
+    }
+
+    fn upload_resume_reporting_impl(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
+        report: &mut dyn FnMut(u64),
+        proofs: Option<&mut UploadedSources>,
+    ) -> Result<u64, String> {
         validate_text(remote)?;
         check_cancel(cancel)?;
-        let meta = local_regular_metadata(local)?;
-        if !meta.is_file() {
-            return Err("Upload source must be a regular file".into());
+        let mut input = if proofs.is_some() {
+            UploadInput::Move(MoveUploadReader::open(local)?)
+        } else {
+            UploadInput::Copy(open_resume_local(local, false)?)
+        };
+        let meta = match &input {
+            UploadInput::Copy(file) => file.metadata(),
+            UploadInput::Move(reader) => reader.input.metadata(),
         }
+        .map_err(err)?;
         let mut preparation_broken = false;
         let existing = match self.backend()? {
             Backend::Sftp {
@@ -3875,7 +4018,7 @@ impl Client {
                         Ok(stat) => Ok(Some(RemoteEntry {
                             is_dir: stat.is_dir(),
                             is_symlink: stat.file_type().is_symlink(),
-                            size: stat.size.unwrap_or(0),
+                            size: stat.size.unwrap_or(u64::MAX),
                             ..Default::default()
                         })),
                         Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(2 | 10)) => Ok(None),
@@ -3896,8 +4039,6 @@ impl Client {
         if offset > meta.len() {
             return Err("Remote file is larger than the local file".into());
         }
-        let mut input = File::open(local).map_err(err)?;
-        input.seek(SeekFrom::Start(offset)).map_err(err)?;
         let source_mtime = filetime::FileTime::from_last_modification_time(&meta).unix_seconds();
         let source_atime = filetime::FileTime::from_last_access_time(&meta).unix_seconds();
         let mut metadata_warning = None;
@@ -3905,6 +4046,39 @@ impl Client {
         let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
+                // Read and validate the entire existing remote partial
+                // before issuing a mutating STOR. Finish the RETR reply
+                // before sending any other FTP control command.
+                if ftp.stream.size(remote).map_err(err)? as u64 != offset {
+                    return Err("Remote partial file changed before resume".into());
+                }
+                let before_mtime = match ftp.stream.mtime(remote) {
+                    Ok(time) => Some(time),
+                    Err(FtpError::UnexpectedResponse(_)) => None,
+                    Err(error) => return Err(err(error)),
+                };
+                ftp.stream.rest(0).map_err(err)?;
+                let mut prefix = ftp.data("RETR", remote, cancel)?;
+                with_data_cancel(&mut prefix, cancel, |data| {
+                    verify_upload_prefix(&mut input, data, offset, cancel, report)
+                })
+                .map_err(|error| {
+                    prefix.abort();
+                    error
+                })?;
+                ftp.stream.finalize_retr_stream(prefix).map_err(err)?;
+                check_cancel(cancel)?;
+                if ftp.stream.size(remote).map_err(err)? as u64 != offset
+                    || (before_mtime.is_some()
+                        && ftp.stream.mtime(remote).map_err(err).ok() != before_mtime)
+                {
+                    return Err("Remote partial file changed during prefix verification".into());
+                }
+                check_cancel(cancel)?;
+                if offset == meta.len() {
+                    transferred = offset;
+                    return Ok(());
+                }
                 ftp.stream.rest(offset).map_err(err)?;
                 let mut data = ftp.data("STOR", remote, cancel)?;
                 let copied = copy_ftp_upload(
@@ -3941,11 +4115,15 @@ impl Client {
                 transport,
             } => (|| {
                 let path = sftp_path(remote)?;
-                let mut output =
+                let output =
                     sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
-                        sftp.open_mode(path, OpenFlags::WRITE, 0o600, OpenType::File)
+                        sftp.open_mode(
+                            path,
+                            OpenFlags::READ | OpenFlags::WRITE,
+                            0o600,
+                            OpenType::File,
+                        )
                     })?;
-                output.seek(SeekFrom::Start(offset)).map_err(err)?;
                 let copied = with_sftp_data_cancel(
                     output,
                     session,
@@ -3953,6 +4131,10 @@ impl Client {
                     cancel,
                     &mut sftp_broken,
                     |data| {
+                        // Use one read/write handle from validation to
+                        // append, never reopen the checked path for writing.
+                        verify_upload_prefix(&mut input, data, offset, cancel, report)?;
+                        data.file.seek(SeekFrom::Start(offset)).map_err(err)?;
                         copy_cancel_reporting(
                             &mut input,
                             data,
@@ -4008,7 +4190,11 @@ impl Client {
         if sftp_broken || (result.is_err() && matches!(self.backend, Some(Backend::Ftp(_)))) {
             self.invalidate();
         }
-        result.map(|_| transferred)
+        result?;
+        if let (UploadInput::Move(reader), Some(proofs)) = (input, proofs) {
+            reader.committed(proofs)?;
+        }
+        Ok(transferred)
     }
 
     pub fn download(
@@ -6104,7 +6290,7 @@ else:
             if protocol != "ftps" {
                 fs::write(fixture.root.join("resume-target"), b"BAD").unwrap();
                 let mut proofs = UploadedSources::default();
-                client
+                let error = client
                     .upload_tree_for_move(
                         &b,
                         &remote("resume-target"),
@@ -6116,13 +6302,40 @@ else:
                         &mut |_| {},
                         &mut proofs,
                     )
-                    .unwrap();
+                    .unwrap_err();
+                assert!(
+                    error.contains("Resume prefix differs"),
+                    "{protocol}: {error}"
+                );
                 assert_eq!(
                     fs::read(fixture.root.join("resume-target")).unwrap(),
-                    b"BADond"
+                    b"BAD"
                 );
                 assert!(proofs.remove_after_upload(&cancel).is_err());
                 assert_eq!(fs::read(&b).unwrap(), b"second");
+                // FTP aborts the failed data stream and retires that
+                // transport; a fresh session can safely retry.
+                if client.backend.is_none() {
+                    client = Client::connect(&config).unwrap();
+                }
+                fs::write(fixture.root.join("resume-target"), b"sec").unwrap();
+                let mut proofs = UploadedSources::default();
+                client
+                    .upload_tree_for_move(
+                        &b,
+                        &remote("resume-target"),
+                        &cancel,
+                        &mut |_, _, _| ConflictChoice::Resume,
+                        &mut |_| {},
+                        &mut proofs,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    fs::read(fixture.root.join("resume-target")).unwrap(),
+                    b"second"
+                );
+                proofs.remove_after_upload(&cancel).unwrap();
+                assert!(!b.exists());
             }
             // Existing destination folder: merged subtree proofs must
             // authorize distinct child paths within that same upload only.
@@ -7590,6 +7803,234 @@ else:
             drop(second);
             drop(fixture);
             assert!(!owned_root.exists(), "Owned network fixture cleanup failed");
+        }
+    }
+
+    #[test]
+    fn resume_download_stream_preserves_prefix_on_length_mismatch_and_cancel() {
+        let root = LocalTree(std::env::temp_dir().join(temp_name()));
+        fs::create_dir(&root.0).unwrap();
+        let path = root.0.join("partial");
+        let cancel = AtomicBool::new(false);
+        for payload in [
+            b"prefix-short".as_slice(),
+            b"prefix-longer-than-expected".as_slice(),
+        ] {
+            fs::write(&path, b"prefix").unwrap();
+            let mut output = open_resume_local(&path, true).unwrap();
+            assert!(OpenOptions::new().write(true).open(&path).is_err());
+            assert!(fs::rename(&path, root.0.join("unexpected")).is_err());
+            let error = resume_download_stream(
+                &mut &payload[..],
+                &mut output,
+                6,
+                Some(16),
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("original partial length restored"),
+                "{error}"
+            );
+            drop(output);
+            assert_eq!(fs::read(&path).unwrap(), b"prefix");
+        }
+        let mut output = open_resume_local(&path, true).unwrap();
+        let error = resume_download_stream(
+            &mut &b"prefix-and-more"[..],
+            &mut output,
+            6,
+            Some(15),
+            &cancel,
+            &mut |_| cancel.store(true, Ordering::Relaxed),
+        )
+        .unwrap_err();
+        assert!(error.to_lowercase().contains("cancel"));
+        drop(output);
+        assert_eq!(fs::read(&path).unwrap(), b"prefix");
+    }
+
+    #[test]
+    #[ignore = "owned localhost verified resume; requires Python, pyftpdlib, paramiko, cryptography and pyOpenSSL"]
+    fn owned_verified_resume_prefix_fixture() {
+        use crate::fsops::ConflictChoice;
+        let payload: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(19) % 251) as u8)
+            .collect();
+        let offset = 170_000;
+        let mut wrong = payload[..offset].to_vec();
+        wrong[offset - 1] ^= 1;
+        for (protocol, passive) in [
+            ("ftp", true),
+            ("ftp", false),
+            ("ftps", true),
+            ("ftps", false),
+            ("sftp", true),
+        ] {
+            let fixture = Fixture::start(protocol);
+            let mut config = fixture.config(protocol);
+            config.passive = passive;
+            let tls = if protocol == "ftps" {
+                config.host = "localhost".into();
+                let cert = native_tls::Certificate::from_pem(
+                    &fs::read(fixture.root.join("fixture-cert.pem")).unwrap(),
+                )
+                .unwrap();
+                let mut builder = native_tls::TlsConnector::builder();
+                builder.add_root_certificate(cert);
+                Some(builder.build().unwrap())
+            } else {
+                None
+            };
+            if protocol == "sftp" {
+                config.fingerprint =
+                    fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+            }
+            let connect = || {
+                if let Some(tls) = &tls {
+                    let ftp = Ftp::connect(
+                        &config,
+                        socket(&config.host, config.port).unwrap(),
+                        encoding_rs::UTF_8,
+                        Some(tls.clone()),
+                    )
+                    .unwrap();
+                    Client {
+                        backend: Some(Backend::Ftp(Box::new(ftp))),
+                        warnings: Vec::new(),
+                        browse_config: None,
+                        browse_epoch: 0,
+                        browse_cwd: None,
+                    }
+                } else {
+                    Client::connect(&config).unwrap()
+                }
+            };
+            let mut client = connect();
+            let cancel = AtomicBool::new(false);
+            let src = fixture.root.join("local-source");
+            let dst = fixture.root.join("local-partial");
+            let remote_src = fixture.root.join("remote-source");
+            let remote_dst = fixture.root.join("remote-partial");
+            fs::write(&src, &payload).unwrap();
+            fs::write(&remote_src, &payload).unwrap();
+            let start = Instant::now();
+            for partial in [wrong.as_slice(), &payload[..offset], &payload[..], &[]] {
+                fs::write(&dst, partial).unwrap();
+                fs::write(&remote_dst, partial).unwrap();
+                let mut progress = Vec::new();
+                let result =
+                    client.download_resume_reporting("/remote-source", &dst, &cancel, &mut |n| {
+                        progress.push(n)
+                    });
+                if partial == wrong.as_slice() {
+                    assert!(result.unwrap_err().contains("Resume prefix differs"));
+                    assert_eq!(fs::read(&dst).unwrap(), partial);
+                } else {
+                    assert_eq!(result.unwrap(), payload.len() as u64);
+                    assert_eq!(fs::read(&dst).unwrap(), payload);
+                }
+                assert!(progress.windows(2).all(|v| v[0] <= v[1]));
+                if client.backend.is_none() {
+                    client = connect();
+                }
+                let result = client.upload_resume(&src, "/remote-partial", &cancel);
+                if partial == wrong.as_slice() {
+                    assert!(result.unwrap_err().contains("Resume prefix differs"));
+                    assert_eq!(fs::read(&remote_dst).unwrap(), partial);
+                } else {
+                    result.unwrap();
+                    assert_eq!(fs::read(&remote_dst).unwrap(), payload);
+                }
+                assert_eq!(fs::read(&src).unwrap(), payload);
+                assert_eq!(fs::read(&remote_src).unwrap(), payload);
+                if client.backend.is_none() {
+                    client = connect();
+                }
+            }
+            // Equal-sized but different data and oversized targets must
+            // not silently fall back to overwrite through the tree UI.
+            let mut equal_wrong = payload.clone();
+            equal_wrong[offset] ^= 1;
+            let mut oversized = payload.clone();
+            oversized.push(7);
+            for partial in [&equal_wrong[..], &oversized[..]] {
+                fs::write(&dst, partial).unwrap();
+                fs::write(&remote_dst, partial).unwrap();
+                assert!(
+                    client
+                        .download_tree_with_conflicts(
+                            "/remote-source",
+                            &dst,
+                            &cancel,
+                            &mut |_, _, _| ConflictChoice::Resume,
+                            &mut |_| {}
+                        )
+                        .is_err()
+                );
+                assert_eq!(fs::read(&dst).unwrap(), partial);
+                if client.backend.is_none() {
+                    client = connect();
+                }
+                assert!(
+                    client
+                        .upload_tree_with_conflicts(
+                            &src,
+                            "/remote-partial",
+                            &cancel,
+                            &mut |_, _, _| ConflictChoice::Resume,
+                            &mut |_| {}
+                        )
+                        .is_err()
+                );
+                assert_eq!(fs::read(&remote_dst).unwrap(), partial);
+                if client.backend.is_none() {
+                    client = connect();
+                }
+            }
+            for uploading in [false, true] {
+                fs::write(&dst, &payload[..offset]).unwrap();
+                fs::write(&remote_dst, &payload[..offset]).unwrap();
+                let mut reports = 0;
+                let mut stop = |_| {
+                    reports += 1;
+                    cancel.store(true, Ordering::Relaxed);
+                };
+                let result = if uploading {
+                    client.upload_resume_reporting(&src, "/remote-partial", &cancel, &mut stop)
+                } else {
+                    client.download_resume_reporting("/remote-source", &dst, &cancel, &mut stop)
+                };
+                assert!(result.unwrap_err().to_lowercase().contains("cancel"));
+                assert_eq!(reports, 1);
+                assert_eq!(fs::read(&dst).unwrap(), payload[..offset]);
+                assert_eq!(fs::read(&remote_dst).unwrap(), payload[..offset]);
+                cancel.store(false, Ordering::Relaxed);
+                if client.backend.is_none() {
+                    client = connect();
+                }
+            }
+            let mut proofs = UploadedSources::default();
+            client
+                .upload_tree_for_move(
+                    &src,
+                    "/remote-partial",
+                    &cancel,
+                    &mut |_, _, _| ConflictChoice::Resume,
+                    &mut |_| {},
+                    &mut proofs,
+                )
+                .unwrap();
+            assert_eq!(fs::read(&remote_dst).unwrap(), payload);
+            proofs.remove_after_upload(&cancel).unwrap();
+            assert!(!src.exists());
+            assert_eq!(fs::read(&remote_src).unwrap(), payload);
+            client.close().unwrap();
+            println!(
+                "VERIFIED_RESUME {protocol} passive={passive} elapsed_ms={:.3}",
+                start.elapsed().as_secs_f64() * 1000.
+            );
         }
     }
 
