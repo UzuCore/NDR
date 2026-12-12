@@ -111,6 +111,16 @@ jobs:
           NDR_LAYOUT_QA_DIR: ${{ github.workspace }}\target\locale-layout-ci
         run: cargo test --release --locked --features layout-audit --bin ndr all_locale_dialog_layout_sweep -- --ignored --nocapture --test-threads=1
 
+      - name: Measure million-node folder name index on the optimized Windows runner
+        if: inputs.full_validation
+        shell: pwsh
+        run: |
+          # Keep the existing exact-posting and search-result assertions.
+          # Elapsed time is reported, not used as a hardware-dependent
+          # release gate. Reuse the full-validation library test build.
+          cargo test --release --locked --features layout-audit --lib folder_tree::name_index::tests::million_fixed_gram_ab_benchmark -- --exact --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Compare archive decoder paths on the Windows runner
         if: inputs.archive_benchmark
         run: cargo test --release --locked --lib archive::tests::batch398_archive_decoder_benchmark -- --exact --ignored --nocapture --test-threads=1
