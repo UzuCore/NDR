@@ -3669,18 +3669,15 @@ fn tree_totals_before(
 /// uses its original fresh protection checks. Preserve legacy path matching
 /// including WSL spelling aliases, Unicode case folding, and boundaries.
 struct ProgressSkipRoots<'a> {
+    roots: &'a [PathBuf],
     absolute: std::collections::HashSet<String>,
     ordinary: std::collections::HashSet<String>,
     wsl: std::collections::HashSet<String>,
     relative: Vec<&'a Path>,
+    mapped: Vec<&'a Path>,
 }
 fn progress_path_key(path: &Path) -> String {
-    std::path::absolute(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    literal_guard_key(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 fn progress_wsl_key(path: &Path) -> Option<String> {
     #[cfg(windows)]
@@ -3706,13 +3703,18 @@ fn progress_key_contains(path: &str, roots: &std::collections::HashSet<String>) 
 impl<'a> ProgressSkipRoots<'a> {
     fn new(paths: &'a [PathBuf]) -> Self {
         let mut keys = Self {
+            roots: paths,
             absolute: Default::default(),
             ordinary: Default::default(),
             wsl: Default::default(),
             relative: Vec::new(),
+            mapped: Vec::new(),
         };
         for path in paths {
             if path.is_absolute() {
+                if live_mapped_guard_key(path).is_some() {
+                    keys.mapped.push(path);
+                }
                 let key = progress_path_key(path);
                 if let Some(wsl) = progress_wsl_key(path) {
                     keys.wsl.insert(wsl);
@@ -3727,6 +3729,9 @@ impl<'a> ProgressSkipRoots<'a> {
         keys
     }
     fn contains(&self, path: &Path) -> bool {
+        if !self.roots.is_empty() && live_mapped_guard_key(path).is_some() {
+            return self.roots.iter().any(|root| same_or_inside(path, root));
+        }
         if !self.absolute.is_empty() {
             let key = progress_path_key(path);
             if let Some(wsl) = progress_wsl_key(path) {
@@ -3739,7 +3744,10 @@ impl<'a> ProgressSkipRoots<'a> {
                 return true;
             }
         }
-        self.relative.iter().any(|root| same_or_inside(path, root))
+        self.relative
+            .iter()
+            .chain(&self.mapped)
+            .any(|root| same_or_inside(path, root))
     }
 }
 /// Exact index for protected deletion. Only literal absolute path keys
@@ -3751,6 +3759,7 @@ struct DeleteSkipRoots<'a> {
     roots: &'a [PathBuf],
     absolute: std::collections::HashSet<String>,
     relative: Vec<&'a Path>,
+    mapped: Vec<&'a Path>,
     #[cfg(test)]
     force_linear: bool,
 }
@@ -3760,11 +3769,15 @@ impl<'a> DeleteSkipRoots<'a> {
             roots,
             absolute: Default::default(),
             relative: Vec::new(),
+            mapped: Vec::new(),
             #[cfg(test)]
             force_linear: false,
         };
         for root in roots {
             if root.is_absolute() {
+                if live_mapped_guard_key(root).is_some() {
+                    result.mapped.push(root);
+                }
                 result.absolute.insert(progress_path_key(root));
             } else {
                 result.relative.push(root);
@@ -3791,12 +3804,16 @@ impl<'a> DeleteSkipRoots<'a> {
         // index: top-level deletion uses exact Linux components while
         // recursive fallback deliberately retains its legacy rule.
         #[cfg(windows)]
-        if crate::wsl_path::parse(path).is_some() {
+        if crate::wsl_path::parse(path).is_some() || live_mapped_guard_key(path).is_some() {
             return self.roots.iter().any(|root| exact(root));
         }
         (!self.absolute.is_empty()
             && progress_key_contains(&progress_path_key(path), &self.absolute))
-            || self.relative.iter().any(|root| exact(root))
+            || self
+                .relative
+                .iter()
+                .chain(&self.mapped)
+                .any(|root| exact(root))
     }
 }
 
@@ -4338,6 +4355,36 @@ fn open_resume_target(path: &Path) -> Result<(File, fs::Permissions), String> {
 /// Acquire DELETE on the same source handle used for copying. If a
 /// competing reader or filesystem denies it, copy without deleting the
 /// source rather than later deleting an unverified path.
+#[cfg(windows)]
+fn open_move_directory(path: &Path) -> Result<(File, Result<(), String>), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    ensure_plain_path(path)?;
+    let mut options = OpenOptions::new();
+    options
+        .access_mode(FILE_READ_ATTRIBUTES | DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let (handle, right) = match options.open(path) {
+        Ok(file) => (file, Ok(())),
+        Err(error) => {
+            options.access_mode(FILE_READ_ATTRIBUTES);
+            (
+                options.open(path).map_err(|e| e.to_string())?,
+                Err(error.to_string()),
+            )
+        }
+    };
+    let meta = handle.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_dir() || is_reparse(&meta) {
+        return Err("Move source directory changed".into());
+    }
+    Ok((handle, right))
+}
+
 pub(crate) fn open_transfer_source(
     path: &Path,
     bytes: u64,
@@ -5587,6 +5634,15 @@ impl Job {
             if d.exists() && !d.is_dir() {
                 return Err(Diag::FolderToFile.render(self.language.as_ref()));
             }
+            // Keep the original directory object pinned while its
+            // children are moved. A late replacement at the same path
+            // must not be deleted just because it happens to be empty.
+            #[cfg(windows)]
+            let pinned_source = if moving {
+                Some(open_move_directory(s)?)
+            } else {
+                None
+            };
             fs::create_dir_all(&d).map_err(|e| e.to_string())?;
             let mut all = true;
             // C# CopyDirectoryAsync: subfolders first, then files.
@@ -5727,6 +5783,16 @@ impl Job {
                 if !self.flush_descriptions() {
                     return Err("File data copied, but source directory retained because description metadata could not be saved".into());
                 }
+                #[cfg(windows)]
+                {
+                    let (directory, delete_right) = pinned_source.as_ref().unwrap();
+                    delete_right.as_ref().map_err(Clone::clone)?;
+                    let identity = file_object_identity(directory)
+                        .ok_or("Move source directory identity unavailable; original retained")?;
+                    if crate::native::folder_size_identity(s) != Some(identity) {
+                        return Err("Move source directory changed; original retained".into());
+                    }
+                }
                 if self.options.use_descriptions {
                     for item in fs::read_dir(s).map_err(|e| e.to_string())? {
                         let item = item.map_err(|e| e.to_string())?;
@@ -5735,6 +5801,13 @@ impl Job {
                         }
                     }
                 }
+                #[cfg(windows)]
+                {
+                    let (directory, right) = pinned_source.unwrap();
+                    check_cancel(&self.cancel)?;
+                    finish_transfer_source(directory, s, right)?;
+                }
+                #[cfg(not(windows))]
                 fs::remove_dir(s).map_err(|e| e.to_string())?;
             }
             self.record_description(s, &d, description, moving && all);
@@ -6650,15 +6723,89 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 fn same_transfer_path(source: &Path, target: &Path) -> bool {
+    literal_guard_key(source) == literal_guard_key(target)
+        || transfer_guard_key(source) == transfer_guard_key(target)
+}
+
+/// A conservative lexical overlap key, not a file identity. Standard and
+/// extended-length spellings of DOS/UNC paths must agree. Other device
+/// namespaces are deliberately not reinterpreted.
+fn literal_guard_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
     #[cfg(windows)]
-    if let Some((s, t)) =
-        crate::wsl_path::parse(source).and_then(|s| crate::wsl_path::parse(target).map(|t| (s, t)))
     {
-        return s.key() == t.key();
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::VerbatimUNC(..) => {
+                    if let Some(rest) = text.strip_prefix(r"\\?\unc\") {
+                        return format!("\\\\{}", rest.trim_end_matches('\\'));
+                    }
+                }
+                Prefix::VerbatimDisk(_) => {
+                    if let Some(rest) = text.strip_prefix(r"\\?\") {
+                        return rest.trim_end_matches('\\').to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    source
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&target.to_string_lossy())
+    text.trim_end_matches('\\').to_owned()
+}
+
+#[cfg(windows)]
+fn mapped_unc_guard_key(path: &Path, target: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || !matches!(target.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+    {
+        return None;
+    }
+    let mut result = target.to_path_buf();
+    for component in path.components().skip(1) {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => result.push(name),
+            _ => return None,
+        }
+    }
+    Some(literal_guard_key(&result))
+}
+
+fn live_mapped_guard_key(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let target = crate::native::drive_unc_target(path)?;
+        mapped_unc_guard_key(path, Path::new(&target)).map(normalize_wsl_guard_alias)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn transfer_guard_key(path: &Path) -> String {
+    live_mapped_guard_key(path)
+        .unwrap_or_else(|| normalize_wsl_guard_alias(literal_guard_key(path)))
+}
+
+fn normalize_wsl_guard_alias(key: String) -> String {
+    match key.strip_prefix(r"\\wsl$\") {
+        Some(rest) => format!(r"\\wsl.localhost\{rest}"),
+        None => key,
+    }
+}
+
+fn guard_key_contains(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|suffix| suffix.starts_with('\\'))
 }
 fn inside(source: &Path, target: &Path) -> Result<bool, String> {
     Ok(inside_absolute(&absolute(source)?, &absolute(target)?))
@@ -6692,19 +6839,11 @@ fn recursive_transfer(
 fn inside_absolute(source: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     {
-        // Resolve the second root only if the first is WSL. Preserve the
-        // root/trailing-separator normalization even for same-prefix UNC.
-        let aliases = crate::wsl_path::parse(source)
-            .and_then(|s| crate::wsl_path::parse(target).map(|t| (s.key(), t.key())));
-        let (s, t) = aliases.unwrap_or_else(|| {
-            (
-                source.to_string_lossy().to_lowercase(),
-                target.to_string_lossy().to_lowercase(),
-            )
-        });
-        s == t
-            || t.strip_prefix(s.as_str())
-                .is_some_and(|suffix| suffix.starts_with('\\'))
+        if guard_key_contains(&literal_guard_key(target), &literal_guard_key(source)) {
+            return true;
+        }
+        let (s, t) = (transfer_guard_key(source), transfer_guard_key(target));
+        guard_key_contains(&t, &s)
     }
     #[cfg(not(windows))]
     {
@@ -6870,15 +7009,151 @@ mod safety_tests {
             for target in paths {
                 let s = absolute(Path::new(source)).unwrap();
                 let t = absolute(Path::new(target)).unwrap();
-                let old = t
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .starts_with(&(s.to_string_lossy().to_lowercase() + "\\"))
-                    || s.to_string_lossy().to_lowercase() == t.to_string_lossy().to_lowercase();
+                let old_s = s.to_string_lossy().to_lowercase();
+                let old_t = t.to_string_lossy().to_lowercase();
+                let old = old_t.starts_with(&(old_s.trim_end_matches('\\').to_owned() + "\\"))
+                    || old_s.trim_end_matches('\\') == old_t.trim_end_matches('\\');
                 assert_eq!(inside_absolute(&s, &t), old, "{source} -> {target}");
                 assert_eq!(inside(Path::new(source), Path::new(target)).unwrap(), old);
             }
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn path_guard_handles_verbatim_and_mapped_unc_aliases() {
+        for (plain, extended, child) in [
+            (r"C:\data", r"\\?\C:\data", r"\\?\C:\data\child"),
+            (
+                r"\\server\share\folder",
+                r"\\?\UNC\server\share\folder",
+                r"\\?\UNC\server\share\folder\child",
+            ),
+            (
+                r"\\wsl.localhost\Ubuntu\tmp",
+                r"\\?\UNC\wsl.localhost\Ubuntu\tmp",
+                r"\\?\UNC\wsl.localhost\Ubuntu\tmp\child",
+            ),
+        ] {
+            let (plain, extended, child) =
+                (Path::new(plain), Path::new(extended), Path::new(child));
+            assert!(same_transfer_path(plain, extended));
+            assert!(inside_absolute(plain, child));
+            assert!(inside_absolute(extended, child));
+            assert!(same_or_inside(child, plain));
+            assert!(delete_path_contains(child, extended));
+            assert_eq!(operation_path_key(plain), operation_path_key(extended));
+            for root in [plain, extended] {
+                let roots = [root.to_owned()];
+                assert!(DeleteSkipRoots::new(&roots).contains(child, true));
+                assert!(DeleteSkipRoots::new(&roots).contains(child, false));
+                assert!(ProgressSkipRoots::new(&roots).contains(child));
+            }
+        }
+        assert_eq!(
+            mapped_unc_guard_key(
+                Path::new(r"X:\Folder\child"),
+                Path::new(r"\\Server\Share\Root")
+            )
+            .as_deref(),
+            Some(r"\\server\share\root\folder\child")
+        );
+        assert_eq!(
+            mapped_unc_guard_key(
+                Path::new(r"\\?\X:\Folder\child"),
+                Path::new(r"\\?\UNC\Server\Share\Root")
+            )
+            .as_deref(),
+            Some(r"\\server\share\root\folder\child")
+        );
+        assert!(
+            mapped_unc_guard_key(Path::new(r"X:relative"), Path::new(r"\\server\share")).is_none()
+        );
+        assert!(mapped_unc_guard_key(Path::new(r"X:\folder"), Path::new(r"C:\data")).is_none());
+        assert!(!inside_absolute(
+            Path::new(r"\\server\share\folder"),
+            Path::new(r"\\?\UNC\server\share\folder2")
+        ));
+        assert!(inside_absolute(
+            Path::new(r"C:\"),
+            Path::new(r"\\?\C:\child")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_alias_recursive_copy_and_protected_delete_keep_original() {
+        let root = tests::fixture();
+        let source = root.join("source");
+        fs::create_dir_all(source.join("keep")).unwrap();
+        fs::write(source.join("keep/data.bin"), b"untouched").unwrap();
+        fs::write(source.join("remove.bin"), b"remove").unwrap();
+        let extended = fs::canonicalize(&source).unwrap();
+        assert!(
+            recursive_transfer(
+                &source,
+                &extended.join("new-dest"),
+                Some(&extended.join("new-dest"))
+            )
+            .unwrap()
+        );
+        let (tx, rx) = mpsc::channel();
+        run(
+            Operation::Copy {
+                sources: vec![source.clone()],
+                destination: extended.join("new-dest"),
+                move_files: false,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(rx.try_iter().any(|e| matches!(e, Event::Fatal(_))));
+        assert!(!source.join("new-dest").exists());
+        let (tx, rx) = mpsc::channel();
+        run(
+            Operation::DeleteSkipping {
+                sources: vec![source.clone()],
+                skipped: vec![extended.join("keep")],
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let events = rx.try_iter().collect::<Vec<_>>();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::Fatal(_) | Event::Error { .. } | Event::Failure { .. }
+            )),
+            "{events:?}"
+        );
+        assert_eq!(
+            fs::read(source.join("keep/data.bin")).unwrap(),
+            b"untouched"
+        );
+        assert!(!source.join("remove.bin").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn move_directory_handle_preserves_late_children_and_prevents_replacement() {
+        let root = tests::fixture();
+        let source = root.join("source");
+        let replacement = root.join("renamed");
+        fs::create_dir(&source).unwrap();
+        let (directory, right) = open_move_directory(&source).unwrap();
+        assert!(right.is_ok());
+        let identity = file_object_identity(&directory).unwrap();
+        assert_eq!(crate::native::folder_size_identity(&source), Some(identity));
+        assert!(rename_new(&source, &replacement).is_err());
+        assert!(!replacement.exists());
+        fs::write(source.join("late.bin"), b"new child").unwrap();
+        assert!(finish_transfer_source(directory, &source, right).is_err());
+        assert_eq!(fs::read(source.join("late.bin")).unwrap(), b"new child");
+        fs::remove_file(source.join("late.bin")).unwrap();
+        let (directory, right) = open_move_directory(&source).unwrap();
+        assert_eq!(file_object_identity(&directory), Some(identity));
+        finish_transfer_source(directory, &source, right).unwrap();
+        assert!(!source.exists());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn same_volume_move_preserves_readonly_files_without_copy_delete_failure() {
@@ -7306,14 +7581,6 @@ enum Disposition {
 
 /// C# IsUnderSkippedPath: case-insensitive comparison after normalizing with Path.GetFullPath.
 pub fn same_or_inside(path: &Path, root: &Path) -> bool {
-    let normal = |p: &Path| {
-        std::path::absolute(p)
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
     #[cfg(windows)]
     if let Some((path, root)) =
         crate::wsl_path::parse(path).and_then(|p| crate::wsl_path::parse(root).map(|r| (p, r)))
@@ -7321,8 +7588,23 @@ pub fn same_or_inside(path: &Path, root: &Path) -> bool {
         let (path, root) = (path.key(), root.key());
         return path == root || path.starts_with(&(root + "\\"));
     }
+    let normal = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     let (path, root) = (normal(path), normal(root));
-    path == root || path.starts_with(&(root + "\\"))
+    let (path_literal, root_literal) = (literal_guard_key(&path), literal_guard_key(&root));
+    if guard_key_contains(&path_literal, &root_literal) {
+        return true;
+    }
+    let path_alias = live_mapped_guard_key(&path);
+    let root_alias = live_mapped_guard_key(&root);
+    let (path_key, root_key) = if path_alias.is_some() || root_alias.is_some() {
+        (
+            path_alias.unwrap_or_else(|| normalize_wsl_guard_alias(literal_guard_key(&path))),
+            root_alias.unwrap_or_else(|| normalize_wsl_guard_alias(literal_guard_key(&root))),
+        )
+    } else {
+        return false;
+    };
+    guard_key_contains(&path_key, &root_key)
 }
 
 /// Original FUN_00412b00: after copy or move, clears the destination's read-only flag (0x1) only when "clear read-only when copying from CD/DVD" (remreadonly, +0xd4) is on and the source root
@@ -7515,14 +7797,7 @@ pub fn delete_path_contains(path: &Path, root: &Path) -> bool {
 
 /// A conservative path key for overlapping transfers and WSL aliases.
 pub fn operation_path_key(path: &Path) -> String {
-    #[cfg(windows)]
-    if let Some(p) = crate::wsl_path::parse(path) {
-        return p.key();
-    }
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    transfer_guard_key(path)
 }
 
 /// Enumerate no-follow attributes without reopening every ordinary child.

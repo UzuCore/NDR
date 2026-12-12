@@ -114,6 +114,134 @@ fn wsl_cross_boundary_file_contract() {
     fs::remove_dir_all(windows).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires NDR_WSL_IO_FIXTURE, an NDR-owned Ubuntu WSL test directory"]
+fn wsl_alias_and_nested_move_contract() {
+    use ndr::fsops::{self, Event, Operation};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+    );
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ndr-wsl-io-qa-")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+        "ndr-wsl-io-owned-qa"
+    );
+    let name = format!(
+        "alias-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let alias = PathBuf::from(r"\\wsl$\Ubuntu\tmp")
+        .join(root.file_name().unwrap())
+        .join(&name);
+    let extended = PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\tmp")
+        .join(root.file_name().unwrap())
+        .join(&name);
+    let base = root.join(&name);
+    let windows = std::env::temp_dir().join(format!("ndr-wsl-{name}"));
+    fs::create_dir(&base).unwrap();
+    fs::create_dir(&windows).unwrap();
+    struct Owned(PathBuf);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _owned = Owned(windows.clone());
+    let run = |op| {
+        let (tx, rx) = mpsc::channel();
+        fsops::run(op, tx, Arc::new(AtomicBool::new(false)));
+        rx.try_iter().collect::<Vec<_>>()
+    };
+    let failed = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Fatal(_) | Event::Error { .. } | Event::Failure { .. }
+            )
+        })
+    };
+    let source = base.join("source");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    fs::create_dir(source.join("empty")).unwrap();
+    let payload: Vec<u8> = (0..2 * 1024 * 1024u32)
+        .map(|i| (i.wrapping_mul(17) % 251) as u8)
+        .collect();
+    fs::write(source.join("nested/data.bin"), &payload).unwrap();
+    fs::write(source.join("zero.bin"), b"").unwrap();
+    for other in [&alias, &extended] {
+        assert_eq!(
+            fs::read(other.join("source/nested/data.bin")).unwrap(),
+            payload
+        );
+        let destination = other.join("source/no-create");
+        let events = run(Operation::Copy {
+            sources: vec![source.clone()],
+            destination,
+            move_files: false,
+        });
+        assert!(failed(&events), "{events:?}");
+        assert!(!source.join("no-create").exists());
+        let events = run(Operation::Copy {
+            sources: vec![source.join("zero.bin")],
+            destination: other.join("source"),
+            move_files: true,
+        });
+        assert!(!failed(&events), "{events:?}");
+        assert!(source.join("zero.bin").is_file());
+    }
+    let events = run(Operation::Copy {
+        sources: vec![source.clone()],
+        destination: windows.clone(),
+        move_files: true,
+    });
+    assert!(!failed(&events), "{events:?}");
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(windows.join("source/nested/data.bin")).unwrap(),
+        payload
+    );
+    assert!(windows.join("source/empty").is_dir());
+    assert_eq!(
+        fs::metadata(windows.join("source/zero.bin")).unwrap().len(),
+        0
+    );
+    let events = run(Operation::Copy {
+        sources: vec![windows.join("source")],
+        destination: base.clone(),
+        move_files: true,
+    });
+    assert!(!failed(&events), "{events:?}");
+    assert!(!windows.join("source").exists());
+    assert_eq!(fs::read(source.join("nested/data.bin")).unwrap(), payload);
+    let events = run(Operation::DeleteSkipping {
+        sources: vec![source.clone()],
+        skipped: vec![extended.join("source/nested")],
+    });
+    assert!(!failed(&events), "{events:?}");
+    assert_eq!(fs::read(source.join("nested/data.bin")).unwrap(), payload);
+    assert!(!source.join("zero.bin").exists());
+    assert!(!source.join("empty").exists());
+    println!("WSL_ALIAS_NESTED_MOVE_PASS exact_payload aliases recursive_refusal protected_delete");
+}
+
 /// Opt-in fixture: created under the test-owned Ubuntu directory, never in a
 /// user's source tree. Verify Linux inode relation, bytes, mode and mtime.
 #[cfg(windows)]
