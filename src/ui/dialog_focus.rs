@@ -544,6 +544,58 @@ mod tests {
         answer
     }
     #[test]
+    fn attributes_focus_ok_and_preserve_keyboard_navigation() {
+        use super::super::original_dialogs::AttributeAction;
+        for (lang, size) in [
+            ("ko", egui::vec2(1280., 900.)),
+            ("en", egui::vec2(1280., 900.)),
+            ("ko", egui::vec2(420., 300.)),
+            ("de", egui::vec2(420., 300.)),
+        ] {
+            let (root, ctx, mut app) =
+                super::super::tools_tests::fixture("attribute-default-focus", lang);
+            let _cleanup = Cleanup(root.clone());
+            let path = root.join("left").join("owned-attribute.txt");
+            fs::write(&path, b"preserve this file").unwrap();
+            let open = |app: &mut App| {
+                let answer = Rc::new(Cell::new(None));
+                let result = answer.clone();
+                app.attribute_dialog(&path.to_string_lossy(), move |_, action, _, _| {
+                    result.set(Some(action));
+                });
+                answer
+            };
+            let answer = open(&mut app);
+            warm(&mut app, &ctx, size);
+            let buttons = action_targets(&ctx);
+            assert_eq!(buttons.len(), 4, "{lang} {size:?}");
+            assert!(buttons[2].preferred);
+            assert_eq!(focused(&ctx), buttons[2].id, "initial focus is OK");
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            assert_eq!(answer.get(), Some(AttributeAction::Apply));
+            warm(&mut app, &ctx, size);
+            let answer = open(&mut app);
+            warm(&mut app, &ctx, size);
+            let buttons = action_targets(&ctx);
+            assert_eq!(focused(&ctx), buttons[2].id, "reopen resets focus");
+            frame(&mut app, &ctx, size, vec![key(egui::Key::ArrowRight)]);
+            assert_eq!(focused(&ctx), buttons[3].id);
+            assert!(answer.get().is_none(), "arrow does not apply changes");
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Enter)]);
+            assert_eq!(answer.get(), Some(AttributeAction::Cancel));
+            warm(&mut app, &ctx, size);
+            let answer = open(&mut app);
+            warm(&mut app, &ctx, size);
+            let ok = action_targets(&ctx)[2].id;
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Tab)]);
+            assert_ne!(focused(&ctx), ok, "Tab leaves OK");
+            assert!(answer.get().is_none());
+            frame(&mut app, &ctx, size, vec![key(egui::Key::Escape)]);
+            assert_eq!(answer.get(), Some(AttributeAction::Skip));
+            assert_eq!(fs::read(&path).unwrap(), b"preserve this file");
+        }
+    }
+    #[test]
     fn popup_focus_conflict_default_arrows_and_disabled_choices() {
         for size in [egui::vec2(1280., 900.), egui::vec2(480., 310.)] {
             let (root, ctx, mut app) =

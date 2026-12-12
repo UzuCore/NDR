@@ -1848,7 +1848,7 @@ impl App {
                                     .on_hover_text(form.path.as_str());
                                 let attrs = |ui: &mut egui::Ui, form: &mut AttributeForm| {
                                     ui.strong(text("GroupBox.gbAttributes", "Attributes"));
-                                    for (index, (state, key, fallback, color)) in [
+                                    for (state, key, fallback, color) in [
                                         (
                                             &mut form.archive,
                                             "Caption.chkArchive",
@@ -1865,7 +1865,6 @@ impl App {
                                         (&mut form.system, "Caption.chkSystem", "&System", None),
                                     ]
                                     .into_iter()
-                                    .enumerate()
                                     {
                                         let mut checked = *state == Some(true);
                                         let (mut label, access) =
@@ -1877,9 +1876,7 @@ impl App {
                                             egui::Checkbox::new(&mut checked, label)
                                                 .indeterminate(state.is_none()),
                                         );
-                                        if first_frame && index == 0 {
-                                            response.request_focus();
-                                        }
+                                        super::dialog_focus::option(&response);
                                         if response.clicked()
                                             || (ui.is_enabled()
                                                 && take_dialog_char(ui.ctx(), access))
@@ -1895,7 +1892,8 @@ impl App {
                                         label.wrap.max_width =
                                             (ui.available_width() - 30.0).max(1.0);
                                         label.wrap.break_anywhere = true;
-                                        ui.add(egui::Checkbox::new(value, label));
+                                        let response = ui.add(egui::Checkbox::new(value, label));
+                                        super::dialog_focus::option(&response);
                                         if ui.is_enabled() && take_dialog_char(ui.ctx(), access) {
                                             *value = !*value;
                                         }
@@ -1958,7 +1956,7 @@ impl App {
                         if let Some(i) = choice {
                             outcome = Outcome::Choice(i);
                         }
-                        if enter {
+                        if enter && matches!(outcome, Outcome::None) {
                             outcome = Outcome::Choice(2);
                         }
                         if !waiting && ctx.input(|i| i.key_pressed(egui::Key::End)) {
@@ -1988,7 +1986,7 @@ impl App {
                                 i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                             });
                         }
-                        for (index, (top, state, key, fallback, color)) in [
+                        for (top, state, key, fallback, color) in [
                             (
                                 34.0,
                                 &mut form.archive,
@@ -2013,7 +2011,6 @@ impl App {
                             ),
                         ]
                         .into_iter()
-                        .enumerate()
                         {
                             let mut checked = *state == Some(true);
                             let (label, access) =
@@ -2025,10 +2022,6 @@ impl App {
                                     .indeterminate(state.is_none()),
                             );
                             super::dialog_focus::option(&response);
-                            // Original TfChangeAttr: chkArchive (tab order 0) has the focus when the window opens, so Space toggles it and Tab moves on.
-                            if first_frame && index == 0 {
-                                response.request_focus();
-                            }
                             if response.clicked() || take_dialog_char(ui.ctx(), access) {
                                 cycle(state);
                             }
@@ -2088,13 +2081,18 @@ impl App {
                             (264.0, 2, "Caption.btnOk", "OK"),
                             (345.0, 3, "Caption.btnCancel", "Cancel"),
                         ] {
-                            if access_button(ui, at(left, 255.0, 75.0, 25.0), &raw(key, fallback))
-                                && matches!(outcome, Outcome::None)
-                            {
+                            let (button, pressed) =
+                                vcl_button(ui, at(left, 255.0, 75.0, 25.0), true, &raw(key, fallback));
+                            // Match the responsive form: OK is the initial
+                            // focused action, not the first attribute or All.
+                            if slot == 2 {
+                                super::dialog_focus::prefer(&button);
+                            }
+                            if pressed && matches!(outcome, Outcome::None) {
                                 outcome = Outcome::Choice(slot);
                             }
                         }
-                        if enter {
+                        if enter && matches!(outcome, Outcome::None) {
                             outcome = Outcome::Choice(2);
                         }
                         // Original TntFormKeyDown (0x41a2f4, KeyPreview): End (0x23) = btnAll (+0x40c).Click.

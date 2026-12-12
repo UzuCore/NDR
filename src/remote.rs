@@ -972,7 +972,14 @@ impl FtpControl {
 
 enum Backend {
     Ftp(Box<Ftp>),
-    Sftp { sftp: Sftp, session: Session },
+    Sftp {
+        sftp: Sftp,
+        session: Session,
+        // Same TCP connection, not another SSH session. A stalled
+        // libssh2 operation must be interruptible before dropping its
+        // file handle (whose destructor otherwise closes in blocking mode).
+        transport: TcpStream,
+    },
 }
 
 /// A session belongs to one worker. Failed FTP transfers invalidate the session
@@ -1476,6 +1483,147 @@ fn copy_ftp_upload(
         data.abort();
         error
     })
+}
+
+/// Retry only libssh2's EAGAIN, with the exact same buffer. A session
+/// belongs to one worker, so changing its blocking mode cannot affect a
+/// second transfer. Metadata/open operations keep their existing deadline.
+struct SftpPoll<'a> {
+    file: ssh2::File,
+    session: &'a Session,
+    transport: &'a TcpStream,
+    cancel: &'a AtomicBool,
+    broken: &'a mut bool,
+}
+impl SftpPoll<'_> {
+    fn abort_transport(&mut self) {
+        *self.broken = true;
+        let _ = self.transport.shutdown(Shutdown::Both);
+    }
+
+    fn wait(&self, deadline: Instant) {
+        let before = Instant::now();
+        match self.session.block_directions() {
+            ssh2::BlockDirections::Inbound | ssh2::BlockDirections::Both => {
+                wait_data_ready(
+                    self.transport,
+                    true,
+                    deadline.saturating_duration_since(before),
+                );
+            }
+            ssh2::BlockDirections::Outbound => {
+                wait_data_ready(
+                    self.transport,
+                    false,
+                    deadline.saturating_duration_since(before),
+                );
+            }
+            ssh2::BlockDirections::None => std::thread::sleep(Duration::from_millis(1)),
+        }
+        // Both/None can occur during SSH channel rekeying. Never spin
+        // indefinitely on a writable socket with no useful progress.
+        if before.elapsed() < Duration::from_millis(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn retry<T>(
+        &mut self,
+        mut op: impl FnMut(&mut ssh2::File) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut pending = false;
+        loop {
+            if let Err(error) = check_cancel_io(self.cancel) {
+                // Abandoning an in-flight request cannot be followed by
+                // an unrelated SSH command on this same session.
+                if pending {
+                    self.abort_transport();
+                }
+                return Err(error);
+            }
+            match op(&mut self.file) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    pending = true;
+                    if Instant::now() >= deadline {
+                        self.abort_transport();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "SFTP data transfer timed out",
+                        ));
+                    }
+                    self.wait(deadline);
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Close healthy handles even after a local cancellation or I/O
+    /// error, so normal SFTP partial-upload cleanup can still run.
+    /// Limit the cancellation grace; if the server will not acknowledge
+    /// CLOSE, tear down the transport before the blocking destructor.
+    fn finish(&mut self) -> Result<(), String> {
+        if *self.broken {
+            return Err("SFTP transport interrupted".into());
+        }
+        let mut deadline = Instant::now() + TIMEOUT;
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                deadline = deadline.min(Instant::now() + Duration::from_millis(200));
+            }
+            match self.file.close() {
+                Ok(()) => return check_cancel(self.cancel),
+                Err(e) if e.code() == ssh2::ErrorCode::Session(-37) => {
+                    if Instant::now() >= deadline {
+                        self.abort_transport();
+                        check_cancel(self.cancel)?;
+                        return Err("SFTP file close timed out".into());
+                    }
+                    self.wait(deadline);
+                }
+                Err(e) => return Err(err(e)),
+            }
+        }
+    }
+}
+impl Read for SftpPoll<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.retry(|file| file.read(buf))
+    }
+}
+impl Write for SftpPoll<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.retry(|file| file.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        check_cancel_io(self.cancel)
+    }
+}
+impl Drop for SftpPoll<'_> {
+    fn drop(&mut self) {
+        self.session.set_blocking(true);
+    }
+}
+fn with_sftp_data_cancel<T>(
+    file: ssh2::File,
+    session: &Session,
+    transport: &TcpStream,
+    cancel: &AtomicBool,
+    broken: &mut bool,
+    run: impl FnOnce(&mut SftpPoll<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    session.set_blocking(false);
+    let mut data = SftpPoll {
+        file,
+        session,
+        transport,
+        cancel,
+        broken,
+    };
+    let result = run(&mut data);
+    let close = data.finish();
+    result.and_then(|value| close.map(|_| value))
 }
 
 /// Report bounded in-flight progress without reporting a file as
@@ -2835,6 +2983,7 @@ impl Client {
             "sftp" => {
                 let mut session = Session::new().map_err(err)?;
                 session.set_timeout(TIMEOUT.as_millis() as u32);
+                let transport = stream.try_clone().map_err(err)?;
                 session.set_tcp_stream(stream);
                 session.handshake().map_err(err)?;
                 let (key, _) = session
@@ -2866,7 +3015,11 @@ impl Client {
                     return Err("SSH authentication failed".into());
                 }
                 let sftp = session.sftp().map_err(err)?;
-                Backend::Sftp { sftp, session }
+                Backend::Sftp {
+                    sftp,
+                    session,
+                    transport,
+                }
             }
             _ => return Err(format!("Unsupported remote protocol: {}", config.protocol)),
         };
@@ -3144,6 +3297,7 @@ impl Client {
         let mut output = OpenOptions::new().append(true).open(local).map_err(err)?;
         let mut remote_times = None;
         let mut transferred = 0u64;
+        let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 let size = ftp.stream.size(remote).ok().map(|n| n as u64);
@@ -3169,7 +3323,11 @@ impl Client {
                 }
                 Ok(())
             })(),
-            Backend::Sftp { sftp, .. } => {
+            Backend::Sftp {
+                sftp,
+                session,
+                transport,
+            } => {
                 (|| {
                     let path = sftp_path(remote)?;
                     let stat = sftp.lstat(path).map_err(err)?;
@@ -3186,16 +3344,24 @@ impl Client {
                     }
                     let mut input = sftp.open(path).map_err(err)?;
                     input.seek(SeekFrom::Start(offset)).map_err(err)?;
-                    let copied = copy_cancel_reporting(
-                        &mut input,
-                        &mut output,
+                    let copied = with_sftp_data_cancel(
+                        input,
+                        session,
+                        transport,
                         cancel,
-                        offset,
-                        stat.size.map(|n| n.saturating_sub(offset)),
-                        report,
+                        &mut sftp_broken,
+                        |data| {
+                            copy_cancel_reporting(
+                                data,
+                                &mut output,
+                                cancel,
+                                offset,
+                                stat.size.map(|n| n.saturating_sub(offset)),
+                                report,
+                            )
+                        },
                     )?;
                     transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                    input.close().map_err(err)?;
                     if stat.size.is_some_and(|size| size != offset + copied) {
                         return Err("Resumed download size did not match remote file".into());
                     }
@@ -3203,7 +3369,7 @@ impl Client {
                 })()
             }
         };
-        if result.is_err() && matches!(self.backend, Some(Backend::Ftp(_))) {
+        if sftp_broken || (result.is_err() && matches!(self.backend, Some(Backend::Ftp(_)))) {
             self.invalidate();
         }
         result?;
@@ -3265,6 +3431,7 @@ impl Client {
         let source_atime = filetime::FileTime::from_last_access_time(&meta).unix_seconds();
         let mut metadata_warning = None;
         let mut transferred = 0u64;
+        let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 ftp.stream.rest(offset).map_err(err)?;
@@ -3297,22 +3464,34 @@ impl Client {
                 }
                 Ok(())
             })(),
-            Backend::Sftp { sftp, .. } => (|| {
+            Backend::Sftp {
+                sftp,
+                session,
+                transport,
+            } => (|| {
                 let path = sftp_path(remote)?;
                 let mut output = sftp
                     .open_mode(path, OpenFlags::WRITE, 0o600, OpenType::File)
                     .map_err(err)?;
                 output.seek(SeekFrom::Start(offset)).map_err(err)?;
-                let copied = copy_cancel_reporting(
-                    &mut input,
-                    &mut output,
+                let copied = with_sftp_data_cancel(
+                    output,
+                    session,
+                    transport,
                     cancel,
-                    offset,
-                    Some(meta.len().saturating_sub(offset)),
-                    report,
+                    &mut sftp_broken,
+                    |data| {
+                        copy_cancel_reporting(
+                            &mut input,
+                            data,
+                            cancel,
+                            offset,
+                            Some(meta.len().saturating_sub(offset)),
+                            report,
+                        )
+                    },
                 )?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                output.close().map_err(err)?;
                 if offset + copied != meta.len()
                     || sftp.stat(path).map_err(err)?.size != Some(meta.len())
                 {
@@ -3342,7 +3521,7 @@ impl Client {
         if let Some(warning) = metadata_warning {
             self.warnings.push(warning);
         }
-        if result.is_err() && matches!(self.backend, Some(Backend::Ftp(_))) {
+        if sftp_broken || (result.is_err() && matches!(self.backend, Some(Backend::Ftp(_)))) {
             self.invalidate();
         }
         result.map(|_| transferred)
@@ -3383,6 +3562,7 @@ impl Client {
         let mut remote_times = None;
         let mut metadata_warning = None;
         let mut transferred = 0u64;
+        let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 let size = ftp.stream.size(remote).ok().map(|n| n as u64);
@@ -3404,7 +3584,11 @@ impl Client {
                 }
                 Ok(())
             })(),
-            Backend::Sftp { sftp, .. } => (|| {
+            Backend::Sftp {
+                sftp,
+                session,
+                transport,
+            } => (|| {
                 let path = sftp_path(remote)?;
                 let stat = sftp.lstat(path).map_err(err)?;
                 if let Some(mtime) = stat.mtime.and_then(|time| i64::try_from(time).ok()) {
@@ -3425,18 +3609,23 @@ impl Client {
                             .into(),
                     );
                 }
-                let mut input = sftp.open(path).map_err(err)?;
-                let copied =
-                    copy_cancel_reporting(&mut input, &mut output, cancel, 0, stat.size, report)?;
+                let input = sftp.open(path).map_err(err)?;
+                let copied = with_sftp_data_cancel(
+                    input,
+                    session,
+                    transport,
+                    cancel,
+                    &mut sftp_broken,
+                    |data| copy_cancel_reporting(data, &mut output, cancel, 0, stat.size, report),
+                )?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
-                input.close().map_err(err)?;
                 if stat.size.is_some_and(|size| size != copied) {
                     return Err("Download size did not match remote file".into());
                 }
                 Ok(())
             })(),
         };
-        if result.is_err() && matches!(self.backend, Some(Backend::Ftp(_))) {
+        if sftp_broken || (result.is_err() && matches!(self.backend, Some(Backend::Ftp(_)))) {
             self.invalidate();
         }
         result?;
@@ -3498,6 +3687,7 @@ impl Client {
         let source_atime = filetime::FileTime::from_last_access_time(&meta).unix_seconds();
         let mut metadata_warning = None;
         let mut transferred = 0u64;
+        let mut sftp_broken = false;
         let result = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
                 let mut data = ftp.data("STOR", &temporary, cancel)?;
@@ -3523,9 +3713,13 @@ impl Client {
                 }
                 Ok(())
             })(),
-            Backend::Sftp { sftp, .. } => (|| {
+            Backend::Sftp {
+                sftp,
+                session,
+                transport,
+            } => (|| {
                 sftp_path(remote)?;
-                let mut output = sftp
+                let output = sftp
                     .open_mode(
                         sftp_path(&temporary)?,
                         OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
@@ -3533,16 +3727,17 @@ impl Client {
                         OpenType::File,
                     )
                     .map_err(err)?;
-                let copied = copy_cancel_reporting(
-                    &mut input,
-                    &mut output,
+                let copied = with_sftp_data_cancel(
+                    output,
+                    session,
+                    transport,
                     cancel,
-                    0,
-                    Some(meta.len()),
-                    report,
+                    &mut sftp_broken,
+                    |data| {
+                        copy_cancel_reporting(&mut input, data, cancel, 0, Some(meta.len()), report)
+                    },
                 )?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
-                output.close().map_err(err)?;
                 if copied != meta.len()
                     || sftp.stat(sftp_path(&temporary)?).map_err(err)?.size != Some(copied)
                 {
@@ -3582,8 +3777,8 @@ impl Client {
             self.warnings.push(warning);
         }
         if let Err(error) = result {
-            if matches!(self.backend, Some(Backend::Ftp(_))) {
-                // Terminate an FTP session with unread transfer replies. The random
+            if sftp_broken || matches!(self.backend, Some(Backend::Ftp(_))) {
+                // Terminate a session with unread transfer replies. The random
                 // partial upload is retained and its exact path is reported.
                 self.invalidate();
                 return Err(format!(
@@ -3745,8 +3940,14 @@ impl Client {
     }
 
     fn invalidate(&mut self) {
-        if let Some(Backend::Ftp(ftp)) = self.backend.take() {
-            let _ = ftp.stream.get_ref().shutdown(Shutdown::Both);
+        match self.backend.take() {
+            Some(Backend::Ftp(ftp)) => {
+                let _ = ftp.stream.get_ref().shutdown(Shutdown::Both);
+            }
+            Some(Backend::Sftp { transport, .. }) => {
+                let _ = transport.shutdown(Shutdown::Both);
+            }
+            None => {}
         }
     }
 
@@ -3756,7 +3957,9 @@ impl Client {
         self.browse_epoch = self.browse_epoch.wrapping_add(1);
         match self.backend.take() {
             Some(Backend::Ftp(mut ftp)) => ftp.stream.quit().map_err(err),
-            Some(Backend::Sftp { mut sftp, session }) => {
+            Some(Backend::Sftp {
+                mut sftp, session, ..
+            }) => {
                 sftp.shutdown().map_err(err)?;
                 session.disconnect(None, "NDR closed", None).map_err(err)
             }
@@ -4905,9 +5108,13 @@ else:
                         if os.path.basename(p) == 'fail-read.bin' and offset >= 65536: return paramiko.SFTP_FAILURE
                         if os.path.basename(p) == 'slow-read.bin':
                             open(os.path.join(root,'read-started'),'wb').close(); time.sleep(0.1)
+                        if os.path.basename(p) == 'stalled-read.bin':
+                            open(os.path.join(root,'stall-read-started'),'wb').close(); time.sleep(2.5)
                         return super().read(offset,length)
                     def write(self,offset,data):
                         if os.path.exists(os.path.join(root,'inject-write-failure')) and offset >= 65536: return paramiko.SFTP_FAILURE
+                        if os.path.exists(os.path.join(root,'inject-write-stall')):
+                            open(os.path.join(root,'stall-write-started'),'wb').close(); time.sleep(2.5)
                         return super().write(offset,data)
                 h=Handle(flags); h.readfile=f; h.writefile=f
                 return h
@@ -5463,6 +5670,11 @@ else:
                 );
                 assert_eq!(fs::read(&destination).unwrap(), b"original local content");
                 cancel.store(false, Ordering::Relaxed);
+                // Cancellation during an outstanding SSH request may
+                // require a fresh transport. Never reuse an aborted one.
+                if client.backend.is_none() {
+                    client = Client::connect(&config).unwrap();
+                }
                 fs::write(
                     fixture.root.join("failure-target"),
                     b"original remote content",
@@ -5560,6 +5772,102 @@ else:
                 client.close().unwrap();
             }
         }
+    }
+
+    #[test]
+    #[ignore = "owned localhost SFTP with intentionally stalled payload responses"]
+    fn owned_sftp_stalled_payload_cancellation() {
+        let fixture = Fixture::start("sftp");
+        let mut config = fixture.config("sftp");
+        config.fingerprint = fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+        let bytes = vec![0x5a; 1024 * 1024];
+        let source = fixture.root.join("local-source.bin");
+        let destination = fixture.root.join("local-destination.bin");
+        fs::write(&source, &bytes).unwrap();
+        fs::write(&destination, b"original local").unwrap();
+        fs::write(fixture.root.join("stalled-read.bin"), &bytes).unwrap();
+        fs::write(
+            fixture.root.join("upload-destination.bin"),
+            b"original remote",
+        )
+        .unwrap();
+        let mut client = Client::connect(&config).unwrap();
+        let mut independent = Client::connect(&config).unwrap();
+        let cancel = AtomicBool::new(false);
+        for upload in [false, true] {
+            cancel.store(false, Ordering::Relaxed);
+            let signal = fixture.root.join(if upload {
+                "stall-write-started"
+            } else {
+                "stall-read-started"
+            });
+            if upload {
+                fs::write(fixture.root.join("inject-write-stall"), b"1").unwrap();
+            }
+            let cancel_started = std::sync::Mutex::new(None);
+            let error = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    while !signal.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    *cancel_started.lock().unwrap() = Some(Instant::now());
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                if upload {
+                    client.upload(&source, "/upload-destination.bin", &cancel)
+                } else {
+                    client.download("/stalled-read.bin", &destination, &cancel)
+                }
+                .unwrap_err()
+            });
+            let elapsed = cancel_started.lock().unwrap().unwrap().elapsed();
+            assert!(
+                signal.exists(),
+                "real payload request must precede cancellation"
+            );
+            assert!(error.contains("cancelled"), "{error}");
+            assert!(
+                elapsed < Duration::from_millis(1000),
+                "cancel took {elapsed:?}"
+            );
+            assert!(
+                client.backend.is_none(),
+                "outstanding request must invalidate only this session"
+            );
+            assert_eq!(fs::read(&destination).unwrap(), b"original local");
+            assert_eq!(
+                fs::read(fixture.root.join("upload-destination.bin")).unwrap(),
+                b"original remote"
+            );
+            if upload {
+                fs::remove_file(fixture.root.join("inject-write-stall")).unwrap();
+                assert!(
+                    error.contains("temporary remote file may remain:"),
+                    "{error}"
+                );
+            }
+            println!(
+                "SFTP_STALLED_CANCEL upload={upload} ms={:.3}",
+                elapsed.as_secs_f64() * 1000.
+            );
+            cancel.store(false, Ordering::Relaxed);
+            independent
+                .download("/local-source.bin", &destination, &cancel)
+                .unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), bytes);
+            fs::write(&destination, b"original local").unwrap();
+            client = Client::connect(&config).unwrap();
+        }
+        client
+            .upload(&source, "/upload-destination.bin", &cancel)
+            .unwrap();
+        assert_eq!(
+            fs::read(fixture.root.join("upload-destination.bin")).unwrap(),
+            bytes
+        );
+        client.close().unwrap();
+        independent.close().unwrap();
     }
 
     #[test]
