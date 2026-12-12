@@ -5013,6 +5013,45 @@ fn replacement_metadata_handle(path: &Path, pin: bool) -> Result<File, String> {
         .map_err(|e| e.to_string())
 }
 
+// Remove precisely the verified link without clearing the shared read-only
+// attribute on other hardlink names. Unsupported providers fail closed.
+fn finish_replacement_file(
+    file: File,
+    source: &Path,
+    right: Result<(), String>,
+) -> Result<(), String> {
+    if !file
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .readonly()
+    {
+        return finish_transfer_source(file, source, right);
+    }
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_INFO_EX, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+    right?;
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&info as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    drop(file);
+    Ok(())
+}
+
 fn replacement_identity(handle: &File, wsl: bool) -> Option<(u32, u64, u64)> {
     file_object_identity(handle).map(|(volume, index, created)| {
         // The WSL redirector can synthesize creation from mutable Linux
@@ -6912,6 +6951,15 @@ impl Job {
         // Reverse preorder: only original recorded leaves and then empty
         // directories may be removed. Never enumerate a live tree as a
         // new deletion authority after publication.
+        let mut remaining_links = std::collections::HashMap::<_, Vec<usize>>::new();
+        for (index, receipt) in inventory.receipts.iter().enumerate() {
+            if receipt.file.is_some() {
+                remaining_links
+                    .entry(receipt.identity)
+                    .or_default()
+                    .push(index);
+            }
+        }
         for index in (0..inventory.receipts.len()).rev() {
             let receipt = inventory.receipts[index].clone();
             check_cancel(&self.cancel)?;
@@ -6967,8 +7015,54 @@ impl Job {
                     pinned_target = Some(target);
                 }
                 check_cancel(&self.cancel)?;
+                let links = remaining_links.get_mut(&receipt.identity).unwrap();
+                if links.pop() != Some(index) {
+                    return Err("Replacement link inventory changed".into());
+                }
+                // Unlinking one NTFS name updates the shared object's change
+                // time. Hold a surviving name open without write sharing
+                // across our own unlink, then refresh only that timestamp.
+                let sibling = if let Some(&next) = links.last() {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                    };
+                    let expected = &inventory.receipts[next];
+                    let path = root.join(&expected.relative);
+                    ensure_plain_path(&path)?;
+                    let handle = OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(path)
+                        .map_err(|e| e.to_string())?;
+                    if replacement_receipt(&handle, expected.relative.clone(), inventory.wsl)?
+                        != *expected
+                    {
+                        return Err(changed());
+                    }
+                    Some(handle)
+                } else {
+                    None
+                };
                 inventory.release_pin(index, &input)?;
-                finish_transfer_source(input, &source, right)?;
+                finish_replacement_file(input, &source, right)?;
+                if let Some(handle) = sibling {
+                    let next = *links.last().unwrap();
+                    let expected = &inventory.receipts[next];
+                    let actual =
+                        replacement_receipt(&handle, expected.relative.clone(), inventory.wsl)?;
+                    let (len, modified, change) = actual.file.ok_or_else(changed)?;
+                    if actual.identity != expected.identity
+                        || expected.file.map(|f| (f.0, f.1)) != Some((len, modified))
+                    {
+                        return Err(changed());
+                    }
+                    for &other in links.iter() {
+                        let file = inventory.receipts[other].file.as_mut().unwrap();
+                        file.2 = change;
+                    }
+                }
                 drop(pinned_target);
             } else {
                 let (directory, right) = open_move_directory(&source)?;
@@ -7756,6 +7850,92 @@ mod safety_tests {
         assert!(!p.join("out/source/old").exists());
         assert_eq!(fs::read(p.join("out/source/nested/new")).unwrap(), b"new");
         fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn replacement_move_hardlinks_preserve_external_aliases() {
+        replacement_move_hardlinks_case(false);
+        replacement_move_hardlinks_case(true);
+    }
+    fn replacement_move_hardlinks_case(readonly: bool) {
+        let p = tests::fixture();
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                for path in [
+                    "external-new",
+                    "external-old",
+                    "out/source/a",
+                    "out/source/b",
+                ] {
+                    let path = self.0.join(path);
+                    if let Ok(meta) = fs::metadata(&path) {
+                        let mut permissions = meta.permissions();
+                        permissions.set_readonly(false);
+                        let _ = fs::set_permissions(path, permissions);
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Owned(p.clone());
+        let source = p.join("source");
+        let destination = p.join("out");
+        let target = destination.join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(source.join("a"), b"new data").unwrap();
+        fs::hard_link(source.join("a"), source.join("b")).unwrap();
+        fs::hard_link(source.join("a"), p.join("external-new")).unwrap();
+        fs::write(target.join("a"), b"old data").unwrap();
+        fs::hard_link(target.join("a"), target.join("b")).unwrap();
+        fs::hard_link(target.join("a"), p.join("external-old")).unwrap();
+        if readonly {
+            for path in [source.join("a"), target.join("a")] {
+                let mut permissions = fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(path, permissions).unwrap();
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let s = source.clone();
+        let worker = std::thread::spawn(move || {
+            run(
+                Operation::Copy {
+                    sources: vec![s],
+                    destination,
+                    move_files: true,
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+        let mut errors = Vec::new();
+        for event in rx {
+            match event {
+                Event::Conflict { reply, .. } => reply.send(ConflictChoice::ReplaceFolder).unwrap(),
+                Event::Error { message, .. } => errors.push(message),
+                Event::Fatal(message) => errors.push(message),
+                _ => {}
+            }
+        }
+        worker.join().unwrap();
+        assert_eq!(fs::read(p.join("external-old")).unwrap(), b"old data");
+        assert_eq!(fs::read(p.join("external-new")).unwrap(), b"new data");
+        assert_eq!(fs::read(target.join("a")).unwrap(), b"new data");
+        assert_eq!(fs::read(target.join("b")).unwrap(), b"new data");
+        for path in [
+            p.join("external-old"),
+            p.join("external-new"),
+            target.join("a"),
+            target.join("b"),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().readonly(),
+                readonly
+            );
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!source.exists());
     }
     #[test]
     fn replacement_move_checks_original_objects_and_both_published_trees() {
