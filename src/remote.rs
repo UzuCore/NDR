@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use suppaftp::native_tls;
 use suppaftp::{
-    NativeTlsConnector, NativeTlsFtpStream, Status,
+    NativeTlsFtpStream, Status,
     types::{FileType, FtpError, FtpResult, Response},
 };
 
@@ -409,8 +409,8 @@ impl TransferStream for Wire {
     }
 }
 
-// suppaftp's public stream always emits UTF-8. Keep its tested default path;
-// this small control transport supplies exact legacy codepage bytes only.
+// This control transport supplies exact codepage bytes and allows
+// cancellation without abandoning a partially parsed TLS/control reply.
 struct EncodedFtp {
     control: BufReader<Wire>,
     encoding: &'static encoding_rs::Encoding,
@@ -590,37 +590,52 @@ impl EncodedFtp {
         }
         ftp.custom_command("TYPE I", &[Status::CommandOk])
             .map_err(err)?;
-        let _ = ftp.custom_command("OPTS UTF8 OFF", &[Status::CommandOk]);
+        let _ = ftp.custom_command(
+            if encoding == encoding_rs::UTF_8 {
+                "OPTS UTF8 ON"
+            } else {
+                "OPTS UTF8 OFF"
+            },
+            &[Status::CommandOk],
+        );
         Ok(ftp)
     }
 
     fn response(&mut self, expected: &[Status]) -> FtpResult<Response> {
+        Self::read_response(&mut self.control, self.encoding, expected)
+    }
+
+    fn response_cancel(&mut self, expected: &[Status], cancel: &AtomicBool) -> FtpResult<Response> {
+        let mut control =
+            PollControl::new(&mut self.control, cancel).map_err(FtpError::ConnectionError)?;
+        let result = Self::read_response(&mut control, self.encoding, expected);
+        control.complete(result)
+    }
+
+    fn read_response(
+        control: &mut impl BufRead,
+        encoding: &'static encoding_rs::Encoding,
+        expected: &[Status],
+    ) -> FtpResult<Response> {
         let mut bytes = Vec::new();
-        read_reply_line(&mut self.control, &mut bytes)?;
+        read_reply_line(control, &mut bytes)?;
         if bytes.len() < 4 || !bytes[..3].iter().all(u8::is_ascii_digit) {
             return Err(FtpError::BadResponse);
         }
-        protocol_log(|log| log.received(&self.encoding.decode_without_bom_handling(&bytes).0));
+        protocol_log(|log| log.received(&encoding.decode_without_bom_handling(&bytes).0));
         let code = std::str::from_utf8(&bytes[..3])
             .map_err(|_| FtpError::BadResponse)?
             .parse::<u32>()
             .map_err(|_| FtpError::BadResponse)?;
         if bytes[3] == b'-' {
             let terminator = format!("{code:03} ");
-            let encoding = self.encoding;
-            read_reply_tail(
-                &mut self.control,
-                &mut bytes,
-                terminator.as_bytes(),
-                |line| {
-                    protocol_log(|log| log.received(&encoding.decode_without_bom_handling(line).0))
-                },
-            )?;
+            read_reply_tail(control, &mut bytes, terminator.as_bytes(), |line| {
+                protocol_log(|log| log.received(&encoding.decode_without_bom_handling(line).0))
+            })?;
         } else if bytes[3] != b' ' {
             return Err(FtpError::BadResponse);
         }
-        let text = self
-            .encoding
+        let text = encoding
             .decode_without_bom_handling_and_without_replacement(&bytes)
             .ok_or(FtpError::BadResponse)?;
         let response = Response::new(Status::from(code), text.into_owned().into_bytes());
@@ -631,7 +646,7 @@ impl EncodedFtp {
         }
     }
 
-    fn custom_command(&mut self, command: &str, expected: &[Status]) -> FtpResult<Response> {
+    fn encode_command<'a>(&self, command: &'a str) -> FtpResult<std::borrow::Cow<'a, [u8]>> {
         if validate_text(command).is_err() {
             return Err(FtpError::BadResponse);
         }
@@ -648,6 +663,11 @@ impl EncodedFtp {
                 "FTP text cannot be represented exactly in the selected encoding",
             )));
         }
+        Ok(bytes)
+    }
+
+    fn custom_command(&mut self, command: &str, expected: &[Status]) -> FtpResult<Response> {
+        let bytes = self.encode_command(command)?;
         protocol_log(|log| log.sent(command));
         self.control
             .get_mut()
@@ -662,6 +682,29 @@ impl EncodedFtp {
             .flush()
             .map_err(FtpError::ConnectionError)?;
         self.response(expected)
+    }
+
+    fn custom_command_cancel(
+        &mut self,
+        command: &str,
+        expected: &[Status],
+        cancel: &AtomicBool,
+    ) -> FtpResult<Response> {
+        let bytes = self.encode_command(command)?;
+        let mut control =
+            PollControl::new(&mut self.control, cancel).map_err(FtpError::ConnectionError)?;
+        protocol_log(|log| log.sent(command));
+        let result = (|| {
+            control
+                .write_all(&bytes)
+                .map_err(FtpError::ConnectionError)?;
+            control
+                .write_all(b"\r\n")
+                .map_err(FtpError::ConnectionError)?;
+            control.flush().map_err(FtpError::ConnectionError)?;
+            Self::read_response(&mut control, self.encoding, expected)
+        })();
+        control.complete(result)
     }
     fn pwd(&mut self) -> FtpResult<String> {
         let response = self
@@ -719,16 +762,6 @@ impl EncodedFtp {
         )
         .map(|_| ())
     }
-    fn size(&mut self, path: &str) -> FtpResult<usize> {
-        let response = self
-            .custom_command(&format!("SIZE {path}"), &[Status::File])?
-            .as_string()
-            .map_err(|_| FtpError::BadResponse)?;
-        response[3..]
-            .trim()
-            .parse()
-            .map_err(|_| FtpError::BadResponse)
-    }
     fn mlst(&mut self, path: Option<&str>) -> FtpResult<String> {
         self.custom_command(
             &format!("MLST {}", path.unwrap_or("")),
@@ -753,6 +786,16 @@ impl EncodedFtp {
         .map(|_| ())
     }
     fn passive_data(&mut self, command: &str) -> FtpResult<Wire> {
+        self.passive_data_impl(command, None)
+    }
+    fn passive_data_impl(&mut self, command: &str, cancel: Option<&AtomicBool>) -> FtpResult<Wire> {
+        let command_request = |ftp: &mut Self, command: &str, expected: &[Status]| {
+            if let Some(cancel) = cancel {
+                ftp.custom_command_cancel(command, expected, cancel)
+            } else {
+                ftp.custom_command(command, expected)
+            }
+        };
         let mut address = self
             .control
             .get_ref()
@@ -760,8 +803,7 @@ impl EncodedFtp {
             .peer_addr()
             .map_err(FtpError::ConnectionError)?;
         let port = if address.is_ipv6() {
-            let response = self
-                .custom_command("EPSV", &[Status::ExtendedPassiveMode])?
+            let response = command_request(self, "EPSV", &[Status::ExtendedPassiveMode])?
                 .as_string()
                 .map_err(|_| FtpError::BadResponse)?;
             let inner = response
@@ -776,8 +818,7 @@ impl EncodedFtp {
                 .parse()
                 .map_err(|_| FtpError::BadResponse)?
         } else {
-            let response = self
-                .custom_command("PASV", &[Status::PassiveMode])?
+            let response = command_request(self, "PASV", &[Status::PassiveMode])?
                 .as_string()
                 .map_err(|_| FtpError::BadResponse)?;
             let inner = response
@@ -799,12 +840,11 @@ impl EncodedFtp {
         let data =
             TcpStream::connect_timeout(&address, TIMEOUT).map_err(FtpError::ConnectionError)?;
         set_timeout(&data).map_err(|e| FtpError::ConnectionError(std::io::Error::other(e)))?;
-        self.custom_command(command, &[Status::AboutToSend, Status::AlreadyOpen])?;
+        command_request(self, command, &[Status::AboutToSend, Status::AlreadyOpen])?;
         match &self.tls {
-            Some(connector) => connector
-                .connect(&self.host, data)
+            Some(connector) => connect_active_tls(connector, &self.host, data, cancel)
                 .map(|stream| Wire::Secure(Box::new(stream)))
-                .map_err(|e| FtpError::SecureError(e.to_string())),
+                .map_err(|e| FtpError::SecureError(e.message)),
             None => Ok(Wire::Plain(data)),
         }
     }
@@ -859,7 +899,6 @@ impl FtpControl {
         fn rm(path: &str) -> FtpResult<()>;
         fn quit() -> FtpResult<()>;
         fn rename(source: &str, destination: &str) -> FtpResult<()>;
-        fn size(path: &str) -> FtpResult<usize>;
         fn mlst(path: Option<&str>) -> FtpResult<String>;
         fn site(command: String) -> FtpResult<Response>;
         fn eprt(address: SocketAddr) -> FtpResult<()>;
@@ -873,14 +912,45 @@ impl FtpControl {
             Self::Encoded(ftp) => ftp.control.get_ref().tcp(),
         }
     }
-    /// REST n (350): the next RETR/STOR starts at byte n. Same as Synapse TFTPSend.InternalRetr/InternalStor (RestoreAt > 0).
-    fn rest(&mut self, offset: u64) -> FtpResult<()> {
-        self.custom_command(&format!("REST {offset}"), &[Status::RequestFilePending])
-            .map(|_| ())
+    fn command_cancel(
+        &mut self,
+        command: &str,
+        expected: &[Status],
+        cancel: &AtomicBool,
+    ) -> FtpResult<Response> {
+        check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
+        match self {
+            Self::Encoded(ftp) => ftp.custom_command_cancel(command, expected, cancel),
+            Self::Utf8(ftp) => {
+                let result = ftp.custom_command(command, expected);
+                check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
+                result
+            }
+        }
     }
-    fn mtime(&mut self, path: &str) -> FtpResult<i64> {
+    fn size_cancel(&mut self, path: &str, cancel: &AtomicBool) -> FtpResult<usize> {
         let response = self
-            .custom_command(&format!("MDTM {path}"), &[Status::File])?
+            .command_cancel(&format!("SIZE {path}"), &[Status::File], cancel)?
+            .as_string()
+            .map_err(|_| FtpError::BadResponse)?;
+        response
+            .get(3..)
+            .ok_or(FtpError::BadResponse)?
+            .trim()
+            .parse()
+            .map_err(|_| FtpError::BadResponse)
+    }
+    fn rest_cancel(&mut self, offset: u64, cancel: &AtomicBool) -> FtpResult<()> {
+        self.command_cancel(
+            &format!("REST {offset}"),
+            &[Status::RequestFilePending],
+            cancel,
+        )
+        .map(|_| ())
+    }
+    fn mtime_cancel(&mut self, path: &str, cancel: &AtomicBool) -> FtpResult<i64> {
+        let response = self
+            .command_cancel(&format!("MDTM {path}"), &[Status::File], cancel)?
             .as_string()
             .map_err(|_| FtpError::BadResponse)?;
         let timestamp = response.get(3..).ok_or(FtpError::BadResponse)?.trim();
@@ -888,19 +958,30 @@ impl FtpControl {
             .map(|time| time.and_utc().timestamp())
             .map_err(|_| FtpError::BadResponse)
     }
-    fn set_mtime(&mut self, path: &str, seconds: i64) -> FtpResult<()> {
+    fn set_mtime_cancel(&mut self, path: &str, seconds: i64, cancel: &AtomicBool) -> FtpResult<()> {
         let time = chrono::DateTime::from_timestamp(seconds, 0).ok_or(FtpError::BadResponse)?;
-        self.custom_command(
+        self.command_cancel(
             &format!("MFMT {} {path}", time.format("%Y%m%d%H%M%S")),
             &[
                 Status::File,
                 Status::CommandOk,
                 Status::RequestedFileActionOk,
             ],
+            cancel,
         )
         .map(|_| ())
     }
-    fn data(&mut self, verb: &str, path: &str) -> Result<Box<dyn TransferStream>, String> {
+    /// REST n (350): the next RETR/STOR starts at byte n. Same as Synapse TFTPSend.InternalRetr/InternalStor (RestoreAt > 0).
+    fn rest(&mut self, offset: u64) -> FtpResult<()> {
+        self.custom_command(&format!("REST {offset}"), &[Status::RequestFilePending])
+            .map(|_| ())
+    }
+    fn data(
+        &mut self,
+        verb: &str,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn TransferStream>, String> {
         match self {
             Self::Utf8(ftp) => {
                 let data = if verb == "RETR" {
@@ -937,7 +1018,8 @@ impl FtpControl {
                 }))
             }
             Self::Encoded(ftp) => Ok(Box::new(
-                ftp.passive_data(&format!("{verb} {path}")).map_err(err)?,
+                ftp.passive_data_impl(&format!("{verb} {path}"), Some(cancel))
+                    .map_err(err)?,
             )),
         }
     }
@@ -948,6 +1030,23 @@ impl FtpControl {
             Self::Encoded(ftp) => ftp
                 .response(&[Status::ClosingDataConnection, Status::RequestedFileActionOk])
                 .map(|_| ()),
+        }
+    }
+    fn finalize_retr_cancel(
+        &mut self,
+        data: Box<dyn TransferStream>,
+        cancel: &AtomicBool,
+    ) -> FtpResult<()> {
+        drop(data);
+        check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
+        match self {
+            Self::Encoded(ftp) => ftp
+                .response_cancel(
+                    &[Status::ClosingDataConnection, Status::RequestedFileActionOk],
+                    cancel,
+                )
+                .map(|_| ()),
+            Self::Utf8(ftp) => ftp.finalize_retr_stream(std::io::empty()),
         }
     }
     fn finalize_put_stream(
@@ -964,7 +1063,10 @@ impl FtpControl {
         match self {
             Self::Utf8(ftp) => ftp.finalize_put_stream(std::io::sink()),
             Self::Encoded(ftp) => ftp
-                .response(&[Status::ClosingDataConnection, Status::RequestedFileActionOk])
+                .response_cancel(
+                    &[Status::ClosingDataConnection, Status::RequestedFileActionOk],
+                    cancel,
+                )
                 .map(|_| ()),
         }
     }
@@ -1719,6 +1821,160 @@ fn connect_active_tls(
 /// or a partially completed write_all. Restore blocking mode before
 /// normal protocol/TLS completion. No duplicate sockets or helper threads.
 const DATA_CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Keep the existing buffered control parser alive while polling the
+/// underlying transport. Never restart a partially consumed response
+/// or re-send a command after WouldBlock.
+struct PollControl<'a> {
+    inner: &'a mut BufReader<Wire>,
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+    polling: bool,
+}
+impl<'a> PollControl<'a> {
+    fn new(inner: &'a mut BufReader<Wire>, cancel: &'a AtomicBool) -> std::io::Result<Self> {
+        check_cancel_io(cancel)?;
+        inner.get_ref().tcp().set_nonblocking(true)?;
+        Ok(Self {
+            inner,
+            cancel,
+            deadline: Instant::now() + TIMEOUT,
+            polling: true,
+        })
+    }
+    fn retry<T>(
+        &mut self,
+        reading: bool,
+        mut op: impl FnMut(&mut BufReader<Wire>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        loop {
+            check_cancel_io(self.cancel)?;
+            if Instant::now() >= self.deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "FTP control response timed out",
+                ));
+            }
+            match op(self.inner) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let before = Instant::now();
+                    wait_data_ready(
+                        self.inner.get_ref().tcp(),
+                        reading,
+                        self.deadline.saturating_duration_since(before),
+                    );
+                    if before.elapsed() < Duration::from_millis(1) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+    fn restore(&mut self) -> std::io::Result<()> {
+        if self.polling {
+            self.inner.get_ref().tcp().set_nonblocking(false)?;
+            self.polling = false;
+        }
+        Ok(())
+    }
+    fn complete<T>(&mut self, result: FtpResult<T>) -> FtpResult<T> {
+        let restored = self.restore().map_err(FtpError::ConnectionError);
+        check_cancel_io(self.cancel).map_err(FtpError::ConnectionError)?;
+        result.and_then(|value| restored.map(|_| value))
+    }
+}
+impl Drop for PollControl<'_> {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+impl BufRead for PollControl<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        // The first fill establishes the buffer without consuming it.
+        // On EOF avoid a second read; otherwise the second call is
+        // guaranteed to return already buffered bytes.
+        let len = self.retry(true, |reader| reader.fill_buf().map(|bytes| bytes.len()))?;
+        if len == 0 {
+            Ok(&[])
+        } else {
+            self.inner.fill_buf()
+        }
+    }
+    fn consume(&mut self, count: usize) {
+        self.inner.consume(count);
+    }
+}
+impl Read for PollControl<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let available = self.fill_buf()?;
+        let n = available.len().min(bytes.len());
+        bytes[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+impl Write for PollControl<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.retry(false, |reader| reader.get_mut().write(bytes))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.retry(false, |reader| reader.get_mut().flush())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ftp_control_poll_preserves_fragmented_replies_and_interrupts_partial_line() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    for cancelled in [false, true] {
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        set_timeout(&socket).unwrap();
+        set_timeout(&peer).unwrap();
+        let mut reader = BufReader::new(Wire::Plain(socket));
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                peer.write_all(b"220-first\r\nfragment").unwrap();
+                std::thread::sleep(Duration::from_millis(65));
+                if cancelled {
+                    cancel.store(true, Ordering::Relaxed);
+                } else {
+                    peer.write_all(b"ed\r\n220 done\r\n200 next\r\n").unwrap();
+                }
+            });
+            let start = Instant::now();
+            let mut polling = PollControl::new(&mut reader, &cancel).unwrap();
+            let reply =
+                EncodedFtp::read_response(&mut polling, encoding_rs::UTF_8, &[Status::Ready]);
+            let reply = polling.complete(reply);
+            drop(polling);
+            if cancelled {
+                assert!(reply.unwrap_err().to_string().contains("cancelled"));
+                assert!(start.elapsed() < Duration::from_secs(1));
+            } else {
+                assert_eq!(
+                    reply.unwrap().body,
+                    b"220-first\r\nfragmented\r\n220 done\r\n"
+                );
+                let next = EncodedFtp::read_response(
+                    &mut reader,
+                    encoding_rs::UTF_8,
+                    &[Status::CommandOk],
+                )
+                .unwrap();
+                assert_eq!(next.body, b"200 next\r\n");
+            }
+            server.join().unwrap();
+        });
+    }
+}
+
 /// Wait for the actual transport to become ready instead of sleeping
 /// through every short burst of backpressure. TLS may internally need
 /// the other direction: a bounded wait always returns to its state machine.
@@ -3868,18 +4124,22 @@ impl Client {
         let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
-                let size = ftp.stream.size(remote).ok().map(|n| n as u64);
+                let size = match ftp.stream.size_cancel(remote, cancel) {
+                    Ok(n) => Some(n as u64),
+                    Err(FtpError::UnexpectedResponse(_)) => None,
+                    Err(error) => return Err(err(error)),
+                };
                 if size.is_some_and(|size| size < offset) {
                     return Err("Local partial file is larger than the remote file".into());
                 }
-                match ftp.stream.mtime(remote) {
+                match ftp.stream.mtime_cancel(remote, cancel) {
                     Ok(mtime) => remote_times = Some((mtime, mtime)),
                     Err(FtpError::UnexpectedResponse(_)) => {}
                     Err(error) => return Err(err(error)),
                 }
                 // Compare and continue on one RETR stream, rather than
                 // reopening a potentially changed source after checking it.
-                ftp.stream.rest(0).map_err(err)?;
+                ftp.stream.rest_cancel(0, cancel).map_err(err)?;
                 let mut data = ftp.data("RETR", remote, cancel)?;
                 let copied = with_data_cancel(&mut data, cancel, |stream| {
                     resume_download_stream(stream, &mut output, offset, size, cancel, report)
@@ -3889,7 +4149,7 @@ impl Client {
                     error
                 })?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
-                ftp.stream.finalize_retr_stream(data).map_err(err)?;
+                ftp.stream.finalize_retr_cancel(data, cancel).map_err(err)?;
                 if size.is_some_and(|size| size != offset + copied) {
                     return Err("Resumed download size did not match remote file".into());
                 }
@@ -4049,15 +4309,15 @@ impl Client {
                 // Read and validate the entire existing remote partial
                 // before issuing a mutating STOR. Finish the RETR reply
                 // before sending any other FTP control command.
-                if ftp.stream.size(remote).map_err(err)? as u64 != offset {
+                if ftp.stream.size_cancel(remote, cancel).map_err(err)? as u64 != offset {
                     return Err("Remote partial file changed before resume".into());
                 }
-                let before_mtime = match ftp.stream.mtime(remote) {
+                let before_mtime = match ftp.stream.mtime_cancel(remote, cancel) {
                     Ok(time) => Some(time),
                     Err(FtpError::UnexpectedResponse(_)) => None,
                     Err(error) => return Err(err(error)),
                 };
-                ftp.stream.rest(0).map_err(err)?;
+                ftp.stream.rest_cancel(0, cancel).map_err(err)?;
                 let mut prefix = ftp.data("RETR", remote, cancel)?;
                 with_data_cancel(&mut prefix, cancel, |data| {
                     verify_upload_prefix(&mut input, data, offset, cancel, report)
@@ -4066,11 +4326,14 @@ impl Client {
                     prefix.abort();
                     error
                 })?;
-                ftp.stream.finalize_retr_stream(prefix).map_err(err)?;
+                ftp.stream
+                    .finalize_retr_cancel(prefix, cancel)
+                    .map_err(err)?;
                 check_cancel(cancel)?;
-                if ftp.stream.size(remote).map_err(err)? as u64 != offset
+                if ftp.stream.size_cancel(remote, cancel).map_err(err)? as u64 != offset
                     || (before_mtime.is_some()
-                        && ftp.stream.mtime(remote).map_err(err).ok() != before_mtime)
+                        && Some(ftp.stream.mtime_cancel(remote, cancel).map_err(err)?)
+                            != before_mtime)
                 {
                     return Err("Remote partial file changed during prefix verification".into());
                 }
@@ -4079,7 +4342,7 @@ impl Client {
                     transferred = offset;
                     return Ok(());
                 }
-                ftp.stream.rest(offset).map_err(err)?;
+                ftp.stream.rest_cancel(offset, cancel).map_err(err)?;
                 let mut data = ftp.data("STOR", remote, cancel)?;
                 let copied = copy_ftp_upload(
                     &mut input,
@@ -4096,10 +4359,10 @@ impl Client {
                 if offset + copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
                 }
-                if ftp.stream.size(remote).map_err(err)? as u64 != meta.len() {
+                if ftp.stream.size_cancel(remote, cancel).map_err(err)? as u64 != meta.len() {
                     return Err("Resumed upload size verification failed".into());
                 }
-                if let Err(error) = ftp.stream.set_mtime(remote, source_mtime) {
+                if let Err(error) = ftp.stream.set_mtime_cancel(remote, source_mtime, cancel) {
                     if !matches!(error, FtpError::UnexpectedResponse(_)) {
                         return Err(err(error));
                     }
@@ -4235,8 +4498,12 @@ impl Client {
         let mut sftp_broken = false;
         let result: Result<(), String> = match self.backend()? {
             Backend::Ftp(ftp) => (|| {
-                let size = ftp.stream.size(remote).ok().map(|n| n as u64);
-                match ftp.stream.mtime(remote) {
+                let size = match ftp.stream.size_cancel(remote, cancel) {
+                    Ok(n) => Some(n as u64),
+                    Err(FtpError::UnexpectedResponse(_)) => None,
+                    Err(error) => return Err(err(error)),
+                };
+                match ftp.stream.mtime_cancel(remote, cancel) {
                     Ok(mtime) => remote_times = Some((mtime, mtime)),
                     Err(error @ FtpError::UnexpectedResponse(_)) => {
                         metadata_warning = Some(format!(
@@ -4248,7 +4515,7 @@ impl Client {
                 let mut data = ftp.data("RETR", remote, cancel)?;
                 let copied = copy_ftp_download(&mut data, &mut output, cancel, 0, size, report)?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
-                ftp.stream.finalize_retr_stream(data).map_err(err)?;
+                ftp.stream.finalize_retr_cancel(data, cancel).map_err(err)?;
                 if size.is_some_and(|size| size != copied) {
                     return Err("Download size did not match remote file".into());
                 }
@@ -4398,10 +4665,13 @@ impl Client {
                 if copied != meta.len() {
                     return Err("Upload source size changed during transfer".into());
                 }
-                if ftp.stream.size(&temporary).map_err(err)? as u64 != copied {
+                if ftp.stream.size_cancel(&temporary, cancel).map_err(err)? as u64 != copied {
                     return Err("Upload size verification failed".into());
                 }
-                if let Err(error) = ftp.stream.set_mtime(&temporary, source_mtime) {
+                if let Err(error) = ftp
+                    .stream
+                    .set_mtime_cancel(&temporary, source_mtime, cancel)
+                {
                     if !matches!(error, FtpError::UnexpectedResponse(_)) {
                         return Err(err(error));
                     }
@@ -4555,15 +4825,24 @@ impl Client {
         broken: &mut bool,
     ) -> Result<bool, String> {
         let exists = match self.backend()? {
-            Backend::Ftp(ftp) => match ftp.stream.size(remote) {
-                Ok(_) => true,
-                Err(FtpError::UnexpectedResponse(response))
-                    if response.status == Status::FileUnavailable =>
-                {
-                    false
+            Backend::Ftp(ftp) => {
+                let admission = match ftp.stream.size_cancel(remote, cancel) {
+                    Ok(_) => Ok(true),
+                    Err(FtpError::UnexpectedResponse(response))
+                        if response.status == Status::FileUnavailable =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(err(e)),
+                };
+                // A failed or interrupted control read can leave a
+                // response outstanding. Never issue cleanup commands on
+                // that uncertain session. Report the exact staged path.
+                if admission.is_err() {
+                    *broken = true;
                 }
-                Err(e) => return Err(err(e)),
-            },
+                admission?
+            }
             Backend::Sftp {
                 sftp,
                 session,
@@ -4736,13 +5015,8 @@ impl Ftp {
         encoding: &'static encoding_rs::Encoding,
         tls: Option<native_tls::TlsConnector>,
     ) -> Result<Self, String> {
-        let ftp = if encoding == encoding_rs::UTF_8 {
+        let ftp = if encoding == encoding_rs::UTF_8 && tls.is_none() {
             let mut ftp = NativeTlsFtpStream::connect_with_stream(stream).map_err(err)?;
-            if let Some(connector) = &tls {
-                ftp = ftp
-                    .into_secure(NativeTlsConnector::from(connector.clone()), &config.host)
-                    .map_err(err)?;
-            }
             ftp = ftp.passive_stream_builder(|address| {
                 let socket = TcpStream::connect_timeout(&address, TIMEOUT)
                     .map_err(FtpError::ConnectionError)?;
@@ -4917,7 +5191,7 @@ impl Ftp {
     ) -> Result<Box<dyn TransferStream>, String> {
         check_cancel(cancel)?;
         if self.passive {
-            let mut data = self.stream.data(verb, path)?;
+            let mut data = self.stream.data(verb, path, cancel)?;
             if let Err(error) = check_cancel(cancel) {
                 data.abort();
                 return Err(error);
@@ -4944,19 +5218,37 @@ impl Ftp {
         listener.set_nonblocking(true).map_err(BrowseFailure::io)?;
         let peer = control.peer_addr().map_err(BrowseFailure::io)?.ip();
         let address = listener.local_addr().map_err(BrowseFailure::io)?;
-        if let Err(error) = self.stream.eprt(address) {
+        let eprt = if let Some(cancel) = cancel {
+            self.stream
+                .command_cancel(
+                    &format!(
+                        "EPRT |{}|{}|{}|",
+                        if address.is_ipv4() { 1 } else { 2 },
+                        address.ip(),
+                        address.port()
+                    ),
+                    &[Status::CommandOk],
+                    cancel,
+                )
+                .map(|_| ())
+        } else {
+            self.stream.eprt(address)
+        };
+        if let Err(error) = eprt {
             if let (std::net::IpAddr::V4(ip), FtpError::UnexpectedResponse(response)) =
                 (address.ip(), &error)
             {
                 if matches!(response.status as u32, 500 | 502 | 504 | 522) {
                     let [a, b, c, d] = ip.octets();
                     let port = address.port();
-                    self.stream
-                        .custom_command(
-                            &format!("PORT {a},{b},{c},{d},{},{}", port / 256, port % 256),
-                            &[Status::CommandOk],
-                        )
-                        .map_err(BrowseFailure::ftp)?;
+                    let command = format!("PORT {a},{b},{c},{d},{},{}", port / 256, port % 256);
+                    if let Some(cancel) = cancel {
+                        self.stream
+                            .command_cancel(&command, &[Status::CommandOk], cancel)
+                    } else {
+                        self.stream.custom_command(&command, &[Status::CommandOk])
+                    }
+                    .map_err(BrowseFailure::ftp)?;
                 } else {
                     return Err(BrowseFailure::ftp(error));
                 }
@@ -4967,9 +5259,14 @@ impl Ftp {
         if let Some(cancel) = cancel {
             check_cancel(cancel)?;
         }
-        self.stream
-            .custom_command(command, &[Status::AboutToSend, Status::AlreadyOpen])
-            .map_err(BrowseFailure::ftp)?;
+        if let Some(cancel) = cancel {
+            self.stream
+                .command_cancel(command, &[Status::AboutToSend, Status::AlreadyOpen], cancel)
+        } else {
+            self.stream
+                .custom_command(command, &[Status::AboutToSend, Status::AlreadyOpen])
+        }
+        .map_err(BrowseFailure::ftp)?;
         let data = accept_active_peer(&listener, peer, cancel)?;
         set_timeout(&data)?;
         if let Some(cancel) = cancel {
@@ -5756,6 +6053,28 @@ if protocol in ('ftp', 'ftps', 'ftp-euc-kr', 'ftps-euc-kr'):
     handler.abstracted_fs = LinkFS
     base_handler = handler
     class Handler(base_handler):
+        def pause_reply(self,phase):
+            marker=os.path.join(root,'inject-ftp-reply-stall')
+            if os.path.exists(marker):
+                with open(marker) as f: requested=f.read()
+                if requested == phase:
+                    os.unlink(marker)
+                    open(os.path.join(root,'ftp-reply-started'),'wb').close()
+                    release=os.path.join(root,'ftp-reply-release')
+                    end=time.monotonic()+3
+                    while not os.path.exists(release) and time.monotonic()<end:
+                        time.sleep(0.01)
+        def respond(self,resp,*args,**kwargs):
+            if resp.startswith('226'):
+                channel=getattr(self,'data_channel',None)
+                command=getattr(channel,'cmd',None)
+                if command in ('RETR','STOR'): self.pause_reply(command)
+            return super().respond(resp,*args,**kwargs)
+        def ftp_SIZE(self,path):
+            name=os.path.basename(path)
+            if name.startswith('.ndr-transfer-'): self.pause_reply('temporary-size')
+            if name == 'size-stall.bin': self.pause_reply('destination-size')
+            return super().ftp_SIZE(path)
         def on_file_received(self,p):
             marker=os.path.join(root,'truncate-next-upload')
             if os.path.exists(marker):
@@ -7638,6 +7957,202 @@ else:
     }
 
     /// Original FTP queue FUN_00467f0c (+0x40 resume, REST + RETR/STOR, SFTP seek) and FUN_00467dfc (overwrite if newer = time comparison).
+    #[test]
+    #[ignore = "owned localhost FTP/FTPS/SFTP two-session large transfer soak"]
+    fn owned_ftp_stalled_completion_cancellation() {
+        let only = std::env::var("NDR_FTP_COMPLETION_PROTOCOL").ok();
+        let payload: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(19) % 251) as u8)
+            .collect();
+        for (protocol, passive) in [
+            ("ftp-euc-kr", true),
+            ("ftp-euc-kr", false),
+            ("ftps", true),
+            ("ftps", false),
+            ("ftps-euc-kr", true),
+        ] {
+            if only.as_deref().is_some_and(|p| p != protocol) {
+                continue;
+            }
+            let fixture = Fixture::start(protocol);
+            let mut config = fixture.config(protocol);
+            config.passive = passive;
+            let tls = if protocol.starts_with("ftps") {
+                config.host = "localhost".into();
+                let cert = native_tls::Certificate::from_pem(
+                    &fs::read(fixture.root.join("fixture-cert.pem")).unwrap(),
+                )
+                .unwrap();
+                let mut builder = native_tls::TlsConnector::builder();
+                builder.add_root_certificate(cert);
+                Some(builder.build().unwrap())
+            } else {
+                None
+            };
+            let connect = || {
+                if let Some(tls) = &tls {
+                    let encoding = if protocol.ends_with("-euc-kr") {
+                        encoding_rs::EUC_KR
+                    } else {
+                        encoding_rs::UTF_8
+                    };
+                    let ftp = Ftp::connect(
+                        &config,
+                        socket(&config.host, config.port).unwrap(),
+                        encoding,
+                        Some(tls.clone()),
+                    )
+                    .unwrap();
+                    Client {
+                        backend: Some(Backend::Ftp(Box::new(ftp))),
+                        warnings: Vec::new(),
+                        browse_config: None,
+                        browse_epoch: 0,
+                        browse_cwd: None,
+                    }
+                } else {
+                    Client::connect(&config).unwrap()
+                }
+            };
+            let src = fixture.root.join("source.bin");
+            let dst = fixture.root.join("downloaded.bin");
+            let remote = fixture.root.join("size-stall.bin");
+            let marker = fixture.root.join("inject-ftp-reply-stall");
+            let started = fixture.root.join("ftp-reply-started");
+            let release = fixture.root.join("ftp-reply-release");
+            fs::write(&src, &payload).unwrap();
+            let mut independent = connect();
+            for (mode, phase) in [
+                ("download", "RETR"),
+                ("upload", "STOR"),
+                ("upload-size", "temporary-size"),
+                ("admission", "destination-size"),
+                ("resume-download", "RETR"),
+                ("resume-upload", "STOR"),
+            ] {
+                let mut client = connect();
+                let uploading = mode.contains("upload") || mode == "admission";
+                let resume = mode.starts_with("resume-");
+                let old_local = if resume && !uploading {
+                    &payload[..4096]
+                } else {
+                    b"old local destination".as_slice()
+                };
+                let old_remote = if uploading {
+                    if resume {
+                        &payload[..4096]
+                    } else {
+                        b"old remote destination".as_slice()
+                    }
+                } else {
+                    &payload[..]
+                };
+                fs::write(&dst, old_local).unwrap();
+                fs::write(&remote, old_remote).unwrap();
+                let _ = fs::remove_file(&started);
+                let _ = fs::remove_file(&release);
+                fs::write(&marker, phase).unwrap();
+                let cancel = AtomicBool::new(false);
+                let at = std::sync::Mutex::new(None);
+                let result = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !started.exists() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        *at.lock().unwrap() = Some(Instant::now());
+                        cancel.store(true, Ordering::Relaxed);
+                    });
+                    match mode {
+                        "download" => client.download("/size-stall.bin", &dst, &cancel),
+                        "resume-download" => {
+                            client.download_resume("/size-stall.bin", &dst, &cancel)
+                        }
+                        "resume-upload" => client.upload_resume(&src, "/size-stall.bin", &cancel),
+                        _ => client.upload(&src, "/size-stall.bin", &cancel),
+                    }
+                });
+                let elapsed = at.lock().unwrap().unwrap().elapsed();
+                // Always release the owned server before checking outcomes.
+                fs::write(&release, b"1").unwrap();
+                let error = result.unwrap_err();
+                assert!(
+                    started.exists(),
+                    "{protocol} {mode}: stall not reached: {error}"
+                );
+                assert!(error.contains("cancelled"), "{protocol} {mode}: {error}");
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "{protocol} {mode}: {elapsed:?}"
+                );
+                assert!(
+                    client.backend.is_none(),
+                    "{protocol} {mode}: interrupted session retained"
+                );
+                if uploading {
+                    assert_eq!(fs::read(&dst).unwrap(), old_local);
+                    if resume {
+                        assert!(
+                            fs::read(&remote).unwrap() == payload,
+                            "{protocol} {passive} {mode}: resumed remote payload"
+                        );
+                    } else {
+                        assert_eq!(fs::read(&remote).unwrap(), old_remote);
+                        let retained = error
+                            .split_once("temporary remote file may remain: ")
+                            .expect("retained stage path")
+                            .1;
+                        assert!(retained.starts_with('/') && !retained[1..].contains('/'));
+                        let actual = fs::read(fixture.root.join(&retained[1..])).unwrap();
+                        assert!(
+                            actual == payload,
+                            "{protocol} {passive} {mode}: staged payload differs length {} expected {}",
+                            actual.len(),
+                            payload.len()
+                        );
+                        independent.delete(retained, false).unwrap();
+                    }
+                } else {
+                    assert!(
+                        fs::read(&remote).unwrap() == payload,
+                        "{protocol} {passive} {mode}: remote source changed"
+                    );
+                    assert!(
+                        fs::read(&dst).unwrap() == if resume { &payload[..] } else { old_local },
+                        "{protocol} {passive} {mode}: local output changed"
+                    );
+                }
+                assert!(
+                    fs::read(&src).unwrap() == payload,
+                    "{protocol} {passive} {mode}: local source changed"
+                );
+                assert_eq!(independent.pwd().unwrap(), "/");
+                let mut retry = connect();
+                if uploading {
+                    retry
+                        .upload(&src, "/size-stall.bin", &AtomicBool::new(false))
+                        .unwrap();
+                } else {
+                    retry
+                        .download("/size-stall.bin", &dst, &AtomicBool::new(false))
+                        .unwrap();
+                }
+                retry.close().unwrap();
+                let actual = fs::read(if uploading { &remote } else { &dst }).unwrap();
+                assert!(
+                    actual == payload,
+                    "{protocol} {passive} {mode}: retry payload differs length {}",
+                    actual.len()
+                );
+                println!(
+                    "FTP_COMPLETION_CANCEL {protocol} passive={passive} mode={mode} elapsed_ms={:.3}",
+                    elapsed.as_secs_f64() * 1000.
+                );
+            }
+            independent.close().unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "owned localhost FTP/FTPS/SFTP two-session large transfer soak"]
     fn owned_two_session_large_transfer_soak() {
