@@ -1678,6 +1678,45 @@ mod tests {
     /// Original GetFileListToWork (FUN_00413ac4) + FUN_004138d4: when the bounded scan completes, totals precede the first file.
     /// A move inside the same drive whose destination name is free counts as one item (renamed as a whole).
     #[test]
+    fn replacement_sidecars_do_not_publish_incorrect_fixed_move_totals() {
+        let p = fixture();
+        let source = p.join("source");
+        let destination = p.join("out");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::create_dir_all(destination.join("source")).unwrap();
+        fs::write(source.join("data"), b"abc").unwrap();
+        fs::write(source.join("nested/descript.ion"), b"raw sidecar").unwrap();
+        let cancel = AtomicBool::new(false);
+        let ample = || Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            tree_totals_before(
+                std::slice::from_ref(&source),
+                &destination,
+                true,
+                true,
+                &cancel,
+                ample()
+            ),
+            None
+        );
+        assert_eq!(
+            tree_totals_before(
+                std::slice::from_ref(&source),
+                &destination,
+                false,
+                true,
+                &cancel,
+                ample()
+            ),
+            Some((1, 3))
+        );
+        assert_eq!(
+            tree_totals_before(&[source], &destination, true, false, &cancel, ample()),
+            Some((2, 14))
+        );
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
     fn copy_reports_tree_totals_before_the_first_file() {
         let p = fixture();
         fs::create_dir_all(p.join("in/a/sub")).unwrap();
@@ -3635,10 +3674,16 @@ fn tree_totals_before(
             let Ok(m) = item.metadata() else {
                 return None;
             };
-            if is_reparse(&m)
-                || (descriptions
-                    && compat::is_description_file(&item.file_name().to_string_lossy()))
-            {
+            if is_reparse(&m) {
+                continue;
+            }
+            if descriptions && compat::is_description_file(&item.file_name().to_string_lossy()) {
+                // A later ReplaceFolder decision moves the raw sidecar,
+                // whereas an ordinary merge consumes description records.
+                // Do not publish a fixed total before that decision exists.
+                if moving {
+                    return None;
+                }
                 continue;
             }
             if m.is_dir() {
