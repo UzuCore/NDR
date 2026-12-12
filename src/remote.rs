@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use suppaftp::native_tls;
 use suppaftp::{
-    NativeTlsFtpStream, Status,
-    types::{FileType, FtpError, FtpResult, Response},
+    Status,
+    types::{FtpError, FtpResult, Response},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -257,40 +257,6 @@ trait TransferStream: Read + Write {
         self.flush()
     }
 }
-struct SdkData<T> {
-    stream: Option<T>,
-    finish: fn(T, &AtomicBool) -> std::io::Result<()>,
-    abort: fn(T),
-    socket: fn(&T) -> &TcpStream,
-}
-impl<T: Read> Read for SdkData<T> {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.as_mut().expect("live FTP data stream").read(b)
-    }
-}
-impl<T: Write> Write for SdkData<T> {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.stream.as_mut().expect("live FTP data stream").write(b)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.as_mut().expect("live FTP data stream").flush()
-    }
-}
-impl<T: Read + Write> TransferStream for SdkData<T> {
-    fn data_socket(&self) -> &TcpStream {
-        (self.socket)(self.stream.as_ref().expect("live FTP data stream"))
-    }
-    fn abort(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            (self.abort)(stream);
-        }
-    }
-    fn finish_write(&mut self, cancel: &AtomicBool) -> std::io::Result<()> {
-        check_cancel_io(cancel)?;
-        self.flush()?;
-        (self.finish)(self.stream.take().expect("live FTP data stream"), cancel)
-    }
-}
 
 // After TLS close_notify, don't drop a Windows TCP socket with unread
 // peer shutdown records/session tickets: Winsock can send RST and discard
@@ -349,7 +315,7 @@ fn finish_tls_transport(socket: &TcpStream, cancel: &AtomicBool) -> std::io::Res
 }
 
 struct Ftp {
-    stream: FtpControl,
+    stream: EncodedFtp,
     passive: bool,
     tls: Option<native_tls::TlsConnector>,
     host: String,
@@ -430,7 +396,10 @@ fn read_reply_line(reader: &mut impl BufRead, bytes: &mut Vec<u8>) -> FtpResult<
         .take((remaining + 1) as u64)
         .read_until(b'\n', bytes)
         .map_err(FtpError::ConnectionError)?;
-    if bytes.len() > FTP_REPLY_LIMIT {
+    // read_until also succeeds on EOF after an unterminated fragment.
+    // Such a fragment must never acknowledge a command or publish a
+    // completed transfer, even if it starts with an expected 226/250.
+    if bytes.len() > FTP_REPLY_LIMIT || (count != 0 && bytes.last() != Some(&b'\n')) {
         return Err(FtpError::BadResponse);
     }
     Ok(count)
@@ -479,6 +448,8 @@ fn batch671_reply_tail_preserves_raw_bytes_boundaries_and_limits() {
     reader.read_line(&mut next).unwrap();
     assert_eq!(next, "200 next\r\n");
     let mut truncated = std::io::Cursor::new(b"missing\n");
+    assert!(read_reply_tail(&mut truncated, &mut Vec::new(), b"220 ", |_| {}).is_err());
+    let mut truncated = std::io::Cursor::new(b"220 done");
     assert!(read_reply_tail(&mut truncated, &mut Vec::new(), b"220 ", |_| {}).is_err());
     let mut oversized = vec![b'x'; FTP_REPLY_LIMIT];
     oversized.extend_from_slice(b"\n220 done\n");
@@ -684,7 +655,7 @@ impl EncodedFtp {
         self.response(expected)
     }
 
-    fn custom_command_cancel(
+    fn command_cancel(
         &mut self,
         command: &str,
         expected: &[Status],
@@ -791,7 +762,7 @@ impl EncodedFtp {
     fn passive_data_impl(&mut self, command: &str, cancel: Option<&AtomicBool>) -> FtpResult<Wire> {
         let command_request = |ftp: &mut Self, command: &str, expected: &[Status]| {
             if let Some(cancel) = cancel {
-                ftp.custom_command_cancel(command, expected, cancel)
+                ftp.command_cancel(command, expected, cancel)
             } else {
                 ftp.custom_command(command, expected)
             }
@@ -811,12 +782,7 @@ impl EncodedFtp {
                 .and_then(|p| p.1.split_once(')'))
                 .ok_or(FtpError::BadResponse)?
                 .0;
-            inner
-                .split('|')
-                .nth(3)
-                .ok_or(FtpError::BadResponse)?
-                .parse()
-                .map_err(|_| FtpError::BadResponse)?
+            parse_epsv_port(inner)?
         } else {
             let response = command_request(self, "PASV", &[Status::PassiveMode])?
                 .as_string()
@@ -826,15 +792,7 @@ impl EncodedFtp {
                 .and_then(|p| p.1.split_once(')'))
                 .ok_or(FtpError::BadResponse)?
                 .0;
-            let parts = inner
-                .split(',')
-                .map(str::parse::<u8>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| FtpError::BadResponse)?;
-            if parts.len() != 6 {
-                return Err(FtpError::BadResponse);
-            }
-            u16::from(parts[4]) * 256 + u16::from(parts[5])
+            parse_pasv_port(inner)?
         };
         address.set_port(port);
         let data =
@@ -879,54 +837,100 @@ impl EncodedFtp {
     }
 }
 
-enum FtpControl {
-    Utf8(NativeTlsFtpStream),
-    Encoded(EncodedFtp),
-}
-macro_rules! ftp_dispatch {
-    ($(fn $name:ident($($arg:ident: $kind:ty),*) -> $result:ty;)*) => {
-        $(fn $name(&mut self, $($arg: $kind),*) -> $result {
-            match self { Self::Utf8(ftp) => ftp.$name($($arg),*), Self::Encoded(ftp) => ftp.$name($($arg),*) }
-        })*
+// The data endpoint is always the authenticated control peer's address,
+// not an arbitrary address supplied by a PASV reply (NAT/bounce guard).
+fn parse_pasv_port(value: &str) -> FtpResult<u16> {
+    let mut parts = value.split(',');
+    let mut octets = [0u8; 6];
+    for octet in &mut octets {
+        let part = parts.next().ok_or(FtpError::BadResponse)?.trim();
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(FtpError::BadResponse);
+        }
+        *octet = part.parse().map_err(|_| FtpError::BadResponse)?;
     }
-}
-impl FtpControl {
-    ftp_dispatch! {
-        fn pwd() -> FtpResult<String>;
-        fn cwd(path: &str) -> FtpResult<()>;
-        fn mkdir(path: &str) -> FtpResult<()>;
-        fn rmdir(path: &str) -> FtpResult<()>;
-        fn rm(path: &str) -> FtpResult<()>;
-        fn quit() -> FtpResult<()>;
-        fn rename(source: &str, destination: &str) -> FtpResult<()>;
-        fn mlst(path: Option<&str>) -> FtpResult<String>;
-        fn site(command: String) -> FtpResult<Response>;
-        fn eprt(address: SocketAddr) -> FtpResult<()>;
-        fn list(path: Option<&str>) -> FtpResult<Vec<String>>;
-        fn mlsd(path: Option<&str>) -> FtpResult<Vec<String>>;
-        fn custom_command(command: &str, expected: &[Status]) -> FtpResult<Response>;
+    let port = u16::from_be_bytes([octets[4], octets[5]]);
+    if parts.next().is_some() || port == 0 {
+        return Err(FtpError::BadResponse);
     }
+    Ok(port)
+}
+
+// RFC 2428: the EPSV delimiter may be any printable ASCII character.
+// Validate the whole tuple rather than extracting an unrelated field.
+fn parse_epsv_port(value: &str) -> FtpResult<u16> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 5
+        || !(33..=126).contains(&bytes[0])
+        || bytes[..3] != [bytes[0]; 3]
+        || bytes[bytes.len() - 1] != bytes[0]
+    {
+        return Err(FtpError::BadResponse);
+    }
+    let digits = &value[3..value.len() - 1];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() && b != bytes[0]) {
+        return Err(FtpError::BadResponse);
+    }
+    let port = digits.parse::<u16>().map_err(|_| FtpError::BadResponse)?;
+    if port == 0 {
+        return Err(FtpError::BadResponse);
+    }
+    Ok(port)
+}
+
+#[test]
+fn ftp_passive_endpoint_and_complete_reply_validation() {
+    assert_eq!(parse_pasv_port("127,0,0,1, 21, 42").unwrap(), 5418);
+    for bad in [
+        "127,0,0,1,0,0",
+        "127,0,0,256,1,1",
+        "127,0,0,1,1,1,2",
+        "127,0,0,1,+1,1",
+    ] {
+        assert!(parse_pasv_port(bad).is_err(), "{bad}");
+    }
+    for good in ["|||5418|", "!!!5418!", "###5418#"] {
+        assert_eq!(parse_epsv_port(good).unwrap(), 5418);
+    }
+    for bad in [
+        "|||0|",
+        "|||65536|",
+        "|!|5418|",
+        "|||5418!",
+        "|||54|18|",
+        "|||+5418|",
+        "|||5418",
+        "111111",
+    ] {
+        assert!(parse_epsv_port(bad).is_err(), "{bad}");
+    }
+    for reply in [
+        b"226 transfer complete".as_slice(),
+        b"226-first\r\n226 complete",
+        b"250 ok",
+    ] {
+        assert!(
+            EncodedFtp::read_response(
+                &mut std::io::Cursor::new(reply),
+                encoding_rs::UTF_8,
+                &[Status::ClosingDataConnection, Status::RequestedFileActionOk]
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        EncodedFtp::read_response(
+            &mut std::io::Cursor::new(b"226 complete\r\n"),
+            encoding_rs::UTF_8,
+            &[Status::ClosingDataConnection]
+        )
+        .is_ok()
+    );
+}
+
+impl EncodedFtp {
     fn get_ref(&self) -> &TcpStream {
-        match self {
-            Self::Utf8(ftp) => ftp.get_ref(),
-            Self::Encoded(ftp) => ftp.control.get_ref().tcp(),
-        }
-    }
-    fn command_cancel(
-        &mut self,
-        command: &str,
-        expected: &[Status],
-        cancel: &AtomicBool,
-    ) -> FtpResult<Response> {
-        check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
-        match self {
-            Self::Encoded(ftp) => ftp.custom_command_cancel(command, expected, cancel),
-            Self::Utf8(ftp) => {
-                let result = ftp.custom_command(command, expected);
-                check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
-                result
-            }
-        }
+        self.control.get_ref().tcp()
     }
     fn size_cancel(&mut self, path: &str, cancel: &AtomicBool) -> FtpResult<usize> {
         let response = self
@@ -982,55 +986,15 @@ impl FtpControl {
         path: &str,
         cancel: &AtomicBool,
     ) -> Result<Box<dyn TransferStream>, String> {
-        match self {
-            Self::Utf8(ftp) => {
-                let data = if verb == "RETR" {
-                    ftp.retr_as_stream(path)
-                } else {
-                    ftp.put_with_stream(path)
-                }
-                .map_err(err)?;
-                set_timeout(data.get_ref())?;
-                Ok(Box::new(SdkData {
-                    stream: Some(data),
-                    socket: |data: &suppaftp::DataStream<_>| data.get_ref(),
-                    abort: |data: suppaftp::DataStream<_>| {
-                        let _ = data.get_ref().shutdown(Shutdown::Both);
-                        drop(data);
-                    },
-                    finish: |data: suppaftp::DataStream<_>, cancel| {
-                        if matches!(&data, suppaftp::DataStream::Ssl(_)) {
-                            // The SDK's TLS wrapper sends close_notify in Drop.
-                            // Retain a transport reference so dropping the wrapper
-                            // cannot abort the socket before the peer closes.
-                            let socket = data.get_ref().try_clone()?;
-                            drop(data);
-                            let result = finish_tls_transport(&socket, cancel);
-                            if result.is_err() {
-                                let _ = socket.shutdown(Shutdown::Both);
-                            }
-                            result
-                        } else {
-                            drop(data);
-                            Ok(())
-                        }
-                    },
-                }))
-            }
-            Self::Encoded(ftp) => Ok(Box::new(
-                ftp.passive_data_impl(&format!("{verb} {path}"), Some(cancel))
-                    .map_err(err)?,
-            )),
-        }
+        Ok(Box::new(
+            self.passive_data_impl(&format!("{verb} {path}"), Some(cancel))
+                .map_err(err)?,
+        ))
     }
     fn finalize_retr_stream(&mut self, data: impl Read) -> FtpResult<()> {
         drop(data);
-        match self {
-            Self::Utf8(ftp) => ftp.finalize_retr_stream(std::io::empty()),
-            Self::Encoded(ftp) => ftp
-                .response(&[Status::ClosingDataConnection, Status::RequestedFileActionOk])
-                .map(|_| ()),
-        }
+        self.response(&[Status::ClosingDataConnection, Status::RequestedFileActionOk])
+            .map(|_| ())
     }
     fn finalize_retr_cancel(
         &mut self,
@@ -1039,15 +1003,11 @@ impl FtpControl {
     ) -> FtpResult<()> {
         drop(data);
         check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
-        match self {
-            Self::Encoded(ftp) => ftp
-                .response_cancel(
-                    &[Status::ClosingDataConnection, Status::RequestedFileActionOk],
-                    cancel,
-                )
-                .map(|_| ()),
-            Self::Utf8(ftp) => ftp.finalize_retr_stream(std::io::empty()),
-        }
+        self.response_cancel(
+            &[Status::ClosingDataConnection, Status::RequestedFileActionOk],
+            cancel,
+        )
+        .map(|_| ())
     }
     fn finalize_put_stream(
         &mut self,
@@ -1060,15 +1020,11 @@ impl FtpControl {
         }
         drop(data);
         check_cancel_io(cancel).map_err(FtpError::ConnectionError)?;
-        match self {
-            Self::Utf8(ftp) => ftp.finalize_put_stream(std::io::sink()),
-            Self::Encoded(ftp) => ftp
-                .response_cancel(
-                    &[Status::ClosingDataConnection, Status::RequestedFileActionOk],
-                    cancel,
-                )
-                .map(|_| ()),
-        }
+        self.response_cancel(
+            &[Status::ClosingDataConnection, Status::RequestedFileActionOk],
+            cancel,
+        )
+        .map(|_| ())
     }
 }
 
@@ -5015,33 +4971,7 @@ impl Ftp {
         encoding: &'static encoding_rs::Encoding,
         tls: Option<native_tls::TlsConnector>,
     ) -> Result<Self, String> {
-        let ftp = if encoding == encoding_rs::UTF_8 && tls.is_none() {
-            let mut ftp = NativeTlsFtpStream::connect_with_stream(stream).map_err(err)?;
-            ftp = ftp.passive_stream_builder(|address| {
-                let socket = TcpStream::connect_timeout(&address, TIMEOUT)
-                    .map_err(FtpError::ConnectionError)?;
-                socket
-                    .set_read_timeout(Some(TIMEOUT))
-                    .map_err(FtpError::ConnectionError)?;
-                socket
-                    .set_write_timeout(Some(TIMEOUT))
-                    .map_err(FtpError::ConnectionError)?;
-                Ok(socket)
-            });
-            ftp.set_passive_nat_workaround(true);
-            if config.passive && ftp.get_ref().peer_addr().map_err(err)?.is_ipv6() {
-                ftp.set_mode(suppaftp::Mode::ExtendedPassive);
-            }
-            if !config.passive {
-                ftp = ftp.active_mode(TIMEOUT);
-            }
-            ftp.login(&config.user, &config.password).map_err(err)?;
-            ftp.transfer_type(FileType::Binary).map_err(err)?;
-            let _ = ftp.opts("UTF8", Some("ON"));
-            FtpControl::Utf8(ftp)
-        } else {
-            FtpControl::Encoded(EncodedFtp::connect(stream, config, encoding, tls.clone())?)
-        };
+        let ftp = EncodedFtp::connect(stream, config, encoding, tls.clone())?;
         Ok(Self {
             stream: ftp,
             passive: config.passive,
@@ -5985,6 +5915,8 @@ mod tests {
             Self { child, root, port }
         }
         fn config(&self, protocol: &str) -> Config {
+            let ipv6 = protocol.ends_with("-ipv6");
+            let protocol = protocol.trim_end_matches("-ipv6");
             Config {
                 protocol: if protocol.starts_with("sftp") {
                     "sftp".into()
@@ -5996,7 +5928,7 @@ mod tests {
                 } else {
                     "UTF-8".into()
                 },
-                host: "127.0.0.1".into(),
+                host: if ipv6 { "::1" } else { "127.0.0.1" }.into(),
                 port: self.port,
                 user: "fixture".into(),
                 password: "owned-test-only".into(),
@@ -6012,6 +5944,8 @@ mod tests {
 import os, sys, socket, threading, time, logging, stat
 logging.disable(logging.CRITICAL)
 protocol, root = sys.argv[1:]
+bind_host = '::1' if protocol.endswith('-ipv6') else '127.0.0.1'
+protocol = protocol.removesuffix('-ipv6')
 if protocol in ('ftp', 'ftps', 'ftp-euc-kr', 'ftps-euc-kr'):
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import FTPHandler, TLS_FTPHandler
@@ -6068,7 +6002,14 @@ if protocol in ('ftp', 'ftps', 'ftp-euc-kr', 'ftps-euc-kr'):
             if resp.startswith('226'):
                 channel=getattr(self,'data_channel',None)
                 command=getattr(channel,'cmd',None)
-                if command in ('RETR','STOR'): self.pause_reply(command)
+                if command in ('RETR','STOR'):
+                    marker=os.path.join(root,'truncate-next-transfer-reply')
+                    if os.path.exists(marker):
+                        os.unlink(marker)
+                        self.push(resp)
+                        self.close_when_done()
+                        return
+                    self.pause_reply(command)
             return super().respond(resp,*args,**kwargs)
         def ftp_SIZE(self,path):
             name=os.path.basename(path)
@@ -6107,7 +6048,7 @@ if protocol in ('ftp', 'ftps', 'ftp-euc-kr', 'ftps-euc-kr'):
                 os.unlink(marker); self._rnfr=None; self.respond('550 Injected commit failure.'); return
             return super().ftp_RNTO(p)
     handler = Handler
-    server = FTPServer(('127.0.0.1',0),handler)
+    server = FTPServer((bind_host,0),handler)
     print(server.socket.getsockname()[1],flush=True)
     server.serve_forever(timeout=0.05,blocking=True,handle_exit=False)
 else:
@@ -7965,11 +7906,14 @@ else:
             .map(|i| (i.wrapping_mul(19) % 251) as u8)
             .collect();
         for (protocol, passive) in [
+            ("ftp", true),
+            ("ftp", false),
             ("ftp-euc-kr", true),
             ("ftp-euc-kr", false),
             ("ftps", true),
             ("ftps", false),
             ("ftps-euc-kr", true),
+            ("ftps-euc-kr", false),
         ] {
             if only.as_deref().is_some_and(|p| p != protocol) {
                 continue;
@@ -8150,6 +8094,119 @@ else:
                 );
             }
             independent.close().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "owned localhost IPv4/IPv6 FTP and FTPS incomplete reply fixture"]
+    fn owned_ftp_ipv6_truncated_reply_fixture() {
+        let cancel = AtomicBool::new(false);
+        let payload: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(13) % 251) as u8)
+            .collect();
+        for protocol in ["ftp", "ftp-ipv6", "ftps"] {
+            let fixture = Fixture::start(protocol);
+            let mut config = fixture.config(protocol);
+            let tls = if protocol == "ftps" {
+                config.host = "localhost".into();
+                let cert = native_tls::Certificate::from_pem(
+                    &fs::read(fixture.root.join("fixture-cert.pem")).unwrap(),
+                )
+                .unwrap();
+                let mut builder = native_tls::TlsConnector::builder();
+                builder.add_root_certificate(cert);
+                Some(builder.build().unwrap())
+            } else {
+                None
+            };
+            let source = fixture.root.join("local-source");
+            let destination = fixture.root.join("local-destination");
+            let marker = fixture.root.join("truncate-next-transfer-reply");
+            let remote = fixture.root.join("remote-payload.bin");
+            let sentinel = fixture.root.join("sentinel");
+            fs::write(&source, &payload).unwrap();
+            fs::write(&sentinel, b"untouched").unwrap();
+            for passive in [true, false] {
+                config.passive = passive;
+                let connect = || {
+                    if let Some(tls) = &tls {
+                        let ftp = Ftp::connect(
+                            &config,
+                            socket(&config.host, config.port).unwrap(),
+                            encoding_rs::UTF_8,
+                            Some(tls.clone()),
+                        )
+                        .unwrap();
+                        Client {
+                            backend: Some(Backend::Ftp(Box::new(ftp))),
+                            warnings: Vec::new(),
+                            browse_config: None,
+                            browse_epoch: 0,
+                            browse_cwd: None,
+                        }
+                    } else {
+                        Client::connect(&config).unwrap()
+                    }
+                };
+                let mut independent = connect();
+                independent
+                    .upload(&source, "/remote-payload.bin", &cancel)
+                    .unwrap();
+                assert_eq!(fs::read(&remote).unwrap(), payload);
+                independent
+                    .download("/remote-payload.bin", &destination, &cancel)
+                    .unwrap();
+                assert_eq!(fs::read(&destination).unwrap(), payload);
+                assert!(
+                    independent
+                        .list("/")
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry.name == "remote-payload.bin")
+                );
+                fs::write(&destination, b"old local").unwrap();
+                fs::write(&marker, b"1").unwrap();
+                let mut client = connect();
+                let error = client
+                    .download("/remote-payload.bin", &destination, &cancel)
+                    .unwrap_err();
+                assert!(!marker.exists(), "{protocol} passive={passive}: {error}");
+                assert!(client.backend.is_none());
+                assert_eq!(fs::read(&destination).unwrap(), b"old local");
+                assert_eq!(fs::read(&remote).unwrap(), payload);
+                fs::write(&remote, b"old remote").unwrap();
+                fs::write(&marker, b"1").unwrap();
+                let mut client = connect();
+                let error = client
+                    .upload(&source, "/remote-payload.bin", &cancel)
+                    .unwrap_err();
+                assert!(!marker.exists(), "{protocol} passive={passive}: {error}");
+                assert!(client.backend.is_none());
+                assert_eq!(fs::read(&remote).unwrap(), b"old remote");
+                assert_eq!(fs::read(&source).unwrap(), payload);
+                let retained = error
+                    .split_once("temporary remote file may remain: ")
+                    .unwrap()
+                    .1;
+                assert!(retained.starts_with('/') && !retained[1..].contains('/'));
+                assert_eq!(
+                    fs::read(fixture.root.join(&retained[1..])).unwrap(),
+                    payload
+                );
+                independent.delete(retained, false).unwrap();
+                independent
+                    .upload(&source, "/remote-payload.bin", &cancel)
+                    .unwrap();
+                independent
+                    .download("/remote-payload.bin", &destination, &cancel)
+                    .unwrap();
+                assert_eq!(fs::read(&destination).unwrap(), payload);
+                assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+                independent.close().unwrap();
+                println!(
+                    "FTP_TRUNCATED_REPLY {protocol} passive={passive} originals=preserved retry=verified"
+                );
+            }
         }
     }
 
