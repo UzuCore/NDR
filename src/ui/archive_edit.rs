@@ -28,7 +28,7 @@ fn create_archive_stage_at(
     }
 }
 
-fn create_archive_stage(prefix: &str) -> Result<PathBuf, String> {
+pub(super) fn create_archive_stage(prefix: &str) -> Result<PathBuf, String> {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -198,6 +198,11 @@ impl App {
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
             let stage = create_archive_stage("clipboard")?;
             let prepared = (|| {
+                let revision = if moving {
+                    Some(ndr::archive::archive_edit_revision(&file)?)
+                } else {
+                    None
+                };
                 // An empty staging directory should never ask to overwrite a
                 // file. Treat duplicate archive entries as a failure instead.
                 let mut conflicts = |_: &Path, _: &Path| ConflictChoice::Cancel;
@@ -238,12 +243,16 @@ impl App {
                         "Archive clipboard entry was not extracted: {missing}"
                     ));
                 }
+                if let Some(revision) = &revision {
+                    ndr::archive::verify_archive_edit_revision(&file, revision)?;
+                }
                 tx.send(AsyncResult::ArchiveClipboardReady {
                     location,
                     keys,
                     stage: stage.clone(),
                     sequence_before,
                     moving,
+                    revision,
                 })
                 .map_err(|e| e.to_string())
             })();
@@ -267,6 +276,7 @@ impl App {
         stage: PathBuf,
         sequence_before: u32,
         moving: bool,
+        revision: Option<ndr::archive::ArchiveEditRevision>,
     ) {
         if !cfg!(test) && native::clipboard_sequence_number() != sequence_before {
             let _ = std::fs::remove_dir_all(stage);
@@ -294,6 +304,7 @@ impl App {
             stage,
             sequence: native::clipboard_sequence_number(),
             moving,
+            revision,
         };
         if let Some(previous) = self.archive_clipboard.replace(latest) {
             let _ = std::fs::remove_dir_all(previous.stage);
@@ -320,6 +331,7 @@ impl App {
         archive: &Path,
         sequence: u32,
         remaining: Vec<String>,
+        revision: Option<ndr::archive::ArchiveEditRevision>,
     ) {
         let Some(clip) = self.archive_clipboard.as_mut().filter(|c| {
             c.sequence == sequence
@@ -332,6 +344,7 @@ impl App {
         };
         if !remaining.is_empty() {
             clip.keys = remaining;
+            clip.revision = revision;
             return;
         }
         // Do not clear a newer external clipboard, even if a paste job took a
@@ -369,6 +382,11 @@ impl App {
         let notify = clip
             .moving
             .then_some((self.async_tx.clone(), clip.sequence));
+        if clip.moving && clip.revision.is_none() {
+            return self.notice_operation(
+                "Archive cut source could not be verified; cut the remaining entries again.",
+            );
+        }
         self.archive_transfer_out_location(
             clip.location,
             clip.keys,
@@ -376,6 +394,7 @@ impl App {
             into,
             clip.moving,
             notify,
+            clip.revision,
         );
     }
 
@@ -654,7 +673,7 @@ impl App {
         let Some(location) = self.panes[source].archive.clone() else {
             return;
         };
-        self.archive_transfer_out_location(location, keys, destination, into, moving, None);
+        self.archive_transfer_out_location(location, keys, destination, into, moving, None, None);
     }
 
     fn archive_transfer_out_location(
@@ -665,6 +684,7 @@ impl App {
         into: Option<EditableArchive>,
         moving: bool,
         notify: Option<(WakeSender<AsyncResult>, u32)>,
+        cut_revision: Option<ndr::archive::ArchiveEditRevision>,
     ) {
         let file = ndr::archive::first_volume_path(&location.file);
         if moving && !ndr::archive::can_modify(&file) {
@@ -694,6 +714,15 @@ impl App {
                 .text("NDR.OP_ARCHIVE_COPY_OUT_OF_ARCHIVE", "Copy out of archive")
         };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
+            let revision = match cut_revision {
+                Some(revision) => {
+                    ndr::archive::verify_archive_edit_revision(&file, &revision)?;
+                    Some(revision)
+                }
+                None if moving || same_archive => Some(ndr::archive::archive_edit_revision(&file)?),
+                None => None,
+            };
+            let mut published_revision = None;
             // Destinations that may have been skipped at a conflict (skip, overwrite older). Those items stay in the archive even on a move (a folder keeps the whole folder).
             let mut held: Vec<PathBuf> = Vec::new();
             let mut conflicts = |from: &Path, to: &Path| {
@@ -743,14 +772,33 @@ impl App {
                         } else {
                             None
                         });
-                        let skipped = ndr::archive::add_entries_with(
-                            target_file,
-                            target_prefix,
-                            &extracted,
-                            add_password,
-                            cancel,
-                            &mut add_conflicts,
-                        )?;
+                        let skipped = if same_archive {
+                            let (skipped, updated) = ndr::archive::transfer_entries_within_archive(
+                                target_file,
+                                target_prefix,
+                                &extracted,
+                                &keys,
+                                revision.as_ref().ok_or("Missing archive source revision")?,
+                                add_password,
+                                cancel,
+                                &mut add_conflicts,
+                                moving,
+                            )?;
+                            published_revision = updated;
+                            skipped
+                        } else {
+                            if let Some(revision) = &revision {
+                                ndr::archive::verify_archive_edit_revision(&file, revision)?;
+                            }
+                            ndr::archive::add_entries_with(
+                                target_file,
+                                target_prefix,
+                                &extracted,
+                                add_password,
+                                cancel,
+                                &mut add_conflicts,
+                            )?
+                        };
                         Ok::<_, String>(
                             keys.iter()
                                 .filter(|k| {
@@ -787,12 +835,25 @@ impl App {
             if moving {
                 let moved: Vec<String> =
                     keys.iter().filter(|k| !kept.contains(k)).cloned().collect();
-                ndr::archive::delete_entries(&file, &moved, password.as_deref(), cancel)?;
+                if !same_archive {
+                    published_revision = ndr::archive::delete_entries_at_revision(
+                        &file,
+                        &moved,
+                        password.as_deref(),
+                        cancel,
+                        revision.as_ref().ok_or("Missing archive source revision")?,
+                        !kept.is_empty(),
+                    )
+                    .map_err(|error| {
+                        format!("Archive transfer committed; source removal incomplete: {error}")
+                    })?;
+                }
                 if let Some((sender, sequence)) = notify {
                     let _ = sender.send(AsyncResult::ArchiveClipboardMoveDone {
                         archive: file.clone(),
                         sequence,
                         remaining: kept,
+                        revision: published_revision,
                     });
                 }
             }

@@ -2973,6 +2973,38 @@ impl App {
         }
         let started = self.start_task(title, move |events, cancel| {
             let outcome = (|| {
+                // A CF_HDROP stage is visible to other applications and
+                // may have been edited since Ctrl+X. For a destructive
+                // archive paste, decode the verified original into a
+                // new private stage instead of trusting those paths.
+                struct CutStage(PathBuf);
+                impl Drop for CutStage {
+                    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+                }
+                let mut cut_stage = None;
+                let mut verified_items = None;
+                if let Some(clip) = paste.as_ref().filter(|p| p.moving).and_then(|p| p.archive.as_ref()) {
+                    let archive = ndr::archive::first_volume_path(&clip.location.file);
+                    let revision = clip.revision.as_ref().ok_or("Archive cut source could not be verified; cut the entries again.")?;
+                    ndr::archive::verify_archive_edit_revision(&archive, revision)?;
+                    let stage = CutStage(super::archive_edit::create_archive_stage("remote-cut")?);
+                    let password = (!clip.location.password.is_empty()).then_some(clip.location.password.as_str());
+                    ndr::archive::extract_entries(
+                        &archive, &stage.0, &clip.keys, password, &cancel,
+                        &mut |_, _| ConflictChoice::Cancel,
+                        &mut |path, _| super::commands::ask_password(&events, &cancel, path),
+                        &mut |_, _, _| {},
+                    )?;
+                    ndr::archive::verify_archive_edit_revision(&archive, revision)?;
+                    let paths = clip.keys.iter().map(|key| stage.0.join(key.rsplit('/').next().unwrap_or(key))).collect::<Vec<_>>();
+                    if paths.iter().any(|path| !path.exists()) {
+                        return Err("Archive cut entry was not extracted".into());
+                    }
+                    verified_items = Some(paths);
+                    cut_stage = Some(stage);
+                }
+                let items = verified_items.as_ref().unwrap_or(&items);
+                let _cut_stage = cut_stage;
                 let mut fs = remote.fs.lock().map_err(|_| "FTP connection is unavailable".to_owned())?;
                 let mut last_event = None::<std::time::Instant>;
                 let mut skipped_any = false;
@@ -3027,10 +3059,11 @@ impl App {
                     if let Some(clip) = paste.archive {
                         let archive = ndr::archive::first_volume_path(&clip.location.file);
                         let password = (!clip.location.password.is_empty()).then_some(clip.location.password.as_str());
-                        ndr::archive::delete_entries(&archive, &clip.keys, password, &cancel)?;
-                        let _ = completion.send(AsyncResult::ArchiveClipboardMoveDone { archive, sequence: clip.sequence, remaining: vec![] });
+                        ndr::archive::delete_entries_at_revision(&archive, &clip.keys, password, &cancel,
+                            clip.revision.as_ref().ok_or("Missing archive cut source revision")?, false)?;
+                        let _ = completion.send(AsyncResult::ArchiveClipboardMoveDone { archive, sequence: clip.sequence, remaining: vec![], revision: None });
                     } else {
-                        for local in &items {
+                        for local in items {
                             // Never follow a reparse point while removing a
                             // source that was just uploaded.
                             let meta = std::fs::symlink_metadata(local).map_err(|e| e.to_string())?;

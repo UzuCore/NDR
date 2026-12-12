@@ -179,6 +179,7 @@ fn paste_pending_destination_case(archive: bool) {
             stage: stage.clone(),
             sequence,
             moving: false,
+            revision: None,
         });
     } else {
         app.clipboard = Some((vec![source.clone()], false));

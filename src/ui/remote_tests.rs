@@ -1481,6 +1481,17 @@ fn archive_ctrl_c_and_ctrl_x_paste_into_ftp_preserve_then_move_archive_entries()
     });
     // Remove the remote copy so the cut is an unambiguous successful upload.
     FAKE_FTP.lock().unwrap().remove("/pub/alpha.txt");
+    // An external program can edit the CF_HDROP stage. A destructive
+    // archive paste must upload the verified original instead.
+    fs::write(
+        app.archive_clipboard
+            .as_ref()
+            .unwrap()
+            .stage
+            .join("alpha.txt"),
+        b"edited external stage",
+    )
+    .unwrap();
     app.active = 1;
     app.dispatch("paste", &ctx);
     wait_ftp_clipboard(&mut app, &ctx);
@@ -1492,6 +1503,58 @@ fn archive_ctrl_c_and_ctrl_x_paste_into_ftp_preserve_then_move_archive_entries()
             .any(|e| e.key == "alpha.txt")
     );
     assert!(app.archive_clipboard.is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn archive_cut_to_ftp_rejects_changed_archive_before_upload() {
+    let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, ctx, mut app) = ftp_clipboard_fixture("ftp-clipboard-stale-archive");
+    let zip = root.join("left/source.zip");
+    ndr::archive::create(
+        &[root.join("left/alpha.txt")],
+        &zip,
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    app.refresh(0);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    app.active = 0;
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "source.zip")
+        .unwrap();
+    app.open_current();
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    app.dispatch("cut", &ctx);
+    wait_until(&mut app, &ctx, |app| {
+        app.archive_clipboard.as_ref().is_some_and(|c| c.moving)
+            && app.job.as_ref().is_some_and(|j| j.finished)
+            && app.panes.iter().all(|pane| !pane.loading)
+    });
+    let replacement = root.join("alpha.txt");
+    fs::write(&replacement, b"changed source").unwrap();
+    ndr::archive::add_entries(&zip, "", &[replacement], None, &AtomicBool::new(false)).unwrap();
+    let changed = fs::read(&zip).unwrap();
+    FAKE_FTP.lock().unwrap().remove("/pub/alpha.txt");
+    app.active = 1;
+    app.dispatch("paste", &ctx);
+    wait_ftp_clipboard(&mut app, &ctx);
+    assert!(!FAKE_FTP.lock().unwrap().contains_key("/pub/alpha.txt"));
+    assert_eq!(fs::read(&zip).unwrap(), changed);
+    assert!(
+        app.archive_clipboard
+            .as_ref()
+            .is_some_and(|clip| clip.moving)
+    );
+    fs::remove_dir_all(app.archive_clipboard.take().unwrap().stage).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -1726,6 +1726,106 @@ fn ctrl_c_from_archive_pastes_into_another_archive() {
 }
 
 #[test]
+fn archive_cut_rejects_source_changed_after_snapshot() {
+    let (root, ctx, mut app, archive) = archive_clipboard_fixture("archive-cut-revision");
+    app.active = 0;
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.name == "a.txt")
+        .unwrap();
+    press(&mut app, &ctx, egui::Key::X, egui::Modifiers::CTRL);
+    finish_archive_clipboard_job(&mut app, &ctx);
+    let clip = app.archive_clipboard.as_ref().unwrap();
+    assert!(clip.moving && clip.revision.is_some());
+    let replacement = root.join("a.txt");
+    fs::write(&replacement, b"new archive contents after cut").unwrap();
+    ndr::archive::add_entries(&archive, "", &[replacement], None, &AtomicBool::new(false)).unwrap();
+    let changed = fs::read(&archive).unwrap();
+    app.active = 1;
+    press(&mut app, &ctx, egui::Key::V, egui::Modifiers::CTRL);
+    finish_archive_clipboard_job(&mut app, &ctx);
+    assert!(!root.join("right/a.txt").exists());
+    assert_eq!(fs::read(&archive).unwrap(), changed);
+    assert!(app.archive_clipboard.is_some());
+    fs::remove_dir_all(app.archive_clipboard.take().unwrap().stage).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn archive_move_to_other_archive_preserves_source_changed_during_destination_conflict() {
+    let (root, ctx, mut app, source) = archive_clipboard_fixture("archive-cross-move-revision");
+    let cancel = AtomicBool::new(false);
+    let old = root.join("a.txt");
+    fs::write(&old, b"destination old").unwrap();
+    let target = root.join("target.zip");
+    ndr::archive::create(std::slice::from_ref(&old), &target, None, &cancel).unwrap();
+    let destination = app.panes[1].path.clone();
+    let original_out = root.join("original-out");
+    ndr::archive::extract_entries(
+        &source,
+        &original_out,
+        &["a.txt".into()],
+        None,
+        &cancel,
+        &mut |_, _| ndr::fsops::ConflictChoice::Cancel,
+        &mut |_, _| None,
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    let original = fs::read(original_out.join("a.txt")).unwrap();
+    app.archive_transfer_out(
+        0,
+        vec!["a.txt".into()],
+        destination,
+        Some((target.clone(), "".into(), None)),
+        true,
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        app.poll(&ctx);
+        if matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(super::original_dialogs::DialogKind::FileConflict(_))
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "no archive destination conflict prompt: {}",
+            app.status
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    fs::write(&old, b"new source while prompt open").unwrap();
+    ndr::archive::add_entries(&source, "", std::slice::from_ref(&old), None, &cancel).unwrap();
+    let changed = fs::read(&source).unwrap();
+    app.answer_dialog(
+        super::original_dialogs::DialogResult::FileConflict(Some((
+            ndr::fsops::ConflictChoice::Overwrite,
+            false,
+        ))),
+        &ctx,
+    );
+    finish_archive_clipboard_job(&mut app, &ctx);
+    assert_eq!(fs::read(&source).unwrap(), changed);
+    let out = root.join("target-out");
+    ndr::archive::extract_entries(
+        &target,
+        &out,
+        &["a.txt".into()],
+        None,
+        &cancel,
+        &mut |_, _| ndr::fsops::ConflictChoice::Cancel,
+        &mut |_, _| None,
+        &mut |_, _, _| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), original);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn same_archive_two_panes_ctrl_c_copies_between_inner_folders_without_removing_source() {
     let (root, ctx, mut app, zip) = same_archive_panes_fixture("same-zip-copy");
     app.active = 0;

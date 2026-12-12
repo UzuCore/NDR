@@ -183,6 +183,7 @@ struct ArchiveClipboard {
     stage: PathBuf,
     sequence: u32,
     moving: bool,
+    revision: Option<ndr::archive::ArchiveEditRevision>,
 }
 /// Share only exact, verified ordinary local listings. Mutations detach
 /// the row vector; selection, navigation and presentation stay per pane.
@@ -1012,11 +1013,13 @@ enum AsyncResult {
         stage: PathBuf,
         sequence_before: u32,
         moving: bool,
+        revision: Option<ndr::archive::ArchiveEditRevision>,
     },
     ArchiveClipboardMoveDone {
         archive: PathBuf,
         sequence: u32,
         remaining: Vec<String>,
+        revision: Option<ndr::archive::ArchiveEditRevision>,
     },
     Text {
         title: String,
@@ -2982,15 +2985,24 @@ impl App {
                     stage,
                     sequence_before,
                     moving,
+                    revision,
                 } => {
-                    self.archive_clipboard_ready(location, keys, stage, sequence_before, moving);
+                    self.archive_clipboard_ready(
+                        location,
+                        keys,
+                        stage,
+                        sequence_before,
+                        moving,
+                        revision,
+                    );
                 }
                 AsyncResult::ArchiveClipboardMoveDone {
                     archive,
                     sequence,
                     remaining,
+                    revision,
                 } => {
-                    self.archive_clipboard_move_done(&archive, sequence, remaining);
+                    self.archive_clipboard_move_done(&archive, sequence, remaining, revision);
                 }
                 AsyncResult::Text { title, text } => self.text = Some(TextDocument { title, text }),
                 AsyncResult::Image {
