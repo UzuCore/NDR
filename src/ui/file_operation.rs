@@ -2018,6 +2018,10 @@ impl App {
                 if let Some(message) = &fatal {
                     let shown = self.archive_error_text(message);
                     self.system_box("NDR", &shown, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
+                    self.status = self
+                        .language_pack
+                        .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed");
+                    return;
                 }
                 if custom_status {
                     return;

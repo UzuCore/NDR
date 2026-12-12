@@ -9,12 +9,20 @@ fn next_job_event(
     receiver: &mpsc::Receiver<Event>,
     remaining: &mut usize,
     deferred: &mut Option<Event>,
+    disconnected: &mut bool,
 ) -> Option<Event> {
     let mut take = || {
         if *remaining == 0 {
             return None;
         }
-        let event = receiver.try_recv().ok()?;
+        let event = match receiver.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *disconnected = true;
+                return None;
+            }
+        };
         *remaining -= 1;
         Some(event)
     };
@@ -61,25 +69,31 @@ mod bounded_events_tests {
         .unwrap();
         let mut budget = 4;
         let mut deferred = None;
+        let mut disconnected = false;
         assert!(matches!(
-            next_job_event(&rx, &mut budget, &mut deferred),
+            next_job_event(&rx, &mut budget, &mut deferred, &mut disconnected),
             Some(Event::Progress { bytes: 2, .. })
         ));
         assert_eq!(budget, 0);
         assert!(
-            matches!(next_job_event(&rx,&mut budget,&mut deferred),Some(Event::Fatal(s)) if s=="marker")
+            matches!(next_job_event(&rx,&mut budget,&mut deferred,&mut disconnected),Some(Event::Fatal(s)) if s=="marker")
         );
-        assert!(next_job_event(&rx, &mut budget, &mut deferred).is_none());
+        assert!(next_job_event(&rx, &mut budget, &mut deferred, &mut disconnected).is_none());
         budget = 2;
         assert!(matches!(
-            next_job_event(&rx, &mut budget, &mut deferred),
+            next_job_event(&rx, &mut budget, &mut deferred, &mut disconnected),
             Some(Event::Progress { bytes: 4, .. })
         ));
         assert!(matches!(
-            next_job_event(&rx, &mut budget, &mut deferred),
+            next_job_event(&rx, &mut budget, &mut deferred, &mut disconnected),
             Some(Event::Finished { bytes: 5, .. })
         ));
-        assert!(next_job_event(&rx, &mut budget, &mut deferred).is_none());
+        assert!(next_job_event(&rx, &mut budget, &mut deferred, &mut disconnected).is_none());
+        assert!(!disconnected);
+        drop(tx);
+        budget = 1;
+        assert!(next_job_event(&rx, &mut budget, &mut deferred, &mut disconnected).is_none());
+        assert!(disconnected);
     }
 }
 
@@ -308,17 +322,22 @@ impl App {
     pub(super) fn poll_active_job_events(&mut self) {
         let mut finished = None;
         let mut close_modal = false;
+        let mut failed_modal = false;
         // Never drain an unbounded number of filesystem notifications inside
         // one UI frame. Retain the last progress snapshot between important
         // events, but preserve the ordering of conflicts, errors and finish.
         const MAX_EVENTS_PER_JOB_PER_FRAME: usize = 96;
         let mut remaining = MAX_EVENTS_PER_JOB_PER_FRAME;
         let mut deferred = None;
-        while let Some(event) = self
-            .job
-            .as_ref()
-            .and_then(|job| next_job_event(&job.receiver, &mut remaining, &mut deferred))
-        {
+        let mut disconnected = false;
+        while let Some(event) = self.job.as_ref().and_then(|job| {
+            next_job_event(
+                &job.receiver,
+                &mut remaining,
+                &mut deferred,
+                &mut disconnected,
+            )
+        }) {
             let Some(job) = self.job.as_mut() else { break };
             match event {
                 Event::Progress { path, bytes, files } => {
@@ -441,6 +460,24 @@ impl App {
                 }
             }
         }
+        // A panic or an early worker exit can close the channel without
+        // sending Finished. Release the reservation and report failure,
+        // rather than leaving a permanently busy progress window. A normal
+        // Finished followed by disconnect is not a second completion.
+        if disconnected
+            && let Some(job) = self.job.as_mut()
+            && !job.finished
+        {
+            job.finished = true;
+            failed_modal = job.modal.take().is_some();
+            if job.fatal.is_none() {
+                job.fatal = Some(
+                    self.language_pack
+                        .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed"),
+                );
+            }
+            finished = Some(false);
+        }
         if close_modal || finished.is_some() {
             if let Some(path) = self.job.as_mut().and_then(|job| job.tree_delete.take()) {
                 let tx = self.async_tx.clone();
@@ -463,6 +500,9 @@ impl App {
         }
         if let Some(cancelled) = finished {
             self.report_job(cancelled);
+        }
+        if failed_modal {
+            self.job = None;
         }
     }
     pub(super) fn poll_background_jobs(&mut self) {

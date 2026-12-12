@@ -10,6 +10,102 @@ use std::sync::Mutex;
 static EXTERNAL: Mutex<Vec<(String, Vec<String>, String)>> = Mutex::new(Vec::new());
 
 #[test]
+fn disconnected_worker_releases_primary_and_background_jobs_without_success() {
+    let (root, _ctx, mut app) = fixture("worker-disconnect");
+    app.settings.set_flag("PlayCompletionSound", false);
+    let (tx, rx) = mpsc::channel();
+    let mut job = Job::new(rx, Arc::new(AtomicBool::new(false)), "archive".into());
+    job.modeless_progress = true;
+    tx.send(Event::Progress {
+        path: root.join("left/a.txt"),
+        files: 1,
+        bytes: 8,
+    })
+    .unwrap();
+    app.job = Some(job);
+    let (peer_tx, peer_rx) = mpsc::channel();
+    let mut peer = Job::new(peer_rx, Arc::new(AtomicBool::new(false)), "peer".into());
+    peer.report = file_operation::JobReport::Transfer {
+        verb: ("copy", "copy"),
+        requested: 1,
+        clipboard_sequence: None,
+    };
+    peer.reservation = Some(file_operation::TransferReservation::deleting(&[
+        root.join("right/b.txt")
+    ]));
+    app.background_jobs.push(peer);
+    app.poll_active_job_events();
+    assert!(
+        !app.job.as_ref().unwrap().finished,
+        "an empty live channel is not a failed worker"
+    );
+    drop(peer_tx);
+    app.poll_background_jobs();
+    assert!(app.background_jobs.is_empty());
+    assert!(!app.job.as_ref().unwrap().finished);
+    assert!(!app.msgboxes.is_empty());
+    app.msgboxes.clear();
+    drop(tx);
+    app.poll_active_job_events();
+    let job = app.job.as_ref().unwrap();
+    assert!(job.finished && job.fatal.is_some());
+    assert_eq!((job.files, job.bytes), (1, 8));
+    assert!(!app.native_jobs_busy());
+    let reports = app.msgboxes.len();
+    assert!(reports > 0);
+    app.poll_active_job_events();
+    assert_eq!(
+        app.msgboxes.len(),
+        reports,
+        "failure must be reported only once"
+    );
+
+    app.msgboxes.clear();
+    let (tx, rx) = mpsc::channel();
+    app.job = Some(Job::new(
+        rx,
+        Arc::new(AtomicBool::new(false)),
+        "normal".into(),
+    ));
+    tx.send(Event::Finished {
+        cancelled: false,
+        files: 1,
+        bytes: 8,
+    })
+    .unwrap();
+    drop(tx);
+    app.poll_active_job_events();
+    assert!(app.job.as_ref().unwrap().finished);
+    assert!(app.job.as_ref().unwrap().fatal.is_none());
+    assert!(app.msgboxes.is_empty());
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut modal = Job::new(rx, Arc::new(AtomicBool::new(false)), "search".into());
+    modal.modal = Some(ModalProgress {
+        stop: "Stop".into(),
+        stopping: None,
+        stopping_text: "Stopping".into(),
+        kind: ModalKind::Search,
+    });
+    modal.progress = None;
+    app.job = Some(modal);
+    drop(tx);
+    app.poll_active_job_events();
+    assert!(
+        app.job.is_none(),
+        "failed modal worker must close the progress window"
+    );
+    assert!(!app.native_jobs_busy());
+    assert_eq!(
+        app.status,
+        app.language_pack
+            .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed")
+    );
+    assert_eq!(app.msgboxes.len(), 1);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn progress_event_flood_is_processed_in_bounded_ui_frames_without_losing_control_events() {
     let (root, _ctx, mut app) = fixture("bounded-progress-ui");
     let (sender, receiver) = mpsc::channel();
