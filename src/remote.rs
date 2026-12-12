@@ -1503,8 +1503,8 @@ fn wait_sftp_ready(session: &Session, transport: &TcpStream, deadline: Instant) 
     }
 }
 
-/// Admission requests preceding a file transfer may themselves stall
-/// before a payload handle exists. Retry the same request only on
+/// Transfer admission and pre-publication verification requests can
+/// stall without a payload handle. Retry the same request only on
 /// EAGAIN; an abandoned request requires invalidating this transport.
 /// Never apply this helper to commit/rename transactions.
 fn sftp_request_cancel<T>(
@@ -1512,8 +1512,21 @@ fn sftp_request_cancel<T>(
     transport: &TcpStream,
     cancel: &AtomicBool,
     broken: &mut bool,
-    mut request: impl FnMut() -> Result<T, ssh2::Error>,
+    request: impl FnMut() -> Result<T, ssh2::Error>,
 ) -> Result<T, String> {
+    sftp_request_cancel_typed(session, transport, cancel, broken, request)?.map_err(err)
+}
+
+// Keep server status errors separate from cancellation and timeout.
+// In particular, an optional timestamp warning must never swallow a
+// cancelled request or reuse an invalidated SSH session.
+fn sftp_request_cancel_typed<T>(
+    session: &Session,
+    transport: &TcpStream,
+    cancel: &AtomicBool,
+    broken: &mut bool,
+    mut request: impl FnMut() -> Result<T, ssh2::Error>,
+) -> Result<Result<T, ssh2::Error>, String> {
     check_cancel(cancel)?;
     struct Restore<'a>(&'a Session);
     impl Drop for Restore<'_> {
@@ -1539,11 +1552,11 @@ fn sftp_request_cancel<T>(
                 if Instant::now() >= deadline {
                     *broken = true;
                     let _ = transport.shutdown(Shutdown::Both);
-                    return Err("SFTP transfer preparation timed out".into());
+                    return Err("SFTP transfer request timed out".into());
                 }
                 wait_sftp_ready(session, transport, deadline);
             }
-            other => return other.map_err(err),
+            other => return Ok(other),
         }
     }
 }
@@ -3565,23 +3578,35 @@ impl Client {
                 )?;
                 transferred = offset.checked_add(copied).ok_or("Transfer size overflow")?;
                 if offset + copied != meta.len()
-                    || sftp.stat(path).map_err(err)?.size != Some(meta.len())
+                    || sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
+                        sftp.stat(path)
+                    })?
+                    .size
+                        != Some(meta.len())
                 {
                     return Err("Resumed upload size verification failed".into());
                 }
                 if let (Ok(atime), Ok(mtime)) =
                     (u64::try_from(source_atime), u64::try_from(source_mtime))
-                    && let Err(error) = sftp.setstat(
-                        path,
-                        ssh2::FileStat {
-                            size: None,
-                            uid: None,
-                            gid: None,
-                            perm: None,
-                            atime: Some(atime),
-                            mtime: Some(mtime),
+                    && let Err(error) = sftp_request_cancel_typed(
+                        session,
+                        transport,
+                        cancel,
+                        &mut sftp_broken,
+                        || {
+                            sftp.setstat(
+                                path,
+                                ssh2::FileStat {
+                                    size: None,
+                                    uid: None,
+                                    gid: None,
+                                    perm: None,
+                                    atime: Some(atime),
+                                    mtime: Some(mtime),
+                                },
+                            )
                         },
-                    )
+                    )?
                 {
                     metadata_warning = Some(format!(
                         "Resumed bytes sent; timestamps could not be preserved for {remote}: {error}"
@@ -3819,23 +3844,35 @@ impl Client {
                 )?;
                 transferred = 0u64.checked_add(copied).ok_or("Transfer size overflow")?;
                 if copied != meta.len()
-                    || sftp.stat(sftp_path(&temporary)?).map_err(err)?.size != Some(copied)
+                    || sftp_request_cancel(session, transport, cancel, &mut sftp_broken, || {
+                        sftp.stat(temporary_path)
+                    })?
+                    .size
+                        != Some(copied)
                 {
                     return Err("Upload size verification failed".into());
                 }
                 match (u64::try_from(source_atime), u64::try_from(source_mtime)) {
                     (Ok(atime), Ok(mtime)) => {
-                        if let Err(error) = sftp.setstat(
-                            sftp_path(&temporary)?,
-                            ssh2::FileStat {
-                                size: None,
-                                uid: None,
-                                gid: None,
-                                perm: None,
-                                atime: Some(atime),
-                                mtime: Some(mtime),
+                        if let Err(error) = sftp_request_cancel_typed(
+                            session,
+                            transport,
+                            cancel,
+                            &mut sftp_broken,
+                            || {
+                                sftp.setstat(
+                                    temporary_path,
+                                    ssh2::FileStat {
+                                        size: None,
+                                        uid: None,
+                                        gid: None,
+                                        perm: None,
+                                        atime: Some(atime),
+                                        mtime: Some(mtime),
+                                    },
+                                )
                             },
-                        ) {
+                        )? {
                             if !matches!(error.code(), ssh2::ErrorCode::SFTP(_)) {
                                 return Err(err(error));
                             }
@@ -5160,7 +5197,10 @@ else:
                 return out
             except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         def stat(self,p):
-            try: return SFTPAttributes.from_stat(os.stat(self.path(p)))
+            try:
+                if os.path.exists(os.path.join(root,'inject-post-stat-stall')):
+                    open(os.path.join(root,'post-stat-started'),'wb').close(); time.sleep(2.5)
+                return SFTPAttributes.from_stat(os.stat(self.path(p)))
             except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         def lstat(self,p):
             try:
@@ -5172,6 +5212,8 @@ else:
             except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         def chattr(self,p,attr):
             try:
+                if attr.st_mtime is not None and os.path.exists(os.path.join(root,'inject-post-setstat-stall')):
+                    open(os.path.join(root,'post-setstat-started'),'wb').close(); time.sleep(2.5)
                 if attr.st_mtime is not None and os.path.exists(os.path.join(root,'reject-metadata')): return paramiko.SFTP_OP_UNSUPPORTED
                 if attr.st_mode is not None:
                     with open(os.path.join(root,'chmod.log'),'w') as f: f.write(str(attr.st_mode))
@@ -5855,6 +5897,99 @@ else:
                 client.delete("/암호화.txt", false).unwrap();
                 client.close().unwrap();
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "owned localhost SFTP with intentionally stalled post-transfer verification"]
+    fn owned_sftp_stalled_upload_verification_cancellation() {
+        let payload: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+        for (resume, phase) in [
+            (false, "stat"),
+            (false, "setstat"),
+            (true, "stat"),
+            (true, "setstat"),
+        ] {
+            let fixture = Fixture::start("sftp");
+            let mut config = fixture.config("sftp");
+            config.fingerprint =
+                fs::read_to_string(fixture.root.join("host-fingerprint.txt")).unwrap();
+            let source = fixture.root.join("source.bin");
+            let destination = fixture.root.join("upload.bin");
+            let local = fixture.root.join("downloaded.bin");
+            fs::write(&source, &payload).unwrap();
+            let previous: &[u8] = if resume {
+                &payload[..4096]
+            } else {
+                b"previous destination"
+            };
+            fs::write(&destination, previous).unwrap();
+            let mut client = Client::connect(&config).unwrap();
+            let mut independent = Client::connect(&config).unwrap();
+            let inject = fixture.root.join(format!("inject-post-{phase}-stall"));
+            let signal = fixture.root.join(format!("post-{phase}-started"));
+            fs::write(&inject, b"1").unwrap();
+            let cancel = AtomicBool::new(false);
+            let at = std::sync::Mutex::new(None);
+            let error = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !signal.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    *at.lock().unwrap() = Some(Instant::now());
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                if resume {
+                    client.upload_resume(&source, "/upload.bin", &cancel)
+                } else {
+                    client.upload(&source, "/upload.bin", &cancel)
+                }
+            })
+            .unwrap_err();
+            let elapsed = at.lock().unwrap().unwrap().elapsed();
+            assert!(signal.exists(), "server did not reach {phase}");
+            assert!(error.contains("cancelled"), "{resume} {phase}: {error}");
+            assert!(
+                elapsed < Duration::from_millis(1000),
+                "{resume} {phase}: {elapsed:?}"
+            );
+            assert!(
+                client.backend.is_none(),
+                "abandoned request must retire session"
+            );
+            fs::remove_file(&inject).unwrap();
+            if resume {
+                // Resume is explicitly in-place, not a transactional upload.
+                // Cancellation must not truncate already transferred bytes.
+                assert_eq!(fs::read(&destination).unwrap(), payload);
+            } else {
+                assert_eq!(fs::read(&destination).unwrap(), previous);
+                let retained = error
+                    .split_once("temporary remote file may remain: ")
+                    .expect("recovery path")
+                    .1;
+                assert!(retained.starts_with('/') && !retained[1..].contains('/'));
+                assert_eq!(
+                    fs::read(fixture.root.join(&retained[1..])).unwrap(),
+                    payload
+                );
+            }
+            independent
+                .download("/source.bin", &local, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(fs::read(&local).unwrap(), payload);
+            independent.close().unwrap();
+            let mut retry = Client::connect(&config).unwrap();
+            retry
+                .upload(&source, "/upload.bin", &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(fs::read(&destination).unwrap(), payload);
+            retry.close().unwrap();
+            println!(
+                "SFTP_VERIFY_CANCEL resume={resume} phase={phase} ms={:.3}",
+                elapsed.as_secs_f64() * 1000.
+            );
         }
     }
 
