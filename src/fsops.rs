@@ -592,6 +592,7 @@ pub fn run_with_locale(
                         &entries,
                         workers,
                         PARALLEL_COPY_MAX_FILE,
+                        CopyStagePolicy::Selected,
                         &cancel,
                         language.as_ref(),
                         |lanes| consume(Some(lanes)),
@@ -1817,6 +1818,7 @@ mod tests {
             &entries,
             4,
             PARALLEL_COPY_MAX_FILE,
+            CopyStagePolicy::Selected,
             &cancel,
             None,
             |lanes| {
@@ -1848,6 +1850,7 @@ mod tests {
             &entries,
             4,
             PARALLEL_COPY_MAX_FILE,
+            CopyStagePolicy::Selected,
             &cancel,
             None,
             |lanes| {
@@ -1862,6 +1865,7 @@ mod tests {
             &entries,
             4,
             PARALLEL_COPY_MAX_FILE,
+            CopyStagePolicy::Selected,
             &cancel,
             None,
             |lanes| {
@@ -1984,6 +1988,186 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn pinned_copy_metadata_preserves_raw_times_and_attributes() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let root = fixture();
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut scratch = Vec::new();
+        for (i, attributes) in [0x80u32, 0x20, 0x22, 0x24, 0x21, 0x27, 0x01]
+            .into_iter()
+            .enumerate()
+        {
+            let p = source.join(format!("file-{i}"));
+            fs::write(&p, b"test metadata").unwrap();
+            let file = OpenOptions::new().write(true).open(&p).unwrap();
+            let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + i as u64);
+            file.set_times(
+                fs::FileTimes::new()
+                    .set_modified(t)
+                    .set_accessed(t + Duration::from_secs(42)),
+            )
+            .unwrap();
+            drop(file);
+            let wide: Vec<_> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+            assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) }, 0);
+            let meta = fs::symlink_metadata(&p).unwrap();
+            for clear in [false, true] {
+                let mut a = prepare_regular_copy(
+                    &p,
+                    &target.join("legacy"),
+                    &meta,
+                    false,
+                    clear,
+                    CopyStagePolicy::Selected,
+                    &mut scratch,
+                    &cancel,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+                let mut b = prepare_regular_copy(
+                    &p,
+                    &target.join("combined"),
+                    &meta,
+                    false,
+                    clear,
+                    CopyStagePolicy::Directory,
+                    &mut scratch,
+                    &cancel,
+                    None,
+                    |_| {},
+                )
+                .unwrap();
+                a.stage.close();
+                b.stage.close();
+                let read = |s: &PreparedCopy| {
+                    let m = fs::symlink_metadata(&s.stage.path).unwrap();
+                    (
+                        m.creation_time(),
+                        m.last_access_time(),
+                        m.last_write_time(),
+                        m.file_attributes(),
+                        m.len(),
+                    )
+                };
+                assert_eq!(read(&a), read(&b), "attrs={attributes:#x} clear={clear}");
+                assert_eq!(
+                    fs::read(&a.stage.path).unwrap(),
+                    fs::read(&b.stage.path).unwrap()
+                );
+                drop(a);
+                drop(b);
+                assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+            }
+            clear_read_only(&p, &meta);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "owned actual file copy metadata A/B"]
+    fn bulk_copy_metadata_ab_benchmark() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+                LEGACY_COPY_METADATA.store(false, Ordering::Relaxed);
+            }
+        }
+        let root = fixture();
+        let _cleanup = Cleanup(root.clone());
+        let source = root.join("metadata-payload");
+        fs::create_dir(&source).unwrap();
+        assert!(fixed_local_copy_path(&source));
+        let count = 600usize;
+        let paths: Vec<_> = (0..count)
+            .map(|i| {
+                let path = source.join(format!("item-{i:04}.bin"));
+                let mut data = vec![(i % 251) as u8; [256, 2048, 16384, 65536][i % 4]];
+                data[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                fs::write(&path, &data).unwrap();
+                path
+            })
+            .collect();
+        let total: u64 = paths.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+        for selected in [true, false] {
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                for mode in [round % 2, (round + 1) % 2] {
+                    LEGACY_COPY_METADATA.store(mode == 0, Ordering::Relaxed);
+                    COMBINED_COPY_METADATA_COUNT.store(0, Ordering::Relaxed);
+                    PARALLEL_COPY_PREPARED.with(|c| c.set(0));
+                    let target = root.join(format!("output-{selected}-{round}-{mode}"));
+                    let (tx, rx) = mpsc::channel();
+                    let sources = if selected {
+                        paths.clone()
+                    } else {
+                        vec![source.clone()]
+                    };
+                    let start = Instant::now();
+                    run_with_options(
+                        Operation::Copy {
+                            sources,
+                            destination: target.clone(),
+                            move_files: false,
+                        },
+                        tx,
+                        Arc::new(AtomicBool::new(false)),
+                        OperationOptions {
+                            use_descriptions: false,
+                            incremental_progress: true,
+                            ..Default::default()
+                        },
+                    );
+                    let ms = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(PARALLEL_COPY_PREPARED.with(|c| c.get()), count);
+                    let applied = COMBINED_COPY_METADATA_COUNT.load(Ordering::Relaxed);
+                    assert_eq!(applied, if mode == 0 || selected { 0 } else { count });
+                    let events: Vec<_> = rx.into_iter().collect();
+                    assert!(!events.iter().any(|e| matches!(
+                        e,
+                        Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. }
+                    )));
+                    assert!(
+                        matches!(events.last(),Some(Event::Finished{cancelled:false,files,bytes}) if *files==count as u64 && *bytes==total)
+                    );
+                    let output = if selected {
+                        target.clone()
+                    } else {
+                        target.join("metadata-payload")
+                    };
+                    assert_eq!(fs::read_dir(&output).unwrap().count(), count);
+                    for p in &paths {
+                        assert_eq!(
+                            fs::read(p).unwrap(),
+                            fs::read(output.join(p.file_name().unwrap())).unwrap()
+                        );
+                    }
+                    times[mode].push(ms);
+                    fs::remove_dir_all(target).unwrap();
+                    println!(
+                        "COPY_METADATA_AB selected={selected} round={round} mode={mode} applied={applied} ms={ms:.3}"
+                    );
+                }
+            }
+            for samples in &mut times {
+                samples.sort_by(f64::total_cmp);
+            }
+            println!(
+                "COPY_METADATA_MEDIAN selected={selected} legacy={:.3} combined={:.3} samples={times:?}",
+                times[0][2], times[1][2]
+            );
+        }
+    }
+
     #[test]
     fn medium_copy_lookahead_requires_enough_known_eligible_files() {
         let mut entries = Vec::new();
@@ -2058,6 +2242,7 @@ mod tests {
                 name,
                 *entry,
                 maximum,
+                CopyStagePolicy::Directory,
                 &mut scratch,
                 &cancel,
                 None,
@@ -2090,6 +2275,7 @@ mod tests {
             &queued,
             4,
             maximum,
+            CopyStagePolicy::Directory,
             &cancel,
             None,
             |lanes| {
@@ -4313,6 +4499,13 @@ struct PreparedCopy {
     len: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyStagePolicy {
+    Serial,
+    Selected,
+    Directory,
+}
+
 /// Ordinary copy and the bounded parallel preparation path share the
 /// same source validation, metadata and durability rules. Publication is
 /// deliberately separate, so workers cannot overwrite or delete a file.
@@ -4322,13 +4515,14 @@ fn prepare_regular_copy(
     metadata: &fs::Metadata,
     moving: bool,
     clear_readonly: bool,
-    pin_stage: bool,
+    policy: CopyStagePolicy,
     buffer: &mut Vec<u8>,
     cancel: &AtomicBool,
     language: Option<&crate::compat::Language>,
     mut report: impl FnMut(u64),
 ) -> Result<PreparedCopy, String> {
     check_cancel(cancel)?;
+    let pin_stage = policy != CopyStagePolicy::Serial;
     let (mut input, delete_right) = open_transfer_source(source, metadata.len(), moving)?;
     let (path, file) =
         create_copy_stage(target.parent().ok_or("No destination parent")?, pin_stage)?;
@@ -4369,14 +4563,12 @@ fn prepare_regular_copy(
     {
         return Err(Diag::SourceChanged.render(language));
     }
-    preserve_times(output, metadata)?;
-    let mut permissions = metadata.permissions();
-    if clear_readonly {
-        permissions.set_readonly(false);
-    }
-    output
-        .set_permissions(permissions)
-        .map_err(|e| e.to_string())?;
+    preserve_copy_metadata(
+        output,
+        metadata,
+        clear_readonly,
+        policy == CopyStagePolicy::Directory,
+    )?;
     if moving {
         check_cancel(cancel)?;
         output.sync_all().map_err(|e| e.to_string())?;
@@ -4396,6 +4588,87 @@ fn prepare_regular_copy(
 const PARALLEL_COPY_MIN: usize = 32;
 const PARALLEL_COPY_MAX_FILE: u64 = 256 * 1024;
 const PARALLEL_DIRECTORY_MAX_FILE: u64 = 1024 * 1024;
+
+#[cfg(all(test, windows))]
+static LEGACY_COPY_METADATA: AtomicBool = AtomicBool::new(false);
+#[cfg(all(test, windows))]
+static COMBINED_COPY_METADATA_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The ordinary local speculative stage already holds a writable handle.
+/// Preserve its three timestamps and ordinary attributes in one request.
+/// Unusual flags, zero/invalid times, serial/redirected providers and any
+/// rejected native request retain the original metadata path.
+fn preserve_copy_metadata(
+    output: &File,
+    metadata: &fs::Metadata,
+    clear_readonly: bool,
+    pinned_local_stage: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // The legacy permission setter treats zero attributes specially.
+        // Preserve that behavior by keeping read-only clearing on its
+        // original path; optical-drive copies never use this pipeline.
+        let combined = pinned_local_stage && !clear_readonly;
+        #[cfg(test)]
+        let combined = combined && !LEGACY_COPY_METADATA.load(Ordering::Relaxed);
+        if combined {
+            use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_BASIC_INFO, FileBasicInfo, SetFileInformationByHandle,
+            };
+            const ORDINARY: u32 = 0x01 | 0x02 | 0x04 | 0x20 | 0x80;
+            let attributes = metadata.file_attributes();
+            if metadata.is_file()
+                && attributes != 0
+                && attributes & !ORDINARY == 0
+                && metadata.accessed().is_ok()
+                && metadata.modified().is_ok()
+                && [
+                    metadata.creation_time(),
+                    metadata.last_access_time(),
+                    metadata.last_write_time(),
+                ]
+                .iter()
+                .all(|&t| t != 0 && t <= i64::MAX as u64)
+            {
+                let info = FILE_BASIC_INFO {
+                    CreationTime: metadata.creation_time() as i64,
+                    LastAccessTime: metadata.last_access_time() as i64,
+                    LastWriteTime: metadata.last_write_time() as i64,
+                    ChangeTime: 0,
+                    FileAttributes: attributes,
+                };
+                // SAFETY: info is initialized and the stage handle remains
+                // open and exclusively owned for the synchronous call.
+                if unsafe {
+                    SetFileInformationByHandle(
+                        output.as_raw_handle(),
+                        FileBasicInfo,
+                        (&info as *const FILE_BASIC_INFO).cast(),
+                        std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                    )
+                } != 0
+                {
+                    #[cfg(test)]
+                    COMBINED_COPY_METADATA_COUNT.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pinned_local_stage;
+    preserve_times(output, metadata)?;
+    let mut permissions = metadata.permissions();
+    if clear_readonly {
+        permissions.set_readonly(false);
+    }
+    output
+        .set_permissions(permissions)
+        .map_err(|e| e.to_string())
+}
 
 /// A bounded count avoids probing the storage device for small directories
 /// and for workloads that cannot benefit from the medium-file pipeline.
@@ -4523,6 +4796,7 @@ fn prepare_local_leaf(
     name: &std::ffi::OsStr,
     entry: InventoryEntry,
     max_file: u64,
+    policy: CopyStagePolicy,
     scratch: &mut Vec<u8>,
     cancel: &AtomicBool,
     language: Option<&crate::compat::Language>,
@@ -4550,7 +4824,7 @@ fn prepare_local_leaf(
         &metadata,
         false,
         false,
-        true,
+        policy,
         scratch,
         cancel,
         language,
@@ -4568,6 +4842,7 @@ fn with_copy_pipeline<T>(
     entries: &[(std::ffi::OsString, InventoryEntry)],
     workers: usize,
     max_file: u64,
+    policy: CopyStagePolicy,
     cancel: &AtomicBool,
     language: Option<&crate::compat::Language>,
     consume: impl FnOnce(&[mpsc::Receiver<Option<PreparedCopy>>]) -> T,
@@ -4594,6 +4869,7 @@ fn with_copy_pipeline<T>(
                         name,
                         *entry,
                         max_file,
+                        policy,
                         &mut scratch,
                         cancel,
                         language,
@@ -5372,6 +5648,7 @@ impl Job {
                     &files,
                     workers,
                     directory_copy_prepare_limit(s, &d, &files),
+                    CopyStagePolicy::Directory,
                     &cancel,
                     language.as_ref(),
                     |lanes| {
@@ -5462,7 +5739,7 @@ impl Job {
             &m,
             moving,
             clear,
-            false,
+            CopyStagePolicy::Serial,
             &mut scratch,
             &cancel,
             language.as_ref(),
