@@ -240,6 +240,56 @@ fn wsl_alias_and_nested_move_contract() {
     assert!(!source.join("zero.bin").exists());
     assert!(!source.join("empty").exists());
     println!("WSL_ALIAS_NESTED_MOVE_PASS exact_payload aliases recursive_refusal protected_delete");
+
+    // Replacing an existing folder exercises the separate stage/commit
+    // engine, not the fresh same-volume rename or ordinary merge path.
+    fs::create_dir_all(source.join("empty")).unwrap();
+    fs::write(source.join("zero.bin"), b"").unwrap();
+    fs::write(source.join("descript.dat"), b"orphan raw comment\r\n").unwrap();
+    for (source_dir, destination) in [(&base, &windows), (&windows, &base)] {
+        let from = source_dir.join("source");
+        let target = destination.join("source");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.bin"), b"old destination").unwrap();
+        let destination = destination.clone();
+        let moving_source = from.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            fsops::run(
+                Operation::Copy {
+                    sources: vec![moving_source],
+                    destination,
+                    move_files: true,
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+        });
+        let mut errors = Vec::new();
+        for event in rx {
+            match event {
+                Event::Conflict { reply, .. } => {
+                    reply.send(fsops::ConflictChoice::ReplaceFolder).unwrap()
+                }
+                Event::Error { message, .. }
+                | Event::Fatal(message)
+                | Event::Failure { message, .. } => errors.push(message),
+                _ => {}
+            }
+        }
+        worker.join().unwrap();
+        assert!(errors.is_empty(), "{from:?}: {errors:?}");
+        assert!(!from.exists());
+        assert!(!target.join("old.bin").exists());
+        assert_eq!(fs::read(target.join("nested/data.bin")).unwrap(), payload);
+        assert_eq!(
+            fs::read(target.join("descript.dat")).unwrap(),
+            b"orphan raw comment\r\n"
+        );
+        assert!(target.join("empty").is_dir());
+        assert_eq!(fs::metadata(target.join("zero.bin")).unwrap().len(), 0);
+        println!("WSL_REPLACE_MOVE_PASS {from:?} exact bytes and sidecar");
+    }
 }
 
 /// Opt-in fixture: created under the test-owned Ubuntu directory, never in a

@@ -1306,6 +1306,126 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "real WinFsp ordinary and replacement cross-volume moves"]
+    fn mounted_folder_move_and_replacement_preserve_data() {
+        use ndr::fsops::{self, ConflictChoice, Event, Operation};
+        use std::sync::mpsc;
+        let owned = OwnedMountTest::new("folder-replacement");
+        let path = owned.0.join("data.ndr");
+        let password = "owned folder replacement";
+        let mut db = Vault::create(&path, password.into()).unwrap();
+        let folder = db.add_folder(1, "source").unwrap();
+        let nested = db.add_folder(folder, "nested").unwrap();
+        db.add_folder(folder, "empty").unwrap();
+        let payload: Vec<u8> = (0..2 * 1024 * 1024u32)
+            .map(|i| (i.wrapping_mul(13) % 251) as u8)
+            .collect();
+        db.add_file(nested, "data.bin", &payload).unwrap();
+        db.add_file(folder, "zero.bin", b"").unwrap();
+        db.add_file(folder, "descript.dat", b"orphan raw comment\r\n")
+            .unwrap();
+        db.add_file(1, "keep.txt", b"sentinel").unwrap();
+        let mut mount =
+            VaultTreeMount::start(path.clone(), &db, Arc::new(Mutex::new(())), &[]).unwrap();
+        let drive = mount.mount_root.clone();
+        let local = owned.0.join("local");
+        std::fs::create_dir(&local).unwrap();
+        let run = |source: std::path::PathBuf, destination: std::path::PathBuf, replace: bool| {
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                fsops::run(
+                    Operation::Copy {
+                        sources: vec![source],
+                        destination,
+                        move_files: true,
+                    },
+                    tx,
+                    Arc::new(AtomicBool::new(false)),
+                )
+            });
+            let mut errors = Vec::new();
+            for event in rx {
+                match event {
+                    Event::Conflict { reply, .. } => reply
+                        .send(if replace {
+                            ConflictChoice::ReplaceFolder
+                        } else {
+                            ConflictChoice::Overwrite
+                        })
+                        .unwrap(),
+                    Event::Error { message, .. }
+                    | Event::Failure { message, .. }
+                    | Event::Fatal(message) => errors.push(message),
+                    _ => {}
+                }
+            }
+            worker.join().unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+        };
+        std::fs::create_dir(local.join("source")).unwrap();
+        std::fs::write(local.join("source/old.bin"), b"old target").unwrap();
+        run(drive.join("source"), local.clone(), true);
+        assert!(!drive.join("source").exists());
+        assert_eq!(
+            std::fs::read(local.join("source/nested/data.bin")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            std::fs::read(local.join("source/descript.dat")).unwrap(),
+            b"orphan raw comment\r\n"
+        );
+        assert!(!local.join("source/old.bin").exists());
+        std::fs::create_dir(drive.join("source")).unwrap();
+        std::fs::write(drive.join("source/old.bin"), b"old encrypted target").unwrap();
+        run(local.join("source"), drive.clone(), true);
+        assert!(!local.join("source").exists());
+        assert!(!drive.join("source/old.bin").exists());
+        assert_eq!(
+            std::fs::read(drive.join("source/nested/data.bin")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            std::fs::read(drive.join("source/descript.dat")).unwrap(),
+            b"orphan raw comment\r\n"
+        );
+        assert!(drive.join("source/empty").is_dir());
+        // The ordinary recursive path has a distinct description policy.
+        std::fs::create_dir_all(drive.join("ordinary/nested")).unwrap();
+        std::fs::write(drive.join("ordinary/nested/data.bin"), b"ordinary move").unwrap();
+        run(drive.join("ordinary"), local.clone(), false);
+        assert!(!drive.join("ordinary").exists());
+        assert_eq!(
+            std::fs::read(local.join("ordinary/nested/data.bin")).unwrap(),
+            b"ordinary move"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while mount.has_open_files() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(mount.take_save_error().is_none());
+        mount.finish().unwrap();
+        drop(mount);
+        drop(db);
+        let mut reopened = Vault::unlock(&path, password.into()).unwrap();
+        reopened.verify_integrity().unwrap();
+        assert!(reopened.find_child(1, "ordinary").unwrap().is_none());
+        let source = reopened.find_child(1, "source").unwrap().unwrap().id;
+        let nested = reopened.find_child(source, "nested").unwrap().unwrap().id;
+        let data = reopened.find_child(nested, "data.bin").unwrap().unwrap().id;
+        assert_eq!(reopened.read_file(data).unwrap(), payload);
+        let desc = reopened
+            .find_child(source, "descript.dat")
+            .unwrap()
+            .unwrap()
+            .id;
+        assert_eq!(reopened.read_file(desc).unwrap(), b"orphan raw comment\r\n");
+        let keep = reopened.find_child(1, "keep.txt").unwrap().unwrap().id;
+        assert_eq!(reopened.read_file(keep).unwrap(), b"sentinel");
+        println!("MOUNT_FOLDER_MOVE_REPLACE_PASS both directions and ordinary");
+    }
+
+    #[test]
     #[ignore = "real WinFsp deletion admission and stale object handles"]
     fn mounted_delete_admission_and_replaced_path() {
         use std::os::windows::fs::OpenOptionsExt;

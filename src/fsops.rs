@@ -506,7 +506,9 @@ pub fn run_with_locale(
                                 let mut target = destination.join(name);
                                 let mut source_absolute = absolute(&s)?;
                                 let mut target_absolute = absolute(&target)?;
-                                if same_transfer_path(&source_absolute, &target_absolute) {
+                                if same_transfer_path(&source_absolute, &target_absolute)
+                                    || same_existing_directory(&source_absolute, &target_absolute)
+                                {
                                     // A user rename changes the intended target.
                                     drop(prepared.take());
                                     // A move in place has nothing to do.
@@ -4987,6 +4989,216 @@ impl Drop for DirectoryStage {
     }
 }
 
+/// A replacement receipt describes an actual ordinary object, not merely
+/// its pathname or contents. Directory revisions use identity + the
+/// recorded child inventory, since removing children changes their times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReplaceReceipt {
+    relative: PathBuf,
+    identity: (u32, u64, u64),
+    file: Option<(u64, Option<SystemTime>, Option<i64>)>,
+}
+
+fn replacement_metadata_handle(path: &Path, pin: bool) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | if pin { 0 } else { FILE_SHARE_DELETE })
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+
+fn replacement_identity(handle: &File, wsl: bool) -> Option<(u32, u64, u64)> {
+    file_object_identity(handle).map(|(volume, index, created)| {
+        // The WSL redirector can synthesize creation from mutable Linux
+        // timestamps. Retain the actual metadata handle for its entire
+        // receipt lifetime instead of relying on that synthetic value.
+        (volume, index, if wsl { 0 } else { created })
+    })
+}
+
+fn replacement_receipt(
+    handle: &File,
+    relative: PathBuf,
+    wsl: bool,
+) -> Result<ReplaceReceipt, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let metadata = handle.metadata().map_err(|e| e.to_string())?;
+    let identity =
+        replacement_identity(handle, wsl).ok_or("Replacement object identity unavailable")?;
+    let file = if metadata.is_file() {
+        let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.as_raw_handle(),
+                FileBasicInfo,
+                (&mut info as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        Some((
+            metadata.len(),
+            metadata.modified().ok(),
+            (ok != 0 && info.ChangeTime != 0).then_some(info.ChangeTime),
+        ))
+    } else if metadata.is_dir() {
+        None
+    } else {
+        return Err("Replacement requires ordinary files and directories".into());
+    };
+    Ok(ReplaceReceipt {
+        relative,
+        identity,
+        file,
+    })
+}
+
+struct ReplaceInventory {
+    receipts: Vec<ReplaceReceipt>,
+    wsl: bool,
+    pins: Vec<Option<File>>,
+}
+impl ReplaceInventory {
+    fn release_rename_pins(&mut self) {
+        self.pins.clear();
+    }
+
+    fn reacquire_rename_pins(&mut self, root: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        if self.wsl {
+            let current = replacement_inventory(root, cancel, true)?;
+            if current.receipts != self.receipts {
+                return Err(format!(
+                    "Replacement tree changed; retained: {}",
+                    root.display()
+                ));
+            }
+            self.pins = current.pins;
+        }
+        Ok(())
+    }
+
+    fn release_pin(&mut self, index: usize, opened: &File) -> Result<(), String> {
+        if self.wsl {
+            let pin = self
+                .pins
+                .get_mut(index)
+                .and_then(Option::take)
+                .ok_or("WSL replacement identity pin unavailable")?;
+            if replacement_identity(&pin, true) != replacement_identity(opened, true) {
+                return Err("WSL replacement object changed".into());
+            }
+            // The new opened handle protects the same object until the
+            // exact-handle disposition. Close the old shared-delete pin.
+            drop(pin);
+        }
+        Ok(())
+    }
+}
+
+fn replacement_inventory(
+    root: &Path,
+    cancel: &AtomicBool,
+    retain: bool,
+) -> Result<ReplaceInventory, String> {
+    fn visit(
+        root: &Path,
+        relative: &Path,
+        depth: usize,
+        cancel: &AtomicBool,
+        inventory: &mut ReplaceInventory,
+        retain: bool,
+    ) -> Result<(), String> {
+        check_cancel(cancel)?;
+        if depth > 256 {
+            return Err("Replacement nesting exceeds safe limit".into());
+        }
+        let path = root.join(relative);
+        let handle = replacement_metadata_handle(&path, !(inventory.wsl && retain))?;
+        let receipt = replacement_receipt(&handle, relative.to_owned(), inventory.wsl)?;
+        let directory = receipt.file.is_none();
+        let index = inventory.receipts.len();
+        inventory.receipts.push(receipt);
+        if inventory.wsl && retain {
+            inventory.pins.push(None);
+        }
+        if directory {
+            let mut names = Vec::new();
+            for item in fs::read_dir(&path).map_err(|e| e.to_string())? {
+                check_cancel(cancel)?;
+                names.push(item.map_err(|e| e.to_string())?.file_name());
+            }
+            names.sort_unstable();
+            for name in names {
+                visit(
+                    root,
+                    &relative.join(name),
+                    depth + 1,
+                    cancel,
+                    inventory,
+                    retain,
+                )?;
+            }
+        }
+        if inventory.wsl && retain {
+            inventory.pins[index] = Some(handle);
+        }
+        Ok(())
+    }
+    ensure_plain_path(root)?;
+    let mut inventory = ReplaceInventory {
+        receipts: Vec::new(),
+        wsl: is_wsl_unc(root),
+        pins: Vec::new(),
+    };
+    visit(root, Path::new(""), 0, cancel, &mut inventory, retain)?;
+    if inventory
+        .receipts
+        .first()
+        .is_none_or(|receipt| receipt.file.is_some())
+    {
+        return Err("Replacement root is not an ordinary directory".into());
+    }
+    Ok(inventory)
+}
+
+fn verify_replacement_inventory(
+    root: &Path,
+    expected: &ReplaceInventory,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let actual = replacement_inventory(root, cancel, false)?;
+    if actual.receipts != expected.receipts {
+        return Err(format!(
+            "Replacement tree changed; retained: {}",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn replacement_layout_matches(source: &[ReplaceReceipt], target: &[ReplaceReceipt]) -> bool {
+    source.len() == target.len()
+        && source.iter().zip(target).all(|(a, b)| {
+            a.relative == b.relative && a.file.as_ref().map(|f| f.0) == b.file.as_ref().map(|f| f.0)
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLACE_BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Path, &Path, &Path)>>> =
+        const { std::cell::RefCell::new(None) };
+    static REPLACE_AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Path, &Path, &Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Atomically replace a file; an existing destination is never truncated first.
 pub(crate) fn commit_file(stage: &Path, target: &Path, overwrite: bool) -> Result<(), String> {
     ensure_plain_path(target)?;
@@ -6551,12 +6763,27 @@ impl Job {
         let parent = target
             .parent()
             .ok_or("Replacement destination has no parent")?;
+        let mut original_target = replacement_inventory(target, &self.cancel, true)?;
+        let mut original_source = if moving {
+            Some(replacement_inventory(source, &self.cancel, true)?)
+        } else {
+            None
+        };
         let staging = DirectoryStage::unique(parent, "replace-stage")?;
         let stage = staging.path.join("data");
         let backup = unique_path(parent, "replace-backup");
         let checkpoint = self.transfers.len();
         let files_before = self.files;
+        // This operation replaces an entire tree. For a move, carry the
+        // raw description sidecars as ordinary files, including unknown
+        // or orphaned records, rather than deleting their original bytes
+        // after generating a potentially different description catalog.
+        let descriptions = self.options.use_descriptions;
+        if moving {
+            self.options.use_descriptions = false;
+        }
         let copied = self.copy_depth(source, &stage, false, depth + 1, boundary, ticket);
+        self.options.use_descriptions = descriptions;
         let staged_transfers = self.transfers.split_off(checkpoint);
         let staged_transfers: Vec<_> = staged_transfers
             .into_iter()
@@ -6574,8 +6801,44 @@ impl Job {
                 return Err(errors.join("; "));
             }
             check_cancel(&self.cancel)?;
+            let mut staged = replacement_inventory(&stage, &self.cancel, true)?;
+            #[cfg(test)]
+            REPLACE_BEFORE_PUBLISH.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook(source, target, &stage);
+                }
+            });
+            if let Some(original) = &original_source {
+                verify_replacement_inventory(source, original, &self.cancel)?;
+                if !replacement_layout_matches(&original.receipts, &staged.receipts) {
+                    return Err(
+                        "Staged replacement differs from the original source inventory".into(),
+                    );
+                }
+            }
+            verify_replacement_inventory(target, &original_target, &self.cancel)?;
             ensure_plain_path(target)?;
+            // WSL may deny a directory rename while descendants have
+            // open handles even with shared DELETE. Release only the
+            // trees being renamed, then recheck and reacquire them.
+            // Source handles remain pinned through the entire operation.
+            original_target.release_rename_pins();
+            staged.release_rename_pins();
+            check_cancel(&self.cancel)?;
             rename_new(target, &backup)?;
+            if replacement_metadata_handle(&backup, false)
+                .ok()
+                .and_then(|handle| replacement_identity(&handle, original_target.wsl))
+                != Some(original_target.receipts[0].identity)
+            {
+                if let Err(error) = rename_new(&backup, target) {
+                    return Err(format!(
+                        "Replacement destination changed; displaced folder retained at {}: {error}",
+                        backup.display()
+                    ));
+                }
+                return Err("Replacement destination changed before commit".into());
+            }
             if let Err(error) = rename_new(&stage, target) {
                 if let Err(restore) = rename_new(&backup, target) {
                     return Err(format!(
@@ -6586,15 +6849,41 @@ impl Job {
                 return Err(error);
             }
             swapped = true;
+            #[cfg(test)]
+            REPLACE_AFTER_PUBLISH.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook(source, target, &backup);
+                }
+            });
             self.record_description(source, target, description, false);
-            if let Err(e) = fs::remove_dir_all(&backup) {
+            // Keep the published root pinned while cleaning either tree.
+            // File-level receipts and read handles still verify each leaf.
+            let published = replacement_metadata_handle(target, true).map_err(|e| {
+                format!(
+                    "Replacement committed; previous folder retained at {}: {e}",
+                    backup.display()
+                )
+            })?;
+            if replacement_identity(&published, staged.wsl) != Some(staged.receipts[0].identity) {
+                return Err(format!(
+                    "Published replacement changed; previous folder retained at {}",
+                    backup.display()
+                ));
+            }
+            if let Err(e) = verify_replacement_inventory(target, &staged, &self.cancel)
+                .and_then(|_| staged.reacquire_rename_pins(target, &self.cancel))
+                .and_then(|_| original_target.reacquire_rename_pins(&backup, &self.cancel))
+                .and_then(|_| {
+                    self.remove_replacement_inventory(&backup, &mut original_target, None)
+                })
+            {
                 return Err(format!(
                     "Replacement committed; original folder retained at {}: {e}",
                     backup.display()
                 ));
             }
-            if moving {
-                self.remove_verified_source(source, target, 0)?;
+            if let Some(original) = &mut original_source {
+                self.remove_replacement_inventory(source, original, Some((target, &staged)))?;
                 if let Some(t) = self.transfers.last_mut()
                     && t.source_directory.join(&t.source_name) == source
                 {
@@ -6608,79 +6897,99 @@ impl Job {
         }
         result
     }
-    fn remove_verified_source(
+    fn remove_replacement_inventory(
         &mut self,
-        source: &Path,
-        target: &Path,
-        depth: usize,
+        root: &Path,
+        inventory: &mut ReplaceInventory,
+        published: Option<(&Path, &ReplaceInventory)>,
     ) -> Result<(), String> {
-        check_cancel(&self.cancel)?;
-        if depth > 256 {
-            return Err("Source nesting exceeds safe move limit".into());
+        verify_replacement_inventory(root, inventory, &self.cancel)?;
+        if let Some((_, targets)) = published
+            && !replacement_layout_matches(&inventory.receipts, &targets.receipts)
+        {
+            return Err("Published replacement layout differs; source retained".into());
         }
-        ensure_plain_path(source)?;
-        ensure_plain_path(target)?;
-        let metadata = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
-        if metadata.is_dir() {
-            if !target.is_dir() {
-                return Err("Committed replacement no longer matches source directory".into());
-            }
-            let mut descriptions = Vec::new();
-            for e in fs::read_dir(source).map_err(|e| e.to_string())? {
-                let e = e.map_err(|e| e.to_string())?;
-                if self.options.use_descriptions
-                    && compat::is_description_file(&e.file_name().to_string_lossy())
-                {
-                    descriptions.push(e.path());
-                } else {
-                    self.remove_verified_source(&e.path(), &target.join(e.file_name()), depth + 1)?;
-                }
-            }
-            for p in descriptions {
-                ensure_plain_path(&p)?;
-                fs::remove_file(p).map_err(|e| e.to_string())?;
-            }
-            fs::remove_dir(source).map_err(|e| e.to_string())?;
-        } else {
-            let (mut a, delete_right) = open_transfer_source(source, metadata.len(), true)?;
-            // Hold the committed target against changes while verifying and
-            // deleting the exact opened source, not a reopened pathname.
-            let mut b = open_read_sequential(target, metadata.len())?;
-            // Reject a different length immediately while retaining both
-            // opened handles, then compare all expected bytes as before.
-            if b.metadata().map_err(|e| e.to_string())?.len() != metadata.len() {
-                return Err("Source changed while replacing folder; source retained".into());
-            }
-            let chunk = self.prepare_transfer_buffers(metadata.len(), true);
-            let mut total = 0;
-            loop {
-                check_cancel(&self.cancel)?;
-                let n = a
-                    .read(&mut self.copy_buffer[..chunk])
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    if b.read(&mut [0; 1]).map_err(|e| e.to_string())? != 0 {
-                        return Err("Source changed while replacing folder; source retained".into());
-                    }
-                    break;
-                }
-                b.read_exact(&mut self.verify_buffer[..n])
-                    .map_err(|e| e.to_string())?;
-                if self.copy_buffer[..n] != self.verify_buffer[..n] {
-                    return Err("Source changed while replacing folder; source retained".into());
-                }
-                total += n as u64;
-            }
-            let now = a.metadata().map_err(|e| e.to_string())?;
-            if total != metadata.len()
-                || now.len() != metadata.len()
-                || now.modified().ok() != metadata.modified().ok()
-            {
-                return Err("Source changed while replacing folder; source retained".into());
-            }
+        // Reverse preorder: only original recorded leaves and then empty
+        // directories may be removed. Never enumerate a live tree as a
+        // new deletion authority after publication.
+        for index in (0..inventory.receipts.len()).rev() {
+            let receipt = inventory.receipts[index].clone();
             check_cancel(&self.cancel)?;
-            finish_transfer_source(a, source, delete_right)?;
-            drop(b);
+            let source = root.join(&receipt.relative);
+            let changed = || format!("Replacement object changed; retained: {}", source.display());
+            ensure_plain_path(&source)?;
+            let destination = published.map(|(target, entries)| {
+                (
+                    target.join(&receipt.relative),
+                    &entries.receipts[index],
+                    entries.wsl,
+                )
+            });
+            if let Some((len, _, _)) = receipt.file {
+                let (mut input, right) = open_transfer_source(&source, len, true)?;
+                right.as_ref().map_err(Clone::clone)?;
+                if replacement_receipt(&input, receipt.relative.clone(), inventory.wsl)? != receipt
+                {
+                    return Err(changed());
+                }
+                let mut pinned_target = None;
+                if let Some((path, expected, wsl)) = destination {
+                    ensure_plain_path(&path)?;
+                    let mut target = open_read_sequential(&path, len)?;
+                    if replacement_receipt(&target, expected.relative.clone(), wsl)? != *expected {
+                        return Err(changed());
+                    }
+                    let chunk = self.prepare_transfer_buffers(len, true);
+                    let mut remaining = len;
+                    while remaining != 0 {
+                        check_cancel(&self.cancel)?;
+                        let n = remaining.min(chunk as u64) as usize;
+                        input
+                            .read_exact(&mut self.copy_buffer[..n])
+                            .map_err(|e| e.to_string())?;
+                        target
+                            .read_exact(&mut self.verify_buffer[..n])
+                            .map_err(|e| e.to_string())?;
+                        if self.copy_buffer[..n] != self.verify_buffer[..n] {
+                            return Err(changed());
+                        }
+                        remaining -= n as u64;
+                    }
+                    if input.read(&mut [0; 1]).map_err(|e| e.to_string())? != 0
+                        || target.read(&mut [0; 1]).map_err(|e| e.to_string())? != 0
+                        || replacement_receipt(&input, receipt.relative.clone(), inventory.wsl)?
+                            != receipt
+                        || replacement_receipt(&target, expected.relative.clone(), wsl)?
+                            != *expected
+                    {
+                        return Err(changed());
+                    }
+                    pinned_target = Some(target);
+                }
+                check_cancel(&self.cancel)?;
+                inventory.release_pin(index, &input)?;
+                finish_transfer_source(input, &source, right)?;
+                drop(pinned_target);
+            } else {
+                let (directory, right) = open_move_directory(&source)?;
+                if replacement_identity(&directory, inventory.wsl) != Some(receipt.identity) {
+                    return Err(changed());
+                }
+                let pinned_target = if let Some((path, expected, wsl)) = destination {
+                    ensure_plain_path(&path)?;
+                    let handle = replacement_metadata_handle(&path, true)?;
+                    if replacement_identity(&handle, wsl) != Some(expected.identity) {
+                        return Err(changed());
+                    }
+                    Some(handle)
+                } else {
+                    None
+                };
+                check_cancel(&self.cancel)?;
+                inventory.release_pin(index, &directory)?;
+                finish_transfer_source(directory, &source, right)?;
+                drop(pinned_target);
+            }
         }
         Ok(())
     }
@@ -6725,6 +7034,19 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
 fn same_transfer_path(source: &Path, target: &Path) -> bool {
     literal_guard_key(source) == literal_guard_key(target)
         || transfer_guard_key(source) == transfer_guard_key(target)
+}
+
+fn same_existing_directory(source: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if let Some(identity) =
+            crate::native::folder_size_identity(source).filter(|(_, id, _)| *id != 0)
+        {
+            return crate::native::folder_size_identity(target) == Some(identity);
+        }
+    }
+    let _ = (source, target);
+    false
 }
 
 /// A conservative lexical overlap key, not a file identity. Standard and
@@ -6828,11 +7150,28 @@ fn recursive_transfer(
         (Some(d), Some(s)) => inside_absolute(&s, d),
         _ => true,
     };
-    if candidate && fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) {
-        inside(source, destination)
-    } else {
-        Ok(false)
+    if !fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) {
+        return Ok(false);
     }
+    if candidate && inside(source, destination)? {
+        return Ok(true);
+    }
+    // A short DOS name, SUBST or another filesystem alias can resolve
+    // to an existing ancestor despite different lexical spellings.
+    // Check actual directory identities before creating a destination.
+    #[cfg(windows)]
+    if let Some(identity) =
+        crate::native::folder_size_identity(source).filter(|(_, id, _)| *id != 0)
+    {
+        for ancestor in destination.ancestors() {
+            if !ancestor.as_os_str().is_empty()
+                && crate::native::folder_size_identity(ancestor) == Some(identity)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 /// Same lexical containment rule as inside, but accepts already-cleaned
 /// absolute paths. Do not use it as a substitute for reparse/handle checks.
@@ -7108,10 +7447,13 @@ mod safety_tests {
         );
         assert!(rx.try_iter().any(|e| matches!(e, Event::Fatal(_))));
         assert!(!source.join("new-dest").exists());
+        // Compare equivalent long-name spellings for lexical exclusions.
+        // The preceding admission test also handles short-name aliases.
+        let plain = PathBuf::from(extended.to_string_lossy().trim_start_matches(r"\\?\"));
         let (tx, rx) = mpsc::channel();
         run(
             Operation::DeleteSkipping {
-                sources: vec![source.clone()],
+                sources: vec![plain],
                 skipped: vec![extended.join("keep")],
             },
             tx,
@@ -7415,6 +7757,186 @@ mod safety_tests {
         assert_eq!(fs::read(p.join("out/source/nested/new")).unwrap(), b"new");
         fs::remove_dir_all(p).unwrap();
     }
+    #[test]
+    fn replacement_move_checks_original_objects_and_both_published_trees() {
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        for scenario in 0..8 {
+            let owned = Owned(tests::fixture());
+            let root = &owned.0;
+            let source = root.join("source");
+            let output = root.join("out");
+            let target = output.join("source");
+            fs::create_dir_all(source.join("nested")).unwrap();
+            fs::create_dir(source.join("empty")).unwrap();
+            fs::create_dir_all(&target).unwrap();
+            fs::write(source.join("nested/data"), b"same data").unwrap();
+            fs::write(source.join("zero"), b"").unwrap();
+            fs::write(source.join("descript.dat"), b"orphan original comment\r\n").unwrap();
+            fs::write(
+                source.join("nested/descript.ion"),
+                b"data nested description\r\n",
+            )
+            .unwrap();
+            fs::write(target.join("old"), b"old target").unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            let (tx, rx) = mpsc::channel();
+            let outside = root.join("original-object");
+            let s = source.clone();
+            let o = output.clone();
+            let worker = std::thread::spawn(move || {
+                let mutation_cancel = worker_cancel.clone();
+                let mutate =
+                    Box::new(
+                        move |source: &Path, target: &Path, third: &Path| match scenario {
+                            1 => {
+                                let file = source.join("nested/data");
+                                let time = fs::metadata(&file).unwrap().modified().unwrap();
+                                fs::rename(&file, &outside).unwrap();
+                                fs::write(&file, b"same data").unwrap();
+                                File::options()
+                                    .write(true)
+                                    .open(&file)
+                                    .unwrap()
+                                    .set_times(fs::FileTimes::new().set_modified(time))
+                                    .unwrap();
+                            }
+                            2 => fs::write(target.join("old"), b"new target").unwrap(),
+                            3 => fs::write(source.join("late"), b"late child").unwrap(),
+                            4 => {
+                                let file = source.join("nested/data");
+                                let time = fs::metadata(&file).unwrap().modified().unwrap();
+                                fs::write(&file, b"new bytes").unwrap();
+                                File::options()
+                                    .write(true)
+                                    .open(&file)
+                                    .unwrap()
+                                    .set_times(fs::FileTimes::new().set_modified(time))
+                                    .unwrap();
+                            }
+                            5 => {
+                                let file = target.join("nested/data");
+                                fs::rename(&file, &outside).unwrap();
+                                fs::write(&file, b"same data").unwrap();
+                            }
+                            6 => fs::write(third.join("late"), b"late backup child").unwrap(),
+                            7 => mutation_cancel.store(true, Ordering::Relaxed),
+                            _ => {}
+                        },
+                    );
+                if scenario <= 2 {
+                    REPLACE_BEFORE_PUBLISH.with(|hook| *hook.borrow_mut() = Some(mutate));
+                } else {
+                    REPLACE_AFTER_PUBLISH.with(|hook| *hook.borrow_mut() = Some(mutate));
+                }
+                run(
+                    Operation::Copy {
+                        sources: vec![s],
+                        destination: o,
+                        move_files: true,
+                    },
+                    tx,
+                    worker_cancel,
+                );
+            });
+            let mut failed = false;
+            for event in rx {
+                match event {
+                    Event::Conflict { reply, .. } => {
+                        reply.send(ConflictChoice::ReplaceFolder).unwrap()
+                    }
+                    Event::Error { .. } | Event::Failure { .. } | Event::Fatal(_) => failed = true,
+                    _ => {}
+                }
+            }
+            worker.join().unwrap();
+            if scenario == 0 {
+                assert!(!failed && !source.exists(), "normal replacement move");
+            } else {
+                assert!(
+                    failed || cancel.load(Ordering::Relaxed),
+                    "scenario {scenario}: change was not reported"
+                );
+                assert_eq!(
+                    fs::read(source.join("nested/data")).unwrap(),
+                    if scenario == 4 {
+                        b"new bytes"
+                    } else {
+                        b"same data"
+                    }
+                );
+                assert_eq!(
+                    fs::read(source.join("descript.dat")).unwrap(),
+                    b"orphan original comment\r\n"
+                );
+                assert_eq!(fs::metadata(source.join("zero")).unwrap().len(), 0);
+            }
+            if scenario == 1 {
+                assert_eq!(
+                    fs::read(root.join("original-object")).unwrap(),
+                    b"same data"
+                );
+            }
+            if (1..=2).contains(&scenario) {
+                assert_eq!(
+                    fs::read(target.join("old")).unwrap(),
+                    if scenario == 2 {
+                        b"new target"
+                    } else {
+                        b"old target"
+                    }
+                );
+                assert!(!target.join("nested").exists());
+            } else {
+                assert_eq!(fs::read(target.join("nested/data")).unwrap(), b"same data");
+                assert_eq!(
+                    fs::read(target.join("descript.dat")).unwrap(),
+                    b"orphan original comment\r\n"
+                );
+                assert_eq!(
+                    fs::read(target.join("nested/descript.ion")).unwrap(),
+                    b"data nested description\r\n"
+                );
+                assert!(target.join("empty").is_dir());
+                assert!(!target.join("old").exists());
+            }
+            if scenario == 3 {
+                assert_eq!(fs::read(source.join("late")).unwrap(), b"late child");
+            }
+            let backups: Vec<_> = fs::read_dir(&output)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir() && path != &target)
+                .collect();
+            if scenario >= 5 {
+                assert_eq!(
+                    backups.len(),
+                    1,
+                    "scenario {scenario}: original destination backup"
+                );
+                assert_eq!(fs::read(backups[0].join("old")).unwrap(), b"old target");
+                if scenario == 6 {
+                    assert_eq!(
+                        fs::read(backups[0].join("late")).unwrap(),
+                        b"late backup child"
+                    );
+                }
+            } else {
+                assert!(
+                    backups.is_empty(),
+                    "scenario {scenario}: unexpected stage/backup"
+                );
+            }
+            println!("REPLACEMENT_RACE_CASE {scenario} PASS");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_copy_preserves_all_three_raw_filetimes_and_bytes() {
