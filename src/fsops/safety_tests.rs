@@ -1,4 +1,187 @@
 use super::*;
+
+// Real NTFS names created through the verbatim filesystem namespace.
+// Never use the user's folder to reproduce a destructive operation.
+#[cfg(windows)]
+struct LiteralDeleteFixture {
+    root: PathBuf,
+    exact: PathBuf,
+}
+#[cfg(windows)]
+impl LiteralDeleteFixture {
+    fn new() -> Self {
+        let root = super::tests::fixture();
+        let mut name = std::ffi::OsString::from(r"\\?\");
+        name.push(root.as_os_str());
+        let exact = PathBuf::from(name);
+        Self { root, exact }
+    }
+    fn run(&self, operation: Operation) -> Vec<Event> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_with_options(
+            operation,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            OperationOptions {
+                use_descriptions: false,
+                ..Default::default()
+            },
+        );
+        rx.into_iter().collect()
+    }
+}
+#[cfg(windows)]
+impl Drop for LiteralDeleteFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.exact);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn literal_ntfs_nul_54_byte_file_and_parent_are_deleted() {
+    let fixture = LiteralDeleteFixture::new();
+    fs::create_dir(fixture.root.join("tree")).unwrap();
+    let plain = fixture.root.join("tree/nul");
+    let exact = fixture.exact.join("tree").join("nul");
+    fs::write(&exact, [7; 54]).unwrap();
+    assert_eq!(fs::metadata(&exact).unwrap().len(), 54);
+    println!(
+        "LEGACY_NUL_METADATA {:?}",
+        fs::symlink_metadata(&plain).map(|m| m.len())
+    );
+    assert_eq!(delete_io_path(&plain).unwrap().as_ref(), exact);
+    assert_eq!(delete_absolute(&plain).unwrap(), exact);
+    let (protected, count) =
+        inspect_protected_delete_items(&[fixture.root.join("tree")], &AtomicBool::new(false))
+            .unwrap();
+    assert!(protected.is_empty());
+    assert_eq!(count, Some(2));
+    let events = fixture.run(Operation::Delete {
+        sources: vec![fixture.root.join("tree")],
+        recycle: false,
+    });
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Error { .. })),
+        "{events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Finished {
+            cancelled: false,
+            files: 2,
+            bytes: 54
+        }
+    )));
+    assert!(!fixture.root.join("tree").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn literal_ntfs_delete_keeps_normal_alias_and_protected_other_nul() {
+    let fixture = LiteralDeleteFixture::new();
+    for name in ["a", "b", "CON"] {
+        fs::create_dir(fixture.exact.join(name)).unwrap();
+    }
+    for name in ["a/nul", "b/nul", "tail", "tail.", "tail ", "CON/COM1.txt"] {
+        let p = name
+            .split('/')
+            .fold(fixture.exact.clone(), |p, part| p.join(part));
+        fs::write(p, name.as_bytes()).unwrap();
+    }
+    let keep = fixture.root.join("a/nul");
+    let keep_exact = fixture.exact.join("a").join("nul");
+    let mut permissions = fs::metadata(&keep_exact).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&keep_exact, permissions).unwrap();
+    let (protected, count) = inspect_protected_delete_items(
+        &[fixture.root.join("a"), fixture.root.join("b")],
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(count, Some(4));
+    assert_eq!(protected.len(), 1);
+    assert!(protected[0].1 & 1 != 0);
+    assert!(delete_path_contains(&protected[0].0, &keep));
+    assert!(!delete_path_contains(&fixture.root.join("b/nul"), &keep));
+    let events = fixture.run(Operation::DeleteSkipping {
+        sources: vec![fixture.root.join("a"), fixture.root.join("b")],
+        skipped: vec![protected[0].0.clone()],
+    });
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Error { .. })),
+        "{events:?}"
+    );
+    assert_eq!(fs::read(&keep_exact).unwrap(), b"a/nul");
+    assert!(!fixture.root.join("b").exists());
+    assert!(!recycle_available(std::slice::from_ref(&keep)));
+    assert!(recycle(&keep, &mut RecycleSession::default()).is_err());
+    assert!(delete_io_path(Path::new(r"\\.\nul")).is_err());
+    assert!(delete_io_path(Path::new("nul")).is_err());
+    assert!(delete_io_path(Path::new(r"C:\folder\..\nul")).is_err());
+    let events = fixture.run(Operation::Delete {
+        sources: vec![
+            fixture.root.join("tail."),
+            fixture.root.join("tail "),
+            fixture.root.join("CON"),
+            keep,
+        ],
+        recycle: false,
+    });
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Error { .. })),
+        "{events:?}"
+    );
+    assert_eq!(fs::read(fixture.root.join("tail")).unwrap(), b"tail");
+    assert!(!fixture.exact.join("tail.").exists());
+    assert!(!fixture.exact.join("tail ").exists());
+    assert!(!fixture.exact.join("CON").exists());
+    assert!(!keep_exact.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn literal_ntfs_delete_description_cleanup_uses_exact_parent() {
+    let fixture = LiteralDeleteFixture::new();
+    let ordinary = fixture.root.join("folder");
+    let special = fixture.exact.join("folder.");
+    for directory in [&ordinary, &special] {
+        fs::create_dir(directory).unwrap();
+        fs::write(directory.join("leaf.txt"), b"leaf").unwrap();
+        compat::set_description(directory, "leaf.txt", "comment", true).unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    run_with_options(
+        Operation::Delete {
+            sources: vec![fixture.root.join("folder.").join("leaf.txt")],
+            recycle: false,
+        },
+        tx,
+        Arc::new(AtomicBool::new(false)),
+        OperationOptions::default(),
+    );
+    let events: Vec<_> = rx.into_iter().collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Error { .. } | Event::DeleteCommentWarning { .. })),
+        "{events:?}"
+    );
+    assert!(!special.join("leaf.txt").exists());
+    assert!(
+        !compat::read_descriptions(&special, true)
+            .unwrap()
+            .contains_key("leaf.txt")
+    );
+    assert_eq!(fs::read(ordinary.join("leaf.txt")).unwrap(), b"leaf");
+    assert_eq!(
+        compat::read_descriptions(&ordinary, true)
+            .unwrap()
+            .get("leaf.txt")
+            .map(String::as_str),
+        Some("comment")
+    );
+}
 #[test]
 fn batch5581_network_recycle_never_reaches_windows_shell() {
     for p in [

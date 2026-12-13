@@ -1281,6 +1281,37 @@ fn delete_preflight_counts_distinct_siblings_without_counting_overlapping_roots(
 }
 
 #[test]
+fn literal_ntfs_delete_ui_requires_permanent_confirmation_and_deletes_exact_file() {
+    let (root, ctx, mut app) = fixture("literal-nul-delete-ui", "en");
+    let path = root.join("left").join("nul");
+    let mut exact = std::ffi::OsString::from(r"\\?\");
+    exact.push(path.as_os_str());
+    let exact = PathBuf::from(exact);
+    fs::write(&exact, [7u8; 54]).unwrap();
+    app.refresh(0);
+    wait_listing(&mut app, &ctx);
+    app.panes[0].cursor = row(&app, 0, "nul");
+    app.dispatch("deleteRecycle", &ctx);
+    match &app.original_dialogs[0].kind {
+        DialogKind::DeleteWarning { message, .. } => assert_eq!(
+            message,
+            &app.delete_warning_message(DeleteWarningMode::Delete, 1, "nul"),
+        ),
+        _ => panic!("explicit permanent-delete confirmation expected"),
+    }
+    answer_warning(&mut app, &ctx, DeleteWarningChoice::No);
+    assert_eq!(fs::metadata(&exact).unwrap().len(), 54);
+    app.dispatch("deleteRecycle", &ctx);
+    answer_warning(&mut app, &ctx, DeleteWarningChoice::Yes);
+    wait_dialog_or_job(&mut app, &ctx);
+    wait_job(&mut app, &ctx);
+    assert!(!exact.exists());
+    assert!(root.join("left").join("alpha.txt").exists());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn delete_warning_and_protected_item_confirmation() {
     let (root, ctx, mut app) = fixture("delete", "en");
     let left = root.join("left");

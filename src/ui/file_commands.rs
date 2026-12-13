@@ -865,7 +865,8 @@ impl App {
             }
             return;
         }
-        self.finish_delete_route(paths, tree_target, recycle, !network, network);
+        let literal = paths.iter().any(|p| fsops::delete_requires_literal_path(p));
+        self.finish_delete_route(paths, tree_target, recycle, !network && !literal, network);
     }
 
     pub(super) fn begin_delete_route(

@@ -628,7 +628,10 @@ pub fn run_with_locale(
                     (local_progress && sources.len() <= 128).then(|| {
                         sources
                             .iter()
-                            .filter(|p| fs::symlink_metadata(p).is_ok())
+                            .filter(|p| {
+                                delete_io_path(p)
+                                    .is_ok_and(|exact| fs::symlink_metadata(&exact).is_ok())
+                            })
                             .count() as u64
                     })
                 } else if let Some(files) = j.options.delete_files_hint {
@@ -654,7 +657,14 @@ pub fn run_with_locale(
                     let boundary = index + 1 < count;
                     j.prepare_description_delete(&p);
                     let result = if use_bin {
-                        match fs::symlink_metadata(&p) {
+                        let io = match delete_io_path(&p) {
+                            Ok(io) => io,
+                            Err(e) => {
+                                j.report(p.clone(), e.to_string(), boundary)?;
+                                continue;
+                            }
+                        };
+                        match fs::symlink_metadata(&io) {
                             Ok(_) => {}
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                             Err(e) => {
@@ -1056,7 +1066,7 @@ struct ProgressSkipRoots<'a> {
     mapped: Vec<&'a Path>,
 }
 fn progress_path_key(path: &Path) -> String {
-    literal_guard_key(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+    literal_guard_key(&delete_absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 fn progress_wsl_key(path: &Path) -> Option<String> {
     #[cfg(windows)]
@@ -1365,14 +1375,15 @@ fn delete_totals_before(
             if self.skipped.contains(path) {
                 return Some(());
             }
-            let Some(m) = listed.or_else(|| fs::symlink_metadata(path).ok()) else {
+            let io = delete_io_path(path).ok()?;
+            let Some(m) = listed.or_else(|| fs::symlink_metadata(&io).ok()) else {
                 return Some(());
             };
             if is_reparse(&m) {
                 self.files += u64::from(self.with_folders);
             } else if m.is_dir() {
                 self.files += u64::from(self.with_folders);
-                if let Ok(mut children) = fs::read_dir(path) {
+                if let Ok(mut children) = fs::read_dir(&io) {
                     loop {
                         // Bound discovery as well as processing. In particular
                         // do not collect a wide directory before testing the budget.
@@ -1387,7 +1398,11 @@ fn delete_totals_before(
                                 // Windows read_dir already returned no-follow
                                 // metadata. This count is for progress only;
                                 // the actual delete still verifies fresh data.
-                                self.visit(&item.path(), depth + 1, item.metadata().ok())?;
+                                self.visit(
+                                    &path.join(item.file_name()),
+                                    depth + 1,
+                                    item.metadata().ok(),
+                                )?;
                             }
                             Some(Err(_)) => self.remaining -= 1,
                             None => break,
@@ -1523,6 +1538,17 @@ fn check_plain_ancestor_windows(
 ) -> Result<(), String> {
     use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
 
+    // Ancestors of a verbatim disk path include its bare volume prefix.
+    // The actual rooted directory was already checked; querying the
+    // prefix itself opens a volume device rather than a directory.
+    if !path.has_root()
+        && matches!(path.components().next(),
+            Some(std::path::Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
+        && path.components().count() == 1
+    {
+        return Ok(());
+    }
     let wide = buffer.encode(path);
     // SAFETY: wide is NUL-terminated and valid until the synchronous API
     // returns. Do not follow/reuse a previously validated ancestor.
@@ -2892,6 +2918,11 @@ impl Job {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
+            let Ok(parent_io) = delete_io_path(parent) else {
+                self.flush_deleted_descriptions();
+                return;
+            };
+            let parent = parent_io.as_ref();
             let metadata = compat::is_description_file(name);
             if self.deleted_descriptions.as_ref().is_some_and(|batch| {
                 batch.directory != parent
@@ -2933,7 +2964,10 @@ impl Job {
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
-                    if batch.directory == parent {
+                    let Ok(parent_io) = delete_io_path(parent) else {
+                        return;
+                    };
+                    if batch.directory == parent_io.as_ref() {
                         batch.names.push(name.into());
                         if batch.names.len() >= DELETE_DESCRIPTION_BATCH_LIMIT
                             || batch.started.elapsed() >= DELETE_DESCRIPTION_BATCH_AGE
@@ -2970,6 +3004,10 @@ impl Job {
             && !compat::is_description_file(name)
         {
             let directory = path.parent().unwrap_or(Path::new("."));
+            let Ok(directory_io) = delete_io_path(directory) else {
+                return;
+            };
+            let directory = directory_io.as_ref();
             #[cfg(windows)]
             let result = compat::remove_deleted_descriptions_immediate(directory, &[name.into()]);
             #[cfg(not(windows))]
@@ -3886,11 +3924,31 @@ impl Job {
         if skipped.contains(p, false) {
             return Ok(Disposition::Skipped);
         }
+        // Keep the logical path for selection and reporting. Only the
+        // filesystem calls use the exact spelling of ambiguous disk names.
+        let io = delete_io_path(p).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         {
             let mut wide = AncestorPathBuffer::default();
+            let converted = matches!(&io, std::borrow::Cow::Owned(_));
             for parent in p.ancestors().skip(1) {
-                check_plain_ancestor_windows(parent, &mut wide)?;
+                // A bare drive prefix is not the filesystem root.
+                if p.is_absolute()
+                    && !parent.has_root()
+                    && matches!(
+                        parent.components().next(),
+                        Some(std::path::Component::Prefix(_))
+                    )
+                    && parent.components().count() == 1
+                {
+                    continue;
+                }
+                let ancestor = if converted {
+                    delete_io_path(parent).map_err(|e| e.to_string())?
+                } else {
+                    std::borrow::Cow::Borrowed(parent)
+                };
+                check_plain_ancestor_windows(&ancestor, &mut wide)?;
             }
         }
         #[cfg(not(windows))]
@@ -3904,7 +3962,7 @@ impl Job {
             && let Some(m) = listed
                 .as_ref()
                 .filter(|m| m.is_file() && !is_reparse(m) && !m.permissions().readonly())
-            && fs::remove_file(p).is_ok()
+            && fs::remove_file(&io).is_ok()
         {
             self.files += 1;
             self.bytes = self.bytes.saturating_add(m.len());
@@ -3912,7 +3970,7 @@ impl Job {
             return Ok(Disposition::Deleted);
         }
         // A replacement or error is handled by the original fresh path.
-        let m = match fs::symlink_metadata(p) {
+        let m = match fs::symlink_metadata(&io) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Disposition::Deleted),
             Err(e) => return Err(e.to_string()),
@@ -3932,10 +3990,10 @@ impl Job {
             self.prepare_description_delete(p);
         }
         if !is_reparse(&m) {
-            clear_read_only(p, &m);
+            clear_read_only(&io, &m);
         }
         if is_reparse(&m) {
-            remove_link(p, attribute_directory(&m))?;
+            remove_link(&io, attribute_directory(&m))?;
             self.files += 1;
             self.delete_progress(p);
             return Ok(Disposition::Deleted);
@@ -3946,7 +4004,7 @@ impl Job {
             // enumeration can skip entries), but do not duplicate the full
             // parent path for every child or ignore cancellation while reading.
             let mut children = DeleteChildren::new(wsl);
-            for item in fs::read_dir(p).map_err(|e| e.to_string())? {
+            for item in fs::read_dir(&io).map_err(|e| e.to_string())? {
                 self.check()?;
                 let item = item.map_err(|e| e.to_string())?;
                 let listed = if wsl { item.metadata().ok() } else { None };
@@ -4000,10 +4058,10 @@ impl Job {
                 return Ok(disposition);
             }
             self.check()?;
-            fs::remove_dir(p).map_err(|e| e.to_string())?;
+            fs::remove_dir(&io).map_err(|e| e.to_string())?;
             self.files += 1;
         } else {
-            fs::remove_file(p).map_err(|e| e.to_string())?;
+            fs::remove_file(&io).map_err(|e| e.to_string())?;
             self.files += 1;
             self.bytes += m.len();
         }
@@ -4706,6 +4764,71 @@ pub fn is_network_delete_path(path: &Path) -> bool {
     }
 }
 
+/// DOS normalization can turn an actual disk name into a device, or
+/// silently trim trailing dots/spaces. These paths require exact I/O.
+pub fn delete_requires_literal_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        !matches!(path.components().next(), Some(Component::Prefix(p))
+            if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            && path.components().any(|part| {
+                let Component::Normal(name) = part else {
+                    return false;
+                };
+                let name = name.to_string_lossy();
+                name.ends_with(['.', ' '])
+                    || crate::names::is_reserved_device_name(&name)
+                    || name.eq_ignore_ascii_case("CONIN$")
+                    || name.eq_ignore_ascii_case("CONOUT$")
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+pub(crate) fn delete_io_path(path: &Path) -> std::io::Result<std::borrow::Cow<'_, Path>> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let invalid = || std::io::Error::from_raw_os_error(123);
+        if matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::DeviceNS(_)))
+        {
+            return Err(invalid());
+        }
+        if delete_requires_literal_path(path) {
+            if !path.is_absolute() || path.components().any(|p| matches!(p, Component::ParentDir)) {
+                return Err(invalid());
+            }
+            let Some(Component::Prefix(prefix)) = path.components().next() else {
+                return Err(invalid());
+            };
+            match prefix.kind() {
+                Prefix::Disk(letter) => {
+                    let mut exact = PathBuf::from(format!(r"\\?\{}:\", letter as char));
+                    for part in path.components() {
+                        if let Component::Normal(name) = part {
+                            exact.push(name);
+                        }
+                    }
+                    return Ok(std::borrow::Cow::Owned(exact));
+                }
+                Prefix::VerbatimDisk(_) => {}
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    Ok(std::borrow::Cow::Borrowed(path))
+}
+
+fn delete_absolute(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(delete_io_path(path)?.as_ref())
+}
+
 /// Local Windows paths retain the existing Recycle Bin route. On WSL use
 /// the distro's optional GIO provider only if it advertises can-trash.
 /// Other remote providers cannot promise recoverability.
@@ -4725,7 +4848,7 @@ pub fn recycle_available_cancellable(paths: &[PathBuf], cancel: &AtomicBool) -> 
             }
             if is_wsl_unc(path) {
                 wsl.push(path.clone());
-            } else if is_network_delete_path(path) {
+            } else if is_network_delete_path(path) || delete_requires_literal_path(path) {
                 return false;
             }
         }
@@ -4749,6 +4872,9 @@ fn recycle(path: &Path, session: &mut RecycleSession) -> Result<(), String> {
         if is_wsl_unc(path) {
             ensure_plain_path(path)?;
             return crate::wsl_trash::trash(path, &mut session.wsl);
+        }
+        if delete_requires_literal_path(path) {
+            return Err("Recycle Bin is unavailable for this exact filename; permanent deletion requires confirmation".into());
         }
         if is_network_delete_path(path) {
             return Err("Recycle Bin is unavailable for this network path; permanent deletion requires confirmation".into());
@@ -4817,7 +4943,7 @@ pub fn same_or_inside(path: &Path, root: &Path) -> bool {
         let (path, root) = (path.key(), root.key());
         return path == root || path.starts_with(&(root + "\\"));
     }
-    let normal = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let normal = |p: &Path| delete_absolute(p).unwrap_or_else(|_| p.to_path_buf());
     let (path, root) = (normal(path), normal(root));
     let (path_literal, root_literal) = (literal_guard_key(&path), literal_guard_key(&root));
     if guard_key_contains(&path_literal, &root_literal) {
@@ -5092,7 +5218,7 @@ fn inspect_protected_delete_items_using(
             *count = None;
             return;
         }
-        let Ok(full) = std::path::absolute(path) else {
+        let Ok(full) = delete_absolute(path) else {
             *count = None;
             return;
         };
