@@ -1300,6 +1300,7 @@ pub struct App {
     completion_toasts: completion_toast::Notices,
     audio_preview: audio_preview::Preview,
     last_find: String,
+    pending_list_find: Option<commands::PendingListFind>,
     started: Instant,
     frames: u64,
     clipboard: Option<(Vec<PathBuf>, bool)>,
@@ -1755,6 +1756,7 @@ impl App {
             completion_toasts: Default::default(),
             audio_preview: Default::default(),
             last_find: String::new(),
+            pending_list_find: None,
             started: Instant::now(),
             frames: 0,
             clipboard: None,
@@ -2187,6 +2189,7 @@ impl App {
             ctx.request_repaint();
         }
         self.after_listings(auth_panes, ctx);
+        self.poll_list_find(ctx);
         // A slow provider may complete after the ordinary directory rows.
         // Reconcile only the drive suffix after pending results settle.
         if !cfg!(test) && self.panes.iter().all(|p| !p.loading) {
@@ -4695,6 +4698,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.pending_list_find = None;
         self.audio_preview.stop();
         self.flush_folder_tree_cache();
         for pane in &mut self.panes {

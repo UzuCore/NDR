@@ -7094,15 +7094,66 @@ fn big_folder_frame_time() {
     let wanted = format!("file{:07}.txt", count - 1);
     let searched = Instant::now();
     app.original_find(&wanted);
+    let submitted = searched.elapsed();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.pending_list_find.is_some() {
+        assert!(Instant::now() < deadline, "large-list search timed out");
+        app.poll_list_find(&ctx);
+        thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, wanted);
     assert_eq!(
         app.panes[0].view.cells.row(app.panes[0].cursor)[0].as_ref(),
         wanted
     );
     eprintln!(
-        "LIST_FIND count={count} elapsed_ms={:.3}",
+        "LIST_FIND count={count} submission_ms={:.3} elapsed_ms={:.3}",
+        submitted.as_secs_f64() * 1000.0,
         searched.elapsed().as_secs_f64() * 1000.0
     );
+    if std::env::var_os("NDR_QA_FIND_AB").is_some() {
+        let target = app.panes[0].cursor;
+        let mut sync = Vec::new();
+        let mut submit = Vec::new();
+        let mut total = Vec::new();
+        for round in 0..5 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                app.panes[0].cursor = 0;
+                let t = Instant::now();
+                if mode == 0 {
+                    let hit = ndr::parity::find_in_list_by(
+                        &app.panes[0].entries,
+                        |e| e.name.as_str(),
+                        Some(0),
+                        &wanted,
+                        false,
+                    );
+                    sync.push(t.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(hit, Some(target));
+                } else {
+                    app.original_find(&wanted);
+                    submit.push(t.elapsed().as_secs_f64() * 1000.0);
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while app.pending_list_find.is_some() {
+                        assert!(Instant::now() < deadline);
+                        app.poll_list_find(&ctx);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    total.push(t.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(app.panes[0].cursor, target);
+                }
+            }
+        }
+        for sample in [&mut sync, &mut submit, &mut total] {
+            sample.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "LIST_FIND_AB count={count} sync_ms={:.3} submit_ms={:.3} total_ms={:.3} sync={sync:?} submit={submit:?} total={total:?}",
+            sync[2], submit[2], total[2]
+        );
+        app.panes[0].cursor = target;
+        app.panes[0].reveal = true;
+    }
     fn visible(shape: &egui::Shape, clip: egui::Rect, name: &str) -> bool {
         match shape {
             egui::Shape::Vec(children) => children.iter().any(|s| visible(s, clip, name)),
@@ -7169,6 +7220,99 @@ fn big_folder_frame_time() {
     drop(app);
 }
 
+#[test]
+fn background_list_find_reveals_only_current_snapshot_and_coalesces_next() {
+    let (root, ctx, mut app) = fixture("background-list-find");
+    let rows = |suffix: &str| -> PaneEntries {
+        (0..20_000)
+            .map(|i| {
+                let name = if i == 6000 || i == 19999 {
+                    format!("hit-{i:05}-{suffix}.txt")
+                } else {
+                    format!("item-{i:05}-{suffix}.txt")
+                };
+                Entry {
+                    path: root.join("left").join(&name),
+                    name,
+                    is_dir: false,
+                    size: 0,
+                    modified: None,
+                    hidden: false,
+                    attributes: 32,
+                    drive: false,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    };
+    app.active = 0;
+    app.panes[0].entries = rows("old");
+    app.panes[0].cursor = 0;
+    app.panes[0].selected = [2, 7, 10].into_iter().collect();
+    let marks = app.panes[0].selected.clone();
+    app.last_find = "prior".into();
+    let finish = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.pending_list_find.is_some() {
+            assert!(Instant::now() < deadline, "search did not settle");
+            app.poll_list_find(&ctx);
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    app.original_find("hit-");
+    assert!(app.pending_list_find.is_some());
+    assert_eq!(app.panes[0].cursor, 0);
+    app.find_next();
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 19999);
+    assert_eq!(app.last_find, "hit-");
+    assert!(app.panes[0].reveal);
+    assert_eq!(app.panes[0].selected, marks);
+    app.find_next();
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 6000);
+    app.original_find("absent");
+    finish(&mut app);
+    assert_eq!(app.last_find, "hit-");
+    assert_eq!(app.panes[0].cursor, 6000);
+    // A newer search supersedes a previous one even if its worker finished.
+    app.original_find("hit-19999");
+    app.original_find("item-00001");
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 1);
+    assert_eq!(app.last_find, "item-00001");
+    // Replacing the immutable row snapshot invalidates its result.
+    app.original_find("hit-19999");
+    app.panes[0].entries = rows("new");
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 1);
+    assert_eq!(app.last_find, "item-00001");
+    // Cursor navigation, another active pane, and typed search invalidate a pending result.
+    app.original_find("hit-19999");
+    app.panes[0].cursor = 17;
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 17);
+    app.original_find("hit-19999");
+    app.active = 1;
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 17);
+    app.active = 0;
+    app.original_find("hit-19999");
+    app.typed_search[0].query = "other".into();
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 17);
+    assert_eq!(app.last_find, "item-00001");
+    app.original_find("hit-19999");
+    assert!(app.pending_list_find.is_some());
+    app.refresh(0);
+    assert!(app.pending_list_find.is_none());
+    wait(&mut app, &ctx);
+    assert!(app.panes[0].entries.len() < 20_000);
+    assert_eq!(app.last_find, "item-00001");
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Repeated refresh/filter/sort/navigation with real files, with a small
 /// directory between the large listings so retained allocations are checked.
 #[test]
@@ -7195,7 +7339,30 @@ fn batch78_repeated_navigation_and_selection_soak() {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 1000);
+    use windows_sys::Win32::System::{
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        Threading::{GetCurrentProcess, GetProcessHandleCount},
+    };
+    let resources = || {
+        let mut handles = 0;
+        let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+        memory.cb = std::mem::size_of_val(&memory) as u32;
+        unsafe {
+            assert_ne!(GetProcessHandleCount(GetCurrentProcess(), &mut handles), 0);
+            assert_ne!(
+                K32GetProcessMemoryInfo(
+                    GetCurrentProcess(),
+                    (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                    memory.cb
+                ),
+                0
+            );
+        }
+        (handles, memory.PrivateUsage)
+    };
     let start = Instant::now();
+    let mut warm = None;
+    let mut peak = (0, 0);
     for cycle in 0..cycles {
         app.navigate(0, large.clone(), false);
         wait(&mut app, &ctx);
@@ -7259,12 +7426,32 @@ fn batch78_repeated_navigation_and_selection_soak() {
         assert!(pane.view.rows.capacity() <= 1024);
         assert!(pane.error.is_none());
         if (cycle + 1) % 10 == 0 {
+            let (handles, private) = resources();
+            warm.get_or_insert((handles, private));
+            peak.0 = peak.0.max(handles);
+            peak.1 = peak.1.max(private);
             eprintln!(
-                "BATCH78 cycles={} elapsed_s={:.3}",
+                "BATCH78 cycles={} elapsed_s={:.3} handles={handles} private_bytes={private}",
                 cycle + 1,
                 start.elapsed().as_secs_f64()
             );
         }
+    }
+    if let Some((handles, private)) = warm {
+        let end = resources();
+        eprintln!(
+            "NAV_RESOURCE_SOAK warm_handles={handles} peak_handles={} end_handles={} warm_private={private} peak_private={} end_private={}",
+            peak.0, end.0, peak.1, end.1
+        );
+        // Allow allocator/runtime warm-up but detect unbounded retention.
+        assert!(
+            end.0 <= handles.saturating_add(64),
+            "navigation handle growth"
+        );
+        assert!(
+            end.1 <= private.saturating_add(128 * 1024 * 1024),
+            "navigation private memory growth"
+        );
     }
     assert_eq!(fs::read(large.join("file00000.txt")).unwrap(), [0]);
     assert_eq!(fs::read(small.join("only.txt")).unwrap(), b"x");

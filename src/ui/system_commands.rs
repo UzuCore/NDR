@@ -515,7 +515,7 @@ impl App {
         let restore = ready && !self.last_selection[i].is_empty();
         let last_destination = !self.settings.text("LastDestination", "").trim().is_empty();
         let (history_back, history_forward) = (!pane.back.is_empty(), !pane.forward.is_empty());
-        let find_next = ready && !self.last_find.is_empty();
+        let find_next = ready && (!self.last_find.is_empty() || self.pending_list_find.is_some());
         let file_info_bar = self.settings.flag("ShowFileInfoBar", true);
         let mut compact = vault && ready && idle && !vault_busy;
         #[cfg(feature = "winfsp-vault")]

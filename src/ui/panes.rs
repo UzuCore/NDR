@@ -2404,6 +2404,7 @@ impl App {
         remote_navigation: bool,
         navigation: Option<LocalNavigation>,
     ) {
+        self.cancel_list_find_for(index);
         if foreground || remote_navigation || self.panes[index].remote.is_some() {
             self.close_crumb_menu(index);
         }
@@ -3511,6 +3512,7 @@ impl App {
     /// C# SortPaneItems + ReorderPane: reorder by the pane settings (sort mode, descending, folder sort, logical sort, grouping),
     /// keeping the selection and cursor on the same items.
     pub(super) fn sort_pane(&mut self, index: usize) {
+        self.cancel_list_find_for(index);
         let options = ndr::listing::SortOptions {
             folder_mode: self.side_text(index, "FolderSortMode", "Auto"),
             folder_descending: self.side_flag(index, "FolderSortDescending", false),

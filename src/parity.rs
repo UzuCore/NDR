@@ -122,6 +122,33 @@ pub fn find_in_list_by<T>(
         .find(|&index| matcher.matches(name(&names[index])))
 }
 
+/// Same native comparison and wrap order, with bounded cancellation checks
+/// for a background search over an immutable listing snapshot.
+pub fn find_in_list_by_cancel<T>(
+    names: &[T],
+    name: impl Fn(&T) -> &str,
+    cursor: Option<usize>,
+    text: &str,
+    prefix: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<usize> {
+    use std::sync::atomic::Ordering;
+    if names.is_empty() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let start = cursor.unwrap_or(0).min(names.len() - 1);
+    let mut matcher = names::ListNameMatcher::new(text, prefix);
+    for (step, index) in (start + 1..names.len()).chain(0..=start).enumerate() {
+        if step % 128 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if matcher.matches(name(&names[index])) {
+            return (!cancel.load(Ordering::Relaxed)).then_some(index);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 fn legacy_find_in_list(
     names: &[String],
@@ -197,6 +224,57 @@ fn borrowed_find_preserves_native_comparison_and_wraparound() {
             }
         }
     }
+}
+
+#[test]
+fn cancellable_find_preserves_native_order_and_checks_cancellation() {
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    let names: Vec<_> = (0..4096)
+        .map(|i| format!("file-{i:05}.txt"))
+        .chain(["\u{ac00}\u{03a3}.txt".into(), "NUL\0tail".into()])
+        .collect();
+    let cancel = AtomicBool::new(false);
+    for cursor in [None, Some(0), Some(4095), Some(usize::MAX)] {
+        for text in [
+            "file-04095",
+            "FILE-00",
+            "\u{ac00}\u{03c3}",
+            "NUL\0",
+            "",
+            "absent",
+        ] {
+            for prefix in [true, false] {
+                assert_eq!(
+                    find_in_list_by_cancel(&names, String::as_str, cursor, text, prefix, &cancel),
+                    find_in_list(&names, cursor, text, prefix)
+                );
+            }
+        }
+    }
+    let calls = Cell::new(0usize);
+    let result = find_in_list_by_cancel(
+        &names,
+        |name| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 7 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            name.as_str()
+        },
+        Some(0),
+        "absent",
+        false,
+        &cancel,
+    );
+    assert!(result.is_none());
+    assert!(calls.get() <= 128);
+    assert_eq!(
+        find_in_list_by_cancel(&names, String::as_str, Some(0), "file", false, &cancel),
+        None
+    );
 }
 
 #[test]

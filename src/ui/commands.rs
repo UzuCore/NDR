@@ -3,6 +3,43 @@ use super::*;
 /// Homepage in the Help menu (user request: the NDR repository).
 pub(super) const HOMEPAGE_URL: &str = "https://github.com/UzuCore/NDR";
 
+const BACKGROUND_FIND_ROWS: usize = 16_384;
+
+/// A large local-list search borrows the immutable row snapshot. Only the
+/// result index crosses back to the UI, and only for the same live snapshot.
+pub(super) struct PendingListFind {
+    pane: usize,
+    generation: u64,
+    revision: u64,
+    cursor: usize,
+    rows: std::sync::Weak<Vec<Entry>>,
+    text: String,
+    typed_query: String,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<Option<usize>>,
+    next: bool,
+}
+impl Drop for PendingListFind {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+impl PendingListFind {
+    fn current(&self, app: &App) -> bool {
+        let pane = &app.panes[self.pane];
+        self.pane == app.active
+            && !pane.loading
+            && pane.vault.is_none()
+            && pane.remote.is_none()
+            && pane.archive.is_none()
+            && pane.generation == self.generation
+            && pane.thumb_content_revision == self.revision
+            && pane.cursor == self.cursor
+            && app.typed_search[self.pane].query == self.typed_query
+            && self.rows.as_ptr() == Arc::as_ptr(&pane.entries.0)
+    }
+}
+
 impl App {
     /// Items of the original miSortBy (miSortByNone ... miSortByColor, separator, miSortDescend), checked by the current sort. Returns the chosen command.
     pub(super) fn sort_items(&mut self, ui: &mut egui::Ui, ko: bool) -> Option<String> {
@@ -340,10 +377,63 @@ impl App {
         self.find_in_active(text, false);
     }
     fn find_in_active(&mut self, text: &str, prefix: bool) {
-        let pane = &mut self.panes[self.active];
-        if pane.loading {
+        self.pending_list_find = None;
+        let pane = &self.panes[self.active];
+        if pane.loading || (!prefix && text.is_empty()) {
             return;
         }
+        if pane.entries.len() >= BACKGROUND_FIND_ROWS
+            && pane.vault.is_none()
+            && pane.remote.is_none()
+            && pane.archive.is_none()
+        {
+            let rows = Arc::clone(&pane.entries.0);
+            let generation = pane.generation;
+            let revision = pane.thumb_content_revision;
+            let cursor = pane.cursor;
+            let weak = Arc::downgrade(&rows);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            let query = text.to_owned();
+            let ctx = self.egui_ctx.clone();
+            let (tx, rx) = mpsc::channel();
+            if thread::Builder::new()
+                .name("ndr-list-find".into())
+                .spawn(move || {
+                    let result = ndr::parity::find_in_list_by_cancel(
+                        &rows,
+                        |e| e.name.as_str(),
+                        Some(cursor),
+                        &query,
+                        prefix,
+                        &worker_cancel,
+                    );
+                    drop(rows);
+                    if !worker_cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(result);
+                        ctx.request_repaint();
+                    }
+                })
+                .is_ok()
+            {
+                self.pending_list_find = Some(PendingListFind {
+                    pane: self.active,
+                    generation,
+                    revision,
+                    cursor,
+                    rows: weak,
+                    text: text.to_owned(),
+                    typed_query: self.typed_search[self.active].query.clone(),
+                    cancel,
+                    result: rx,
+                    next: false,
+                });
+                self.egui_ctx
+                    .request_repaint_after(Duration::from_millis(16));
+                return;
+            }
+        }
+        let pane = &mut self.panes[self.active];
         if let Some(index) = ndr::parity::find_in_list_by(
             &pane.entries,
             |e| e.name.as_str(),
@@ -356,6 +446,44 @@ impl App {
             // the current cursor on a page scrolled out of view.
             pane.reveal = true;
             self.last_find = text.to_owned();
+        }
+    }
+
+    pub(super) fn cancel_list_find_for(&mut self, index: usize) {
+        if self
+            .pending_list_find
+            .as_ref()
+            .is_some_and(|pending| pending.pane == index)
+        {
+            self.pending_list_find = None;
+        }
+    }
+
+    pub(super) fn poll_list_find(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_list_find.take() else {
+            return;
+        };
+        if !pending.current(self) {
+            return;
+        }
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.pending_list_find = Some(pending);
+                ctx.request_repaint_after(Duration::from_millis(16));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return,
+        };
+        if let Some(index) = result.filter(|&i| i < self.panes[pending.pane].entries.len()) {
+            let pane = &mut self.panes[pending.pane];
+            pane.cursor = index;
+            pane.reveal = true;
+            self.last_find.clone_from(&pending.text);
+            ctx.request_repaint();
+        }
+        if pending.next {
+            self.find_next();
         }
     }
     /// Pack localized menu titles into complete rows rather than shrinking
@@ -1882,6 +2010,17 @@ impl App {
     /// C# FindNextQuickSearchMatch (miFindNextClick 0x437cd8, internal FindNext): typed quick-search text -> prefix
     /// search, else the last find text -> substring search, else nothing.
     pub(super) fn find_next(&mut self) {
+        if self
+            .pending_list_find
+            .as_ref()
+            .is_some_and(|p| p.current(self))
+        {
+            // One additional Find Next is enough to coalesce key-repeat
+            // while a long search is pending, without queuing stale scans.
+            self.pending_list_find.as_mut().unwrap().next = true;
+            return;
+        }
+        self.pending_list_find = None;
         let query =
             ndr::parity::find_next_query(&self.typed_search[self.active].query, &self.last_find)
                 .map(|(text, prefix)| (text.to_owned(), prefix));

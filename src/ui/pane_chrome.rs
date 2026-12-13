@@ -1295,6 +1295,7 @@ impl App {
     }
 
     pub(super) fn select_tab(&mut self, index: usize, tab: usize) {
+        self.cancel_list_find_for(index);
         let pane = &self.panes[index];
         if tab >= pane.tabs.len() {
             return;
