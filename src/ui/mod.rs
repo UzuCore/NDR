@@ -318,6 +318,9 @@ struct Pane {
     view: PaneView,
     prepared_field_max: Option<(u64, field_metrics::FieldMaxPlan, field_metrics::FieldMax)>,
     local_snapshot: Option<panes::DisplayedSnapshot>,
+    /// Recursive search hits are not an ordinary directory snapshot.
+    /// They remain visible until a deliberate refresh or navigation.
+    search_results: bool,
     // Valid only for a completed, prepared ordinary local listing, even
     // when it exceeds the persistent listing-cache row budget.
     entry_share_revision: Option<u64>,
@@ -486,6 +489,7 @@ impl Pane {
             view: PaneView::default(),
             prepared_field_max: None,
             local_snapshot: None,
+            search_results: false,
             entry_share_revision: None,
             link_recheck: None,
             summary: None,
@@ -1082,9 +1086,9 @@ enum AsyncResult {
         cancelled: bool,
     },
     SearchInPane {
-        pane: usize,
+        origin: search_dialog::SearchOrigin,
         root: PathBuf,
-        outcome: Result<Vec<Entry>, String>,
+        outcome: Result<search_dialog::SearchResults, String>,
         cancelled: bool,
         folder_auto_volume: bool,
     },
@@ -2220,6 +2224,7 @@ impl App {
                         if self.panes[index].remote.is_none()
                             && self.panes[index].archive.is_none()
                             && self.panes[index].vault.is_none()
+                            && !self.panes[index].search_results
                         {
                             if self.apply_drive_snapshot(index, &items) {
                                 if self.settings.flag("ShowFolderDiskInfoBar", true) {
@@ -2289,6 +2294,7 @@ impl App {
     fn watch_wanted(&self, index: usize) -> Option<&Path> {
         let pane = &self.panes[index];
         (self.watch_folders
+            && !pane.search_results
             && pane.vault.is_none()
             && pane.archive.is_none()
             && pane.remote.is_none()
@@ -2595,22 +2601,24 @@ impl App {
             // disappear because the items are new. C# RefreshPaneAsync clears everything, so only the skin theme does this.
             // A failed same-location relist keeps the existing rows. Keep
             // their last displayed totals too, not just successful relists.
-            let kept =
-                (skin && pane.listed.as_deref() == Some(location_key(pane).as_str())).then(|| {
-                    let marks: Vec<String> = pane
-                        .selected
-                        .iter()
-                        .filter_map(|&row| pane.entries.get(row))
-                        .filter(|e| !e.drive && !e.is_parent())
-                        .map(|e| e.name.clone())
-                        .collect();
-                    (
-                        marks,
-                        pane.first_column,
-                        pane.cursor,
-                        self.pending_focus[listing.pane].is_some(),
-                    )
-                });
+            let kept = (skin
+                && !pane.search_results
+                && pane.listed.as_deref() == Some(location_key(pane).as_str()))
+            .then(|| {
+                let marks: Vec<String> = pane
+                    .selected
+                    .iter()
+                    .filter_map(|&row| pane.entries.get(row))
+                    .filter(|e| !e.drive && !e.is_parent())
+                    .map(|e| e.name.clone())
+                    .collect();
+                (
+                    marks,
+                    pane.first_column,
+                    pane.cursor,
+                    self.pending_focus[listing.pane].is_some(),
+                )
+            });
             pane.summary = None;
             if kept.is_none() && listing.result.is_ok() {
                 pane.cancel_manual_folder_jobs();
@@ -2649,12 +2657,14 @@ impl App {
                     }
                     // Original refresh (FUN_00487ce8): rereading the same folder keeps the cursor on the item with the same name (after copying to the other pane and so on).
                     let location = location_key(pane);
-                    if pane.listed.as_deref() == Some(location.as_str())
+                    if !pane.search_results
+                        && pane.listed.as_deref() == Some(location.as_str())
                         && self.pending_focus[listing.pane].is_none()
                     {
                         self.pending_focus[listing.pane] =
                             pane.entries.get(pane.cursor).map(|e| e.name.clone());
                     }
+                    pane.search_results = false;
                     pane.listed = Some(location);
                     // An archive subfolder listing carries its own ".." with the current folder's time (panes.rs); keep that time.
                     let listed_parent_time = pane
@@ -3074,12 +3084,12 @@ impl App {
                     cancelled,
                 } => self.join_done(count, outcome, cancelled),
                 AsyncResult::SearchInPane {
-                    pane,
+                    origin,
                     root,
                     outcome,
                     cancelled,
                     folder_auto_volume,
-                } => self.search_done(pane, root, outcome, cancelled, folder_auto_volume),
+                } => self.search_done(origin, root, outcome, cancelled, folder_auto_volume),
                 AsyncResult::CompareDone(run, outcome, cancelled) => {
                     self.compare_done(run, outcome, cancelled)
                 }
@@ -3414,7 +3424,7 @@ impl App {
         let show_drive_list = self.settings.flag("ShowDriveList", true);
         for index in 0..self.panes.len() {
             let pane = &self.panes[index];
-            let local = pane.archive.is_none() && pane.remote.is_none();
+            let local = pane.archive.is_none() && pane.remote.is_none() && !pane.search_results;
             if local && (panes::is_drives(&pane.path) || show_drive_list) && !pane.loading {
                 let typed = std::mem::take(&mut self.typed_search[index]);
                 self.refresh(index);

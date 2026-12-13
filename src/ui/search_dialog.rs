@@ -11,6 +11,72 @@ use ndr::tools::{SearchCategory, SearchCriteria, SearchTimeKind};
 
 const MAXIMUM_PATTERN_HISTORY: usize = 20;
 
+/// Bind a filesystem search to its destination's committed local tab.
+/// Remote and Vault rows have different identity and mutation contracts.
+#[derive(Clone, Debug)]
+pub(super) struct SearchOrigin {
+    pane: usize,
+    generation: u64,
+    tab: usize,
+    path: PathBuf,
+}
+impl SearchOrigin {
+    pub(super) fn capture(app: &App, index: usize) -> Option<Self> {
+        let pane = app.panes.get(index)?;
+        if pane.pending_local_navigation.is_some()
+            || pane.archive.is_some()
+            || pane.remote.is_some()
+            || pane.vault.is_some()
+            || pane.active_network_tab()
+            || app
+                .navigation_auth_pending
+                .iter()
+                .any(|(i, g, _)| *i == index && *g == pane.generation)
+        {
+            return None;
+        }
+        Some(Self {
+            pane: index,
+            generation: pane.generation,
+            tab: pane.tab,
+            path: pane.path.clone(),
+        })
+    }
+    fn matches(&self, app: &App) -> bool {
+        Self::capture(app, self.pane).is_some_and(|current| {
+            current.generation == self.generation && self.same_location(&current)
+        })
+    }
+    fn same_location(&self, current: &Self) -> bool {
+        current.tab == self.tab && current.path.as_os_str() == self.path.as_os_str()
+    }
+}
+
+pub(super) struct SearchResults {
+    pub(super) entries: Vec<Entry>,
+    pub(super) prepared: Option<super::panes::PreparedLocalListing>,
+}
+impl SearchResults {
+    pub(super) fn prepare(
+        mut entries: Vec<Entry>,
+        plan: super::panes::LocalListingPlan,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let prepared = if entries.len() >= 16_384 {
+            Some(
+                plan.prepare_search(&mut entries, cancel)
+                    .ok_or_else(|| "Cancelled".to_owned())?,
+            )
+        } else {
+            None
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_owned());
+        }
+        Ok(Self { entries, prepared })
+    }
+}
+
 fn search_text(language: &compat::Language, key: &str, en: &str, ko: &str) -> String {
     let fallback = if language.code.eq_ignore_ascii_case("ko") {
         ko
@@ -74,19 +140,67 @@ fn normalize_location(value: &str) -> Option<String> {
 
 /// TrySize: None when empty, a non-negative decimal x unit (bytes, KiB, MiB, GiB).
 fn size(value: &str, unit: usize) -> Result<Option<u64>, ()> {
-    if value.trim().is_empty() {
+    let value = value.trim();
+    if value.is_empty() {
         return Ok(None);
     }
-    let amount: f64 = value.trim().parse().map_err(|_| ())?;
-    if amount < 0.0 || value.contains(['+', '-', 'e', 'E']) {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
         return Err(());
     }
-    let multiplier = [1.0, 1024.0, 1024.0 * 1024.0, 1024.0 * 1024.0 * 1024.0][unit.min(3)];
-    let bytes = (amount * multiplier).trunc();
-    if bytes > i64::MAX as f64 {
-        return Err(());
+    let multiplier = 1u64 << (10 * unit.min(3));
+    let whole = whole
+        .bytes()
+        .try_fold(0u64, |n, b| {
+            n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+        })
+        .ok_or(())?;
+    // Evaluate the fractional digits from right to left. Integer division
+    // preserves the exact floor of the scaled decimal without floating-point
+    // rounding, even for an arbitrarily long fractional part.
+    let fraction = fraction
+        .bytes()
+        .rev()
+        .fold(0u64, |n, b| (u64::from(b - b'0') * multiplier + n) / 10);
+    let bytes = whole
+        .checked_mul(multiplier)
+        .and_then(|n| n.checked_add(fraction))
+        .ok_or(())?;
+    (bytes <= i64::MAX as u64).then_some(Some(bytes)).ok_or(())
+}
+
+#[test]
+fn search_size_rejects_nonfinite_and_out_of_range_values() {
+    for invalid in [
+        "NaN",
+        "nan",
+        "inf",
+        "Infinity",
+        "-1",
+        "9223372036854775808",
+        ".",
+        "1.2.3",
+    ] {
+        assert!(size(invalid, 0).is_err(), "{invalid}");
     }
-    Ok(Some(bytes as u64))
+    assert!(size("99999999999", 3).is_err());
+    assert_eq!(size("", 0), Ok(None));
+    assert_eq!(size("1.5", 1), Ok(Some(1536)));
+    assert_eq!(size("0", 3), Ok(Some(0)));
+    assert_eq!(size("9223372036854775807", 0), Ok(Some(i64::MAX as u64)));
+    assert_eq!(
+        size("9223372036854775807.9999999999999999", 0),
+        Ok(Some(i64::MAX as u64))
+    );
+    assert_eq!(size(".5", 1), Ok(Some(512)));
+    assert_eq!(size("1.", 1), Ok(Some(1024)));
+    assert_eq!(size("0.00097656249999999999999999", 1), Ok(Some(0)));
+    assert_eq!(size("0.0009765625", 1), Ok(Some(1)));
 }
 
 /// TryDateTime: None without a date (the time must be empty too). Without a time the start is midnight and the end the last moment of that day. The end includes up to the end of the minute/second.
@@ -752,6 +866,24 @@ impl App {
             );
             return self.notice_operation(&text);
         }
+        // Ordinary recursive paths must never become FTP/Vault item rows.
+        // Keep those sessions untouched; filesystem searches use a local tab.
+        let Some(origin) = SearchOrigin::capture(self, i) else {
+            let pane = &self.panes[i];
+            let text = if pane.remote.is_some() || pane.vault.is_some() || pane.active_network_tab()
+            {
+                self.language_pack.text(
+                    "NDR.NET_SELECT_A_LOCAL_DRIVE_FIRST",
+                    "Select a local drive first.",
+                )
+            } else {
+                self.language_pack.text(
+                    "NDR.OP_JOB_FINISH_FIRST",
+                    "Finish the current operation first.",
+                )
+            };
+            return self.notice_operation(&text);
+        };
         let path = self.command_directory(i).to_string_lossy().into_owned();
         let custom2 = self
             .settings
@@ -774,6 +906,15 @@ impl App {
                 let DialogResult::Search(Some(criteria)) = result else {
                     return;
                 };
+                let Some(current) =
+                    SearchOrigin::capture(app, i).filter(|current| origin.same_location(current))
+                else {
+                    return;
+                };
+                if criteria.roots.is_empty() {
+                    return;
+                }
+                let origin = current;
                 app.status = search_text(
                     &app.language_pack,
                     "Status.Searching",
@@ -794,23 +935,40 @@ impl App {
                     kind: ModalKind::Search,
                 };
                 let title = app.search_progress_title(&criteria.roots);
+                let plan = super::panes::LocalListingPlan::capture_search(app, i);
                 app.start_modal_task(title, modal, move |events, cancel| {
+                    let mut last_progress: Option<Instant> = None;
                     let outcome = ndr::tools::search_advanced_with_progress(
                         &criteria,
                         &cancel,
                         &mut |scanned, matches, path| {
-                            let _ = events.send(Event::Progress {
-                                path: path.to_path_buf(),
-                                bytes: matches as u64,
-                                files: scanned as u64,
-                            });
+                            // Tiny folders can generate progress faster than
+                            // the UI can drain it. Bound notification rate
+                            // without suppressing the final exact counts.
+                            let now = Instant::now();
+                            if path.as_os_str().is_empty()
+                                || last_progress.is_none_or(|last| {
+                                    now.duration_since(last) >= Duration::from_millis(50)
+                                })
+                            {
+                                last_progress = Some(now);
+                                let _ = events.send(Event::Progress {
+                                    path: path.to_path_buf(),
+                                    bytes: matches as u64,
+                                    files: scanned as u64,
+                                });
+                            }
                         },
-                    );
+                    )
+                    .and_then(|entries| SearchResults::prepare(entries, plan, &cancel));
                     let folder_auto_volume = outcome.is_ok()
                         && !cancel.load(Ordering::Relaxed)
-                        && native::folder_size_local_volume(&root);
+                        && criteria
+                            .roots
+                            .iter()
+                            .all(|path| native::folder_size_local_volume(path));
                     let _ = tx.send(AsyncResult::SearchInPane {
-                        pane: i,
+                        origin,
                         root,
                         outcome,
                         cancelled: cancel.load(Ordering::Relaxed),
@@ -979,7 +1137,7 @@ impl App {
                 let Some(form) = self.search_form() else {
                     return;
                 };
-                if let Some(index) = form.selected_location {
+                if let Some(index) = form.selected_location.filter(|i| *i < form.locations.len()) {
                     let next = index as isize + offset;
                     if next >= 0 && (next as usize) < form.locations.len() {
                         form.locations.swap(index, next as usize);
@@ -1018,15 +1176,15 @@ impl App {
     /// Puts the results in the active pane list (clearing the filter; for a different location, switch to that folder first, then insert the results).
     pub(super) fn search_done(
         &mut self,
-        pane: usize,
+        origin: SearchOrigin,
         root: PathBuf,
-        outcome: Result<Vec<Entry>, String>,
+        outcome: Result<SearchResults, String>,
         cancelled: bool,
         folder_auto_volume: bool,
     ) {
         // Cancellation can arrive between the engine's final check and
         // publication of its completed result. Keep the committed pane.
-        if cancelled {
+        if cancelled || !origin.matches(self) {
             self.status = search_text(
                 &self.language_pack,
                 "Status.Cancelled",
@@ -1035,7 +1193,10 @@ impl App {
             );
             return;
         }
-        let results = match outcome {
+        let SearchResults {
+            entries: results,
+            prepared,
+        } = match outcome {
             Err(error) => {
                 // SearchProgressWindow.Run: MessageBox(error, "search", OK, Warning).
                 let title = self.language_pack.text("RES.SEARCH", "Search");
@@ -1043,26 +1204,83 @@ impl App {
             }
             Ok(results) => results,
         };
-        let p = &mut self.panes[pane];
-        if p.path != root || p.archive.is_some() {
-            p.back.push(p.path.clone());
-            p.forward.clear();
-            p.path = root.clone();
-            p.address = root.to_string_lossy().into_owned();
-            p.archive = None;
+        let pane = origin.pane;
+        if prepared.as_ref().is_some_and(|ready| {
+            ready.plan != super::panes::LocalListingPlan::capture_search(self, pane)
+                || ready.day != chrono::Local::now().date_naive()
+        }) {
+            // A different sort plan cannot safely reuse the old prepared
+            // ordering (including stable ties). Keep the existing pane.
+            self.status = search_text(
+                &self.language_pack,
+                "Status.Cancelled",
+                "Search canceled.",
+                "검색을 취소했습니다.",
+            );
+            return;
         }
+        if self.panes[pane].path != root {
+            self.record_local_history(pane, &root, super::panes::LocalHistory::Remember);
+        }
+        self.cancel_list_find_for(pane);
+        self.cancel_large_sort(pane);
+        self.close_crumb_menu(pane);
+        self.clear_automatic_folder_sizes(pane);
+        let ctx = self.egui_ctx.clone();
+        self.arm_folder_watch(pane, None, &ctx);
+        self.pending_focus[pane] = None;
+        self.typed_search[pane] = TypedSearch::default();
+        let p = &mut self.panes[pane];
+        p.listing_cancel.store(true, Ordering::Relaxed);
+        p.cancel_manual_folder_jobs();
+        p.path = root.clone();
+        p.address = root.to_string_lossy().into_owned();
+        p.tabs[p.tab] = root;
+        p.listed = Some(location_key(p));
+        p.search_results = true;
+        p.link_recheck = None;
+        p.change_due = None;
         p.filter.clear();
-        p.generation += 1;
+        p.generation = p.generation.wrapping_add(1);
         p.loading = false;
-        p.entries = results.into();
+        let retired = std::mem::replace(&mut p.entries, results.into());
         p.local_snapshot = None;
         p.entry_share_revision = None;
+        p.summary = None;
+        p.descriptions.clear();
+        p.drive_infos.clear();
+        p.folder_sizes.clear();
+        p.folder_bytes.clear();
+        p.folder_hint_bytes.clear();
+        p.folder_auto_paths.clear();
         p.folder_auto_volume = Some(folder_auto_volume);
         p.selected.clear();
         p.cursor = 0;
+        p.anchor = 0;
+        p.shift_anchor = None;
+        p.range_drag = None;
+        p.first_column = 0;
+        p.detail_x = 0.0;
+        p.adjust = Some((0, false));
+        p.reveal = true;
         p.error = None;
         let count = p.entries.len();
-        self.sort_pane(pane);
+        if let Some(ready) = prepared {
+            p.thumb_content_revision = p.thumb_content_revision.wrapping_add(1);
+            p.view = ready.view;
+            p.summary = Some(ready.summary);
+            p.prepared_field_max = ready
+                .field
+                .map(|(plan, fm)| (p.thumb_content_revision, plan, fm));
+        } else {
+            self.sort_pane(pane);
+            self.panes[pane].cursor = 0;
+            self.panes[pane].anchor = 0;
+        }
+        self.retire_ordinary_listing(retired.0);
+        if self.settings.flag("ShowFolderDiskInfoBar", true) {
+            self.update_disk_capacity(pane);
+        }
         let template = self.language_pack.text(
             "formNDRSearch.Status.ResultCount",
             "검색 결과 {0:N0}개 · F5로 원래 목록 새로고침",

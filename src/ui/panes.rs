@@ -1717,6 +1717,52 @@ impl LocalListingPlan {
             field: FieldMaxPlan::capture(app, index),
         }
     }
+    pub(super) fn capture_search(app: &App, index: usize) -> Self {
+        let mut plan = Self::capture(app, index);
+        plan.filter.clear();
+        plan
+    }
+    fn sort_entries(&self, entries: &mut Vec<Entry>) {
+        let palette = (self.options.file_mode == "Color" || self.options.folder_mode == "Color")
+            .then(|| {
+                ndr::listing::ColorSortPlan::new(
+                    self.sort_colors.as_deref(),
+                    self.nexus_colors.as_deref(),
+                    &self.theme,
+                )
+            });
+        let color = |entry: &Entry| palette.as_ref().map_or(u32::MAX, |p| p.key(entry));
+        ndr::listing::sort_pane_entries(
+            entries,
+            &self.options,
+            &color,
+            &self.view.group_mode,
+            &self.view.category_mode,
+            self.group_descending,
+        );
+    }
+    pub(super) fn prepare_search(
+        self,
+        entries: &mut Vec<Entry>,
+        cancel: &AtomicBool,
+    ) -> Option<PreparedLocalListing> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let sorting = Instant::now();
+        // Search hits keep exact physical paths, names and roles.
+        // Unlike a folder listing, there is no parent row or list mask.
+        self.sort_entries(entries);
+        self.prepare_ordered(
+            entries,
+            &HashMap::new(),
+            &HashMap::new(),
+            cancel,
+            chrono::Local::now().date_naive(),
+            sorting.elapsed().as_micros() as u64,
+            Instant::now(),
+        )
+    }
     pub(super) fn supports_partial(&self) -> bool {
         self.filter.is_empty()
             && (matches!(
@@ -1803,23 +1849,7 @@ impl LocalListingPlan {
             entries.reserve_exact(1);
             entries.insert(0, parent);
         }
-        let palette = (self.options.file_mode == "Color" || self.options.folder_mode == "Color")
-            .then(|| {
-                ndr::listing::ColorSortPlan::new(
-                    self.sort_colors.as_deref(),
-                    self.nexus_colors.as_deref(),
-                    &self.theme,
-                )
-            });
-        let color = |entry: &Entry| palette.as_ref().map_or(u32::MAX, |p| p.key(entry));
-        ndr::listing::sort_pane_entries(
-            entries,
-            &self.options,
-            &color,
-            &self.view.group_mode,
-            &self.view.category_mode,
-            self.group_descending,
-        );
+        self.sort_entries(entries);
         let sort_us = sorting.elapsed().as_micros() as u64;
         let viewing = Instant::now();
         let day = chrono::Local::now().date_naive();
@@ -1851,6 +1881,34 @@ impl LocalListingPlan {
         } else {
             None
         };
+        let result = self.prepare_ordered(
+            entries,
+            descriptions,
+            drive_infos,
+            cancel,
+            day,
+            sort_us,
+            viewing,
+        )?;
+        if let Some(owner) = owner {
+            owner.publish(&result);
+        }
+        Some(result)
+    }
+
+    fn prepare_ordered(
+        self,
+        entries: &[Entry],
+        descriptions: &HashMap<String, String>,
+        drive_infos: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
+        cancel: &AtomicBool,
+        day: chrono::NaiveDate,
+        sort_us: u64,
+        viewing: Instant,
+    ) -> Option<PreparedLocalListing> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let view = super::list_view::build_view(
             &self.view,
             entries,
@@ -1879,7 +1937,7 @@ impl LocalListingPlan {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let result = PreparedLocalListing {
+        Some(PreparedLocalListing {
             plan: self,
             day,
             stage_us: [sort_us, view_us, field_us, summary_us],
@@ -1887,11 +1945,7 @@ impl LocalListingPlan {
             view,
             field,
             summary,
-        };
-        if let Some(owner) = owner {
-            owner.publish(&result);
-        }
-        Some(result)
+        })
     }
 }
 
@@ -1906,6 +1960,7 @@ impl App {
         let pane = &self.panes[index];
         if pane.loading
             || pane.error.is_some()
+            || pane.search_results
             || pane.remote.is_some()
             || pane.archive.is_some()
             || pane.vault.is_some()
@@ -2057,6 +2112,10 @@ impl App {
         remote_navigation: bool,
         navigation: Option<LocalNavigation>,
     ) {
+        // Watch-driven refresh is only valid for ordinary folder snapshots.
+        if from_watch && self.panes[index].search_results {
+            return;
+        }
         self.cancel_list_find_for(index);
         self.cancel_large_sort(index);
         if foreground || remote_navigation || self.panes[index].remote.is_some() {
@@ -2091,6 +2150,7 @@ impl App {
         // Stop recursive I/O as soon as navigation/refresh starts, not only
         // when the replacement listing has arrived.
         let same_folder = navigation.is_none()
+            && !self.panes[index].search_results
             && self.panes[index].listed.as_deref()
                 == Some(location_key(&self.panes[index]).as_str());
         // Explicit refresh and leaving the archive discard browsing-only
@@ -2514,7 +2574,12 @@ impl App {
         }
     }
 
-    fn record_local_history(&mut self, index: usize, path: &Path, history: LocalHistory) {
+    pub(super) fn record_local_history(
+        &mut self,
+        index: usize,
+        path: &Path,
+        history: LocalHistory,
+    ) {
         if matches!(history, LocalHistory::CloseOthers(_)) {
             self.discard_inactive_network_tabs(index);
         }
@@ -2742,6 +2807,10 @@ impl App {
         }
         if self.committed_local_pane(index) {
             if self.panes[index].path == path && !history.tab_change() {
+                if self.panes[index].search_results {
+                    self.refresh(index);
+                    return;
+                }
                 let was_provisional = self.panes[index].pending_local_navigation.is_some()
                     || self
                         .navigation_auth_pending

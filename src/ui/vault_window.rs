@@ -595,6 +595,7 @@ impl App {
         state.error = None;
         state.cursor = 0;
         state.selected.clear();
+        state.search_results = false;
         state.listed = Some(format!("vault|{}", current.display()));
         state.disk = None;
         state.summary = None;

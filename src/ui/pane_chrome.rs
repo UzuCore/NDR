@@ -891,6 +891,7 @@ impl App {
         pane.error = None;
         pane.view = PaneView::default();
         pane.local_snapshot = None;
+        pane.search_results = false;
         pane.entry_share_revision = None;
         pane.prepared_field_max = None;
         pane.summary = None;

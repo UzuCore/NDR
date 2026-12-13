@@ -203,7 +203,17 @@ fn cancelled_completed_search_does_not_replace_committed_pane() {
     let generation = pane.generation;
     let history = pane.back.clone();
     let result = pane.entries[row].clone();
-    app.search_done(0, root.join("right"), Ok(vec![result]), true, true);
+    let origin = super::search_dialog::SearchOrigin::capture(&app, 0).unwrap();
+    app.search_done(
+        origin,
+        root.join("right"),
+        Ok(super::search_dialog::SearchResults {
+            entries: vec![result],
+            prepared: None,
+        }),
+        true,
+        true,
+    );
     let pane = &app.panes[0];
     assert_eq!(pane.path, root.join("left"));
     assert_eq!(pane.generation, generation);
@@ -219,6 +229,317 @@ fn cancelled_completed_search_does_not_replace_committed_pane() {
     );
     drop(app);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recursive_search_snapshot_survives_watches_and_f5_never_restores_nested_name_marks() {
+    use super::search_dialog::{SearchOrigin, SearchResults};
+    let (root, ctx, mut app) = fixture("search-snapshot", "en");
+    let left = root.join("left");
+    let nested = left.join("folder1").join("alpha.txt");
+    fs::write(&nested, b"nested").unwrap();
+    app.settings.set_flag("ShowDriveList", false);
+    app.watch_folders = true;
+    app.refresh(0);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    let origin = SearchOrigin::capture(&app, 0).unwrap();
+    let entries = ndr::tools::search_advanced(
+        &ndr::tools::SearchCriteria {
+            roots: vec![left.clone()],
+            name_patterns: "alpha.txt".into(),
+            recursive: true,
+            include_files: true,
+            include_folders: false,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 2);
+    app.search_done(
+        origin,
+        left.clone(),
+        Ok(SearchResults {
+            entries,
+            prepared: None,
+        }),
+        false,
+        true,
+    );
+    let p = &mut app.panes[0];
+    assert!(p.search_results);
+    assert!(p.watch.is_none() && p.local_snapshot.is_none() && p.entry_share_revision.is_none());
+    assert_eq!(p.tabs[p.tab], left);
+    let row = p.entries.iter().position(|e| e.path == nested).unwrap();
+    p.cursor = row;
+    p.selected.insert(row);
+    p.anchor = row;
+    let generation = p.generation;
+    app.refresh_after_folder_change(0);
+    app.settings.set_flag("ShowDriveList", true);
+    assert!(!app.apply_drive_snapshot(0, &[]));
+    app.drives_changed();
+    app.poll(&ctx);
+    assert!(app.panes[0].search_results);
+    assert_eq!(app.panes[0].generation, generation);
+    assert!(app.panes[0].selected.contains(&row));
+    assert!(app.watch_wanted(0).is_none());
+    app.settings.set_flag("ShowDriveList", false);
+    app.refresh(0);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    let p = &app.panes[0];
+    assert!(!p.search_results);
+    assert!(p.entries.iter().any(|e| e.path == left.join("alpha.txt")));
+    assert!(!p.entries.iter().any(|e| e.path == nested));
+    assert!(
+        p.selected.is_empty(),
+        "the nested mark must not select a different same-name file"
+    );
+    assert_eq!(p.anchor, p.cursor);
+    assert_eq!(app.watch_wanted(0), Some(left.as_path()));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn delayed_search_cannot_overwrite_new_tab_or_virtual_rows() {
+    use super::search_dialog::{SearchOrigin, SearchResults};
+    let (root, ctx, mut app) = fixture("search-origin", "en");
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::write(right.join("right-only.txt"), b"right").unwrap();
+    let old = SearchOrigin::capture(&app, 0).unwrap();
+    let result = app.panes[0]
+        .entries
+        .iter()
+        .find(|e| e.name == "alpha.txt")
+        .unwrap()
+        .clone();
+    app.navigate(0, right.clone(), true);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    let before: Vec<_> = app.panes[0]
+        .entries
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    app.search_done(
+        old,
+        left.clone(),
+        Ok(SearchResults {
+            entries: vec![result.clone()],
+            prepared: None,
+        }),
+        false,
+        true,
+    );
+    assert_eq!(app.panes[0].path, right);
+    assert_eq!(
+        app.panes[0]
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    let origin = SearchOrigin::capture(&app, 0).unwrap();
+    app.panes[0].archive = Some(ArchiveLocation {
+        file: left.join("test.zip"),
+        prefix: String::new(),
+        password: String::new(),
+    });
+    assert!(SearchOrigin::capture(&app, 0).is_none());
+    app.search_done(
+        origin,
+        left,
+        Ok(SearchResults {
+            entries: vec![result],
+            prepared: None,
+        }),
+        false,
+        true,
+    );
+    assert!(app.panes[0].archive.is_some());
+    assert!(!app.panes[0].search_results);
+    assert_eq!(
+        app.panes[0]
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn search_commit_to_different_root_updates_tab_history_and_summary() {
+    use super::search_dialog::{SearchOrigin, SearchResults};
+    let (root, ctx, mut app) = fixture("search-different-root", "en");
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::write(right.join("only.txt"), b"1234567").unwrap();
+    app.panes[0].summary = Some(super::main_window::PaneSummary {
+        files: 999,
+        bytes: 999,
+        ..Default::default()
+    });
+    let origin = SearchOrigin::capture(&app, 0).unwrap();
+    let entries = ndr::tools::search_advanced(
+        &ndr::tools::SearchCriteria {
+            roots: vec![right.clone()],
+            name_patterns: "*.txt".into(),
+            include_files: true,
+            include_folders: false,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    app.search_done(
+        origin,
+        right.clone(),
+        Ok(SearchResults {
+            entries,
+            prepared: None,
+        }),
+        false,
+        true,
+    );
+    let pane = &app.panes[0];
+    assert_eq!(pane.path, right);
+    assert_eq!(pane.tabs[pane.tab], right);
+    assert_eq!(pane.back.last(), Some(&left));
+    assert!(pane.forward.is_empty());
+    assert!(pane.search_results);
+    assert_eq!(pane.entries.len(), 1);
+    let _ = app.info_texts(0);
+    let summary = app.panes[0].summary.as_ref().unwrap();
+    assert_eq!((summary.files, summary.bytes), (1, 7));
+    app.navigate_history_step(0, true);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    assert_eq!(app.panes[0].path, left);
+    assert!(!app.panes[0].search_results);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn search_presentation_ab(count: usize, rounds: usize) {
+    use super::search_dialog::{SearchOrigin, SearchResults};
+    let (root, ctx, mut app) = fixture("prepared-search", "en");
+    let left = root.join("left");
+    app.settings.set_flag("ShowDriveList", false);
+    app.settings.set_flag("ShowFolderDiskInfoBar", false);
+    app.settings.set_text("LeftGroupMode", "Extension");
+    app.settings.set_text("LeftSortMode", "Name");
+    app.settings.set_flag("LeftSortDescending", true);
+    let raw: Vec<Entry> = (0..count)
+        .rev()
+        .map(|i| {
+            let name = format!(
+                "file-{:06}.{}",
+                i / 2,
+                if i % 3 == 0 { "txt" } else { "log" }
+            );
+            Entry {
+                path: left.join(format!("folder-{}", i % 2)).join(&name),
+                name,
+                is_dir: false,
+                size: (i % 7) as u64,
+                modified: None,
+                hidden: false,
+                attributes: 32,
+                drive: false,
+            }
+        })
+        .collect();
+    let cancelled = AtomicBool::new(true);
+    assert!(
+        SearchResults::prepare(
+            raw.clone(),
+            panes::LocalListingPlan::capture_search(&app, 0),
+            &cancelled
+        )
+        .is_err()
+    );
+    let mut times = [Vec::new(), Vec::new()];
+    let mut worker_times = Vec::new();
+    for round in 0..rounds {
+        let mut baseline = None;
+        for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let origin = SearchOrigin::capture(&app, 0).unwrap();
+            let mut results = SearchResults {
+                entries: raw.clone(),
+                prepared: None,
+            };
+            if mode == 1 {
+                let plan = panes::LocalListingPlan::capture_search(&app, 0);
+                let t = Instant::now();
+                results =
+                    SearchResults::prepare(results.entries, plan, &AtomicBool::new(false)).unwrap();
+                if round > 0 {
+                    worker_times.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                assert!(results.prepared.is_some());
+            }
+            let start = Instant::now();
+            app.search_done(origin, left.clone(), Ok(results), false, true);
+            let mut field = None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    field = Some(app.original_field_max(ui, 0));
+                });
+            });
+            if round > 0 {
+                times[mode].push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            let p = &app.panes[0];
+            assert!(p.search_results);
+            assert_eq!(p.entries.len(), count);
+            assert_eq!(p.cursor, 0);
+            assert!(p.local_snapshot.is_none() && p.entry_share_revision.is_none());
+            let current = (
+                p.entries.clone(),
+                p.view.cells.clone(),
+                p.view.colors.clone(),
+                p.view.rows.headers().map(str::to_owned).collect::<Vec<_>>(),
+                field.unwrap(),
+            );
+            if let Some((entries, cells, colors, headers, width)) = baseline.take() {
+                assert!(p.entries.exact_eq(&entries));
+                assert_eq!(current.1, cells);
+                assert_eq!(current.2, colors);
+                assert_eq!(current.3, headers);
+                assert_eq!(current.4, width);
+            } else {
+                baseline = Some(current);
+            }
+        }
+    }
+    if rounds > 1 {
+        times.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        worker_times.sort_by(f64::total_cmp);
+        let old = times[0][times[0].len() / 2];
+        let new = times[1][times[1].len() / 2];
+        println!(
+            "SEARCH_PRESENTATION_AB count={count} old_ui_ms={old:.3} new_ui_ms={new:.3} worker_ms={:.3} improvement_pct={:.2}",
+            worker_times[worker_times.len() / 2],
+            100.0 * (old - new) / old
+        );
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn prepared_search_matches_synchronous_order_cells_and_fields() {
+    search_presentation_ab(16_384, 1);
+}
+
+#[test]
+#[ignore = "explicit 100k search presentation UI A/B"]
+fn prepared_search_presentation_100k_ab() {
+    search_presentation_ab(100_000, 7);
 }
 
 fn wait_job(app: &mut App, ctx: &egui::Context) {
