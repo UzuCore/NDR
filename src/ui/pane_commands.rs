@@ -4,6 +4,11 @@ use super::*;
 /// C# ChangeAttributesAsync progress state.
 pub(super) struct AttributeRun {
     pane: usize,
+    origin_path: PathBuf,
+    origin_tab: usize,
+    origin_generation: u64,
+    origin_search: bool,
+    origin_vault: Option<(PathBuf, i64, PathBuf)>,
     paths: Vec<PathBuf>,
     index: usize,
     completed: usize,
@@ -11,6 +16,33 @@ pub(super) struct AttributeRun {
     errors: Vec<String>,
     /// Original FUN_0043657c: applied or skipped items (those that did not fail) are unmarked in the list (Select(index, false)). Items from the cancelled one on stay marked.
     processed: Vec<PathBuf>,
+}
+
+impl AttributeRun {
+    fn current(&self, app: &App) -> bool {
+        let pane = &app.panes[self.pane];
+        pane.path == self.origin_path
+            && pane.tab == self.origin_tab
+            && pane.pending_local_navigation.is_none()
+            && pane.archive.is_none()
+            && pane.remote.is_none()
+            && pane.search_results == self.origin_search
+            && (!self.origin_search || pane.generation == self.origin_generation)
+            && match (&self.origin_vault, pane.vault.as_ref()) {
+                (None, None) => true,
+                (Some((file, folder, mount)), Some(vault)) => {
+                    vault.file == *file
+                        && vault.folder() == *folder
+                        && !vault.database.backing_removed()
+                        && !vault
+                            .database
+                            .expired(ndr::vault::SessionPolicy::from_settings(&app.settings))
+                        && app.vault_has_filesystem(self.pane)
+                        && app.command_directory(self.pane) == *mount
+                }
+                _ => false,
+            }
+    }
 }
 
 /// Merge the existing ordered marks with the row order. Bulk collection
@@ -480,6 +512,17 @@ impl App {
         }
         self.attribute_step(AttributeRun {
             pane: i,
+            origin_path: self.panes[i].path.clone(),
+            origin_tab: self.panes[i].tab,
+            origin_generation: self.panes[i].generation,
+            origin_search: self.panes[i].search_results,
+            origin_vault: self.panes[i].vault.as_ref().map(|vault| {
+                (
+                    vault.file.clone(),
+                    vault.folder(),
+                    self.command_directory(i),
+                )
+            }),
             paths,
             index: 0,
             completed: 0,
@@ -490,12 +533,17 @@ impl App {
     }
 
     pub(super) fn attribute_step(&mut self, mut run: AttributeRun) {
+        if !run.current(self) {
+            return;
+        }
         let Some(path) = run.paths.get(run.index).cloned() else {
             return self.finish_attributes(run);
         };
-        self.attribute_dialog(
-            &path.to_string_lossy(),
-            move |app, action, changes, _| match (action, changes) {
+        self.attribute_dialog(&path, move |app, action, changes, _| {
+            if !run.current(app) {
+                return;
+            }
+            match (action, changes) {
                 (super::original_dialogs::AttributeAction::Cancel, _) => app.finish_attributes(run),
                 (super::original_dialogs::AttributeAction::Skip, _) | (_, None) => {
                     if action == super::original_dialogs::AttributeAction::Skip {
@@ -531,27 +579,32 @@ impl App {
                         let _ = tx.send(AsyncResult::AttributesApplied(run));
                     });
                 }
-            },
-        );
+            }
+        });
     }
 
     pub(super) fn finish_attributes(&mut self, run: AttributeRun) {
+        if !run.current(self) {
+            return;
+        }
         let pane = &mut self.panes[run.pane];
+        let processed: HashSet<&Path> = run.processed.iter().map(PathBuf::as_path).collect();
         let rows: Vec<usize> = pane
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| {
-                run.processed
-                    .iter()
-                    .any(|path| path.file_name().is_some_and(|name| name == e.name.as_str()))
-            })
+            .filter(|(_, e)| processed.contains(e.path.as_path()))
             .map(|(row, _)| row)
             .collect();
         for row in rows {
             pane.selected.remove(&row);
         }
-        self.refresh(run.pane);
+        // Skip/cancel did not change the filesystem. In particular, a
+        // refresh would discard a recursive result set and all remaining
+        // marks even though the user only skipped one of its rows.
+        if run.completed > 0 {
+            self.refresh(run.pane);
+        }
         let n = |value: usize| {
             ndr::parity::format_size(value as u64, "B", true)
                 .trim_end_matches(" B")

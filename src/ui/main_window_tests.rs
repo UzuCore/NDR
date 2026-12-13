@@ -3234,6 +3234,45 @@ fn folder_mutation_rejects_delayed_old_size_and_disk_hint_without_touching_sibli
 }
 
 #[test]
+fn folder_mutation_overflow_refuses_old_disk_hints_for_unseen_folders() {
+    let (root, ctx, mut app) = fixture("folder-mutation-overflow");
+    let folder = root.join("left/folder");
+    let unseen = root.join("left/unseen");
+    app.remember_folder_hint(folder.clone(), 123);
+    let sources: Vec<_> = (0..65)
+        .map(|n| root.join(format!("owned-parent-{n}/file")))
+        .collect();
+    app.invalidate_folder_mutations(&super::pane_chrome::FolderMutationScope::from_operation(
+        &Operation::Delete {
+            sources,
+            recycle: false,
+        },
+    ));
+    assert!(app.folder_hint_disabled);
+    assert!(app.folder_size_hints.is_empty());
+    app.async_tx
+        .send(AsyncResult::FolderHintBatch {
+            epoch: app.folder_hint_epoch,
+            values: vec![(unseen.clone(), 999)],
+        })
+        .unwrap();
+    app.poll(&ctx);
+    assert!(!app.folder_size_hints.contains_key(&unseen));
+    // A valid real scan can still be used normally; disabling old
+    // disk hints does not disable the live observation cache.
+    app.cache_folder_size(
+        folder.clone(),
+        54,
+        None,
+        Instant::now(),
+        native::FolderSizeMedia::Fast,
+    );
+    assert_eq!(app.folder_size_cache[&folder].bytes, 54);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn folder_mutation_suppresses_unseen_alternate_disk_hint() {
     let (root, ctx, mut app) = fixture("folder-mutation-alias");
     let folder = root.join("left/folder");

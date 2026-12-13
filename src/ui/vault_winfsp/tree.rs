@@ -1054,7 +1054,7 @@ impl VaultTreeMount {
     pub fn is_revoked(&self) -> bool {
         self.state
             .lock()
-            .is_ok_and(|state| state.revoked.load(Ordering::Acquire))
+            .map_or(true, |state| state.revoked.load(Ordering::Acquire))
     }
     pub fn drive_letter(&self) -> Option<char> {
         self.mount_root.to_string_lossy().chars().next()

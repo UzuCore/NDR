@@ -641,7 +641,9 @@ impl App {
                 );
             }
             "attributes" => {
-                let form = super::original_dialogs::AttributeForm::new("D:\\data\\document.txt");
+                let form = super::original_dialogs::AttributeForm::new(std::path::Path::new(
+                    "D:\\data\\document.txt",
+                ));
                 self.push_original_dialog(
                     text(self, "formChangeAttr.Form.Caption"),
                     DialogKind::Attributes(form),

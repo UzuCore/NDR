@@ -304,10 +304,7 @@ fn native_alt_q_win32_message_extracts_real_zip_without_egui_key_event() {
     finish_archive_clipboard_job(&mut app, &ctx);
     assert_eq!(fs::read(root.join("left/auto-test/a.txt")).unwrap(), b"a");
     assert!(zip.is_file());
-    let trace = fs::read_to_string(root.join("profile/cache/shortcut-diagnostics.log")).unwrap();
-    assert!(trace.contains("native=1 recovered=1"));
-    assert!(trace.contains("stage=start started=true"));
-    assert!(!trace.contains(&root.to_string_lossy().to_string()));
+    assert!(!root.join("profile/cache/shortcut-diagnostics.log").exists());
     drop(window);
     drop(app);
     fs::remove_dir_all(root).unwrap();

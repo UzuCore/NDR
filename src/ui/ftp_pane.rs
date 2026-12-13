@@ -3771,11 +3771,20 @@ impl App {
                 if choice == DeleteWarningChoice::No {
                     return;
                 }
+                if !app.ftp_edit_current(index, &remote) {
+                    return;
+                }
                 let title = app
                     .language_pack
                     .text("formDelWarning.Form.Caption", "Delete");
                 let busy = remote.busy.clone();
-                busy.store(true, Ordering::Relaxed);
+                if busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_err()
+                {
+                    return app
+                        .ftp_box("FTPENGINE_BUSY", "Other files are still being transferred.");
+                }
                 if let Ok(mut tree) = remote.tree.lock() {
                     tree.cancel_pending();
                 }
@@ -3835,7 +3844,7 @@ impl App {
         if items.is_empty() {
             return;
         }
-        self.ftp_attribute_step(index, remote, items, 0, Vec::new(), None);
+        self.ftp_attribute_step(index, remote, items, 0, Vec::new());
     }
 
     fn ftp_attribute_step(
@@ -3845,15 +3854,13 @@ impl App {
         items: Vec<(String, String, u32)>,
         at: usize,
         mut plan: Vec<(String, u32)>,
-        all: Option<u32>,
     ) {
+        if !self.ftp_edit_current(index, &remote) {
+            return;
+        }
         let Some((path, name, mode)) = items.get(at).cloned() else {
             return self.ftp_attribute_run(index, remote, plan);
         };
-        if let Some(mode) = all {
-            plan.push((path, mode));
-            return self.ftp_attribute_step(index, remote, items, at + 1, plan, all);
-        }
         let label = format!("{name} ({} / {})", at + 1, items.len());
         let form = PermissionForm::new(mode, &label, &path);
         let title = self
@@ -3869,12 +3876,23 @@ impl App {
                 match choice {
                     None => app.ftp_attribute_run(index, remote, plan),
                     Some((PermissionAction::SkipCurrent, _)) => {
-                        app.ftp_attribute_step(index, remote, items, at + 1, plan, None)
+                        app.ftp_attribute_step(index, remote, items, at + 1, plan)
                     }
                     Some((action, mode)) => {
                         plan.push((path, mode));
-                        let all = (action == PermissionAction::ApplyAllRemaining).then_some(mode);
-                        app.ftp_attribute_step(index, remote, items, at + 1, plan, all);
+                        if action == PermissionAction::ApplyAllRemaining {
+                            // Build one flat plan. A directory with tens of
+                            // thousands of marks must not recurse on the UI stack.
+                            plan.extend(
+                                items
+                                    .into_iter()
+                                    .skip(at + 1)
+                                    .map(|(path, _, _)| (path, mode)),
+                            );
+                            app.ftp_attribute_run(index, remote, plan);
+                        } else {
+                            app.ftp_attribute_step(index, remote, items, at + 1, plan);
+                        }
                     }
                 }
             },
@@ -3893,7 +3911,15 @@ impl App {
         });
     }
 
-    /// Runs short FTP actions (new folder, rename) on a separate thread and rereads with AsyncResult::FtpEdited when done.
+    fn ftp_edit_current(&self, index: usize, remote: &PaneRemote) -> bool {
+        let pane = &self.panes[index];
+        !pane.loading
+            && pane.remote.as_ref().is_some_and(|current| {
+                current.path == remote.path && Arc::ptr_eq(&current.fs, &remote.fs)
+            })
+    }
+
+    /// Runs short FTP actions on their original session and folder.
     fn ftp_edit(
         &mut self,
         index: usize,
@@ -3901,7 +3927,16 @@ impl App {
         focus: Option<String>,
         work: impl FnOnce(&mut dyn PaneFs) -> Result<(), String> + Send + 'static,
     ) {
-        remote.busy.store(true, Ordering::Relaxed);
+        if !self.ftp_edit_current(index, &remote) {
+            return;
+        }
+        if remote
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return self.ftp_box("FTPENGINE_BUSY", "Other files are still being transferred.");
+        }
         if let Ok(mut tree) = remote.tree.lock() {
             tree.cancel_pending();
         }
@@ -3915,6 +3950,7 @@ impl App {
             let _ = tx.send(AsyncResult::FtpEdited {
                 pane: index,
                 session: remote.fs.clone(),
+                root: remote.path,
                 focus,
                 error: result.err(),
             });
@@ -3925,9 +3961,17 @@ impl App {
         &mut self,
         index: usize,
         session: Arc<Mutex<Box<dyn PaneFs>>>,
+        root: String,
         focus: Option<String>,
         error: Option<String>,
     ) {
+        if !self.panes[index]
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.path == root && Arc::ptr_eq(&r.fs, &session))
+        {
+            return;
+        }
         if let Some(error) = error {
             let title = self.ftp_title();
             self.system_box(
@@ -3937,13 +3981,7 @@ impl App {
                 |_, _, _| {},
             );
         }
-        if self.panes[index]
-            .remote
-            .as_ref()
-            .is_some_and(|r| Arc::ptr_eq(&r.fs, &session))
-        {
-            self.refresh_and_focus(index, focus);
-        }
+        self.refresh_and_focus(index, focus);
     }
 
     /// FTP mode (2) branch of original miCommandLineClick (0x438598): sends the typed text as an FTP control command (FUN_0082a178, reply code -1 = any).

@@ -1186,6 +1186,7 @@ enum AsyncResult {
     FtpEdited {
         pane: usize,
         session: Arc<Mutex<Box<dyn ftp_pane::PaneFs>>>,
+        root: String,
         focus: Option<String>,
         error: Option<String>,
     },
@@ -1496,6 +1497,9 @@ pub struct App {
     folder_size_hints: HashMap<PathBuf, (u64, Instant)>,
     /// Known mutations invalidate old totals and hints until a fresh scan.
     folder_mutation_dirty: HashSet<PathBuf>,
+    /// Once the bounded mutation history can no longer identify every
+    /// affected path, do not trust any prior-session hint in this session.
+    folder_hint_disabled: bool,
     folder_hint_checked: HashMap<PathBuf, Instant>,
     folder_hint_pending: bool,
     folder_hint_epoch: u64,
@@ -1872,6 +1876,7 @@ impl App {
             folder_size_cache: HashMap::new(),
             folder_size_hints: HashMap::new(),
             folder_mutation_dirty: HashSet::new(),
+            folder_hint_disabled: false,
             folder_hint_checked: HashMap::new(),
             folder_hint_pending: false,
             folder_hint_epoch: 0,
@@ -3177,7 +3182,7 @@ impl App {
                 AsyncResult::TextSource { path, edit } => self.text_source_ready(path, edit),
                 AsyncResult::FolderHintBatch { epoch, values } => {
                     self.folder_hint_pending = false;
-                    if epoch == self.folder_hint_epoch {
+                    if !self.folder_hint_disabled && epoch == self.folder_hint_epoch {
                         for (path, bytes) in values {
                             if !self.folder_size_cache.contains_key(&path)
                                 && !self.folder_mutation_dirty.contains(&path)
@@ -3203,7 +3208,8 @@ impl App {
                     // A disk hint is a previously completed observation of
                     // this identity. It is presentation only until verified;
                     // do not insert it into folder_bytes or suppress a scan.
-                    if !self.folder_mutation_dirty.contains(&path)
+                    if !self.folder_hint_disabled
+                        && !self.folder_mutation_dirty.contains(&path)
                         && !cancel.load(Ordering::Relaxed)
                         && p.folder_auto_pending
                             .get(&path)
@@ -3386,9 +3392,10 @@ impl App {
                 AsyncResult::FtpEdited {
                     pane,
                     session,
+                    root,
                     focus,
                     error,
-                } => self.ftp_edited(pane, session, focus, error),
+                } => self.ftp_edited(pane, session, root, focus, error),
                 AsyncResult::FtpReply {
                     pane,
                     session,
@@ -4112,33 +4119,15 @@ impl eframe::App for App {
             || (!native_alt_keys.is_empty() && self.hwnd != 0 && native::is_foreground(self.hwnd));
         let list_click =
             !native_alt_keys.is_empty() && self.list_press_pane(ctx, &raw_input.events).is_some();
-        let alt_q=native_alt_keys.iter().any(|p|p.vk==b'Q' as u16&&!p.shift)
-            ||raw_input.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Q,pressed:true,modifiers:m,..} if m.alt&&!m.ctrl&&!m.shift));
         let blocked = self.keyboard_blocked(ctx);
-        let recovered = if focused && (!text_focus || list_click) && !blocked {
+        if focused && (!text_focus || list_click) && !blocked {
             raw_input.focused = true;
             let custom = self
                 .settings
                 .values
                 .get("OriginalShortcutMapText")
                 .and_then(|v| v.as_str());
-            keyboard::restore_native_alt_shortcuts(raw_input, &native_alt_keys, custom)
-        } else {
-            0
-        };
-        if alt_q {
-            self.trace_auto_extract(
-                "raw",
-                &format!(
-                    "native={} recovered={} focused={} text_focus={} list_click={} blocked={}",
-                    native_alt_keys.len(),
-                    recovered,
-                    focused,
-                    text_focus,
-                    list_click,
-                    blocked
-                ),
-            );
+            keyboard::restore_native_alt_shortcuts(raw_input, &native_alt_keys, custom);
         }
         if !text_focus && raw_input.focused {
             restore_captured_clipboard_keys(raw_input, clipboard_keys);

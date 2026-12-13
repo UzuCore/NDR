@@ -1361,17 +1361,6 @@ impl App {
         if mode == ExtractMode::Each && !self.archive_selection_state(i).1 {
             return;
         }
-        if mode == ExtractMode::Auto {
-            self.trace_auto_extract(
-                "dispatch",
-                &format!(
-                    "pane={} inside_archive={} loading={}",
-                    i,
-                    in_archive.is_some(),
-                    self.panes[i].loading
-                ),
-            );
-        }
         if in_archive.is_some() && mode == ExtractMode::CurrentFolder {
             return;
         }
@@ -1445,12 +1434,6 @@ impl App {
                 list
             }
         };
-        if mode == ExtractMode::Auto {
-            self.trace_auto_extract(
-                "selection",
-                &format!("selected={} archives={}", selected.len(), archives.len()),
-            );
-        }
         if archives.is_empty() {
             return self.warn_operation(&self.language_pack.text(
                 "NDR.OP_ARCHIVE_SELECT_AN_ARCHIVE_OR_OPEN_ONE_FIRST",
@@ -1736,9 +1719,6 @@ impl App {
             Ok(())
         };
         let started = self.start_scoped_archive_progress_task(title, progress, copy_scope, work);
-        if mode == ExtractMode::Auto {
-            self.trace_auto_extract("start", &format!("started={started}"));
-        }
         if started {
             if let Some(job) = self.job.as_mut() {
                 job.custom_status = true;

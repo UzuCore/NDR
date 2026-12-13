@@ -560,7 +560,7 @@ mod tests {
             let open = |app: &mut App| {
                 let answer = Rc::new(Cell::new(None));
                 let result = answer.clone();
-                app.attribute_dialog(&path.to_string_lossy(), move |_, action, _, _| {
+                app.attribute_dialog(&path, move |_, action, _, _| {
                     result.set(Some(action));
                 });
                 answer

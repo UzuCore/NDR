@@ -1702,6 +1702,99 @@ fn original_dialogs_draw_and_answer_from_the_keyboard() {
 }
 
 #[test]
+fn attribute_form_reads_literal_names_and_stale_confirmation_is_inert() {
+    use super::original_dialogs::{AttributeAction, AttributeForm};
+    let (root, ctx, mut app) = fixture("attribute-literal-and-stale", "en");
+    let left = root.join("left");
+    let normal = left.join("tail");
+    let literal = left.join("tail.");
+    let mut exact = std::ffi::OsString::from(r"\\?\");
+    exact.push(literal.as_os_str());
+    let exact = PathBuf::from(exact);
+    fs::write(&normal, b"ordinary").unwrap();
+    fs::write(&exact, b"exact").unwrap();
+    ndr::tools::set_attributes(&literal, 3).unwrap();
+    let form = AttributeForm::new(&literal);
+    assert_eq!((form.read_only, form.hidden), (Some(true), Some(true)));
+    let ordinary = AttributeForm::new(&normal);
+    assert_eq!(
+        (ordinary.read_only, ordinary.hidden),
+        (Some(false), Some(false))
+    );
+    assert_eq!(AttributeForm::new(&left.join("missing")).read_only, None);
+    app.refresh(0);
+    wait_listing(&mut app, &ctx);
+    app.panes[0].cursor = row(&app, 0, "alpha.txt");
+    app.panes[0].selected.clear();
+    app.dispatch("attributes", &ctx);
+    app.edit_attribute_form(|form| form.hidden = Some(true));
+    app.navigate(0, root.join("right"), false);
+    wait_listing(&mut app, &ctx);
+    app.submit_attributes(AttributeAction::Apply, &ctx);
+    app.poll(&ctx);
+    assert_eq!(
+        ndr::tools::attributes(&left.join("alpha.txt")).unwrap() & 2,
+        0
+    );
+    assert!(app.original_dialogs.is_empty());
+    assert_eq!(fs::read(&normal).unwrap(), b"ordinary");
+    assert_eq!(fs::read(&exact).unwrap(), b"exact");
+    ndr::tools::set_readonly(&literal, false).unwrap();
+    fs::remove_file(&exact).unwrap();
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recursive_attribute_skip_unmarks_only_the_exact_search_hit() {
+    use super::original_dialogs::AttributeAction;
+    use super::search_dialog::{SearchOrigin, SearchResults};
+    let (root, ctx, mut app) = fixture("attribute-search-marks", "en");
+    let left = root.join("left");
+    let nested = left.join("folder1/alpha.txt");
+    fs::write(&nested, b"nested").unwrap();
+    let origin = SearchOrigin::capture(&app, 0).unwrap();
+    let entries = ndr::tools::search_advanced(
+        &ndr::tools::SearchCriteria {
+            roots: vec![left.clone()],
+            name_patterns: "alpha.txt".into(),
+            recursive: true,
+            include_files: true,
+            include_folders: false,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    app.search_done(
+        origin,
+        left,
+        Ok(SearchResults {
+            entries,
+            prepared: None,
+        }),
+        false,
+        true,
+    );
+    assert_eq!(app.panes[0].entries.len(), 2);
+    app.panes[0].selected = [0, 1].into_iter().collect();
+    app.dispatch("attributes", &ctx);
+    app.submit_attributes(AttributeAction::Skip, &ctx);
+    assert!(matches!(
+        app.original_dialogs.last().map(|d| &d.kind),
+        Some(DialogKind::Attributes(_))
+    ));
+    app.submit_attributes(AttributeAction::Cancel, &ctx);
+    assert_eq!(
+        app.panes[0].selected.iter().copied().collect::<Vec<_>>(),
+        vec![1]
+    );
+    wait_listing(&mut app, &ctx);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn attribute_window_asks_per_item_like_changeattributesasync() {
     use std::os::windows::fs::MetadataExt;
     let (root, ctx, mut app) = fixture("attributes", "ko");

@@ -458,20 +458,24 @@ impl App {
     }
 
     pub(super) fn command_targets(&self, pane: usize) -> Vec<PathBuf> {
-        if self.panes[pane].vault.is_some() {
+        if let Some(state) = self.panes[pane].vault.as_ref() {
             #[cfg(feature = "winfsp-vault")]
-            if self.vault_trees.iter().any(|tree| {
-                self.panes[pane]
-                    .vault
-                    .as_ref()
-                    .is_some_and(|v| tree.vault_path == v.file && !tree.is_revoked())
-            }) {
-                let directory = self.command_directory(pane);
+            if let Some(tree) = self
+                .vault_trees
+                .iter()
+                .find(|tree| tree.vault_path == state.file && !tree.is_revoked())
+                && let Ok(relative) = state.database.relative_folder_path(state.folder())
+            {
+                let directory = tree.mount_root.join(relative);
                 return self.panes[pane]
                     .operation_entries()
                     .map(|entry| directory.join(&entry.name))
                     .collect();
             }
+            #[cfg(not(feature = "winfsp-vault"))]
+            let _ = state;
+            // Unmounted virtual rows are not filesystem targets.
+            return Vec::new();
         }
         self.panes[pane].targets()
     }

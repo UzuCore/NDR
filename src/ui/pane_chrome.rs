@@ -2484,7 +2484,9 @@ impl App {
                 pane.folder_bytes.insert(path.clone(), bytes);
                 pane.folder_sizes.insert(path.clone(), Some(text));
             }
-        } else if !pane.folder_sizes.get(path).is_some_and(Option::is_some) {
+        } else if !self.folder_hint_disabled
+            && !pane.folder_sizes.get(path).is_some_and(Option::is_some)
+        {
             if let Some((bytes, at)) = self.folder_size_hints.get_mut(path) {
                 *at = Instant::now();
                 pane.folder_auto_paths.insert(path.clone());
@@ -2547,7 +2549,7 @@ impl App {
     /// additional persistent database. An absent hint is retried no more
     /// than once per 30 seconds.
     fn warm_visible_folder_hints(&mut self) {
-        if cfg!(test) || self.folder_hint_pending {
+        if cfg!(test) || self.folder_hint_pending || self.folder_hint_disabled {
             return;
         }
         let now = Instant::now();
@@ -2947,6 +2949,20 @@ impl App {
             .collect();
         self.folder_mutation_dirty.extend(aliases);
         const MAX_DIRTY: usize = 8192;
+        if scope.all || self.folder_mutation_dirty.len() > MAX_DIRTY {
+            // A broad mutation or an evicted dirty path can invalidate
+            // a disk snapshot for a directory not currently displayed.
+            // Fall back to real scans for the rest of this session.
+            self.folder_hint_disabled = true;
+            self.folder_size_hints.clear();
+            for pane in &mut self.panes {
+                for (path, _) in pane.folder_hint_bytes.drain() {
+                    if !pane.folder_bytes.contains_key(&path) {
+                        pane.folder_sizes.remove(&path);
+                    }
+                }
+            }
+        }
         if self.folder_mutation_dirty.len() > MAX_DIRTY {
             let excess = self.folder_mutation_dirty.len() - MAX_DIRTY;
             let retired: Vec<_> = self
@@ -3143,7 +3159,8 @@ impl App {
             return; // The encrypted container is already a file on disk.
         }
         let mut prior = None;
-        let urgent = self.folder_mutation_dirty.contains(&entry.path);
+        let urgent = self.folder_mutation_dirty.contains(&entry.path)
+            || (self.folder_hint_disabled && !self.folder_size_cache.contains_key(&entry.path));
         if automatic {
             // No automatic enumeration of encrypted virtual folders,
             // reparse points, UNC shares, or mapped network drives.
@@ -3239,6 +3256,7 @@ impl App {
                 .insert(entry.path.clone(), cancel.clone());
         }
         let hint_needed = automatic
+            && !self.folder_hint_disabled
             && !urgent
             && !pane
                 .folder_sizes

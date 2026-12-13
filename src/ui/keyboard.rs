@@ -321,37 +321,6 @@ impl App {
         }
     }
 
-    /// Only Alt+Q/extraction diagnostics, stored locally and bounded.
-    /// Never record actual paths, text input, clipboard, or passwords.
-    pub(super) fn trace_auto_extract(&self, stage: &str, detail: &str) {
-        use std::io::Write;
-        let dir = self.profile.join("cache");
-        let path = dir.join("shortcut-diagnostics.log");
-        if ndr::fsops::ensure_plain_path(&path).is_err() {
-            return;
-        }
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let reset = std::fs::metadata(&path).is_ok_and(|m| m.len() >= 64 * 1024);
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true);
-        if reset {
-            options.truncate(true);
-        } else {
-            options.append(true);
-        }
-        if let Ok(mut file) = options.open(path) {
-            let _ = writeln!(
-                file,
-                "{} stage={} {}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
-                stage,
-                detail
-            );
-        }
-    }
-
     pub(super) fn keyboard(&mut self, ctx: &egui::Context) {
         self.shortcut_routing = true;
         self.keyboard_inner(ctx);
@@ -365,14 +334,6 @@ impl App {
     }
 
     fn keyboard_inner(&mut self, ctx: &egui::Context) {
-        let auto=ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::Q,pressed:true,modifiers:m,..} if m.alt&&!m.ctrl&&!m.shift)));
-        if auto {
-            let p = &self.panes[self.active];
-            self.trace_auto_extract("keyboard",&format!("pane={} loading={} archive={} remote={} vault={} marked={} cursor={} job_block={} dialogs={} messages={} popup={} focused={} wants_keyboard={}",
-                self.active,p.loading,p.archive.is_some(),p.remote.is_some(),p.vault.is_some(),p.selected.len(),p.cursor,
-                self.job.as_ref().is_some_and(|j|!j.finished),self.original_dialogs.len(),self.msgboxes.len(),self.popup.is_some()||egui::Popup::is_any_open(ctx),
-                ctx.input(|i|i.focused),ctx.wants_keyboard_input()));
-        }
         self.menu_letter = None;
         self.menu_targets_seen = std::mem::take(self.menu_targets.get_mut());
         // Key focus of the pane folder tree: returns to the list when another pane becomes current or the pane is clicked outside the tree (the list).

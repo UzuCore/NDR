@@ -187,16 +187,16 @@ impl AttributeForm {
     /// Original FUN_0043657c → FUN_0041a0e8: for each item, set the checkboxes to a two-state value from that item's attributes
     /// (GetFileAttributesW: 0x20 A, 1 R, 2 H, 4 S), and the date/time fields to that item's modification time (files GetFileSystemTime, folders GetDirSystemTime, local time).
     /// Changed: the original used the previous item's time (1899-12-30 for the first) when it could not open the file → now uses the current time.
-    pub(super) fn new(path: &str) -> Self {
+    pub(super) fn new(path: &Path) -> Self {
         use std::os::windows::fs::MetadataExt;
-        let metadata = std::fs::metadata(path).ok();
-        let attributes = metadata.as_ref().map_or(0, |m| m.file_attributes());
+        let metadata = ndr::tools::attribute_metadata(path).ok();
+        let attributes = metadata.as_ref().map(|m| m.file_attributes());
         let modified = metadata
             .and_then(|m| m.modified().ok())
             .map_or_else(chrono::Local::now, chrono::DateTime::<chrono::Local>::from);
-        let bit = |mask: u32| Some(attributes & mask != 0);
+        let bit = |mask: u32| attributes.map(|bits| bits & mask != 0);
         Self {
-            path: path.into(),
+            path: path.to_string_lossy().into_owned(),
             archive: bit(0x20),
             read_only: bit(0x1),
             hidden: bit(0x2),
@@ -734,7 +734,7 @@ impl App {
     /// C# AttributeTimeWindow (single item): Apply to All / Skip / OK / Cancel.
     pub(super) fn attribute_dialog(
         &mut self,
-        path: &str,
+        path: &Path,
         on_result: impl FnOnce(
             &mut App,
             AttributeAction,

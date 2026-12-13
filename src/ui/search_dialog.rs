@@ -209,6 +209,23 @@ fn date_time(
     time: &str,
     inclusive_end: bool,
 ) -> Result<Option<std::time::SystemTime>, ()> {
+    date_time_using(date, time, inclusive_end, |value, latest| {
+        let local = value.and_local_timezone(chrono::Local);
+        (if latest {
+            local.latest()
+        } else {
+            local.earliest()
+        })
+        .map(std::time::SystemTime::from)
+    })
+}
+
+fn date_time_using(
+    date: &str,
+    time: &str,
+    inclusive_end: bool,
+    local: impl Fn(chrono::NaiveDateTime, bool) -> Option<std::time::SystemTime>,
+) -> Result<Option<std::time::SystemTime>, ()> {
     let (date, time) = (date.trim(), time.trim());
     if date.is_empty() {
         return if time.is_empty() { Ok(None) } else { Err(()) };
@@ -217,33 +234,85 @@ fn date_time(
         .iter()
         .find_map(|f| chrono::NaiveDate::parse_from_str(date, f).ok())
         .ok_or(())?;
-    let local = |value: chrono::NaiveDateTime| {
-        value
-            .and_local_timezone(chrono::Local)
-            .earliest()
-            .map(std::time::SystemTime::from)
-            .ok_or(())
-    };
     if time.is_empty() {
-        let start = local(day.and_hms_opt(0, 0, 0).ok_or(())?)?;
-        return Ok(Some(if inclusive_end {
-            start + Duration::from_secs(86_400) - Duration::from_nanos(100)
+        // Resolve the next local midnight, not midnight + 24 hours:
+        // a civil day can be 23 or 25 hours across a DST transition.
+        let boundary = if inclusive_end {
+            day.succ_opt().ok_or(())?
         } else {
+            day
+        }
+        .and_hms_opt(0, 0, 0)
+        .ok_or(())?;
+        let start = local(boundary, false).ok_or(())?;
+        return if inclusive_end {
             start
-        }));
+                .checked_sub(Duration::from_nanos(100))
+                .map(Some)
+                .ok_or(())
+        } else {
+            Ok(Some(start))
+        };
     }
     let (format, step) = match time.len() {
         5 => ("%H:%M", 60),
         8 => ("%H:%M:%S", 1),
         _ => return Err(()),
     };
-    let parsed =
-        local(day.and_time(chrono::NaiveTime::parse_from_str(time, format).map_err(|_| ())?))?;
-    Ok(Some(if inclusive_end {
-        parsed + Duration::from_secs(step) - Duration::from_nanos(100)
-    } else {
+    let parsed = local(
+        day.and_time(chrono::NaiveTime::parse_from_str(time, format).map_err(|_| ())?),
+        inclusive_end,
+    )
+    .ok_or(())?;
+    if inclusive_end {
         parsed
-    }))
+            .checked_add(Duration::from_secs(step) - Duration::from_nanos(100))
+            .map(Some)
+            .ok_or(())
+    } else {
+        Ok(Some(parsed))
+    }
+}
+
+#[test]
+fn search_date_bounds_respect_short_long_and_ambiguous_local_days() {
+    use std::time::SystemTime;
+    let utc = |v: chrono::NaiveDateTime| SystemTime::from(v.and_utc());
+    let spring = chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
+    let fall = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+    let resolve = |value: chrono::NaiveDateTime, latest: bool| {
+        let day = value.date();
+        let hour = chrono::Timelike::hour(&value);
+        if day == spring && hour == 2 {
+            return None;
+        }
+        let daylight = if day == fall && hour == 1 {
+            !latest
+        } else {
+            (day > spring || (day == spring && hour >= 3))
+                && (day < fall || (day == fall && hour < 1))
+        };
+        Some(utc(value) + Duration::from_secs(if daylight { 4 * 3600 } else { 5 * 3600 }))
+    };
+    for (day, hours) in [("2026-03-08", 23), ("2026-11-01", 25)] {
+        let start = date_time_using(day, "", false, resolve).unwrap().unwrap();
+        let end = date_time_using(day, "", true, resolve).unwrap().unwrap();
+        assert_eq!(
+            end.duration_since(start).unwrap() + Duration::from_nanos(100),
+            Duration::from_secs(hours * 3600)
+        );
+    }
+    let start = date_time_using("2026-11-01", "01:15", false, resolve)
+        .unwrap()
+        .unwrap();
+    let end = date_time_using("2026-11-01", "01:15", true, resolve)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        end.duration_since(start).unwrap() + Duration::from_nanos(100),
+        Duration::from_secs(3660)
+    );
+    assert!(date_time_using("2026-03-08", "02:15", false, resolve).is_err());
 }
 
 fn add_unique(form: &mut SearchForm, value: &str) {

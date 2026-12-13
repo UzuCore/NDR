@@ -1172,6 +1172,76 @@ fn ftp_clipboard_fixture(label: &str) -> (PathBuf, egui::Context, App) {
     (root, ctx, app)
 }
 
+#[test]
+fn remote_permissions_apply_all_is_flat_and_stale_confirmation_does_not_edit() {
+    let _lock = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, ctx, mut app) = ftp_clipboard_fixture("permission-plan");
+    const COUNT: usize = 20_000;
+    {
+        let mut store = FAKE_FTP.lock().unwrap();
+        for n in 0..COUNT {
+            store.insert(format!("/pub/file-{n:05}"), (false, vec![]));
+        }
+    }
+    FAKE_CHMODS.lock().unwrap().clear();
+    app.refresh(1);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    app.active = 1;
+    app.panes[1].selected = app.panes[1]
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(row, entry)| (!entry.is_parent()).then_some(row))
+        .collect();
+    assert_eq!(app.panes[1].selected.len(), COUNT);
+    app.ftp_change_attributes(1);
+    app.panes[1].remote.as_mut().unwrap().path = "/different-folder".into();
+    app.answer_dialog(
+        DialogResult::RemotePermissions(Some((rw::PermissionAction::ApplyAllRemaining, 0o600))),
+        &ctx,
+    );
+    assert!(FAKE_CHMODS.lock().unwrap().is_empty());
+    assert!(
+        !app.panes[1]
+            .remote
+            .as_ref()
+            .unwrap()
+            .busy
+            .load(Ordering::Relaxed)
+    );
+    app.panes[1].remote.as_mut().unwrap().path = "/pub".into();
+    app.ftp_change_attributes(1);
+    app.answer_dialog(
+        DialogResult::RemotePermissions(Some((rw::PermissionAction::ApplyAllRemaining, 0o600))),
+        &ctx,
+    );
+    wait_until(&mut app, &ctx, |app| {
+        FAKE_CHMODS.lock().unwrap().len() == COUNT
+            && !app.panes[1]
+                .remote
+                .as_ref()
+                .unwrap()
+                .busy
+                .load(Ordering::Relaxed)
+            && !app.panes[1].loading
+    });
+    let changed = FAKE_CHMODS.lock().unwrap();
+    assert!(
+        changed
+            .iter()
+            .all(|(p, m)| p.starts_with("/pub/file-") && *m == 0o600)
+    );
+    assert_eq!(
+        changed.iter().map(|(p, _)| p).collect::<HashSet<_>>().len(),
+        COUNT
+    );
+    drop(changed);
+    app.poll(&ctx);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn wait_ftp_clipboard(app: &mut App, ctx: &egui::Context) {
     wait_until(app, ctx, |app| {
         app.job.as_ref().is_some_and(|j| j.finished)
@@ -2641,7 +2711,13 @@ fn network_tabs_preserve_independent_sessions_local_tabs_and_history() {
     let second_index = app.panes[0].tab;
     let first_index = network_tab_index(&app, 0, "first");
     let first_generation = app.panes[0].generation;
-    app.ftp_edited(0, first.clone(), Some("stale".into()), None);
+    app.ftp_edited(
+        0,
+        first.clone(),
+        "/".into(),
+        Some("stale".into()),
+        Some("stale error".into()),
+    );
     assert_eq!(
         app.panes[0].generation, first_generation,
         "late edit cannot refresh another account's tab"

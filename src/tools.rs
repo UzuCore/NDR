@@ -1034,6 +1034,13 @@ pub fn change_attributes_and_time(paths: &[PathBuf], changes: &AttributeChanges)
     errors
 }
 
+/// Read the same literal object that the attribute writer will address.
+/// The dialog must never initialize flags from a trimmed DOS alias.
+pub fn attribute_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let exact = fsops::checked_literal_path(path)?;
+    fs::symlink_metadata(&exact).map_err(|e| e.to_string())
+}
+
 fn attribute_handle(path: &Path) -> Result<fs::File, String> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::*;
