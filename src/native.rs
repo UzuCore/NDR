@@ -40,6 +40,19 @@ pub fn folder_paths_related(a: &Path, b: &Path) -> bool {
                 if x == y {
                     continue;
                 }
+                // DOS and verbatim spellings of a disk share its drive
+                // identity; preserve exact remaining components.
+                if let (std::path::Component::Prefix(x), std::path::Component::Prefix(y)) = (x, y) {
+                    use std::path::Prefix;
+                    if let (
+                        Prefix::Disk(a) | Prefix::VerbatimDisk(a),
+                        Prefix::Disk(b) | Prefix::VerbatimDisk(b),
+                    ) = (x.kind(), y.kind())
+                        && a.eq_ignore_ascii_case(&b)
+                    {
+                        continue;
+                    }
+                }
                 let xa = x.as_os_str().as_encoded_bytes();
                 let ya = y.as_os_str().as_encoded_bytes();
                 if xa.is_ascii() && ya.is_ascii() {
@@ -524,11 +537,12 @@ pub(crate) const FOLDER_LINK_LIMIT: usize = 16;
 /// This is metadata-only and must run on the folder-size worker, not paint.
 pub fn folder_size_identity(path: &Path) -> Option<(u32, u64, u64)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let path = crate::fsops::literal_io_path(path).ok()?;
     let file = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(&path)
         .ok()?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
@@ -550,6 +564,7 @@ impl FolderSizeWatch {
 
     pub fn open(path: &Path) -> Option<Self> {
         let identity = folder_size_identity(path)?;
+        let path = crate::fsops::literal_io_path(path).ok()?;
         let path = wide(path.as_os_str());
         let handle = unsafe {
             FindFirstChangeNotificationW(

@@ -2271,7 +2271,7 @@ fn remove_deleted_descriptions_impl(
             return Err("Invalid deleted description name".into());
         }
         let path = directory.join(name);
-        let exact = crate::fsops::delete_io_path(&path).map_err(|e| e.to_string())?;
+        let exact = crate::fsops::literal_io_path(&path).map_err(|e| e.to_string())?;
         match fs::symlink_metadata(&exact) {
             Ok(_) => {} // restored or recreated since the successful delete
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -629,7 +629,7 @@ pub fn run_with_locale(
                         sources
                             .iter()
                             .filter(|p| {
-                                delete_io_path(p)
+                                literal_io_path(p)
                                     .is_ok_and(|exact| fs::symlink_metadata(&exact).is_ok())
                             })
                             .count() as u64
@@ -657,7 +657,7 @@ pub fn run_with_locale(
                     let boundary = index + 1 < count;
                     j.prepare_description_delete(&p);
                     let result = if use_bin {
-                        let io = match delete_io_path(&p) {
+                        let io = match literal_io_path(&p) {
                             Ok(io) => io,
                             Err(e) => {
                                 j.report(p.clone(), e.to_string(), boundary)?;
@@ -1375,7 +1375,7 @@ fn delete_totals_before(
             if self.skipped.contains(path) {
                 return Some(());
             }
-            let io = delete_io_path(path).ok()?;
+            let io = literal_io_path(path).ok()?;
             let Some(m) = listed.or_else(|| fs::symlink_metadata(&io).ok()) else {
                 return Some(());
             };
@@ -1444,6 +1444,15 @@ pub fn ensure_plain_path(path: &Path) -> Result<(), String> {
 
 /// Validate all existing path components and return the already checked leaf.
 pub(crate) fn plain_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    // Callers of this guard must subsequently use the SAME path for I/O.
+    // Do not authorize an ordinary DOS spelling that could act on a
+    // different file. Exact-path-aware callers convert before this guard.
+    if matches!(
+        literal_io_path(path).map_err(|e| e.to_string())?,
+        std::borrow::Cow::Owned(_)
+    ) {
+        return Err(std::io::Error::from_raw_os_error(123).to_string());
+    }
     let mut metadata = None;
     #[cfg(windows)]
     let mut wide = AncestorPathBuffer::default();
@@ -1607,8 +1616,8 @@ pub(crate) fn visit_dir_with_metadata(
     if let Some(cancel) = cancel {
         check_cancel(cancel)?;
     }
-    ensure_plain_path(path)?;
-    for item in fs::read_dir(path).map_err(|e| e.to_string())? {
+    let exact = checked_literal_path(path)?;
+    for item in fs::read_dir(&exact).map_err(|e| e.to_string())? {
         if let Some(cancel) = cancel {
             check_cancel(cancel)?;
         }
@@ -2918,7 +2927,7 @@ impl Job {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let Ok(parent_io) = delete_io_path(parent) else {
+            let Ok(parent_io) = literal_io_path(parent) else {
                 self.flush_deleted_descriptions();
                 return;
             };
@@ -2964,7 +2973,7 @@ impl Job {
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
-                    let Ok(parent_io) = delete_io_path(parent) else {
+                    let Ok(parent_io) = literal_io_path(parent) else {
                         return;
                     };
                     if batch.directory == parent_io.as_ref() {
@@ -3004,7 +3013,7 @@ impl Job {
             && !compat::is_description_file(name)
         {
             let directory = path.parent().unwrap_or(Path::new("."));
-            let Ok(directory_io) = delete_io_path(directory) else {
+            let Ok(directory_io) = literal_io_path(directory) else {
                 return;
             };
             let directory = directory_io.as_ref();
@@ -3926,7 +3935,7 @@ impl Job {
         }
         // Keep the logical path for selection and reporting. Only the
         // filesystem calls use the exact spelling of ambiguous disk names.
-        let io = delete_io_path(p).map_err(|e| e.to_string())?;
+        let io = literal_io_path(p).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         {
             let mut wide = AncestorPathBuffer::default();
@@ -3944,7 +3953,7 @@ impl Job {
                     continue;
                 }
                 let ancestor = if converted {
-                    delete_io_path(parent).map_err(|e| e.to_string())?
+                    literal_io_path(parent).map_err(|e| e.to_string())?
                 } else {
                     std::borrow::Cow::Borrowed(parent)
                 };
@@ -4075,6 +4084,15 @@ impl Job {
             return Err(Diag::DeleteDepth.render(self.language.as_ref()));
         }
         check_cancel(&self.cancel)?;
+        // Secure overwrite must never resolve a different DOS alias.
+        // Ordinary delete has an exact-path implementation; keep this
+        // unconverted overwrite route fail-closed until explicitly audited.
+        if matches!(
+            literal_io_path(p).map_err(|e| e.to_string())?,
+            std::borrow::Cow::Owned(_)
+        ) {
+            return Err(std::io::Error::from_raw_os_error(123).to_string());
+        }
         let m = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
         if is_reparse(&m) {
             return remove_link(p, attribute_directory(&m));
@@ -4790,7 +4808,34 @@ pub fn delete_requires_literal_path(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn delete_io_path(path: &Path) -> std::io::Result<std::borrow::Cow<'_, Path>> {
+/// Build a disk-only verbatim path without resolving DOS device names or
+/// trimming filesystem names. Never reinterpret relative traversal.
+#[cfg(windows)]
+pub(crate) fn verbatim_disk_path(path: &Path) -> std::io::Result<std::borrow::Cow<'_, Path>> {
+    use std::path::{Component, Prefix};
+    let invalid = || std::io::Error::from_raw_os_error(123);
+    if !path.is_absolute() || path.components().any(|p| matches!(p, Component::ParentDir)) {
+        return Err(invalid());
+    }
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(invalid());
+    };
+    match prefix.kind() {
+        Prefix::Disk(letter) => {
+            let mut exact = PathBuf::from(format!(r"\\?\{}:\", letter as char));
+            for part in path.components() {
+                if let Component::Normal(name) = part {
+                    exact.push(name);
+                }
+            }
+            Ok(std::borrow::Cow::Owned(exact))
+        }
+        Prefix::VerbatimDisk(_) => Ok(std::borrow::Cow::Borrowed(path)),
+        _ => Err(invalid()),
+    }
+}
+
+pub(crate) fn literal_io_path(path: &Path) -> std::io::Result<std::borrow::Cow<'_, Path>> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -4801,32 +4846,20 @@ pub(crate) fn delete_io_path(path: &Path) -> std::io::Result<std::borrow::Cow<'_
             return Err(invalid());
         }
         if delete_requires_literal_path(path) {
-            if !path.is_absolute() || path.components().any(|p| matches!(p, Component::ParentDir)) {
-                return Err(invalid());
-            }
-            let Some(Component::Prefix(prefix)) = path.components().next() else {
-                return Err(invalid());
-            };
-            match prefix.kind() {
-                Prefix::Disk(letter) => {
-                    let mut exact = PathBuf::from(format!(r"\\?\{}:\", letter as char));
-                    for part in path.components() {
-                        if let Component::Normal(name) = part {
-                            exact.push(name);
-                        }
-                    }
-                    return Ok(std::borrow::Cow::Owned(exact));
-                }
-                Prefix::VerbatimDisk(_) => {}
-                _ => return Err(invalid()),
-            }
+            return verbatim_disk_path(path);
         }
     }
     Ok(std::borrow::Cow::Borrowed(path))
 }
 
+pub(crate) fn checked_literal_path(path: &Path) -> Result<std::borrow::Cow<'_, Path>, String> {
+    let exact = literal_io_path(path).map_err(|e| e.to_string())?;
+    ensure_plain_path(&exact)?;
+    Ok(exact)
+}
+
 fn delete_absolute(path: &Path) -> std::io::Result<PathBuf> {
-    std::path::absolute(delete_io_path(path)?.as_ref())
+    std::path::absolute(literal_io_path(path)?.as_ref())
 }
 
 /// Local Windows paths retain the existing Recycle Bin route. On WSL use

@@ -50,7 +50,7 @@ fn literal_ntfs_nul_54_byte_file_and_parent_are_deleted() {
         "LEGACY_NUL_METADATA {:?}",
         fs::symlink_metadata(&plain).map(|m| m.len())
     );
-    assert_eq!(delete_io_path(&plain).unwrap().as_ref(), exact);
+    assert_eq!(literal_io_path(&plain).unwrap().as_ref(), exact);
     assert_eq!(delete_absolute(&plain).unwrap(), exact);
     let (protected, count) =
         inspect_protected_delete_items(&[fixture.root.join("tree")], &AtomicBool::new(false))
@@ -116,9 +116,9 @@ fn literal_ntfs_delete_keeps_normal_alias_and_protected_other_nul() {
     assert!(!fixture.root.join("b").exists());
     assert!(!recycle_available(std::slice::from_ref(&keep)));
     assert!(recycle(&keep, &mut RecycleSession::default()).is_err());
-    assert!(delete_io_path(Path::new(r"\\.\nul")).is_err());
-    assert!(delete_io_path(Path::new("nul")).is_err());
-    assert!(delete_io_path(Path::new(r"C:\folder\..\nul")).is_err());
+    assert!(literal_io_path(Path::new(r"\\.\nul")).is_err());
+    assert!(literal_io_path(Path::new("nul")).is_err());
+    assert!(literal_io_path(Path::new(r"C:\folder\..\nul")).is_err());
     let events = fixture.run(Operation::Delete {
         sources: vec![
             fixture.root.join("tail."),

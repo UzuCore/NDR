@@ -218,13 +218,14 @@ impl ChangeWatch {
         filter: u32,
         extended: Option<ReadChangesEx>,
     ) -> Option<Self> {
+        let exact = fsops::literal_io_path(path).ok()?;
         let file = fs::OpenOptions::new()
             .access_mode(FILE_LIST_DIRECTORY)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED,
             )
-            .open(path)
+            .open(&exact)
             .ok()?;
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         if event.is_null() {
@@ -1148,6 +1149,7 @@ fn regular_by_name_wide(wide: &[u16]) -> Option<ByNameStat> {
 }
 fn regular_by_name(path: &Path, wide: &mut Vec<u16>) -> Option<ByNameStat> {
     by_name_fn()?;
+    let path = fsops::literal_io_path(path).ok()?;
     wide.clear();
     wide.extend(path.as_os_str().encode_wide());
     wide.push(0);
@@ -1171,6 +1173,9 @@ impl FolderPathProbe {
         {
             return None;
         }
+        // One exact prefix covers every child, including reserved names.
+        // Do not rescan each basename or allow trailing-dot aliases.
+        let parent = fsops::verbatim_disk_path(parent).ok()?;
         let mut wide: Vec<u16> = parent.as_os_str().encode_wide().collect();
         if !matches!(wide.last(), Some(92 | 47)) {
             wide.push(92)
@@ -1210,11 +1215,12 @@ fn fresh_regular(path: &Path, wide: &mut Vec<u16>) -> Result<FreshFile, std::io:
 fn fresh_regular_handle(path: &Path) -> Result<FreshFile, std::io::Error> {
     // Older Windows versions and unsupported requests retain the normal
     // read-attributes handle path; never open a reparse target.
+    let exact = fsops::literal_io_path(path)?;
     let file = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+        .open(&exact)?;
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
@@ -1436,12 +1442,12 @@ fn scan_ids(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Optio
         return Ok(None);
     }
     fsops::check_cancel(cancel)?;
-    fsops::ensure_plain_path(path)?;
+    let exact = fsops::checked_literal_path(path)?;
     let directory = match fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(&exact)
     {
         Ok(file) => file,
         Err(_) => return Ok(None),
@@ -1628,11 +1634,14 @@ fn weight(entries: &Vec<CachedEntry>) -> usize {
 }
 fn may_list(path: &Path) -> bool {
     // Old notification handles cannot authorize access after ACL changes.
+    let Ok(exact) = fsops::literal_io_path(path) else {
+        return false;
+    };
     fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
+        .open(&exact)
         .is_ok()
 }
 fn update_modified(
@@ -1703,6 +1712,7 @@ fn update_modified(
 // rather than accepting case folding or a short-name alias.
 fn exact_present(path: &Path, name: &OsStr, wide: &mut Vec<u16>) -> Result<bool, ()> {
     let target = path.join(name);
+    let target = fsops::literal_io_path(&target).map_err(|_| ())?;
     wide.clear();
     wide.extend(target.as_os_str().encode_wide());
     wide.push(0);
@@ -1891,7 +1901,7 @@ impl ListingCache {
         if !supported_local_path(path) {
             return None;
         }
-        fsops::ensure_plain_path(path).ok()?;
+        fsops::checked_literal_path(path).ok()?;
         // A cached observation does not confer current directory-list access.
         if !may_list(path) {
             return None;
@@ -1922,7 +1932,7 @@ impl ListingCache {
             names
         };
         if cancel.load(Ordering::Relaxed)
-            || fsops::ensure_plain_path(path).is_err()
+            || fsops::checked_literal_path(path).is_err()
             || native::folder_size_identity(path) != Some(identity)
         {
             return None;
@@ -2125,7 +2135,7 @@ impl ListingCache {
         if !supported_local_path(path) {
             return list_with_alias_check(path, show_hidden, cancel).map(scan_read);
         }
-        fsops::ensure_plain_path(path)?;
+        fsops::checked_literal_path(path)?;
         let key = (path.to_owned(), show_hidden);
         // Only reuse-eligible navigation/watch requests may wait for an
         // already-running same-directory owner. Manual refresh still reads
@@ -2310,7 +2320,7 @@ impl ListingCache {
                 }
                 if clean
                     && !cancel.load(Ordering::Relaxed)
-                    && fsops::ensure_plain_path(path).is_ok()
+                    && fsops::checked_literal_path(path).is_ok()
                     && native::folder_size_identity(path) == Some(old.identity)
                 {
                     let partial = base == Some(old.revision) || replay;
@@ -2417,7 +2427,7 @@ impl ListingCache {
             && let (Some(mut watch), Some(identity)) = (watch, identity)
             && !cancel.load(Ordering::Relaxed)
             && watch.clean()
-            && fsops::ensure_plain_path(path).is_ok()
+            && fsops::checked_literal_path(path).is_ok()
             && native::folder_size_identity(path) == Some(identity)
         {
             // Reject very long-name collections before allocating a

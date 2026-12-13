@@ -600,8 +600,15 @@ impl ScanEngine {
                     s.errors.push(format!("{}: {e}", p.display()));
                 }
             };
+            let exact = match crate::fsops::literal_io_path(path) {
+                Ok(path) => path,
+                Err(e) => {
+                    error(&mut summary, path, e);
+                    return Some(summary);
+                }
+            };
             {
-                let meta = match fs::symlink_metadata(path) {
+                let meta = match fs::symlink_metadata(&exact) {
                     Ok(m) => m,
                     Err(e) => {
                         error(&mut summary, path, e);
@@ -626,7 +633,7 @@ impl ScanEngine {
             }
             work.visited += 1;
             summary.folders = 1;
-            let entries = match fs::read_dir(path) {
+            let entries = match fs::read_dir(&exact) {
                 Ok(e) => e,
                 Err(e) => {
                     error(&mut summary, path, e);
@@ -657,7 +664,7 @@ impl ScanEngine {
                 }
                 if meta.is_dir() {
                     let child = self.branch(
-                        &entry.path(),
+                        &path.join(entry.file_name()),
                         depth + 1,
                         true,
                         staged,
@@ -734,6 +741,111 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[test]
+    fn literal_ntfs_names_have_exact_folder_sizes_and_watch_identities() {
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = fixture("literal-names");
+        let mut exact = std::ffi::OsString::from(r"\\?\");
+        exact.push(root.as_os_str());
+        let owned = Owned(PathBuf::from(exact));
+        let exact = &owned.0;
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::create_dir(exact.join("folder.")).unwrap();
+        fs::write(root.join("folder").join("ordinary.bin"), [1; 1200]).unwrap();
+        fs::write(exact.join("folder.").join("nul"), [2; 54]).unwrap();
+        fs::write(exact.join("folder.").join("tail."), [3; 17]).unwrap();
+        fs::write(exact.join("folder.").join("tail "), [4; 19]).unwrap();
+        fs::write(exact.join("folder.").join("tail"), [5; 23]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let special = root.join("folder.");
+        let ordinary = root.join("folder");
+        let want = 54 + 17 + 19 + 23;
+        let total = folder_size_summary(std::slice::from_ref(&special), &cancel).unwrap();
+        assert!(total.errors.is_empty(), "{total:?}");
+        assert_eq!(
+            total.total_bytes, want,
+            "special directory must not alias the ordinary sibling"
+        );
+        assert_eq!(total.files, 4);
+        assert!(
+            crate::fsops::ensure_plain_path(&special).is_err(),
+            "unconverted mutation guard must not authorize the ordinary sibling"
+        );
+        let rows = crate::fsops::list_dir(&special, true).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|e| e.name == "nul" && e.size == 54));
+        let cache = crate::listing_cache::ListingCache::default();
+        for _ in 0..2 {
+            let rows = cache.read(&special, true, true, true, &cancel).unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.iter().map(|e| e.size).sum::<u64>(), want);
+            assert!(rows.iter().any(|e| e.name == "nul" && e.size == 54));
+        }
+        let found = crate::tools::search_advanced(
+            &crate::tools::SearchCriteria {
+                roots: vec![root.clone()],
+                recursive: true,
+                name_patterns: "nul".into(),
+                include_files: true,
+                include_folders: false,
+                content: String::from_utf8(vec![2; 3]).unwrap(),
+                match_case: true,
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, special.join("nul"));
+        assert_eq!(found[0].size, 54);
+        let single = folder_size_summary(&[special.join("nul")], &cancel).unwrap();
+        assert_eq!((single.files, single.total_bytes), (1, 54));
+        assert!(single.errors.is_empty());
+        let watch = FolderSizeWatch::open(&special).unwrap();
+        let ordinary_watch = FolderSizeWatch::open(&ordinary).unwrap();
+        assert_ne!(watch.identity(), ordinary_watch.identity());
+        assert!(watch.matches_path(&exact.join("folder.")));
+        let quick =
+            ScanEngine::quick_scan(&special, &cancel, &watch, 32, Duration::from_secs(2)).unwrap();
+        assert!(
+            quick.1.root_stable && quick.0.errors.is_empty(),
+            "{:?}",
+            quick.0
+        );
+        assert_eq!(quick.0.total_bytes, want);
+        let mut engine = ScanEngine::default();
+        let (summary, work) = engine.scan(&special, &cancel, true, &watch).unwrap();
+        assert!(work.root_stable && summary.errors.is_empty(), "{summary:?}");
+        assert_eq!(summary.total_bytes, want);
+        let all = folder_size_summary(std::slice::from_ref(&root), &cancel).unwrap();
+        assert!(all.errors.is_empty(), "{all:?}");
+        assert_eq!((all.files, all.total_bytes), (5, 1200 + want));
+        assert_eq!(all.folders, 3);
+        assert!(native::folder_paths_related(
+            &special,
+            &exact.join("folder.").join("nul")
+        ));
+        assert!(!native::folder_paths_related(
+            &ordinary,
+            &exact.join("folder.").join("nul")
+        ));
+        fs::remove_file(exact.join("folder.").join("nul")).unwrap();
+        wait_changed(&watch);
+        assert!(ordinary_watch.unchanged());
+        assert!(!watch.reusable(&special));
+        let fresh = folder_size_summary(std::slice::from_ref(&special), &cancel).unwrap();
+        assert!(fresh.errors.is_empty(), "{fresh:?}");
+        assert_eq!(fresh.total_bytes, want - 54);
+        drop((watch, ordinary_watch, engine));
+        drop(owned);
+        assert!(!root.exists());
+    }
+
     #[test]
     fn bounded_scan_never_returns_partial_totals_and_keeps_exact_link_proof() {
         let base = fixture("bounded-quick");

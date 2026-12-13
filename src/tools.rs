@@ -250,8 +250,8 @@ impl ByteContentSearch {
         if self.finders.iter().any(|f| f.needle().is_empty()) {
             return Ok(true);
         }
-        ensure_plain_path(path)?;
-        let mut input = open_read(path)?;
+        let exact = fsops::checked_literal_path(path)?;
+        let mut input = open_read(&exact)?;
         if self.buffer.is_empty() {
             self.buffer.resize(64 * 1024, 0);
         }
@@ -705,7 +705,14 @@ pub fn folder_size_summary(roots: &[PathBuf], cancel: &AtomicBool) -> Option<Fol
         if check_cancel(cancel).is_err() {
             return None;
         }
-        let metadata = match fs::symlink_metadata(root) {
+        let exact = match fsops::literal_io_path(root) {
+            Ok(path) => path,
+            Err(e) => {
+                error(&mut summary, root, e.to_string());
+                continue;
+            }
+        };
+        let metadata = match fs::symlink_metadata(&exact) {
             Ok(m) => m,
             Err(e) => {
                 error(&mut summary, root, e.to_string());
@@ -853,7 +860,14 @@ fn scan_known_directory(
         // A directory could have become a junction after its parent's
         // enumeration. Recheck immediately before descending; never
         // intentionally enumerate a reparse target.
-        match fs::symlink_metadata(&folder) {
+        let exact = match fsops::literal_io_path(&folder) {
+            Ok(path) => path,
+            Err(e) => {
+                error(summary, &folder, e.to_string());
+                continue;
+            }
+        };
+        match fs::symlink_metadata(&exact) {
             Ok(m) if m.file_attributes() & REPARSE == 0 && m.is_dir() => {}
             Ok(_) => {
                 error(summary, &folder, "Directory identity changed".into());
@@ -864,7 +878,7 @@ fn scan_known_directory(
                 continue;
             }
         }
-        let entries = match fs::read_dir(&folder) {
+        let entries = match fs::read_dir(&exact) {
             Ok(entries) => entries,
             Err(e) => {
                 error(summary, &folder, e.to_string());
@@ -908,7 +922,7 @@ fn scan_known_directory(
                 {
                     return None;
                 }
-                pending.push(entry.path());
+                pending.push(folder.join(entry.file_name()));
             } else {
                 files.add(&entry, metadata.len(), summary);
             }
@@ -1262,8 +1276,8 @@ impl DecodedTextScratch {
         mut consume: impl FnMut(&str) -> Result<bool, String>,
     ) -> Result<bool, String> {
         check_cancel(cancel)?;
-        ensure_plain_path(path)?;
-        let mut file = open_read(path)?;
+        let exact = fsops::checked_literal_path(path)?;
+        let mut file = open_read(&exact)?;
         let Self { buffer, text } = self;
         if buffer.is_empty() {
             buffer.resize(64 * 1024, 0);
@@ -1415,8 +1429,8 @@ pub fn search_advanced_with_progress(
         .then(|| FoldedContentSearch::new(&criteria.content));
     while let Some(root) = pending.pop() {
         check_cancel(cancel)?;
-        ensure_plain_path(&root)?;
-        let canonical = fs::canonicalize(&root).map_err(|e| e.to_string())?;
+        let exact = fsops::checked_literal_path(&root)?;
+        let canonical = fs::canonicalize(&exact).map_err(|e| e.to_string())?;
         if !visited.insert(canonical) {
             continue;
         }
