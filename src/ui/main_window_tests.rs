@@ -33,7 +33,7 @@ fn fixture(label: &str) -> (PathBuf, egui::Context, App) {
 }
 fn wait(app: &mut App, ctx: &egui::Context) {
     let end = Instant::now() + Duration::from_secs(20);
-    while app.panes.iter().any(|p| p.loading) {
+    while app.panes.iter().any(|p| p.loading) || app.pending_sorts.iter().any(Option::is_some) {
         assert!(Instant::now() < end, "timeout");
         app.poll(ctx);
         thread::sleep(Duration::from_millis(5));
@@ -6971,6 +6971,91 @@ fn big_folder_frame_time() {
     );
     assert_eq!(app.panes[0].entries.len(), count + 1);
     assert!(app.panes[0].error.is_none());
+    if std::env::var_os("NDR_QA_SORT_AB").is_some() {
+        let source = app.panes[0].entries.to_vec();
+        app.settings.set_text("LeftGroupMode", "None");
+        app.settings.set_text("LeftFolderSortMode", "Name");
+        app.settings.set_flag("LeftFolderSortDescending", false);
+        app.settings.set_text("LeftSortMode", "Name");
+        app.settings.set_flag("LeftSortDescending", true);
+        let mut samples = [Vec::new(), Vec::new()];
+        let mut elapsed = [Vec::new(), Vec::new()];
+        let mut widths = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            let mut expected = None;
+            let mut expected_width = None;
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                app.panes[0].entries = source.clone().into();
+                app.panes[0].cursor = count / 2;
+                app.panes[0].selected = (1..count).step_by(2).collect();
+                app.compute_view(0);
+                let t = Instant::now();
+                if mode == 0 {
+                    app.sort_pane(0);
+                } else {
+                    app.resort_pane(0);
+                    assert!(app.pending_sorts[0].is_some());
+                }
+                let mut peak = t.elapsed().as_secs_f64() * 1000.0;
+                while app.pending_sorts[0].is_some() {
+                    assert!(t.elapsed() < Duration::from_secs(30));
+                    let step = Instant::now();
+                    app.poll_large_sorts(&ctx);
+                    peak = peak.max(step.elapsed().as_secs_f64() * 1000.0);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                elapsed[mode].push(t.elapsed().as_secs_f64() * 1000.0);
+                samples[mode].push(peak);
+                let mut field = None;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let step = Instant::now();
+                        field = Some(app.original_field_max(ui, 0));
+                        widths[mode].push(step.elapsed().as_secs_f64() * 1000.0);
+                    });
+                });
+                let order: Vec<_> = app.panes[0]
+                    .entries
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .collect();
+                if let Some(previous) = expected.take() {
+                    assert_eq!(order, previous);
+                } else {
+                    expected = Some(order);
+                }
+                if let Some(previous) = expected_width.take() {
+                    assert_eq!(field.unwrap(), previous);
+                } else {
+                    expected_width = field;
+                }
+                assert_eq!(
+                    app.panes[0].entries[app.panes[0].cursor].path,
+                    source[count / 2].path
+                );
+                let marked: BTreeSet<_> = app.panes[0]
+                    .selected
+                    .iter()
+                    .map(|&i| app.panes[0].entries[i].path.clone())
+                    .collect();
+                assert_eq!(
+                    marked,
+                    (1..count)
+                        .step_by(2)
+                        .map(|i| source[i].path.clone())
+                        .collect()
+                );
+            }
+        }
+        for set in [&mut samples, &mut elapsed, &mut widths] {
+            set.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+        }
+        eprintln!(
+            "SORT_UI_AB count={count} old_peak_ms={:.3} new_peak_ms={:.3} old_complete_ms={:.3} new_complete_ms={:.3} old_field_ms={:.3} new_field_ms={:.3} peak={samples:?} elapsed={elapsed:?} field={widths:?}",
+            samples[0][2], samples[1][2], elapsed[0][2], elapsed[1][2], widths[0][2], widths[1][2]
+        );
+        app.panes[0].selected.clear();
+    }
     for command in [
         "sort:Size",
         "sort:Name",
@@ -7218,6 +7303,157 @@ fn big_folder_frame_time() {
     assert!(app.panes[0].view.rows.capacity() <= 1024);
     eprintln!("LARGE_LIST_CONTRACT_PASS count={count} search_reveal_rename_delete_buffers");
     drop(app);
+}
+
+#[test]
+fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
+    let (root, ctx, mut app) = fixture("background-sort");
+    app.active = 0;
+    app.settings.set_text("LeftGroupMode", "None");
+    app.settings.set_text("LeftFolderSortMode", "Name");
+    app.settings.set_flag("LeftFolderSortDescending", false);
+    app.settings.set_text("LeftSortMode", "Name");
+    app.settings.set_flag("LeftSortDescending", true);
+    let rows: Vec<_> = (0..20_000usize)
+        .map(|i| {
+            let name = format!("file-{i:05}.txt");
+            Entry {
+                path: root.join("left").join(&name),
+                name,
+                is_dir: i % 101 == 0,
+                size: (i % 109) as u64,
+                modified: None,
+                hidden: false,
+                attributes: 32,
+                drive: false,
+            }
+        })
+        .collect();
+    app.panes[0].entries = rows.clone().into();
+    app.compute_view(0);
+    let mut expected = rows.clone();
+    let options = ndr::listing::SortOptions {
+        folder_mode: "Name".into(),
+        folder_descending: false,
+        file_mode: "Name".into(),
+        file_descending: true,
+        logical: app.settings.flag("UseLogicalSort", true),
+    };
+    ndr::listing::sort_pane_entries(
+        &mut expected,
+        &options,
+        &|_| u32::MAX,
+        "None",
+        "Auto",
+        false,
+    );
+    let finish = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.pending_sorts.iter().any(Option::is_some) {
+            assert!(Instant::now() < deadline);
+            app.poll_list_find(&ctx);
+            app.poll_large_sorts(&ctx);
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    app.resort_pane(0);
+    assert!(app.pending_sorts[0].is_some());
+    assert_eq!(app.panes[0].entries[0].path, rows[0].path);
+    app.panes[0].selected = [7, 301, 17000].into_iter().collect();
+    app.panes[0].cursor = 10000;
+    app.panes[0].anchor = 11;
+    app.panes[0].shift_anchor = Some(10);
+    app.panes[0].range_drag = Some((10, 11));
+    app.system_box("NDR", "Pending decision", ndr::msgbox::MB_OK, |_, _, _| {});
+    app.poll_large_sorts(&ctx);
+    assert!(app.pending_sorts[0].is_some());
+    assert_eq!(app.panes[0].entries[0].path, rows[0].path);
+    app.msgboxes.clear();
+    finish(&mut app);
+    let pane = &app.panes[0];
+    assert!(
+        pane.entries
+            .iter()
+            .map(|e| &e.path)
+            .eq(expected.iter().map(|e| &e.path))
+    );
+    assert_eq!(pane.entries[pane.cursor].path, rows[10000].path);
+    assert_eq!(pane.entries[pane.anchor].path, rows[11].path);
+    assert_eq!(pane.entries[pane.shift_anchor.unwrap()].path, rows[10].path);
+    assert_eq!(
+        pane.selected
+            .iter()
+            .map(|&i| pane.entries[i].path.clone())
+            .collect::<BTreeSet<_>>(),
+        [7, 301, 17000]
+            .into_iter()
+            .map(|i| rows[i].path.clone())
+            .collect()
+    );
+    assert!(pane.range_drag.is_none() && pane.reveal);
+    assert_eq!(pane.view.cells.len(), rows.len());
+    assert!(
+        pane.prepared_field_max
+            .as_ref()
+            .is_some_and(|(r, _, _)| *r == pane.thumb_content_revision)
+    );
+    let prepared_view = pane.view.clone_local_shared();
+    app.compute_view(0);
+    assert_eq!(app.panes[0].view.cells, prepared_view.cells);
+    assert_eq!(app.panes[0].view.colors, prepared_view.colors);
+    // Latest command wins; a view-only revision must not abandon the sort.
+    app.settings.set_flag("LeftSortDescending", true);
+    app.resort_pane(0);
+    app.settings.set_flag("LeftSortDescending", false);
+    app.resort_pane(0);
+    app.compute_view(0);
+    finish(&mut app);
+    let mut ascending = expected.clone();
+    let options = ndr::listing::SortOptions {
+        file_descending: false,
+        ..options
+    };
+    ndr::listing::sort_pane_entries(
+        &mut ascending,
+        &options,
+        &|_| u32::MAX,
+        "None",
+        "Auto",
+        false,
+    );
+    assert!(
+        app.panes[0]
+            .entries
+            .iter()
+            .map(|e| &e.path)
+            .eq(ascending.iter().map(|e| &e.path))
+    );
+    // A search initiated while sorting keeps its chosen row at commit.
+    app.settings.set_flag("LeftSortDescending", true);
+    app.resort_pane(0);
+    app.original_find("file-19999.txt");
+    finish(&mut app);
+    assert_eq!(
+        app.panes[0].entries[app.panes[0].cursor].name,
+        "file-19999.txt"
+    );
+    app.resort_pane(0);
+    app.panes[0].entries = rows.clone().into();
+    finish(&mut app);
+    assert!(
+        app.panes[0]
+            .entries
+            .iter()
+            .map(|e| &e.path)
+            .eq(rows.iter().map(|e| &e.path))
+    );
+    app.resort_pane(0);
+    app.refresh(0);
+    assert!(app.pending_sorts[0].is_none());
+    wait(&mut app, &ctx);
+    assert!(app.panes[0].entries.len() < 20_000);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

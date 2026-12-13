@@ -1796,6 +1796,116 @@ pub(super) struct LocalListingPlan {
     view: super::list_view::ViewPlan,
     field: FieldMaxPlan,
 }
+/// A bounded, cancellable resort of the current ordinary local snapshot.
+/// Old row identities stay valid until the result is committed.
+pub(super) struct PendingSort {
+    generation: u64,
+    revision: u64,
+    day: chrono::NaiveDate,
+    rows: std::sync::Weak<Vec<Entry>>,
+    plan: LocalListingPlan,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<Option<SortedSnapshot>>,
+}
+impl Drop for PendingSort {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+struct SortedSnapshot {
+    entries: Vec<Entry>,
+    view: PaneView,
+    field: Option<FieldMax>,
+    old_to_new: Vec<u32>,
+}
+fn sort_identity(entry: &Entry) -> (&Path, u8) {
+    (
+        &entry.path,
+        if entry.drive {
+            4
+        } else if entry.is_parent() {
+            2
+        } else {
+            1
+        },
+    )
+}
+impl LocalListingPlan {
+    fn sort_snapshot(
+        &self,
+        source: &[Entry],
+        descriptions: &HashMap<String, String>,
+        drives: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
+        cancel: &AtomicBool,
+    ) -> Option<SortedSnapshot> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(source.len());
+        for chunk in source.chunks(4096) {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            entries.extend_from_slice(chunk);
+        }
+        ndr::listing::sort_pane_entries(
+            &mut entries,
+            &self.options,
+            &|_| u32::MAX,
+            &self.view.group_mode,
+            &self.view.category_mode,
+            self.group_descending,
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Reuse row indices rather than cloning the user's selected paths.
+        // Refuse ambiguous identities; the existing synchronous path
+        // preserves its historical duplicate-path semantics in that case.
+        let mut positions = HashMap::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if positions
+                .insert(sort_identity(entry), u32::try_from(i).ok()?)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        let mut old_to_new = Vec::with_capacity(source.len());
+        for (i, entry) in source.iter().enumerate() {
+            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            old_to_new.push(*positions.get(&sort_identity(entry))?);
+        }
+        drop(positions);
+        let view = super::list_view::build_view(
+            &self.view,
+            &entries,
+            descriptions,
+            drives,
+            None,
+            None,
+            true,
+            true,
+            PaneView::default(),
+            Some(cancel),
+        )?;
+        let field = self.field.measure(&entries, &view, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(SortedSnapshot {
+            entries,
+            view,
+            field,
+            old_to_new,
+        })
+    }
+}
 pub(super) struct DisplayedSnapshot {
     pub(super) revision: u64,
     pub(super) content_revision: u64,
@@ -2405,6 +2515,7 @@ impl App {
         navigation: Option<LocalNavigation>,
     ) {
         self.cancel_list_find_for(index);
+        self.cancel_large_sort(index);
         if foreground || remote_navigation || self.panes[index].remote.is_some() {
             self.close_crumb_menu(index);
         }
@@ -3513,6 +3624,7 @@ impl App {
     /// keeping the selection and cursor on the same items.
     pub(super) fn sort_pane(&mut self, index: usize) {
         self.cancel_list_find_for(index);
+        self.cancel_large_sort(index);
         let options = ndr::listing::SortOptions {
             folder_mode: self.side_text(index, "FolderSortMode", "Auto"),
             folder_descending: self.side_flag(index, "FolderSortDescending", false),
@@ -3640,12 +3752,163 @@ impl App {
     /// (remembers the focused name, re-sorts, SetItemIndex to that name).
     /// Fix: previously, if the cursor item moved due to sorting, the view stayed put and it could be off-screen.
     pub(super) fn resort_pane(&mut self, index: usize) {
+        if self.start_large_sort(index) {
+            return;
+        }
+        self.resort_pane_sync(index);
+    }
+    fn resort_pane_sync(&mut self, index: usize) {
         let old = self.panes[index].cursor;
         self.sort_pane(index);
         let pane = &mut self.panes[index];
         if !pane.entries.is_empty() {
             pane.adjust = Some((old.min(pane.entries.len() - 1), false));
             pane.reveal = true;
+        }
+    }
+    pub(super) fn cancel_large_sort(&mut self, index: usize) {
+        self.pending_sorts[index] = None;
+        self.sort_lanes[index].cancel_pending();
+    }
+    fn start_large_sort(&mut self, index: usize) -> bool {
+        self.cancel_large_sort(index);
+        self.cancel_list_find_for(index);
+        let pane = &self.panes[index];
+        // Keep virtual, grouped, color-sorted and uncommon large metadata
+        // cases on their established path. The background sort never
+        // reads the filesystem or changes the visible snapshot early.
+        if pane.loading
+            || pane.error.is_some()
+            || pane.entries.len() < 16_384
+            || pane.entries.len() > u32::MAX as usize
+            || pane.remote.is_some()
+            || pane.archive.is_some()
+            || pane.vault.is_some()
+            || is_drives(&pane.path)
+            || pane.descriptions.len() > 1024
+            || pane.drive_infos.len() > 64
+        {
+            return false;
+        }
+        let plan = LocalListingPlan::capture(self, index);
+        if plan.view.group_mode != "None"
+            || plan.options.file_mode == "Color"
+            || plan.options.folder_mode == "Color"
+        {
+            return false;
+        }
+        let rows = Arc::clone(&pane.entries.0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_plan = plan.clone();
+        let descriptions = pane.descriptions.clone();
+        let drives = pane.drive_infos.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending_sorts[index] = Some(PendingSort {
+            generation: pane.generation,
+            revision: pane.thumb_content_revision,
+            day: chrono::Local::now().date_naive(),
+            rows: Arc::downgrade(&rows),
+            plan,
+            cancel,
+            result: rx,
+        });
+        self.sort_lanes[index].submit(Box::new(move || {
+            let result = worker_plan.sort_snapshot(&rows, &descriptions, &drives, &worker_cancel);
+            drop(rows);
+            if !worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            }
+        }));
+        self.egui_ctx
+            .request_repaint_after(Duration::from_millis(16));
+        true
+    }
+    pub(super) fn poll_large_sorts(&mut self, ctx: &egui::Context) {
+        for index in 0..2 {
+            let Some(pending) = self.pending_sorts[index].take() else {
+                continue;
+            };
+            let pane = &self.panes[index];
+            if pane.loading
+                || pane.error.is_some()
+                || pane.generation != pending.generation
+                || pending.rows.as_ptr() != Arc::as_ptr(&pane.entries.0)
+                || pane.remote.is_some()
+                || pane.archive.is_some()
+                || pane.vault.is_some()
+            {
+                continue;
+            }
+            // Do not change the row order under an open menu, modal
+            // decision, or an in-progress pointer gesture.
+            if self.keyboard_blocked(ctx)
+                || self.file_drag.is_some()
+                || ctx.input(|i| i.pointer.any_down())
+            {
+                self.pending_sorts[index] = Some(pending);
+                ctx.request_repaint_after(Duration::from_millis(16));
+                continue;
+            }
+            if pane.thumb_content_revision != pending.revision
+                || pending.day != chrono::Local::now().date_naive()
+                || pending.plan != LocalListingPlan::capture(self, index)
+            {
+                // A view/font/settings change on the same rows supersedes
+                // the prepared display, but not the requested sort.
+                drop(pending);
+                self.resort_pane(index);
+                continue;
+            }
+            // A find started after the sort was submitted may still use
+            // the displayed snapshot. Let it finish before replacing rows.
+            if self.list_find_pending_for(index) {
+                self.pending_sorts[index] = Some(pending);
+                ctx.request_repaint_after(Duration::from_millis(16));
+                continue;
+            }
+            let result = match pending.result.try_recv() {
+                Ok(Some(result)) => result,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending_sorts[index] = Some(pending);
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    continue;
+                }
+                _ => {
+                    drop(pending);
+                    self.resort_pane_sync(index);
+                    continue;
+                }
+            };
+            self.cancel_list_find_for(index);
+            let pane = &mut self.panes[index];
+            let old = pane.cursor;
+            let position = |i: usize| result.old_to_new.get(i).map(|&i| i as usize);
+            let cursor = position(pane.cursor).unwrap_or(0);
+            pane.anchor = position(pane.anchor).unwrap_or(cursor);
+            pane.shift_anchor = pane.shift_anchor.and_then(position);
+            pane.selected = pane.selected.iter().filter_map(|&i| position(i)).collect();
+            pane.cursor = cursor;
+            pane.range_drag = None;
+            let retired = std::mem::replace(&mut pane.entries, result.entries.into());
+            let retired_view = std::mem::replace(&mut pane.view, result.view);
+            pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
+            pane.local_snapshot = None;
+            pane.entry_share_revision = None;
+            pane.prepared_field_max = result
+                .field
+                .map(|fm| (pane.thumb_content_revision, pending.plan.field.clone(), fm));
+            if !pane.entries.is_empty() {
+                pane.adjust = Some((old.min(pane.entries.len() - 1), false));
+                pane.reveal = true;
+            }
+            self.retire_ordinary_listing(retired.0);
+            // This lane has no pending sort while committing the result.
+            // Release the old presentation off the UI thread as well.
+            self.sort_lanes[index].submit(Box::new(move || drop(retired_view)));
+            ctx.request_repaint();
         }
     }
     pub(super) fn sort_command(&mut self, command: &str) -> bool {

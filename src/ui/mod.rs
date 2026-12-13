@@ -1559,6 +1559,8 @@ pub struct App {
     drive_list: Arc<Mutex<panes::DriveListCache>>,
     listing_cache: Arc<ndr::listing_cache::ListingCache>,
     listing_lanes: [panes::ListingLane; 2],
+    sort_lanes: [panes::ListingLane; 2],
+    pending_sorts: [Option<panes::PendingSort>; 2],
     network_navigation_lanes: [panes::ListingLane; 2],
     entry_retire: Option<mpsc::SyncSender<Arc<Vec<Entry>>>>,
     listing_twin: Arc<panes::TwinPreparation>,
@@ -1958,6 +1960,8 @@ impl App {
                 ndr::listing_cache::ListingCache::managed()
             },
             listing_lanes: Default::default(),
+            sort_lanes: Default::default(),
+            pending_sorts: Default::default(),
             network_navigation_lanes: Default::default(),
             entry_retire: None,
             listing_twin: Default::default(),
@@ -2190,6 +2194,7 @@ impl App {
         }
         self.after_listings(auth_panes, ctx);
         self.poll_list_find(ctx);
+        self.poll_large_sorts(ctx);
         // A slow provider may complete after the ordinary directory rows.
         // Reconcile only the drive suffix after pending results settle.
         if !cfg!(test) && self.panes.iter().all(|p| !p.loading) {
@@ -4699,6 +4704,9 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.pending_list_find = None;
+        for index in 0..2 {
+            self.cancel_large_sort(index);
+        }
         self.audio_preview.stop();
         self.flush_folder_tree_cache();
         for pane in &mut self.panes {

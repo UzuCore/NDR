@@ -1305,6 +1305,7 @@ impl App {
             self.defer_network_tab_activation(index);
             return;
         }
+        self.cancel_large_sort(index);
         self.close_crumb_menu(index);
         let pane = &self.panes[index];
         if pane.active_network_tab() || pane.remote_tabs.contains_key(&pane.tabs[tab]) {

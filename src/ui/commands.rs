@@ -449,6 +449,12 @@ impl App {
         }
     }
 
+    pub(super) fn list_find_pending_for(&self, index: usize) -> bool {
+        self.pending_list_find
+            .as_ref()
+            .is_some_and(|pending| pending.pane == index)
+    }
+
     pub(super) fn cancel_list_find_for(&mut self, index: usize) {
         if self
             .pending_list_find

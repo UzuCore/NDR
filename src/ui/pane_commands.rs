@@ -13,6 +13,98 @@ pub(super) struct AttributeRun {
     processed: Vec<PathBuf>,
 }
 
+/// Merge the existing ordered marks with the row order. Bulk collection
+/// avoids N tree insert/remove pairs and preserves skipped or stale marks
+/// exactly as the original loop did.
+fn inverted_marks(entries: &[Entry], selected: &BTreeSet<usize>, folders: bool) -> BTreeSet<usize> {
+    let mut marks = selected.iter().copied().peekable();
+    let mut rows = Vec::with_capacity(entries.len().saturating_sub(selected.len()));
+    for (index, entry) in entries.iter().enumerate() {
+        let marked = marks.next_if_eq(&index).is_some();
+        let eligible = !entry.drive && (!entry.is_dir || folders);
+        if marked != eligible {
+            rows.push(index);
+        }
+    }
+    rows.extend(marks);
+    rows.into_iter().collect()
+}
+
+#[cfg(test)]
+mod invert_marks_tests {
+    use super::*;
+    fn fixture(count: usize) -> Vec<Entry> {
+        (0..count)
+            .map(|i| Entry {
+                path: PathBuf::new(),
+                name: if i == 0 { "..".into() } else { String::new() },
+                is_dir: i % 13 == 0,
+                drive: i % 97 == 3,
+                size: i as u64,
+                modified: None,
+                hidden: false,
+                attributes: 0,
+            })
+            .collect()
+    }
+    fn previous(entries: &[Entry], mut marked: BTreeSet<usize>, folders: bool) -> BTreeSet<usize> {
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.drive || (entry.is_dir && !folders) {
+                continue;
+            }
+            if !marked.insert(i) {
+                marked.remove(&i);
+            }
+        }
+        marked
+    }
+    #[test]
+    fn merge_invert_preserves_parent_drive_and_out_of_range_marks() {
+        for n in [0, 1, 20, 257, 4096] {
+            let rows = fixture(n);
+            for stride in [1, 2, 7, 17, 4097] {
+                let marks: BTreeSet<_> = (0..n + 3).step_by(stride).collect();
+                for folders in [false, true] {
+                    let actual = inverted_marks(&rows, &marks, folders);
+                    assert_eq!(actual, previous(&rows, marks.clone(), folders));
+                    assert_eq!(inverted_marks(&rows, &actual, folders), marks);
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "explicit million-row selection inversion A/B"]
+    fn invert_marks_million_ab() {
+        let rows = fixture(1_000_000);
+        for (label, marks) in [
+            ("all", (0..rows.len()).collect::<BTreeSet<_>>()),
+            ("half", (0..rows.len()).step_by(2).collect()),
+            ("empty", BTreeSet::new()),
+        ] {
+            let expected = previous(&rows, marks.clone(), true);
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let mut input = marks.clone();
+                    let start = Instant::now();
+                    if mode == 0 {
+                        input = previous(&rows, input, true);
+                    } else {
+                        input = inverted_marks(&rows, &input, true);
+                    }
+                    samples[mode].push(start.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(input, expected);
+                }
+            }
+            samples.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+            eprintln!(
+                "INVERT_AB {label} old_ms={:.3} new_ms={:.3} samples={samples:?}",
+                samples[0][2], samples[1][2]
+            );
+        }
+    }
+}
+
 impl App {
     fn side_name(&self, pane: usize) -> String {
         if pane == 0 {
@@ -59,13 +151,16 @@ impl App {
     pub(super) fn original_invert_selection(&mut self) {
         let folders = self.settings.flag("SelectFolders", false);
         let pane = &mut self.panes[self.active];
-        for i in 0..pane.entries.len() {
-            let entry = &pane.entries[i];
-            if entry.drive || (entry.is_dir && !folders) {
-                continue;
-            }
-            if !pane.selected.insert(i) {
-                pane.selected.remove(&i);
+        if pane.entries.len() >= 4096 {
+            pane.selected = inverted_marks(&pane.entries, &pane.selected, folders);
+        } else {
+            for (i, entry) in pane.entries.iter().enumerate() {
+                if entry.drive || (entry.is_dir && !folders) {
+                    continue;
+                }
+                if !pane.selected.insert(i) {
+                    pane.selected.remove(&i);
+                }
             }
         }
     }
