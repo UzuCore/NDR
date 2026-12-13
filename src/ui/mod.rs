@@ -54,6 +54,7 @@ mod shot;
 mod skin_pane;
 mod split_dialogs;
 mod system_commands;
+mod thumbnail_layout;
 mod toolbar;
 mod tools_dialog;
 mod vault_transfer_ui;

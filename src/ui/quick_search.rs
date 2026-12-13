@@ -84,19 +84,38 @@ impl App {
         // as well removes a second character (or runs history navigation
         // after an empty preedit). Keep independent ordinary text unchanged.
         let composing = self.typed_search[pane].ime_base.is_some()
-            || ime
-                .iter()
-                .any(|event| matches!(event, egui::ImeEvent::Preedit(_)));
+            || ime.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)
+                )
+            });
         let ime_handled = !self.panes[pane].loading && self.original_ime_search(pane, &ime);
         let (texts, back) = ctx.input(|input| {
             let plain = !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command;
             let texts: Vec<char> = if plain {
+                // Some native input paths deliver the committed string as
+                // both Ime::Commit and Text in one frame. Consume just one
+                // matching echo per commit; unrelated ordinary text (and
+                // the explicit clear character) still belongs to the list.
+                let mut echoes: Vec<&str> = ime
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::ImeEvent::Commit(text) if !text.is_empty() => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
                 input
                     .events
                     .iter()
                     .filter_map(|event| {
                         if let egui::Event::Text(text) = event {
-                            Some(text.chars().collect::<Vec<_>>())
+                            if let Some(i) = echoes.iter().position(|&echo| echo == text) {
+                                echoes.remove(i);
+                                None
+                            } else {
+                                Some(text.chars())
+                            }
                         } else {
                             None
                         }
@@ -185,16 +204,22 @@ impl App {
     /// and an empty composition removes it. The result text (GCS_RESULTSTR) ends the composition. Each message runs QuickSearch(composing character).
     /// egui: Preedit = composing, Commit = result, Disabled (without result) = empty composition.
     pub(super) fn original_ime_search(&mut self, pane: usize, events: &[egui::ImeEvent]) -> bool {
-        let committed = events
-            .iter()
-            .any(|e| matches!(e, egui::ImeEvent::Commit(_)));
         let mut handled = false;
-        for event in events {
+        for (i, event) in events.iter().enumerate() {
+            // Disabled immediately before a result belongs to that
+            // commit. A later, independent composition can still be
+            // cancelled in the same frame.
+            let next_commit = || {
+                events[i + 1..]
+                    .iter()
+                    .find(|e| matches!(e, egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)))
+                    .is_some_and(|e| matches!(e, egui::ImeEvent::Commit(_)))
+            };
             let (composition, result) = match event {
                 egui::ImeEvent::Preedit(text) => (text.clone(), false),
                 egui::ImeEvent::Commit(text) => (text.clone(), true),
                 egui::ImeEvent::Disabled
-                    if !committed && self.typed_search[pane].ime_base.is_some() =>
+                    if !next_commit() && self.typed_search[pane].ime_base.is_some() =>
                 {
                     (String::new(), true)
                 }

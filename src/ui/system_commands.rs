@@ -908,6 +908,12 @@ impl App {
     /// C# ShowProperties: the shell properties window of the first chosen item, otherwise of the current folder.
     pub(super) fn properties_command(&mut self) {
         let i = self.active;
+        // A navigation keeps the previously committed rows on screen.
+        // The drive shortcut used to bypass the normal target guard and
+        // could open properties for the old drive during that transition.
+        if self.panes[i].loading {
+            return;
+        }
         if self.panes[i].remote.is_some() {
             return self.ftp_properties(i);
         }
@@ -917,7 +923,7 @@ impl App {
         if pane.archive.is_some() {
             return;
         }
-        let Some(cursor) = pane.entries.get(pane.cursor).cloned() else {
+        let Some(cursor) = pane.entries.get(pane.cursor) else {
             return;
         };
         if pane.selected.is_empty() && cursor.drive {

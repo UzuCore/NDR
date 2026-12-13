@@ -1781,6 +1781,51 @@ fn original_quick_search_follows_the_file_list_view() {
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn list_ime_commit_echo_is_consumed_once_without_losing_unrelated_text() {
+    let (root, ctx, mut app) = fixture("list-ime-commit-echo", "ko");
+    // Ordinary WMChar accepts ASCII; Korean input goes through IME.
+    // Use an ASCII commit echo that would actually alter the search if
+    // replayed, then preserve a separate ordinary ASCII keystroke.
+    let name = "ax\u{b2e4}.txt";
+    fs::write(root.join("left").join(name), b"x").unwrap();
+    fs::write(root.join("left").join("aa.txt"), b"y").unwrap();
+    app.refresh(0);
+    wait_listing(&mut app, &ctx);
+    app.panes[0].cursor = 0;
+    let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![ime(egui::ImeEvent::Preedit("a".into()))],
+    );
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![
+            ime(egui::ImeEvent::Commit("a".into())),
+            egui::Event::Text("a".into()),
+            egui::Event::Text("x".into()),
+        ],
+    );
+    assert_eq!(app.typed_search[0].query, "ax");
+    assert_eq!(cursor_name(&app), name);
+    // A completed result and a new cancelled composition in the same frame.
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![
+            ime(egui::ImeEvent::Commit("\u{b2e4}".into())),
+            ime(egui::ImeEvent::Preedit("\u{3131}".into())),
+            ime(egui::ImeEvent::Disabled),
+        ],
+    );
+    assert_eq!(app.typed_search[0].query, "ax\u{b2e4}");
+    assert!(app.typed_search[0].ime_base.is_none());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn list_ime_backspace_and_empty_composition_do_not_restore_stale_search() {
     let (root, ctx, mut app) = fixture("list-ime-backspace", "ko");
     let ime = |e: egui::ImeEvent| egui::Event::Ime(e);

@@ -1,3 +1,7 @@
+use super::thumbnail_layout::{
+    ThumbnailGlyphMemo, ascii_width_table, should_prime_ascii, thumbnail_caption, thumbnail_lines,
+    thumbnail_text_height,
+};
 use super::*;
 
 /// Reject empty, malformed and fully transparent icons before installing them
@@ -112,58 +116,6 @@ pub(super) struct CachedThumbnail {
     bytes: usize,
     used: Instant,
     completed: Instant,
-}
-
-impl ThumbnailGlyphMemo {
-    fn caption_height(
-        &mut self,
-        text: &str,
-        width: f32,
-        max_lines: usize,
-        spacing: f32,
-        line_height: f32,
-        drive: bool,
-        mut measure: impl FnMut(char) -> f32,
-    ) -> f32 {
-        if !text.is_ascii() {
-            return thumbnail_text_height(
-                text,
-                width,
-                max_lines,
-                spacing,
-                line_height,
-                drive,
-                &mut |c| self.width(c, &mut measure),
-            );
-        }
-        // Same glyph widths and addition order, without the UTF-8
-        // iterator, peekable, or per-character dynamic dispatch.
-        let bytes = text.as_bytes();
-        let mut pos = 0;
-        let mut lines = 0;
-        loop {
-            lines += 1;
-            let start = pos;
-            let mut total = 0.0;
-            while pos < bytes.len() {
-                let byte = bytes[pos];
-                let glyph = *self.ascii[byte as usize].get_or_insert_with(|| measure(byte as char));
-                total += glyph;
-                if total <= width {
-                    pos += 1;
-                } else {
-                    if pos == start {
-                        pos += 1;
-                    }
-                    break;
-                }
-            }
-            if pos == bytes.len() || lines >= max_lines.max(1) {
-                break;
-            }
-        }
-        lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
-    }
 }
 
 impl App {
@@ -440,122 +392,6 @@ pub(super) fn has_own_icon(path: &Path) -> bool {
     ];
     path.extension()
         .is_some_and(|e| OWN.iter().any(|o| e.eq_ignore_ascii_case(o)))
-}
-
-/// Original DrawThumbnailText(0x7e1998): split into lines by character, as many as fit in the width (GetTextExtentExPointW nFit) each (up to max_lines lines).
-/// If the remaining text does not fully fit on the last line, draw it at the first length that fits after appending "...", shrinking from the fitting character count − 1 downward.
-pub(super) fn thumbnail_lines(
-    text: &str,
-    width: f32,
-    max_lines: usize,
-    glyph: &mut dyn FnMut(char) -> f32,
-) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let extent = |slice: &[char], glyph: &mut dyn FnMut(char) -> f32| {
-        slice.iter().map(|&c| glyph(c)).sum::<f32>()
-    };
-    let fit = |slice: &[char], glyph: &mut dyn FnMut(char) -> f32| {
-        let mut total = 0.0;
-        slice
-            .iter()
-            .take_while(|&&c| {
-                total += glyph(c);
-                total <= width
-            })
-            .count()
-    };
-    let mut lines = Vec::new();
-    let mut offset = 0;
-    for line in 1..=max_lines.max(1) {
-        if offset >= chars.len() {
-            break;
-        }
-        let rest = &chars[offset..];
-        // Fix: if the cell is narrower than the first character, only empty lines accumulated. Put at least one character on each line.
-        let n = fit(rest, glyph).max(1);
-        if (line < max_lines && offset + n < chars.len()) || extent(rest, glyph) <= width {
-            lines.push(rest[..n].iter().collect());
-            offset += n;
-        } else {
-            let shortened = (1..n).rev().find_map(|keep| {
-                let candidate: String = rest[..keep]
-                    .iter()
-                    .chain("...".chars().collect::<Vec<_>>().iter())
-                    .collect();
-                (extent(&candidate.chars().collect::<Vec<_>>(), glyph) <= width)
-                    .then_some(candidate)
-            });
-            // Fix: if there was no room to append "...", the whole last line was dropped. In that case only the fitting characters are shown.
-            lines.push(shortened.unwrap_or_else(|| rest[..n].iter().collect()));
-            break;
-        }
-    }
-    lines
-}
-
-/// Original GetThumbnailTextHeight(0x7e1858): needed line count (up to max_lines) × (line height + spacing), plus 8 for a drive item (kind 4).
-pub(super) fn thumbnail_text_height(
-    text: &str,
-    width: f32,
-    max_lines: usize,
-    spacing: f32,
-    line_height: f32,
-    drive: bool,
-    glyph: &mut dyn FnMut(char) -> f32,
-) -> f32 {
-    // Only count the first visible lines. Do not allocate or decode a
-    // potentially very long suffix that cannot affect the tile height.
-    let mut chars = text.chars().peekable();
-    let mut lines = 0usize;
-    loop {
-        lines += 1;
-        let mut total = 0.0;
-        let mut n = 0;
-        while let Some(&c) = chars.peek() {
-            total += glyph(c);
-            if total <= width {
-                chars.next();
-                n += 1;
-            } else {
-                if n == 0 {
-                    chars.next();
-                }
-                break;
-            }
-        }
-        if chars.peek().is_none() || lines >= max_lines.max(1) {
-            break;
-        }
-    }
-    lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
-}
-
-/// Exact font-derived ASCII widths use a direct table; uncommon Unicode
-/// keeps a bounded map. Wrapping and font selection remain unchanged.
-struct ThumbnailGlyphMemo {
-    ascii: [Option<f32>; 128],
-    unicode: HashMap<char, f32>,
-}
-impl ThumbnailGlyphMemo {
-    fn new() -> Self {
-        Self {
-            ascii: [None; 128],
-            unicode: HashMap::new(),
-        }
-    }
-    fn width(&mut self, c: char, measure: impl FnOnce(char) -> f32) -> f32 {
-        if c.is_ascii() {
-            *self.ascii[c as usize].get_or_insert_with(|| measure(c))
-        } else if let Some(&width) = self.unicode.get(&c) {
-            width
-        } else {
-            let width = measure(c);
-            if self.unicode.len() < 4096 - 128 {
-                self.unicode.insert(c, width);
-            }
-            width
-        }
-    }
 }
 
 impl App {
@@ -1220,28 +1056,24 @@ impl App {
                         // Glyph widths are invariant within this font/layout
                         // pass. Bound the memo even for diverse Unicode names.
                         let mut widths = ThumbnailGlyphMemo::new();
+                        // A large immutable layout amortizes the one-time
+                        // native font glyph lookups. Small lists stay lazy.
+                        let ascii = should_prime_ascii(&pane.entries, |entry| entry.name.as_str())
+                            .then(|| ascii_width_table(|c| fonts.glyph_width(&font, c)));
                         (0..rows)
                             .map(|r| {
                                 let tallest = pane.entries
                                     [r * columns..((r + 1) * columns).min(entry_count)]
                                     .iter()
                                     .map(|entry| {
-                                        let caption = if entry.drive {
-                                            pane.drive_infos
-                                                .get(&entry.path)
-                                                .map(|(label, _, _)| {
-                                                    std::borrow::Cow::Owned(format!(
-                                                        "{label} ({}:)",
-                                                        entry.name.trim_end_matches(['\\', ':'])
-                                                    ))
-                                                })
-                                                .unwrap_or(std::borrow::Cow::Borrowed(
-                                                    entry.name.as_str(),
-                                                ))
+                                        let label = if entry.drive {
+                                            pane.drive_infos.get(&entry.path).map(|i| i.0.as_str())
                                         } else {
-                                            std::borrow::Cow::Borrowed(entry.name.as_str())
+                                            None
                                         };
-                                        widths.caption_height(
+                                        let caption = thumbnail_caption(&entry.name, label);
+                                        widths.caption_height_with_table(
+                                            ascii.as_ref(),
                                             &caption,
                                             thumb,
                                             4,
@@ -1429,13 +1261,11 @@ impl App {
                             } else {
                                 None
                             };
-                            let caption = match &drive_info {
-                                Some((label, _, _)) => format!(
-                                    "{label} ({}:)",
-                                    entry.name.trim_end_matches(['\\', ':'])
-                                ),
-                                None => entry.name.clone(),
-                            };
+                            let caption = thumbnail_caption(
+                                &entry.name,
+                                drive_info.as_ref().map(|i| i.0.as_str()),
+                            )
+                            .into_owned();
                             // Skin theme: for the cursor and marked cells, the original bar (DrawFocus style 3) is laid under the image and text (reserve the slot first, then fill once the cell size is known).
                             let cursor_row = self.panes[index].cursor == row;
                             let marked = self.panes[index].selected.contains(&row);
@@ -2880,362 +2710,4 @@ pub(super) fn tree_anchored_offset(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pane_tree_selection_follows_the_captured_original() {
-        let highlight = (0, 0x78, 0xD4);
-        // Focused on black: fill 001C33 (24 %) and a 0078D4 border, text 0xFEFEFE (pixels measured in the running original).
-        assert_eq!(
-            tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, true),
-            (
-                Some((
-                    Color32::from_rgb(0, 0x1D, 0x33),
-                    Color32::from_rgb(0, 0x78, 0xD4)
-                )),
-                Color32::from_gray(0xFE)
-            )
-        );
-        // Not focused: no box, white text.
-        assert_eq!(
-            tree_selection_colors(Color32::BLACK, Color32::from_gray(0xC0), highlight, false),
-            (None, Color32::WHITE)
-        );
-        // Other backgrounds keep the tree font color.
-        assert_eq!(
-            tree_selection_colors(Color32::WHITE, Color32::from_rgb(1, 2, 3), highlight, false).1,
-            Color32::from_rgb(1, 2, 3)
-        );
-        // The old black-on-black open arrow is intentionally superseded.
-        assert!(tree_glyph_color(Color32::BLACK, false).r() >= 200);
-        assert!(tree_glyph_color(Color32::BLACK, true).r() >= 230);
-    }
-
-    #[test]
-    fn batch906_tree_scroll_and_both_chevrons_follow_actual_background() {
-        let luminance = |c: Color32| {
-            let linear = |v: u8| {
-                let v = f32::from(v) / 255.0;
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
-        };
-        for bg in (0..=255).map(Color32::from_gray).chain([
-            Color32::from_rgb(22, 27, 34),
-            Color32::from_rgb(240, 244, 245),
-            Color32::from_rgb(20, 80, 120),
-        ]) {
-            let (track, thumb, edge) = tree_scroll_colors(bg);
-            assert_ne!(track, thumb);
-            assert_ne!(track, edge);
-            if bg.r() < 60 && bg.g() < 60 && bg.b() < 60 {
-                assert!(track.r() < 80 && track.g() < 80 && track.b() < 80);
-            }
-            for open in [false, true] {
-                let a = luminance(bg);
-                let b = luminance(tree_glyph_color(bg, open));
-                assert!(
-                    (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0,
-                    "{bg:?} {open}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn batch907_tree_reveal_preserves_fractional_scroll_and_only_moves_at_edge() {
-        assert_eq!(tree_reveal_axis(123.5, 100.0, 140.0, 18.0), 123.5);
-        assert_eq!(tree_reveal_axis(123.5, 100.0, 120.0, 18.0), 120.0);
-        assert_eq!(tree_reveal_axis(123.5, 100.0, 216.0, 18.0), 134.0);
-        assert_eq!(tree_reveal_axis(31.0, 200.0, 60.0, 42.0), 31.0);
-        assert_eq!(tree_reveal_axis(0.0, 30.0, 90.0, 42.0), 90.0);
-    }
-
-    /// A fake font where each glyph is 10px and only '.' is 2px.
-    fn glyph(c: char) -> f32 {
-        if c == '.' { 2.0 } else { 10.0 }
-    }
-
-    #[test]
-    fn thumbnail_caption_follows_drawthumbnailtext() {
-        // Width 35: 3 characters per line. If it all fits within 4 lines, keep it as is.
-        assert_eq!(
-            thumbnail_lines("abcdefghij", 35.0, 4, &mut glyph),
-            ["abc", "def", "ghi", "j"]
-        );
-        // If the remaining text overflows the fourth line, append "..." (6px here), shrinking from the fitting character count − 1.
-        assert_eq!(
-            thumbnail_lines("abcdefghijklmnop", 35.0, 4, &mut glyph),
-            ["abc", "def", "ghi", "jk..."]
-        );
-        assert_eq!(thumbnail_lines("ab", 35.0, 4, &mut glyph), ["ab"]);
-        assert!(thumbnail_lines("", 35.0, 4, &mut glyph).is_empty());
-    }
-
-    fn legacy_thumbnail_height(
-        text: &str,
-        width: f32,
-        max_lines: usize,
-        spacing: f32,
-        line_height: f32,
-        drive: bool,
-        glyph: &mut dyn FnMut(char) -> f32,
-    ) -> f32 {
-        let chars: Vec<char> = text.chars().collect();
-        let (mut lines, mut offset) = (0usize, 0usize);
-        loop {
-            lines += 1;
-            let mut total = 0.0;
-            let n = chars[offset.min(chars.len())..]
-                .iter()
-                .take_while(|&&c| {
-                    total += glyph(c);
-                    total <= width
-                })
-                .count()
-                .max(1);
-            if chars.len() <= offset + n || lines >= max_lines.max(1) {
-                break;
-            }
-            offset += n;
-        }
-        lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
-    }
-
-    #[test]
-    fn thumbnail_height_streaming_matches_legacy_all_widths() {
-        let long = "very-long-file-name".repeat(500);
-        for text in [
-            "",
-            "a",
-            "abcdef",
-            "a.b c d",
-            "\u{ac00}\u{b098}\u{b2e4}\u{1f680}.png",
-            "e\u{301}.txt",
-            long.as_str(),
-        ] {
-            for width in [0.0, 1.0, 7.0, 12.5, 50.0, 120.0, 512.0] {
-                for lines in 0..=5 {
-                    for drive in [false, true] {
-                        assert_eq!(
-                            thumbnail_text_height(text, width, lines, 2.0, 14.0, drive, &mut glyph),
-                            legacy_thumbnail_height(
-                                text, width, lines, 2.0, 14.0, drive, &mut glyph
-                            )
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn thumbnail_glyph_memo_preserves_zero_and_unicode_widths_and_bounds() {
-        let mut memo = ThumbnailGlyphMemo::new();
-        for (c, expected) in [
-            ('a', 0.0),
-            ('Z', 13.5),
-            ('\u{ac00}', 22.0),
-            ('\u{1f680}', 19.5),
-        ] {
-            assert_eq!(memo.width(c, |_| expected), expected);
-            assert_eq!(memo.width(c, |_| panic!("already cached")), expected);
-        }
-        for code in 128..6000 {
-            if let Some(c) = char::from_u32(code) {
-                assert_eq!(memo.width(c, |_| code as f32), code as f32);
-            }
-        }
-        assert!(memo.unicode.len() <= 4096 - 128);
-        assert_eq!(memo.width('a', |_| panic!("already cached")), 0.0);
-    }
-
-    #[test]
-    fn direct_ascii_thumbnail_height_matches_existing_wrap() {
-        for text in [
-            "",
-            "abc",
-            "W W-WW.txt",
-            "\0\t",
-            "file-123456789.txt",
-            "\u{ac00}a\u{1f680}.txt",
-            "a\u{0301}b",
-        ] {
-            for width in [-1.0, 0.0, 3.0, 11.2, 32.0, 120.0, f32::NAN] {
-                for max in [0, 1, 2, 4] {
-                    for drive in [false, true] {
-                        let measure = |c: char| {
-                            if c == ' ' {
-                                0.0
-                            } else {
-                                1.0 + (c as u32 % 7) as f32 * 0.9
-                            }
-                        };
-                        let mut old = ThumbnailGlyphMemo::new();
-                        let mut new = ThumbnailGlyphMemo::new();
-                        let expected =
-                            thumbnail_text_height(text, width, max, 2.0, 14.0, drive, &mut |c| {
-                                old.width(c, measure)
-                            });
-                        assert_eq!(
-                            new.caption_height(text, width, max, 2.0, 14.0, drive, measure),
-                            expected
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "explicit same-font thumbnail ASCII wrapping A/B"]
-    fn direct_ascii_thumbnail_height_ab() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            ctx.fonts_mut(|fonts| {
-                let font = egui::FontId::proportional(13.0);
-                for mixed in [false,true] {
-                    let names: Vec<_> = (0..100_000usize).map(|i| if mixed && i%3==0 {format!("\u{ac00}\u{b098}\u{03a3}-{i:07}-\u{1f680}.png")} else {format!("file{i:07}.txt")}).collect();
-                    let mut samples = [Vec::new(),Vec::new()];
-                    for round in 0..5 {
-                        let mut expected = None;
-                        for mode in if round%2==0 {[0,1]} else {[1,0]} {
-                            let mut memo = ThumbnailGlyphMemo::new();
-                            let t = Instant::now();
-                            let heights: Vec<_> = names.iter().map(|s| if mode == 1 { memo.caption_height(s, 120.0, 4, 2.0, 14.0, false, |c| fonts.glyph_width(&font,c)) } else { thumbnail_text_height(s,120.0,4,2.0,14.0,false,&mut |c| memo.width(c,|c| fonts.glyph_width(&font,c))) }).collect();
-                            samples[mode].push(t.elapsed().as_secs_f64()*1000.0);
-                            if let Some(previous) = expected.take() { assert_eq!(heights,previous); } else { expected = Some(heights); }
-                        }
-                    }
-                    samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
-                    eprintln!("THUMB_ASCII_AB mixed={mixed} old_ms={:.3} new_ms={:.3} samples={samples:?}",samples[0][2],samples[1][2]);
-                }
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "explicit controlled thumbnail glyph-cache A/B using egui font widths"]
-    fn thumbnail_glyph_memo_ab() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            ctx.fonts_mut(|fonts| {
-                let font = egui::FontId::proportional(13.0);
-                for mixed in [false, true] {
-                    let names: Vec<_> = (0..100_000usize).map(|i| {
-                        if mixed && i % 3 == 0 {
-                            format!("\u{ac00}\u{b098}\u{03a3}-{i:07}-\u{1f680}.png")
-                        } else { format!("file{i:07}.txt") }
-                    }).collect();
-                    let mut results = [Vec::new(), Vec::new()];
-                    let mut samples = [Vec::new(), Vec::new()];
-                    for round in 0..5 {
-                        for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
-                            let mut old = HashMap::<char, f32>::new();
-                            let mut new = ThumbnailGlyphMemo::new();
-                            let t = Instant::now();
-                            let mut glyph = |c| {
-                                if mode == 1 { return new.width(c, |c| fonts.glyph_width(&font, c)); }
-                                if let Some(&w) = old.get(&c) { return w; }
-                                let w = fonts.glyph_width(&font, c);
-                                if old.len() < 4096 { old.insert(c, w); }
-                                w
-                            };
-                            let heights: Vec<_> = names.iter().map(|name| thumbnail_text_height(name, 120.0, 4, 2.0, 14.0, false, &mut glyph)).collect();
-                            samples[mode].push(t.elapsed().as_secs_f64() * 1000.0);
-                            results[mode] = heights;
-                        }
-                        assert_eq!(results[0], results[1]);
-                    }
-                    samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
-                    eprintln!("THUMB_GLYPH_AB mixed={mixed} count={} old_ms={:.3} new_ms={:.3} samples={samples:?}", names.len(), samples[0][2], samples[1][2]);
-                }
-            });
-        });
-    }
-
-    #[test]
-    #[ignore = "explicit thumbnail layout microbenchmark"]
-    fn batch560_thumbnail_layout_benchmark() {
-        let names: Vec<_> = (0..40_000)
-            .map(|i| {
-                format!(
-                    "file-{i:06}-{}{}.png",
-                    "\u{ac00}\u{b098}".repeat(i % 8),
-                    "example".repeat(i % 5)
-                )
-            })
-            .collect();
-        let mut old = Vec::new();
-        let mut new = Vec::new();
-        for round in 0..5 {
-            for optimized in [round % 2 == 0, round % 2 != 0] {
-                let started = Instant::now();
-                let mut sum = 0.0;
-                for name in &names {
-                    sum += if optimized {
-                        thumbnail_text_height(name, 120.0, 4, 2.0, 14.0, false, &mut glyph)
-                    } else {
-                        legacy_thumbnail_height(name, 120.0, 4, 2.0, 14.0, false, &mut glyph)
-                    };
-                }
-                std::hint::black_box(sum);
-                if optimized {
-                    new.push(started.elapsed().as_secs_f64() * 1000.0)
-                } else {
-                    old.push(started.elapsed().as_secs_f64() * 1000.0)
-                }
-            }
-        }
-        old.sort_by(f64::total_cmp);
-        new.sort_by(f64::total_cmp);
-        eprintln!(
-            "BATCH560_THUMB 40k legacy_ms={:.3} streaming_ms={:.3}",
-            old[2], new[2]
-        );
-    }
-
-    #[test]
-    fn thumbnail_height_follows_getthumbnailtextheight() {
-        // Line count × (line height + 2), up to 4 lines, plus 8 for a drive item.
-        assert_eq!(
-            thumbnail_text_height("ab", 35.0, 4, 2.0, 15.0, false, &mut glyph),
-            17.0
-        );
-        assert_eq!(
-            thumbnail_text_height("abcdefg", 35.0, 4, 2.0, 15.0, false, &mut glyph),
-            51.0
-        );
-        assert_eq!(
-            thumbnail_text_height("abcdefghijklmnop", 35.0, 4, 2.0, 15.0, false, &mut glyph),
-            68.0
-        );
-        assert_eq!(
-            thumbnail_text_height("ab", 35.0, 4, 2.0, 15.0, true, &mut glyph),
-            25.0
-        );
-    }
-
-    #[test]
-    fn captions_narrower_than_one_glyph_still_end() {
-        // The cell (8px) is narrower than a glyph (10px): previously the height calculation never terminated and the name appeared as blank lines.
-        assert_eq!(
-            thumbnail_text_height("abcdefg", 8.0, 4, 2.0, 15.0, false, &mut glyph),
-            68.0
-        );
-        assert_eq!(
-            thumbnail_lines("abcdefg", 8.0, 4, &mut glyph),
-            ["a", "b", "c", "d"]
-        );
-        // If there is no room to append "..." on the fourth line, only the fitting characters remain (previously that line was dropped).
-        assert_eq!(
-            thumbnail_lines("abcdefghij", 12.0, 4, &mut glyph),
-            ["a", "b", "c", "d"]
-        );
-    }
-}
+mod tests;

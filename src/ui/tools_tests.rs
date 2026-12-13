@@ -4937,6 +4937,38 @@ fn batch1512_removed_temp_commands_are_not_importable_or_executable() {
 }
 
 #[test]
+fn drive_properties_never_invoke_shell_for_previous_rows_while_loading() {
+    let (root, ctx, mut app) = fixture("drive-properties-loading", "en");
+    let path = root.join("left");
+    let pane = &mut app.panes[0];
+    pane.entries.push(Entry {
+        path: path.clone(),
+        name: "X:".into(),
+        is_dir: true,
+        size: 0,
+        modified: None,
+        hidden: false,
+        attributes: 0x10,
+        drive: true,
+    });
+    pane.cursor = pane.entries.len() - 1;
+    pane.selected.clear();
+    pane.loading = true;
+    app.active = 0;
+    VERBS.with(|v| v.borrow_mut().clear());
+    app.properties_command();
+    assert!(VERBS.with(|v| v.borrow().is_empty()));
+    app.panes[0].loading = false;
+    app.dispatch("properties", &ctx);
+    assert_eq!(
+        VERBS.with(|v| v.borrow().clone()),
+        vec![(path, "properties".into())]
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn drive_root_goes_up_to_this_pc_and_drive_items_rename_their_volume_label() {
     let (root, ctx, mut app) = fixture("drives-view", "en");
     let (left, right) = (root.join("left"), root.join("right"));
