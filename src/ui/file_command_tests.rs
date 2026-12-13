@@ -46,6 +46,64 @@ fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, App) {
     wait_listing(&mut app, &ctx);
     (root, ctx, app)
 }
+#[test]
+fn operation_targets_never_fall_back_to_cursor_when_explicit_marks_are_stale() {
+    let (root, _ctx, mut app) = fixture("stale-target-marks", "en");
+    let pane = &mut app.panes[0];
+    let a = pane
+        .entries
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    let b = pane
+        .entries
+        .iter()
+        .position(|e| e.name == "beta.txt")
+        .unwrap();
+    let parent = pane.entries.iter().position(Entry::is_parent).unwrap();
+    let stale = pane.entries.len() + 100;
+    pane.cursor = a;
+    pane.selected = [stale].into_iter().collect();
+    assert!(app.panes[0].targets().is_empty());
+    assert!(app.target_entries(0).is_empty());
+    assert!(app.displayed_target_entries(0).is_empty());
+    assert!(app.command_targets(0).is_empty());
+    // No delete or shred request can target the unrelated cursor row.
+    app.active = 0;
+    app.delete_items(false);
+    app.shred_items();
+    assert!(app.original_dialogs.is_empty());
+    assert!(app.delete_preparation.is_none());
+    assert!(app.job.is_none());
+    assert!(root.join("left/alpha.txt").exists());
+    app.panes[0].selected = [b, parent, stale].into_iter().collect();
+    let expected = vec![root.join("left/beta.txt")];
+    assert_eq!(app.panes[0].targets(), expected);
+    assert_eq!(
+        app.target_entries(0)
+            .into_iter()
+            .map(|e| e.path)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(app.command_targets(0), expected);
+    app.panes[0].loading = true;
+    assert!(app.panes[0].targets().is_empty());
+    assert!(app.target_entries(0).is_empty());
+    assert_eq!(
+        app.displayed_target_entries(0)
+            .into_iter()
+            .map(|e| e.path)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    app.panes[0].loading = false;
+    app.panes[0].selected.clear();
+    assert_eq!(app.command_targets(0), vec![root.join("left/alpha.txt")]);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn wait_listing(app: &mut App, ctx: &egui::Context) {
     let end = Instant::now() + Duration::from_secs(10);
     while app.panes.iter().any(|p| p.loading) {

@@ -98,20 +98,13 @@ impl App {
                 // both Ime::Commit and Text in one frame. Consume just one
                 // matching echo per commit; unrelated ordinary text (and
                 // the explicit clear character) still belongs to the list.
-                let mut echoes: Vec<&str> = ime
-                    .iter()
-                    .filter_map(|e| match e {
-                        egui::ImeEvent::Commit(text) if !text.is_empty() => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+                let mut echoes = super::ime_input::CommitEchoes::new(ime.iter());
                 input
                     .events
                     .iter()
                     .filter_map(|event| {
                         if let egui::Event::Text(text) = event {
-                            if let Some(i) = echoes.iter().position(|&echo| echo == text) {
-                                echoes.remove(i);
+                            if echoes.consume(text) {
                                 None
                             } else {
                                 Some(text.chars())

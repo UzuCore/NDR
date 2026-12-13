@@ -827,6 +827,37 @@ fn batch45084_f10_quick_find_ime_composition_and_clear_are_nonblocking() {
 }
 
 #[test]
+fn f10_commit_echo_preserves_independent_text_in_the_same_frame() {
+    let owned = owned_root("find-ime-text");
+    let mut form = new_form(&owned, &owned);
+    let folder = "a\u{d55c}b";
+    form.tree =
+        Tree::from_owned_lines(vec![(true, 0, "D:\\".into()), (false, 1, folder.into())]).unwrap();
+    form.drive = "D:\\".into();
+    form.focus(form.tree.root, 0);
+    let ime = |e| egui::Event::Ime(e);
+    form.apply_find_events(&[
+        egui::Event::Text("a".into()),
+        ime(egui::ImeEvent::Preedit("\u{314e}".into())),
+        ime(egui::ImeEvent::Commit("\u{d55c}".into())),
+        egui::Event::Text("\u{d55c}".into()),
+        egui::Event::Text("b".into()),
+    ]);
+    assert_eq!(form.find, folder);
+    assert!(form.find_ime_base.is_none());
+    assert!(form.selected_matches_find());
+    form.apply_find_events(&[
+        ime(egui::ImeEvent::Preedit("\u{3131}".into())),
+        egui::Event::Text("\u{3131}".into()),
+        ime(egui::ImeEvent::Disabled),
+    ]);
+    assert_eq!(form.find, folder);
+    assert!(form.find_ime_base.is_none());
+    drop(form);
+    fs::remove_dir_all(owned).unwrap();
+}
+
+#[test]
 fn f10_forced_manual_rescan_keeps_live_selection_and_scroll() {
     let owned = owned_root("forced-live-view");
     let drive = owned.join("drive");

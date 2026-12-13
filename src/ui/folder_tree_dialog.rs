@@ -4629,6 +4629,11 @@ impl FolderTreeForm {
     }
     fn apply_find_events(&mut self, events: &[egui::Event]) {
         let mut changed = false;
+        let mut echoes =
+            super::ime_input::CommitEchoes::new(events.iter().filter_map(|event| match event {
+                egui::Event::Ime(ime) => Some(ime),
+                _ => None,
+            }));
         let composing = self.find_ime_base.is_some()
             || events.iter().any(|e| {
                 matches!(
@@ -4638,7 +4643,9 @@ impl FolderTreeForm {
             });
         for event in events {
             match event {
-                egui::Event::Text(text) if !composing => {
+                egui::Event::Text(text)
+                    if !echoes.consume(text) && self.find_ime_base.is_none() =>
+                {
                     for c in text.chars().filter(|c| Self::find_char(*c)) {
                         self.find.push(c);
                         changed = true;

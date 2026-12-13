@@ -1,3 +1,4 @@
+use super::filename_metrics::GlyphMetricsKey;
 use super::thumbnail_layout::{
     ThumbnailGlyphMemo, ascii_width_table, should_prime_ascii, thumbnail_caption, thumbnail_lines,
     thumbnail_text_height,
@@ -321,32 +322,6 @@ pub(super) struct TileGeometry {
     pub content_height: f32,
 }
 
-/// The egui family name can stay identical when its underlying font data
-/// or locale fallback changes. Include the actual installed font identity
-/// and DPI, not just the family and nominal size.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct GlyphMetricsKey {
-    font: egui::FontId,
-    face: String,
-    installed: Option<String>,
-    style: u8,
-    scale_bits: u32,
-}
-
-pub(super) type FilenameWidthCache = ((u64, GlyphMetricsKey), f32);
-
-impl GlyphMetricsKey {
-    fn capture(app: &App, ui: &egui::Ui, font: &egui::FontId) -> Self {
-        Self {
-            font: font.clone(),
-            face: app.settings.text("ListFont", "Segoe UI"),
-            installed: app.list_font_name.clone(),
-            style: app.list_font_style,
-            scale_bits: ui.ctx().pixels_per_point().to_bits(),
-        }
-    }
-}
-
 #[derive(PartialEq)]
 pub(super) struct TileGeometryKey {
     revision: u64,
@@ -395,44 +370,6 @@ pub(super) fn has_own_icon(path: &Path) -> bool {
 }
 
 impl App {
-    /// A long Names or grouped Auto list used to lay out every filename on
-    /// every repaint just to determine its column width. The same listing and
-    /// font have identical widths regardless of pointer movement or scrolling.
-    /// Cache this expensive measurement for both views, but invalidate it
-    /// after sorting/refreshing and when the actual configured font changes.
-    pub(super) fn widest_pane_filename(
-        &self,
-        ui: &egui::Ui,
-        index: usize,
-        font: &egui::FontId,
-    ) -> f32 {
-        let pane = &self.panes[index];
-        let key = (
-            pane.thumb_content_revision,
-            GlyphMetricsKey::capture(self, ui, font),
-        );
-        let cache_id = egui::Id::new(("ndr-widest-pane-filename", index));
-        if let Some((_, width)) = ui
-            .data(|data| data.get_temp::<FilenameWidthCache>(cache_id))
-            .filter(|(cached, _)| cached == &key)
-        {
-            return width;
-        }
-        let width = ui.fonts_mut(|fonts| {
-            pane.entries
-                .iter()
-                .map(|entry| {
-                    fonts
-                        .layout_no_wrap(entry.name.clone(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                })
-                .fold(0.0f32, f32::max)
-        });
-        ui.data_mut(|data| data.insert_temp(cache_id, (key, width)));
-        width
-    }
-
     /// Icons: none when ShowIcons is off (original SetShowIcon 0x7dc648 stops the image thread); the extension icon is read once per extension (folders use "<DIR>").
     /// Is this a format whose shell icon differs per file: in the has_own_icon fixed list, or the result of asking HKCR once per extension (system.per_file_icon).
     pub(super) fn per_file_icon_type(&mut self, path: &Path) -> bool {
@@ -982,20 +919,11 @@ impl App {
             .clamp(32, 512) as f32;
         let tile_width = if thumbnails { thumb + 12.0 } else { 230.0 };
         // C# ResolveColumnCount: for the name list, if Left/RightColumnCount (1~19) use that count; if 0 (auto), divide by the widest name + 14 (+ icon 16) width.
-        let configured = self
-            .settings
-            .values
-            .get(if index == 0 {
-                "LeftColumnCount"
-            } else {
-                "RightColumnCount"
-            })
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let configured = self.configured_column_count(index);
         let columns = if thumbnails {
             (avail / tile_width).floor().max(1.0) as usize
-        } else if (1..=19).contains(&configured) {
-            configured as usize
+        } else if configured != 0 {
+            configured
         } else {
             let font = egui::TextStyle::Body.resolve(ui.style());
             let widest = self.widest_pane_filename(ui, index, &font);

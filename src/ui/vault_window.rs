@@ -466,10 +466,9 @@ impl App {
                     .is_some_and(|v| tree.vault_path == v.file && !tree.is_revoked())
             }) {
                 let directory = self.command_directory(pane);
-                return self
-                    .target_entries(pane)
-                    .into_iter()
-                    .map(|entry| directory.join(entry.name))
+                return self.panes[pane]
+                    .operation_entries()
+                    .map(|entry| directory.join(&entry.name))
                     .collect();
             }
         }

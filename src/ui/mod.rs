@@ -21,11 +21,13 @@ mod favorites_dialog;
 mod field_metrics;
 mod file_commands;
 mod file_operation;
+mod filename_metrics;
 mod folder_tree_dialog;
 mod form_widgets;
 mod ftp_pane;
 mod function_key_editor;
 mod grid;
+mod ime_input;
 mod job_scheduler;
 mod keyboard;
 mod list_export_dialog;
@@ -46,6 +48,7 @@ mod remote_sites;
 mod remote_tree;
 mod remote_window;
 mod rename_dialog;
+mod row_sampling;
 mod search_dialog;
 mod select_dialog;
 mod settings_window;
@@ -543,27 +546,28 @@ impl Pane {
             item_pressed: false,
         }
     }
+    /// Only callers that independently verified the displayed location may
+    /// use this while refreshing. Explicit marks must never silently fall
+    /// back to the cursor when every marked index is stale.
+    fn displayed_operation_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.selected
+            .is_empty()
+            .then_some(self.cursor)
+            .into_iter()
+            .chain(self.selected.iter().copied())
+            .filter_map(|i| self.entries.get(i))
+            .filter(|entry| !entry.drive && !entry.is_parent())
+    }
+    fn operation_entries(&self) -> impl Iterator<Item = &Entry> {
+        (!self.loading)
+            .then(|| self.displayed_operation_entries())
+            .into_iter()
+            .flatten()
+    }
     fn targets(&self) -> Vec<PathBuf> {
-        if self.loading {
-            return vec![];
-        }
-        if self.selected.is_empty() {
-            self.entries
-                .get(self.cursor)
-                .filter(|e| !e.drive && !e.is_parent())
-                .map(|e| vec![e.path.clone()])
-                .unwrap_or_default()
-        } else {
-            self.selected
-                .iter()
-                .filter_map(|i| {
-                    self.entries
-                        .get(*i)
-                        .filter(|e| !e.drive && !e.is_parent())
-                        .map(|e| e.path.clone())
-                })
-                .collect()
-        }
+        self.operation_entries()
+            .map(|entry| entry.path.clone())
+            .collect()
     }
     /// Number of drive entries at the end of the list (original kind 4).
     pub(super) fn drive_count(&self) -> usize {

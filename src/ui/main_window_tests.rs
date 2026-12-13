@@ -2342,29 +2342,74 @@ fn automatic_column_width_cache_reuses_measured_value_until_listing_changes() {
         .insert("LeftColumnCount".into(), serde_json::json!(0));
     run(&mut app);
     let first = ctx
-        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
+        .data(|d| d.get_temp::<super::filename_metrics::FilenameWidthCache>(key))
         .unwrap();
     run(&mut app);
     let second = ctx
-        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
+        .data(|d| d.get_temp::<super::filename_metrics::FilenameWidthCache>(key))
         .unwrap();
     assert_eq!(first, second, "same listing and font must reuse the width");
     app.list_font_name = Some("changed-fallback-identity".into());
     run(&mut app);
     let new_font = ctx
-        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
+        .data(|d| d.get_temp::<super::filename_metrics::FilenameWidthCache>(key))
         .unwrap();
     assert_eq!(first.0.0, new_font.0.0);
     assert_ne!(first.0.1, new_font.0.1);
     app.sort_pane(0);
     run(&mut app);
     let refreshed = ctx
-        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
+        .data(|d| d.get_temp::<super::filename_metrics::FilenameWidthCache>(key))
         .unwrap();
     assert_ne!(
         first.0.0, refreshed.0.0,
         "sorting invalidates measured widths"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bounded_auto_filename_cache_cannot_poison_exact_names_width() {
+    let (root, ctx, mut app) = fixture("bounded-filename-width");
+    let mut row = app.panes[0]
+        .entries
+        .iter()
+        .find(|e| !e.is_dir && !e.drive)
+        .unwrap()
+        .clone();
+    let rows: Vec<Entry> = (0..16_384)
+        .map(|i| {
+            row.name = if i == 0 {
+                "W".repeat(60)
+            } else if i == 10 {
+                "W".repeat(100)
+            } else {
+                format!("file{i:05}.txt")
+            };
+            row.clone()
+        })
+        .collect();
+    app.panes[0].entries = rows.into();
+    app.panes[0].thumb_content_revision = app.panes[0].thumb_content_revision.wrapping_add(1);
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let font = egui::FontId::proportional(14.0);
+            let capped = app.pane_filename_width_at_most(ui, 0, &font, 250.0);
+            assert_eq!(capped, 250.0);
+            let expected = ui.fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap("W".repeat(100), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            });
+            let full = app.widest_pane_filename(ui, 0, &font);
+            assert_eq!(full, expected);
+            assert!(full > 250.0);
+            assert_eq!(app.pane_filename_width_at_most(ui, 0, &font, 250.0), capped);
+            assert_eq!(app.widest_pane_filename(ui, 0, &font), expected);
+        });
+    });
+    drop(app);
     fs::remove_dir_all(root).unwrap();
 }
 

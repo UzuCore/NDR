@@ -358,24 +358,15 @@ impl App {
 
     /// C# ResolveAutoColumnCount.
     pub(super) fn auto_column_count(&self, ui: &egui::Ui, index: usize, width: f32) -> usize {
-        let configured = self
-            .settings
-            .values
-            .get(if index == 0 {
-                "LeftColumnCount"
-            } else {
-                "RightColumnCount"
-            })
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if (1..=19).contains(&configured) {
-            return configured as usize;
+        let configured = self.configured_column_count(index);
+        if configured != 0 {
+            return configured;
         }
         let font = egui::TextStyle::Body.resolve(ui.style());
         // Names and grouped Auto reuse the same measurement cache. Include
         // the configured font face/style as well as the list revision so a
         // font switch cannot accidentally retain widths from the old face.
-        let widest = self.widest_pane_filename(ui, index, &font);
+        let widest = self.pane_filename_width_at_most(ui, index, &font, 250.0);
         let mut item = widest.clamp(180.0, 250.0)
             + 14.0
             + if self.settings.flag("ShowIcons", true) {
@@ -389,17 +380,6 @@ impl App {
             }
         }
         ((width.max(1.0) / item.max(1.0)) as usize).clamp(1, 19)
-    }
-
-    /// C# ApplyAutoDetailColumns: (name width, per cell Some(width) or hidden). The skin theme uses the original FitVisibleFields.
-    fn auto_widths(
-        &self,
-        ui: &egui::Ui,
-        index: usize,
-        column_width: f32,
-        _headers: &[(DetailColumn, String, f32)],
-    ) -> (f32, [Option<f32>; 6]) {
-        return self.original_auto_fields(ui, index, column_width);
     }
 
     /// Width of one item used by original UpdateDisplayAuto (0x7e0688) to count columns: GetListHeaderWidth + GetAdjustedNameWidth
@@ -705,7 +685,6 @@ impl App {
         if self.panes[index].view.cells.len() != self.panes[index].entries.len() {
             self.compute_view(index);
         }
-        let headers = self.detail_columns(self.language == "ko");
         let width = ui.available_width();
         let column_width = (width / columns as f32).floor().max(1.0);
         // Row list per column (with group headers inserted, C# ApplyGroupView + GroupStyle).
@@ -842,7 +821,7 @@ impl App {
                         area.show_rows(ui, row_height, list.rows.len(), |ui, range| {
                             let row_width = ui.available_width().min(column_width).max(1.0);
                             let (name_width, widths) =
-                                self.auto_widths(ui, index, row_width, &headers);
+                                self.original_auto_fields(ui, index, row_width);
                             for (line, item) in list.rows.visible(range) {
                                 let row = match item {
                                     DetailRowRef::Header(label) => {
@@ -1234,9 +1213,8 @@ impl App {
             }
             first = first.min(last_first);
         }
-        let headers = self.detail_columns(self.language == "ko");
         let (name_width, widths) = if auto {
-            self.auto_widths(ui, index, column_width, &headers)
+            self.original_auto_fields(ui, index, column_width)
         } else if original.is_some() {
             self.original_names_fields(ui, index, width, column_width, rows)
         } else {

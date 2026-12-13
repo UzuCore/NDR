@@ -222,11 +222,7 @@ pub(super) fn ascii_width_table(mut measure: impl FnMut(char) -> f32) -> [f32; 1
 /// Inspect evenly spaced names rather than scanning the entire directory.
 pub(super) fn should_prime_ascii<T>(rows: &[T], name: impl Fn(&T) -> &str) -> bool {
     rows.len() >= 100_000
-        && (0..128).all(|i| {
-            let last = rows.len() - 1;
-            let row = i * (last / 127) + i * (last % 127) / 127;
-            name(&rows[row]).is_ascii()
-        })
+        && super::row_sampling::probe_indices(rows.len()).all(|row| name(&rows[row]).is_ascii())
 }
 
 #[cfg(test)]

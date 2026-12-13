@@ -128,25 +128,15 @@ impl App {
 
     /// Target items in display order (original FUN_00485bbc: marked items, otherwise the cursor item).
     pub(super) fn target_entries(&self, pane: usize) -> Vec<Entry> {
-        let p = &self.panes[pane];
-        if p.loading {
-            return vec![];
-        }
-        self.displayed_target_entries(pane)
+        self.panes[pane].operation_entries().cloned().collect()
     }
 
     /// Only for callers that have independently proved the displayed rows
     /// belong to the current location. Never use during actual navigation.
     pub(super) fn displayed_target_entries(&self, pane: usize) -> Vec<Entry> {
-        let p = &self.panes[pane];
-        ndr::parity::collect_items(p.entries.len(), &p.selected, Some(p.cursor))
-            .into_iter()
-            .filter_map(|i| {
-                p.entries
-                    .get(i)
-                    .filter(|e| !e.drive && !e.is_parent())
-                    .cloned()
-            })
+        self.panes[pane]
+            .displayed_operation_entries()
+            .cloned()
             .collect()
     }
 

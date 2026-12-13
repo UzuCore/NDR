@@ -654,7 +654,6 @@ impl RecordWriteBuffer {
 
     /// Caller owns the writer lock and positioned the file at offset.
     /// Each record still gets a fresh nonce and independent GCM context.
-
     fn put_at(
         &mut self,
         handle: &mut File,
