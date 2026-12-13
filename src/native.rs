@@ -1101,6 +1101,13 @@ pub fn shell_open(path: &Path, args: Option<&str>, verb: &str) -> Result<(), Str
     reject_nul(&path.to_string_lossy())?;
     reject_nul(verb)?;
     reject_nul(args.unwrap_or(""))?;
+    // Single-file, drive and folder-info properties need the same
+    // verified owner as the multi-file IContextMenu path.
+    let property_owner = if verb.eq_ignore_ascii_case("properties") {
+        Some(crate::shell_menu::owned_foreground()?)
+    } else {
+        None
+    };
     let filename = wide(path.as_os_str());
     let verb = wide(verb);
     let arguments = args.map(wide);
@@ -1113,6 +1120,12 @@ pub fn shell_open(path: &Path, args: Option<&str>, verb: &str) -> Result<(), Str
     info.lpParameters = arguments.as_ref().map_or(ptr::null(), |v| v.as_ptr());
     info.lpDirectory = directory.as_ref().map_or(ptr::null(), |v| v.as_ptr());
     info.nShow = SW_SHOWNORMAL;
+    if let Some(owner) = property_owner {
+        if crate::shell_menu::owned_foreground()? != owner {
+            return Err("The foreground owner changed while preparing properties".into());
+        }
+        info.hwnd = owner.0;
+    }
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         Err(std::io::Error::last_os_error().to_string())
     } else {

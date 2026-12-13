@@ -6940,19 +6940,37 @@ fn keydown_period_ctrl_tab_and_shift_drive_follow_the_original() {
 #[ignore]
 fn big_folder_frame_time() {
     let (root, ctx, mut app) = fixture("big-folder");
+    struct OwnedFixture(PathBuf);
+    impl Drop for OwnedFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _owned = OwnedFixture(root.clone());
+    let count = std::env::var("NDR_QA_LIST_COUNT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(20_000)
+        .clamp(20_000, 1_000_000);
     let big = root.join("big");
     fs::create_dir_all(&big).unwrap();
-    for i in 0..20000 {
-        fs::write(big.join(format!("file{i:05}.txt")), b"").unwrap();
+    let created = Instant::now();
+    for i in 0..count {
+        fs::write(big.join(format!("file{i:07}.txt")), b"").unwrap();
     }
+    eprintln!(
+        "LIST_FIXTURE count={count} create_ms={:.3}",
+        created.elapsed().as_secs_f64() * 1000.0
+    );
     let start = Instant::now();
     app.navigate(0, big.clone(), false);
     wait(&mut app, &ctx);
     eprintln!(
-        "listing 20k: {:.1} ms",
+        "listing {count}: {:.1} ms",
         start.elapsed().as_secs_f64() * 1000.0
     );
-    assert_eq!(app.panes[0].entries.len(), 20001);
+    assert_eq!(app.panes[0].entries.len(), count + 1);
+    assert!(app.panes[0].error.is_none());
     for command in [
         "sort:Size",
         "sort:Name",
@@ -7030,7 +7048,7 @@ fn big_folder_frame_time() {
         for frame in 0..30 {
             app.folder_rows.clear();
             if frame % 3 == 0 {
-                app.panes[0].cursor = (app.panes[0].cursor + 997) % 20001;
+                app.panes[0].cursor = (app.panes[0].cursor + 997) % (count + 1);
             }
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -7062,7 +7080,93 @@ fn big_folder_frame_time() {
             times[times.len() - 1]
         );
     }
-    let _ = fs::remove_dir_all(root);
+    // Verify a real search beyond the visible page in the large snapshot,
+    // not just a synthetic array or a successful listing count.
+    app.active = 0;
+    app.settings.set_text("LeftViewStyle", "Names");
+    app.settings.set_text("LeftGroupMode", "None");
+    app.settings.set_flag("AttachExtensionToName", true);
+    app.settings.set_flag("ShowIcons", false);
+    // Direct settings writes bypass the normal settings dialog's rebuild.
+    // Refresh cached display text before asserting the full filename.
+    app.compute_view(0);
+    app.panes[0].cursor = 0;
+    let wanted = format!("file{:07}.txt", count - 1);
+    let searched = Instant::now();
+    app.original_find(&wanted);
+    assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, wanted);
+    assert_eq!(
+        app.panes[0].view.cells.row(app.panes[0].cursor)[0].as_ref(),
+        wanted
+    );
+    eprintln!(
+        "LIST_FIND count={count} elapsed_ms={:.3}",
+        searched.elapsed().as_secs_f64() * 1000.0
+    );
+    fn visible(shape: &egui::Shape, clip: egui::Rect, name: &str) -> bool {
+        match shape {
+            egui::Shape::Vec(children) => children.iter().any(|s| visible(s, clip, name)),
+            egui::Shape::Text(t) => {
+                t.galley.text().contains(name)
+                    && clip.expand(1.0).contains_rect(t.visual_bounding_rect())
+            }
+            _ => false,
+        }
+    }
+    let mut found = false;
+    for _ in 0..3 {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1400.0, 850.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.columns(2, |columns| {
+                        app.pane_ui(&mut columns[0], 0, ctx);
+                        app.pane_ui(&mut columns[1], 1, ctx);
+                    });
+                });
+            },
+        );
+        let list = app.panes[0].list_rect.unwrap();
+        found |= output
+            .shapes
+            .iter()
+            .any(|s| visible(&s.shape, s.clip_rect.intersect(list), &wanted));
+    }
+    assert!(
+        found,
+        "large-list search result must be revealed in Names view: cursor={} page={:?} first_column={}",
+        app.panes[0].cursor, app.panes[0].page, app.panes[0].first_column
+    );
+    let replacement = big.join("zz-renamed-marker.txt");
+    fs::rename(big.join(&wanted), &replacement).unwrap();
+    app.refresh(0);
+    wait(&mut app, &ctx);
+    assert_eq!(app.panes[0].entries.len(), count + 1);
+    assert!(!app.panes[0].entries.iter().any(|e| e.name == wanted));
+    assert!(
+        app.panes[0]
+            .entries
+            .iter()
+            .any(|e| e.name == "zz-renamed-marker.txt")
+    );
+    fs::remove_file(replacement).unwrap();
+    app.refresh(0);
+    wait(&mut app, &ctx);
+    assert_eq!(app.panes[0].entries.len(), count);
+    app.navigate(0, root.join("left"), false);
+    wait(&mut app, &ctx);
+    assert_eq!(app.panes[0].view.cells.len(), app.panes[0].entries.len());
+    assert!(app.panes[0].view.cells.capacity() <= 1024);
+    assert!(app.panes[0].view.colors.capacity() <= 1024);
+    assert!(app.panes[0].view.rows.capacity() <= 1024);
+    eprintln!("LARGE_LIST_CONTRACT_PASS count={count} search_reveal_rename_delete_buffers");
+    drop(app);
 }
 
 /// Repeated refresh/filter/sort/navigation with real files, with a small

@@ -439,6 +439,34 @@ pub(super) fn thumbnail_text_height(
     lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
 }
 
+/// Exact font-derived ASCII widths use a direct table; uncommon Unicode
+/// keeps a bounded map. Wrapping and font selection remain unchanged.
+struct ThumbnailGlyphMemo {
+    ascii: [Option<f32>; 128],
+    unicode: HashMap<char, f32>,
+}
+impl ThumbnailGlyphMemo {
+    fn new() -> Self {
+        Self {
+            ascii: [None; 128],
+            unicode: HashMap::new(),
+        }
+    }
+    fn width(&mut self, c: char, measure: impl FnOnce(char) -> f32) -> f32 {
+        if c.is_ascii() {
+            *self.ascii[c as usize].get_or_insert_with(|| measure(c))
+        } else if let Some(&width) = self.unicode.get(&c) {
+            width
+        } else {
+            let width = measure(c);
+            if self.unicode.len() < 4096 - 128 {
+                self.unicode.insert(c, width);
+            }
+            width
+        }
+    }
+}
+
 impl App {
     /// A long Names or grouped Auto list used to lay out every filename on
     /// every repaint just to determine its column width. The same listing and
@@ -1111,17 +1139,8 @@ impl App {
                     let heights: Vec<f32> = ui.fonts_mut(|fonts| {
                         // Glyph widths are invariant within this font/layout
                         // pass. Bound the memo even for diverse Unicode names.
-                        let mut widths = HashMap::<char, f32>::new();
-                        let mut glyph = |c| {
-                            if let Some(&w) = widths.get(&c) {
-                                return w;
-                            }
-                            let w = fonts.glyph_width(&font, c);
-                            if widths.len() < 4096 {
-                                widths.insert(c, w);
-                            }
-                            w
-                        };
+                        let mut widths = ThumbnailGlyphMemo::new();
+                        let mut glyph = |c| widths.width(c, |c| fonts.glyph_width(&font, c));
                         (0..rows)
                             .map(|r| {
                                 let tallest = pane.entries
@@ -2934,6 +2953,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn thumbnail_glyph_memo_preserves_zero_and_unicode_widths_and_bounds() {
+        let mut memo = ThumbnailGlyphMemo::new();
+        for (c, expected) in [
+            ('a', 0.0),
+            ('Z', 13.5),
+            ('\u{ac00}', 22.0),
+            ('\u{1f680}', 19.5),
+        ] {
+            assert_eq!(memo.width(c, |_| expected), expected);
+            assert_eq!(memo.width(c, |_| panic!("already cached")), expected);
+        }
+        for code in 128..6000 {
+            if let Some(c) = char::from_u32(code) {
+                assert_eq!(memo.width(c, |_| code as f32), code as f32);
+            }
+        }
+        assert!(memo.unicode.len() <= 4096 - 128);
+        assert_eq!(memo.width('a', |_| panic!("already cached")), 0.0);
+    }
+
+    #[test]
+    #[ignore = "explicit controlled thumbnail glyph-cache A/B using egui font widths"]
+    fn thumbnail_glyph_memo_ab() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                let font = egui::FontId::proportional(13.0);
+                for mixed in [false, true] {
+                    let names: Vec<_> = (0..100_000usize).map(|i| {
+                        if mixed && i % 3 == 0 {
+                            format!("\u{ac00}\u{b098}\u{03a3}-{i:07}-\u{1f680}.png")
+                        } else { format!("file{i:07}.txt") }
+                    }).collect();
+                    let mut results = [Vec::new(), Vec::new()];
+                    let mut samples = [Vec::new(), Vec::new()];
+                    for round in 0..5 {
+                        for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                            let mut old = HashMap::<char, f32>::new();
+                            let mut new = ThumbnailGlyphMemo::new();
+                            let t = Instant::now();
+                            let mut glyph = |c| {
+                                if mode == 1 { return new.width(c, |c| fonts.glyph_width(&font, c)); }
+                                if let Some(&w) = old.get(&c) { return w; }
+                                let w = fonts.glyph_width(&font, c);
+                                if old.len() < 4096 { old.insert(c, w); }
+                                w
+                            };
+                            let heights: Vec<_> = names.iter().map(|name| thumbnail_text_height(name, 120.0, 4, 2.0, 14.0, false, &mut glyph)).collect();
+                            samples[mode].push(t.elapsed().as_secs_f64() * 1000.0);
+                            results[mode] = heights;
+                        }
+                        assert_eq!(results[0], results[1]);
+                    }
+                    samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+                    eprintln!("THUMB_GLYPH_AB mixed={mixed} count={} old_ms={:.3} new_ms={:.3} samples={samples:?}", names.len(), samples[0][2], samples[1][2]);
+                }
+            });
+        });
     }
 
     #[test]

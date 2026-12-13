@@ -100,7 +100,7 @@ fn validate_owner_identity(
     }
     Ok(())
 }
-fn owned_foreground() -> Result<HWND, String> {
+pub(crate) fn owned_foreground() -> Result<HWND, String> {
     let owner = unsafe { GetForegroundWindow() };
     if owner.is_invalid() {
         return Err("There is no foreground owner window".into());
@@ -425,11 +425,16 @@ pub fn show(paths: &[PathBuf]) -> Result<(), String> {
 
 /// Original miPropertiesClick -> FUN_00458da8: gets an IContextMenu for items in one folder and invokes the "properties" verb (multi-file properties window).
 pub fn properties(paths: &[PathBuf]) -> Result<(), String> {
-    let paths = prepare_paths(paths)?;
     let owner = owned_foreground()?;
+    let paths = prepare_paths(paths)?;
     let _apartment = Apartment::enter()?;
     let selection = ShellSelection::bind(owner, &paths)?;
     let _popup = selection.popup()?;
+    // A shell extension may pump messages while preparing its menu.
+    // Do not launch a property sheet for a superseded foreground window.
+    if owned_foreground()? != owner {
+        return Err("The foreground owner changed while preparing properties".into());
+    }
     let invoke = CMINVOKECOMMANDINFOEX {
         cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: 0x4000,
