@@ -45,78 +45,82 @@ fn wsl_checksum_attribute_and_shred_contract() {
         }
     }
     let _owned = Owned(owned.clone());
-    let file = owned.join("data.txt");
-    fs::write(&file, b"abc").unwrap();
-    assert_eq!(
-        tools::checksums(&file, &AtomicBool::new(false))
-            .unwrap()
-            .crc32,
-        "352441C2"
-    );
-    let when = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
-    let errors = tools::change_attributes_and_time(
-        &[file.clone()],
-        &AttributeChanges {
-            modified: Some(when),
-            ..Default::default()
-        },
-    );
-    assert!(errors.is_empty(), "{errors:?}");
-    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), when);
-    let run = |path: PathBuf| {
-        let (tx, rx) = mpsc::channel();
-        fsops::run(
-            Operation::Shred {
-                sources: vec![path],
-            },
-            tx,
-            Arc::new(AtomicBool::new(false)),
+    // Recreate the same path repeatedly: this exercises redirector name
+    // caches and the transition from a shared inode to a sole link.
+    for round in 0..16 {
+        let file = owned.join("data.txt");
+        fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            tools::checksums(&file, &AtomicBool::new(false))
+                .unwrap()
+                .crc32,
+            "352441C2"
         );
-        rx.into_iter().collect::<Vec<_>>()
-    };
-    let alias = owned.join("alias.txt");
-    // The WSL redirector does not implement CreateHardLinkW. Create
-    // the link inside the owned Linux directory, as the transfer test does.
-    let linux = format!(
-        "/tmp/{}/{}",
-        root.file_name().unwrap().to_str().unwrap(),
-        owned.file_name().unwrap().to_str().unwrap()
-    );
-    assert!(
-        std::process::Command::new("wsl")
-            .args([
-                "-d",
-                "Ubuntu",
-                "--",
-                "ln",
-                "--",
-                &format!("{linux}/data.txt"),
-                &format!("{linux}/alias.txt")
-            ])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let events = run(file.clone());
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
-        "{events:?}"
-    );
-    assert_eq!(fs::read(&file).unwrap(), b"abc");
-    assert_eq!(fs::read(&alias).unwrap(), b"abc");
-    fs::remove_file(alias).unwrap();
-    let events = run(file.clone());
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
-        "{events:?}"
-    );
-    assert!(!file.exists());
-    assert_eq!(fs::read_dir(&owned).unwrap().count(), 0);
-    println!("WSL_TOOLS_PASS checksum timestamp shared_link_refusal single_link_shred");
+        let when = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let errors = tools::change_attributes_and_time(
+            &[file.clone()],
+            &AttributeChanges {
+                modified: Some(when),
+                ..Default::default()
+            },
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), when);
+        let run = |path: PathBuf| {
+            let (tx, rx) = mpsc::channel();
+            fsops::run(
+                Operation::Shred {
+                    sources: vec![path],
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            );
+            rx.into_iter().collect::<Vec<_>>()
+        };
+        let alias = owned.join("alias.txt");
+        // The WSL redirector does not implement CreateHardLinkW. Create
+        // the link inside the owned Linux directory, as the transfer test does.
+        let linux = format!(
+            "/tmp/{}/{}",
+            root.file_name().unwrap().to_str().unwrap(),
+            owned.file_name().unwrap().to_str().unwrap()
+        );
+        assert!(
+            std::process::Command::new("wsl")
+                .args([
+                    "-d",
+                    "Ubuntu",
+                    "--",
+                    "ln",
+                    "--",
+                    &format!("{linux}/data.txt"),
+                    &format!("{linux}/alias.txt")
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let events = run(file.clone());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
+            "shared link round {round}: {events:?}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"abc");
+        assert_eq!(fs::read(&alias).unwrap(), b"abc");
+        fs::remove_file(alias).unwrap();
+        let events = run(file.clone());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
+            "single link round {round}: {events:?}"
+        );
+        assert!(!file.exists());
+        assert_eq!(fs::read_dir(&owned).unwrap().count(), 0);
+    }
+    println!("WSL_TOOLS_PASS checksum timestamp shared_link_refusal single_link_shred rounds=16");
 }
 
 #[cfg(windows)]

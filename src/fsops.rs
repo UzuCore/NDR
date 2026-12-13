@@ -4164,9 +4164,24 @@ impl Job {
                 self.bytes += count as u64;
                 self.progress(p);
             }
-            file.sync_all().map_err(|e| e.to_string())?;
-            file.set_len(0).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
+            file.sync_all()
+                .map_err(|e| format!("Shred overwrite flush: {e}"))?;
+            file.set_len(0)
+                .map_err(|e| format!("Shred truncate: {e}"))?;
+            file.sync_all()
+                .map_err(|e| format!("Shred truncate flush: {e}"))?;
+        }
+        // WSL's redirector can fail FileRenameInfo for a reopened
+        // handle even when all writes have succeeded. Never fall back
+        // to a fresh path lookup after overwriting. The already verified
+        // DELETE handle supports the same disposition used by WSL moves.
+        #[cfg(windows)]
+        if is_wsl_unc(p) {
+            finish_transfer_source(file, p, Ok(()))
+                .map_err(|e| format!("Shred WSL handle disposition: {e}"))?;
+            self.files += 1;
+            self.progress(p);
+            return Ok(());
         }
         let absolute = std::path::absolute(p).map_err(|e| e.to_string())?;
         let parent = absolute
@@ -4190,7 +4205,16 @@ impl Job {
             randomized.ok_or("Could not create a unique temporary name for the shredded file")?;
         #[cfg(windows)]
         {
-            rename_shredded_handle(&file, &randomized)?;
+            // If the provider rejects the rename, delete only the
+            // verified handle rather than reopening either pathname.
+            if let Err(rename) = rename_shredded_handle(&file, &randomized) {
+                finish_transfer_source(file, &absolute, Ok(())).map_err(|delete| {
+                    format!("Shred handle rename: {rename}; disposition: {delete}")
+                })?;
+                self.files += 1;
+                self.progress(p);
+                return Ok(());
+            }
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
@@ -4739,7 +4763,9 @@ fn rename_shredded_handle(file: &File, target: &Path) -> Result<(), String> {
         return Err(std::io::Error::from_raw_os_error(123).to_string());
     }
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let bytes = (offset + name.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
+    // Include a zero terminator in the initialized buffer while the
+    // FileNameLength field continues to exclude it.
+    let bytes = (offset + (name.len() + 1) * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
     let mut buffer = vec![0u64; bytes.div_ceil(8)];
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     // The zeroed union selects no-replace; keep the aligned allocation
