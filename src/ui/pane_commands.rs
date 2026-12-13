@@ -30,6 +30,77 @@ fn inverted_marks(entries: &[Entry], selected: &BTreeSet<usize>, folders: bool) 
     rows.into_iter().collect()
 }
 
+/// Reference implementation retained only for exact regression comparisons.
+#[cfg(test)]
+fn button_marks_reference(entries: &[Entry], selected: &mut BTreeSet<usize>, folders_too: bool) {
+    let files: Vec<usize> = (0..entries.len())
+        .filter(|&i| !entries[i].is_dir && !entries[i].drive)
+        .collect();
+    let folders: Vec<usize> = (0..entries.len())
+        .filter(|&i| entries[i].is_dir && !entries[i].drive && !entries[i].is_parent())
+        .collect();
+    let add = |selected: &mut BTreeSet<usize>, folders_too: bool| {
+        selected.extend(files.iter().copied());
+        if folders_too {
+            selected.extend(folders.iter().copied());
+        }
+    };
+    if selected.is_empty() {
+        return add(selected, folders_too);
+    }
+    let all_folders = folders.iter().all(|i| selected.contains(i));
+    let all_files = files.iter().all(|i| selected.contains(i));
+    if all_folders && all_files {
+        selected.clear();
+        add(selected, false);
+    } else {
+        add(selected, all_files);
+    }
+}
+
+/// A linear merge determines the toggle state and builds the next ordered
+/// mark set in bulk. Avoid per-row B-tree lookup or insertion.
+fn button_marks(entries: &[Entry], selected: &mut BTreeSet<usize>, folders_too: bool) {
+    let (include_folders, retain_old) = if selected.is_empty() {
+        (folders_too, false)
+    } else {
+        let mut marks = selected.iter().copied().peekable();
+        let (mut all_files, mut all_folders) = (true, true);
+        for (i, entry) in entries.iter().enumerate() {
+            let marked = marks.next_if_eq(&i).is_some();
+            if entry.drive || entry.is_parent() || marked {
+                continue;
+            }
+            if entry.is_dir {
+                all_folders = false;
+            } else {
+                all_files = false;
+            }
+            if !all_files && !all_folders {
+                break;
+            }
+        }
+        if all_files && all_folders {
+            (false, false)
+        } else {
+            (all_files, true)
+        }
+    };
+    let mut marks = selected.iter().copied().peekable();
+    let mut output = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let marked = marks.next_if_eq(&i).is_some();
+        let eligible = !entry.drive && (!entry.is_dir || (include_folders && !entry.is_parent()));
+        if eligible || (retain_old && marked) {
+            output.push(i);
+        }
+    }
+    if retain_old {
+        output.extend(marks);
+    }
+    *selected = output.into_iter().collect();
+}
+
 #[cfg(test)]
 mod invert_marks_tests {
     use super::*;
@@ -47,6 +118,43 @@ mod invert_marks_tests {
             })
             .collect()
     }
+    #[test]
+    fn bulk_select_button_matches_original_toggle_and_preserves_stale_marks() {
+        for count in [0, 1, 4, 10, 257, 4096] {
+            let entries = fixture(count);
+            let mut cases = vec![BTreeSet::new(), (0..count + 3).collect()];
+            for step in [2, 3, 7, 17] {
+                cases.push((0..count + 3).step_by(step).collect());
+            }
+            cases.push(
+                entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| (!e.is_dir && !e.drive).then_some(i))
+                    .collect(),
+            );
+            if count <= 10 {
+                for bits in 0..(1usize << (count + 2)) {
+                    cases.push((0..count + 2).filter(|&i| bits & (1 << i) != 0).collect());
+                }
+            }
+            for marks in cases {
+                for folders in [false, true] {
+                    let mut small = marks.clone();
+                    let mut large = marks.clone();
+                    for _ in 0..3 {
+                        button_marks_reference(&entries, &mut small, folders);
+                        button_marks(&entries, &mut large, folders);
+                        assert_eq!(
+                            large, small,
+                            "rows={count}, initial={marks:?}, folders={folders}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn previous(entries: &[Entry], mut marked: BTreeSet<usize>, folders: bool) -> BTreeSet<usize> {
         for (i, entry) in entries.iter().enumerate() {
             if entry.drive || (entry.is_dir && !folders) {
@@ -119,31 +227,7 @@ impl App {
     pub(super) fn original_button_select_all(&mut self, shift: bool) {
         let folders_too = self.settings.flag("SelectFolders", false) != shift;
         let pane = &mut self.panes[self.active];
-        let files: Vec<usize> = (0..pane.entries.len())
-            .filter(|&i| !pane.entries[i].is_dir && !pane.entries[i].drive)
-            .collect();
-        let folders: Vec<usize> = (0..pane.entries.len())
-            .filter(|&i| {
-                pane.entries[i].is_dir && !pane.entries[i].drive && !pane.entries[i].is_parent()
-            })
-            .collect();
-        let add = |pane: &mut Pane, folders_too: bool| {
-            pane.selected.extend(files.iter().copied());
-            if folders_too {
-                pane.selected.extend(folders.iter().copied());
-            }
-        };
-        if pane.selected.is_empty() {
-            return add(pane, folders_too);
-        }
-        let all_folders = folders.iter().all(|i| pane.selected.contains(i));
-        let all_files = files.iter().all(|i| pane.selected.contains(i));
-        if all_folders && all_files {
-            pane.selected.clear();
-            add(pane, false);
-        } else {
-            add(pane, all_files);
-        }
+        button_marks(&pane.entries, &mut pane.selected, folders_too);
     }
 
     /// Original miInvertSelectionClick (0x43163c, skin theme): flips files always and folders only when the setting (selectfolder) is on.

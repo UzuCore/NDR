@@ -421,14 +421,7 @@ fn fake_runner(program: &Path, args: &[String], _: &Path) -> Result<i32, String>
 }
 
 fn fixture(label: &str) -> (PathBuf, egui::Context, App) {
-    let root = std::env::temp_dir().join(format!(
-        "ndr-fileop-{}-{}-{label}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = super::test_support::owned_root("fileop", label);
     let (left, right) = (root.join("left"), root.join("right"));
     fs::create_dir_all(left.join("folder")).unwrap();
     fs::create_dir_all(right.join("folder")).unwrap();

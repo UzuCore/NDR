@@ -1,5 +1,6 @@
 //! Worker filesystem operations. Conflicts are answered through the event reply channel.
 use crate::compat::{self, DescriptionTransfer};
+pub(crate) use crate::operation_control::check_cancel;
 use crate::operation_diagnostic::OperationDiagnostic as Diag;
 use std::{
     fs,
@@ -4296,13 +4297,6 @@ pub(crate) fn visit_dir_with_metadata(
         }
     }
     Ok(())
-}
-pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) {
-        Err("Cancelled".into())
-    } else {
-        Ok(())
-    }
 }
 /// Keep ordinary source content stable against concurrent Windows writers.
 pub(crate) fn open_read(path: &Path) -> Result<File, String> {

@@ -23,6 +23,7 @@ pub mod markup;
 pub mod msgbox;
 pub mod names;
 pub mod native;
+mod operation_control;
 mod operation_diagnostic;
 pub mod parity;
 pub mod remote;

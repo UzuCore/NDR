@@ -24,14 +24,7 @@ fn capture_launch(path: &Path, parameters: &str, directory: &Path) -> Result<(),
 }
 
 fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, App) {
-    let root = std::env::temp_dir().join(format!(
-        "ndr-files-{}-{}-{label}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = super::test_support::owned_root("files", label);
     let left = root.join("left");
     let right = root.join("right");
     fs::create_dir_all(left.join("folder1")).unwrap();
@@ -282,7 +275,7 @@ fn archive_paste_waits_for_committed_local_destination() {
 #[test]
 fn removed_shortcut_paste_cannot_read_clipboard_or_create_links() {
     let (root, ctx, mut app) = fixture("removed-shortcut-paste", "en");
-    app.system.clipboard_files = || panic!("retired command read the clipboard");
+    app.clipboard_files_reader = || panic!("retired command read the clipboard");
     app.system.create_shortcut = |_, _| panic!("retired command created a link");
     app.dispatch("pasteShortcut", &ctx);
     assert!(app.completion_toasts.entries.is_empty());

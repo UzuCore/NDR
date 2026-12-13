@@ -123,14 +123,7 @@ fn picked(_: &str, _: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub(super) fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, App) {
-    let root = std::env::temp_dir().join(format!(
-        "ndr-tools-{}-{}-{label}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = super::test_support::owned_root("tools", label);
     let (left, right) = (root.join("left"), root.join("right"));
     fs::create_dir_all(left.join("folder1")).unwrap();
     fs::create_dir_all(&right).unwrap();
@@ -163,7 +156,6 @@ pub(super) fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, A
         connect_share: |_| 1223,
         shortcut_folder: || None,
         create_shortcut: |_, _| Ok(()),
-        clipboard_files: Vec::new,
         ready_drives: fake_drives,
         volume_label: fake_volume_label,
         set_volume_label: fake_set_volume_label,

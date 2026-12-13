@@ -18,6 +18,7 @@ mod disk_copy_dialog;
 mod drag_drop;
 mod empty_commands;
 mod favorites_dialog;
+mod field_metrics;
 mod file_commands;
 mod file_operation;
 mod folder_tree_dialog;
@@ -75,6 +76,8 @@ mod remote_tests;
 mod settings_tests;
 #[cfg(test)]
 mod shortcut_tests;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -309,7 +312,7 @@ struct Pane {
     descriptions: HashMap<String, String>,
     /// Column text/color/grouping rows drawn on screen (rebuilt in sort_pane).
     view: PaneView,
-    prepared_field_max: Option<(u64, panes::FieldMaxPlan, panes::FieldMax)>,
+    prepared_field_max: Option<(u64, field_metrics::FieldMaxPlan, field_metrics::FieldMax)>,
     local_snapshot: Option<panes::DisplayedSnapshot>,
     // Valid only for a completed, prepared ordinary local listing, even
     // when it exceeds the persistent listing-cache row budget.
@@ -356,7 +359,7 @@ struct Pane {
     thumb_rows: Option<(Arc<[f32]>, Arc<[f32]>, f32, f32, usize)>,
     /// Cached row heights and starts: immutable data can be shared across
     /// frames and keyboard navigation without allocating or copying arrays.
-    thumb_heights: Option<(u64, Arc<views::TileGeometry>)>,
+    thumb_heights: Option<(views::TileGeometryKey, Arc<views::TileGeometry>)>,
     /// Bumped whenever the sorted listing is replaced or reordered. This
     /// invalidates thumbnail measurement without hashing every file name on
     /// every animation frame.
@@ -1991,6 +1994,7 @@ impl App {
         self.language_pack.localized(key, korean, english)
     }
 
+    #[cfg(test)]
     fn tr<'a>(&self, ko: &'a str, en: &'a str) -> std::borrow::Cow<'a, str> {
         if (self.language == "ko" || self.language == "en")
             && self.language_pack.code == self.language

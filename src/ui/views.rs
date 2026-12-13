@@ -369,6 +369,45 @@ pub(super) struct TileGeometry {
     pub content_height: f32,
 }
 
+/// The egui family name can stay identical when its underlying font data
+/// or locale fallback changes. Include the actual installed font identity
+/// and DPI, not just the family and nominal size.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct GlyphMetricsKey {
+    font: egui::FontId,
+    face: String,
+    installed: Option<String>,
+    style: u8,
+    scale_bits: u32,
+}
+
+pub(super) type FilenameWidthCache = ((u64, GlyphMetricsKey), f32);
+
+impl GlyphMetricsKey {
+    fn capture(app: &App, ui: &egui::Ui, font: &egui::FontId) -> Self {
+        Self {
+            font: font.clone(),
+            face: app.settings.text("ListFont", "Segoe UI"),
+            installed: app.list_font_name.clone(),
+            style: app.list_font_style,
+            scale_bits: ui.ctx().pixels_per_point().to_bits(),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(super) struct TileGeometryKey {
+    revision: u64,
+    entries: usize,
+    columns: usize,
+    thumbnails: bool,
+    thumb_bits: u32,
+    line_bits: u32,
+    spacing_bits: u32,
+    glyphs: GlyphMetricsKey,
+    drives: usize,
+}
+
 impl TileGeometry {
     fn from_heights(heights: Vec<f32>, spacing_y: f32) -> Self {
         let mut tops = Vec::with_capacity(heights.len());
@@ -534,13 +573,11 @@ impl App {
         let pane = &self.panes[index];
         let key = (
             pane.thumb_content_revision,
-            font.clone(),
-            self.settings.text("ListFont", "Segoe UI"),
-            self.list_font_style,
+            GlyphMetricsKey::capture(self, ui, font),
         );
         let cache_id = egui::Id::new(("ndr-widest-pane-filename", index));
         if let Some((_, width)) = ui
-            .data(|data| data.get_temp::<((u64, egui::FontId, String, u8), f32)>(cache_id))
+            .data(|data| data.get_temp::<FilenameWidthCache>(cache_id))
             .filter(|(cached, _)| cached == &key)
         {
             return width;
@@ -1161,25 +1198,16 @@ impl App {
         // Both thumbnail and name-grid row coordinates are immutable until
         // a listing revision, font, grid size or spacing change. A cache hit
         // avoids reallocating the row heights AND the row positions.
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let pane = &self.panes[index];
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (
-                pane.thumb_content_revision,
-                entry_count,
-                columns,
-                rows,
-                thumbnails,
-                thumb.to_bits(),
-                line_height.to_bits(),
-                font.size.to_bits(),
-                spacing_y.to_bits(),
-                format!("{:?}", font.family),
-                pane.drive_infos.len(),
-            )
-                .hash(&mut hasher);
-            hasher.finish()
+        let key = TileGeometryKey {
+            revision: self.panes[index].thumb_content_revision,
+            entries: entry_count,
+            columns,
+            thumbnails,
+            thumb_bits: thumb.to_bits(),
+            line_bits: line_height.to_bits(),
+            spacing_bits: spacing_y.to_bits(),
+            glyphs: GlyphMetricsKey::capture(self, ui, &font),
+            drives: self.panes[index].drive_infos.len(),
         };
         let geometry = match &self.panes[index].thumb_heights {
             Some((cached_key, cached)) if *cached_key == key => Arc::clone(cached),

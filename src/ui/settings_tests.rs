@@ -27,14 +27,7 @@ fn save_pick(
 }
 
 fn fixture(label: &str, language: &str) -> (PathBuf, egui::Context, App) {
-    let root = std::env::temp_dir().join(format!(
-        "ndr-settings-{}-{}-{label}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = super::test_support::owned_root("settings", label);
     fs::create_dir_all(root.join("left")).unwrap();
     fs::create_dir_all(root.join("right")).unwrap();
     let ctx = egui::Context::default();

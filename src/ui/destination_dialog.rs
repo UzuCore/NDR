@@ -14,8 +14,7 @@ pub(super) enum DestinationPurpose {
     Move,
     /// Original miFTPGetClick (0x4412f8): FTP_GET + SELECTDEST.
     FtpGet,
-    /// Used when porting the extraction flow (ExtractArchiveAsync).
-    #[allow(dead_code)]
+    /// Archive extraction destination (ExtractArchiveAsync).
     Extract,
 }
 

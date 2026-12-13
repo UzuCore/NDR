@@ -25,8 +25,6 @@ pub(super) struct SystemHooks {
     /// Desktop destination for shortcut creation.
     pub shortcut_folder: fn() -> Option<PathBuf>,
     pub create_shortcut: fn(&Path, &Path) -> Result<(), String>,
-    /// C# _readClipboardFileDropList (CF_HDROP list). Tests do not touch the real clipboard.
-    pub clipboard_files: fn() -> Vec<PathBuf>,
     /// C# ListLocal("::drives::"): ready drive roots.
     pub ready_drives: fn() -> Vec<PathBuf>,
     /// Reading (GetVolumeInformationW) and changing the drive volume name (SetVolumeLabelW of original FUN_004351cc, failure = GetLastError).
@@ -127,12 +125,6 @@ fn refuse_volume_label(_: &Path, _: &str) -> Result<(), u32> {
     Err(5)
 }
 
-fn system_clipboard_files() -> Vec<PathBuf> {
-    native::read_clipboard_files()
-        .map(|(paths, _)| paths)
-        .unwrap_or_default()
-}
-
 /// C# connectNetworkShare: when a UNC path error is a credential failure (5, 65, 86, 1326), the connect window; otherwise that error number.
 pub(super) fn network_share_code(
     path: &str,
@@ -168,7 +160,6 @@ impl Default for SystemHooks {
             connect_share: native::connect_share_interactive,
             shortcut_folder: native::shortcut_target_folder,
             create_shortcut: native::create_original_shortcut,
-            clipboard_files: system_clipboard_files,
             #[cfg(not(test))]
             ready_drives: native::ready_drives,
             #[cfg(test)]

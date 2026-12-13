@@ -4,14 +4,7 @@ use super::*;
 use std::fs;
 
 fn fixture(label: &str) -> (PathBuf, egui::Context, App) {
-    let root = std::env::temp_dir().join(format!(
-        "ndr-main-{}-{}-{label}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = super::test_support::owned_root("main", label);
     let (left, right) = (root.join("left"), root.join("right"));
     fs::create_dir_all(left.join("folder")).unwrap();
     fs::create_dir_all(&right).unwrap();
@@ -550,6 +543,59 @@ fn preview_geometry_is_shared_between_frames() {
         &first,
         &app.panes[0].thumb_heights.as_ref().unwrap().1
     ));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preview_geometry_invalidates_on_installed_font_change_without_relisting() {
+    let (root, ctx, mut app) = fixture("preview-font-identity");
+    app.settings.set_text("LeftViewStyle", "Thumbnails");
+    // Model a replacement of the installed font or fallback with the same
+    // family, size and nominal line height.
+    app.list_font_name = Some("first-font-identity".into());
+    draw(&mut app, &ctx);
+    let first = app.panes[0].thumb_heights.as_ref().unwrap().1.clone();
+    let revision = app.panes[0].thumb_content_revision;
+    app.list_font_name = Some("second-font-identity".into());
+    draw(&mut app, &ctx);
+    assert_eq!(app.panes[0].thumb_content_revision, revision);
+    let second = app.panes[0].thumb_heights.as_ref().unwrap().1.clone();
+    assert!(!Arc::ptr_eq(&first, &second));
+    draw(&mut app, &ctx);
+    assert!(Arc::ptr_eq(
+        &second,
+        &app.panes[0].thumb_heights.as_ref().unwrap().1
+    ));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn drive_snapshot_invalidates_geometry_when_unnamed_volume_metadata_changes() {
+    let (root, ctx, mut app) = fixture("unnamed-drive-metadata");
+    // Synthetic drive rows only: do not open or modify these paths.
+    let x = PathBuf::from(r"X:\");
+    let y = PathBuf::from(r"Y:\");
+    let initial = vec![
+        (x.clone(), Some((String::new(), 3, Some((10, 20))))),
+        (y.clone(), None),
+    ];
+    assert!(app.apply_drive_snapshot(0, &initial));
+    let revision = app.panes[0].thumb_content_revision;
+    let changed_capacity = vec![
+        (x.clone(), Some((String::new(), 3, Some((5, 20))))),
+        (y.clone(), None),
+    ];
+    assert!(app.apply_drive_snapshot(0, &changed_capacity));
+    assert_eq!(app.panes[0].thumb_content_revision, revision);
+    // Equal metadata count and empty labels, but different drive captions.
+    let swapped = vec![(x, None), (y.clone(), Some((String::new(), 3, None)))];
+    assert!(app.apply_drive_snapshot(0, &swapped));
+    assert_ne!(app.panes[0].thumb_content_revision, revision);
+    assert_eq!(app.panes[0].drive_infos.len(), 1);
+    assert!(app.panes[0].drive_infos.contains_key(&y));
+    drop(app);
+    drop(ctx);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -2296,17 +2342,24 @@ fn automatic_column_width_cache_reuses_measured_value_until_listing_changes() {
         .insert("LeftColumnCount".into(), serde_json::json!(0));
     run(&mut app);
     let first = ctx
-        .data(|d| d.get_temp::<((u64, egui::FontId, String, u8), f32)>(key))
+        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
         .unwrap();
     run(&mut app);
     let second = ctx
-        .data(|d| d.get_temp::<((u64, egui::FontId, String, u8), f32)>(key))
+        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
         .unwrap();
     assert_eq!(first, second, "same listing and font must reuse the width");
+    app.list_font_name = Some("changed-fallback-identity".into());
+    run(&mut app);
+    let new_font = ctx
+        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
+        .unwrap();
+    assert_eq!(first.0.0, new_font.0.0);
+    assert_ne!(first.0.1, new_font.0.1);
     app.sort_pane(0);
     run(&mut app);
     let refreshed = ctx
-        .data(|d| d.get_temp::<((u64, egui::FontId, String, u8), f32)>(key))
+        .data(|d| d.get_temp::<super::views::FilenameWidthCache>(key))
         .unwrap();
     assert_ne!(
         first.0.0, refreshed.0.0,

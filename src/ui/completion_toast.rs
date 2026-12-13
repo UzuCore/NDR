@@ -64,12 +64,9 @@ fn alpha(elapsed: Duration) -> f32 {
 }
 
 impl App {
+    #[cfg(test)]
     pub(super) fn completion_notice(&mut self, ko: &str, en: &str, detail: impl Into<String>) {
         self.push_notice(ko, en, detail, NoticeKind::Success);
-    }
-
-    pub(super) fn warning_notice(&mut self, ko: &str, en: &str, detail: impl Into<String>) {
-        self.push_notice(ko, en, detail, NoticeKind::Warning);
     }
 
     pub(super) fn completion_notice_operation(&mut self, title: String, detail: impl Into<String>) {
@@ -84,6 +81,7 @@ impl App {
         self.push_operation_notice(title, detail, NoticeKind::Error);
     }
 
+    #[cfg(test)]
     fn push_notice(&mut self, ko: &str, en: &str, detail: impl Into<String>, kind: NoticeKind) {
         let title = self.tr(ko, en).into_owned();
         self.push_operation_notice(title, detail, kind);

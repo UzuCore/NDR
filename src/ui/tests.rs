@@ -2,14 +2,7 @@ use super::*;
 use std::fs;
 
 fn fixture(label: &str) -> (PathBuf, egui::Context, App) {
-    let root = std::env::temp_dir().join(format!(
-        "ndr-ui-{}-{}-{label}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = super::test_support::owned_root("ui", label);
     let left = root.join("left");
     let right = root.join("right");
     fs::create_dir_all(&left).unwrap();

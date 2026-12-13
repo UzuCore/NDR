@@ -1,5 +1,6 @@
 //! C# FolderComparisonService (comparison and difference copy) and the result texts of FolderComparisonWindow (state, kind, size, date; TSV/HTML save).
 use crate::listing::{compare_wide, wide};
+use crate::operation_control::check_cancel as cancelled;
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -193,14 +194,6 @@ impl CompareProgress {
             Self::Scanned { scanned, .. } => (scanned, Some(scanned)),
             Self::Comparing { completed, total } => (completed, Some(total)),
         }
-    }
-}
-
-fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) {
-        Err("Cancelled".into())
-    } else {
-        Ok(())
     }
 }
 

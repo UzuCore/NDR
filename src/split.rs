@@ -1,24 +1,20 @@
 //! File split and join of C# FileSystemService (SplitFile, WriteSplitMetadata, FindNumberedParts, HasContinuousNumberedParts,
 //! SuggestJoinedFileName, JoinOrderedFiles) and SplitFileWindow.TryParseSize / SelectDefaultSplitSize.
 use crate::names;
+use crate::operation_control::check_cancel as cancelled;
 use crate::operation_diagnostic::OperationDiagnostic as Diag;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
-const BUFFER: usize = 131_072;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
-fn cancelled(cancel: &AtomicBool) -> Result<(), String> {
-    if cancel.load(Ordering::Relaxed) {
-        Err("Cancelled".into())
-    } else {
-        Ok(())
-    }
-}
+const BUFFER: usize = 131_072;
 
 fn temporary_suffix() -> String {
     let nanos = std::time::SystemTime::now()
