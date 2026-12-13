@@ -5,13 +5,53 @@ pub(super) const HOMEPAGE_URL: &str = "https://github.com/UzuCore/NDR";
 
 const BACKGROUND_FIND_ROWS: usize = 16_384;
 
-/// A large local-list search borrows the immutable row snapshot. Only the
+enum ListFindScope {
+    Local(PathBuf),
+    Remote(
+        std::sync::Weak<Mutex<Box<dyn super::ftp_pane::PaneFs>>>,
+        String,
+    ),
+    Archive(PathBuf, String),
+}
+impl ListFindScope {
+    fn capture(pane: &Pane) -> Self {
+        if let Some(remote) = &pane.remote {
+            Self::Remote(Arc::downgrade(&remote.fs), remote.path.clone())
+        } else if let Some(archive) = &pane.archive {
+            Self::Archive(archive.file.clone(), archive.prefix.clone())
+        } else {
+            Self::Local(pane.path.clone())
+        }
+    }
+    fn current(&self, pane: &Pane) -> bool {
+        match self {
+            Self::Local(path) => {
+                pane.remote.is_none() && pane.archive.is_none() && &pane.path == path
+            }
+            Self::Remote(session, path) => pane
+                .remote
+                .as_ref()
+                .is_some_and(|r| session.as_ptr() == Arc::as_ptr(&r.fs) && &r.path == path),
+            Self::Archive(file, prefix) => {
+                pane.remote.is_none()
+                    && pane
+                        .archive
+                        .as_ref()
+                        .is_some_and(|a| &a.file == file && &a.prefix == prefix)
+            }
+        }
+    }
+}
+
+/// A large non-vault list search borrows the immutable row snapshot. Only the
 /// result index crosses back to the UI, and only for the same live snapshot.
 pub(super) struct PendingListFind {
     pane: usize,
     generation: u64,
     revision: u64,
     cursor: usize,
+    tab: usize,
+    scope: ListFindScope,
     rows: std::sync::Weak<Vec<Entry>>,
     text: String,
     typed_query: String,
@@ -30,8 +70,9 @@ impl PendingListFind {
         self.pane == app.active
             && !pane.loading
             && pane.vault.is_none()
-            && pane.remote.is_none()
-            && pane.archive.is_none()
+            && !pane.item_pressed
+            && pane.tab == self.tab
+            && self.scope.current(pane)
             && pane.generation == self.generation
             && pane.thumb_content_revision == self.revision
             && pane.cursor == self.cursor
@@ -377,16 +418,14 @@ impl App {
         self.find_in_active(text, false);
     }
     fn find_in_active(&mut self, text: &str, prefix: bool) {
-        self.pending_list_find = None;
+        self.cancel_list_find();
+        // This explicit command supersedes any earlier click on the list.
+        self.panes[self.active].item_pressed = false;
         let pane = &self.panes[self.active];
         if pane.loading || (!prefix && text.is_empty()) {
             return;
         }
-        if pane.entries.len() >= BACKGROUND_FIND_ROWS
-            && pane.vault.is_none()
-            && pane.remote.is_none()
-            && pane.archive.is_none()
-        {
+        if pane.entries.len() >= BACKGROUND_FIND_ROWS && pane.vault.is_none() {
             let rows = Arc::clone(&pane.entries.0);
             let generation = pane.generation;
             let revision = pane.thumb_content_revision;
@@ -397,41 +436,40 @@ impl App {
             let query = text.to_owned();
             let ctx = self.egui_ctx.clone();
             let (tx, rx) = mpsc::channel();
-            if thread::Builder::new()
-                .name("ndr-list-find".into())
-                .spawn(move || {
-                    let result = ndr::parity::find_in_list_by_cancel(
-                        &rows,
-                        |e| e.name.as_str(),
-                        Some(cursor),
-                        &query,
-                        prefix,
-                        &worker_cancel,
-                    );
-                    drop(rows);
-                    if !worker_cancel.load(Ordering::Relaxed) {
-                        let _ = tx.send(result);
-                        ctx.request_repaint();
-                    }
-                })
-                .is_ok()
-            {
-                self.pending_list_find = Some(PendingListFind {
-                    pane: self.active,
-                    generation,
-                    revision,
-                    cursor,
-                    rows: weak,
-                    text: text.to_owned(),
-                    typed_query: self.typed_search[self.active].query.clone(),
-                    cancel,
-                    result: rx,
-                    next: false,
-                });
-                self.egui_ctx
-                    .request_repaint_after(Duration::from_millis(16));
-                return;
-            }
+            let scope = ListFindScope::capture(pane);
+            let tab = pane.tab;
+            self.list_find_lane.submit(Box::new(move || {
+                let result = ndr::parity::find_in_list_by_cancel(
+                    &rows,
+                    |e| e.name.as_str(),
+                    Some(cursor),
+                    &query,
+                    prefix,
+                    &worker_cancel,
+                );
+                drop(rows);
+                if !worker_cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(result);
+                    ctx.request_repaint();
+                }
+            }));
+            self.pending_list_find = Some(PendingListFind {
+                pane: self.active,
+                generation,
+                revision,
+                cursor,
+                tab,
+                scope,
+                rows: weak,
+                text: text.to_owned(),
+                typed_query: self.typed_search[self.active].query.clone(),
+                cancel,
+                result: rx,
+                next: false,
+            });
+            self.egui_ctx
+                .request_repaint_after(Duration::from_millis(16));
+            return;
         }
         let pane = &mut self.panes[self.active];
         if let Some(index) = ndr::parity::find_in_list_by(
@@ -455,13 +493,17 @@ impl App {
             .is_some_and(|pending| pending.pane == index)
     }
 
+    pub(super) fn cancel_list_find(&mut self) {
+        self.pending_list_find = None;
+        self.list_find_lane.cancel_pending();
+    }
     pub(super) fn cancel_list_find_for(&mut self, index: usize) {
         if self
             .pending_list_find
             .as_ref()
             .is_some_and(|pending| pending.pane == index)
         {
-            self.pending_list_find = None;
+            self.cancel_list_find();
         }
     }
 
@@ -470,6 +512,15 @@ impl App {
             return;
         };
         if !pending.current(self) {
+            self.list_find_lane.cancel_pending();
+            return;
+        }
+        if self.keyboard_blocked(ctx)
+            || self.file_drag.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            self.pending_list_find = Some(pending);
+            ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
         let result = match pending.result.try_recv() {
@@ -2026,7 +2077,7 @@ impl App {
             self.pending_list_find.as_mut().unwrap().next = true;
             return;
         }
-        self.pending_list_find = None;
+        self.cancel_list_find();
         let query =
             ndr::parity::find_next_query(&self.typed_search[self.active].query, &self.last_find)
                 .map(|(text, prefix)| (text.to_owned(), prefix));

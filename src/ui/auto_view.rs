@@ -27,11 +27,67 @@ pub(super) struct AutoRowsCache {
     pub language: String,
     pub rows: Arc<[AutoColumn]>,
 }
+/// The exact original allocation rule, operating on group ends rather than
+/// scanning every row. A group larger than its target column stays intact.
+fn distribute_group_ends(
+    count: usize,
+    columns: usize,
+    ends: impl IntoIterator<Item = usize>,
+) -> Vec<std::ops::Range<usize>> {
+    let per_column = count.div_ceil(columns).max(1);
+    let mut result = vec![count..count; columns];
+    let mut column = 0;
+    let mut row = 0;
+    for end in ends {
+        if end == 0 {
+            continue;
+        }
+        if column < columns - 1
+            && !result[column].is_empty()
+            && result[column].len() + (end - row) > per_column
+        {
+            column += 1;
+        }
+        if result[column].is_empty() {
+            result[column] = row..end;
+        } else {
+            result[column].end = end;
+        }
+        row = end;
+    }
+    result
+}
+
 pub(super) struct AutoColumn {
     start: usize,
     rows: DetailRows,
 }
+fn scan_group_ranges(
+    entries: &[Entry],
+    columns: usize,
+    mode: &str,
+    category: &str,
+) -> Vec<std::ops::Range<usize>> {
+    let mut keys = ndr::listing::GroupKeyStream::new(mode, category);
+    let ends = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| keys.advance(e).1.then_some(i))
+        .chain(std::iter::once(entries.len()));
+    distribute_group_ends(entries.len(), columns, ends)
+}
+
 impl AutoColumn {
+    fn from_prepared(range: std::ops::Range<usize>, headers: &[(usize, &str)]) -> Self {
+        let start = range.start;
+        let mut rows = DetailRows::default();
+        rows.reset_headers(range.len(), true);
+        let first = headers.partition_point(|(i, _)| *i < start);
+        for &(i, label) in headers[first..].iter().take_while(|(i, _)| *i < range.end) {
+            rows.push_header_at(i - start, label.to_owned());
+        }
+        Self { start, rows }
+    }
     fn build(
         range: std::ops::Range<usize>,
         entries: &[Entry],
@@ -119,6 +175,132 @@ fn batch841_sparse_auto_columns_match_dense_reference() {
                 compare_auto_column(&column, &reference);
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn prepared_group_test_rows(n: usize) -> Vec<Entry> {
+    (0..n)
+        .map(|i| Entry {
+            path: PathBuf::from(format!("item-{i}")),
+            name: format!(
+                "item-{i:07}.{}",
+                ["txt", "TXT", "zip", "png", "log"][i / 137 % 5]
+            ),
+            is_dir: i < n / 10,
+            size: (i / 100 * 1024) as u64,
+            modified: None,
+            hidden: false,
+            attributes: 32,
+            drive: false,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn prepare_test_headers(entries: &[Entry], mode: &str, category: &str) -> DetailRows {
+    let mut headers = DetailRows::default();
+    headers.reset_headers(entries.len(), true);
+    let mut keys = ndr::listing::GroupKeyStream::new(mode, category);
+    for (i, e) in entries.iter().enumerate() {
+        let (key, changed) = keys.advance(e);
+        if changed {
+            headers.push_header_at(i, key.to_owned());
+        }
+    }
+    headers
+}
+
+#[test]
+fn prepared_auto_group_ranges_and_headers_match_scanning() {
+    for n in [0, 1, 4096] {
+        let entries = prepared_group_test_rows(n);
+        for mode in ["Extension", "Category", "Size", "Time"] {
+            let prepared = prepare_test_headers(&entries, mode, "Auto");
+            let headers: Vec<_> = prepared.prepared_headers(n).unwrap().collect();
+            for columns in [1, 2, 3, 7, 12] {
+                let expected = scan_group_ranges(&entries, columns, mode, "Auto");
+                let actual = distribute_group_ends(
+                    n,
+                    columns,
+                    headers
+                        .iter()
+                        .map(|(i, _)| *i)
+                        .skip(1)
+                        .chain(std::iter::once(n)),
+                );
+                assert_eq!(expected, actual);
+                for range in actual {
+                    compare_auto_column(
+                        &AutoColumn::from_prepared(range.clone(), &headers),
+                        &dense_auto_reference(range, &entries, mode, "Auto", true),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "controlled prepared group Auto layout A/B"]
+fn prepared_auto_group_layout_ab() {
+    let n = 100_000;
+    let entries = prepared_group_test_rows(n);
+    for mode in ["Extension", "Size", "Category", "Time"] {
+        let prepared = prepare_test_headers(&entries, mode, "Auto");
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..5 {
+            let mut old = None;
+            for method in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                let lists: Vec<_> = if method == 0 {
+                    scan_group_ranges(&entries, 7, mode, "Auto")
+                        .into_iter()
+                        .map(|r| AutoColumn::build(r, &entries, mode, "Auto", true, str::to_owned))
+                        .collect()
+                } else {
+                    let headers: Vec<_> = prepared.prepared_headers(n).unwrap().collect();
+                    distribute_group_ends(
+                        n,
+                        7,
+                        headers
+                            .iter()
+                            .map(|(i, _)| *i)
+                            .skip(1)
+                            .chain(std::iter::once(n)),
+                    )
+                    .into_iter()
+                    .map(|r| AutoColumn::from_prepared(r, &headers))
+                    .collect()
+                };
+                samples[method].push(t.elapsed().as_secs_f64() * 1000.0);
+                let order: Vec<_> = lists
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.start,
+                            c.rows
+                                .visible(0..c.rows.len())
+                                .map(|(_, r)| match r {
+                                    DetailRowRef::Header(s) => (None, s.to_owned()),
+                                    DetailRowRef::Item(i) => (Some(i), String::new()),
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                if let Some(expected) = old.take() {
+                    assert_eq!(order, expected)
+                } else {
+                    old = Some(order)
+                }
+            }
+        }
+        samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+        eprintln!(
+            "AUTO_PREPARED_AB mode={mode} count={n} old_ms={:.3} new_ms={:.3} samples={samples:?}",
+            samples[0][2], samples[1][2]
+        );
     }
 }
 
@@ -444,6 +626,40 @@ impl App {
             .map(|range| range.collect())
             .collect()
     }
+    fn prepared_auto_headers(
+        &self,
+        index: usize,
+        mode: &str,
+        category: &str,
+        show_names: bool,
+    ) -> Option<Vec<(usize, &str)>> {
+        let pane = &self.panes[index];
+        // Vault cells must stay uniquely owned and be wiped at logout.
+        // Details omit drive headers, unlike Auto, so retain the existing
+        // path when the special drive suffix is present.
+        if pane.vault.is_some()
+            || mode == "None"
+            || !show_names
+            || pane.drive_count() != 0
+            || pane.view.cells.len() != pane.entries.len()
+            || !pane
+                .view
+                .grouping
+                .as_ref()
+                .is_some_and(|(m, c, n)| m == mode && c == category && *n == show_names)
+        {
+            return None;
+        }
+        let headers: Vec<_> = pane
+            .view
+            .rows
+            .prepared_headers(pane.entries.len())?
+            .collect();
+        if !pane.entries.is_empty() && headers.first().map(|h| h.0) != Some(0) {
+            return None;
+        }
+        Some(headers)
+    }
     fn auto_distribution_ranges(
         &self,
         index: usize,
@@ -453,7 +669,7 @@ impl App {
         let count = pane.entries.len();
         let per_column = count.div_ceil(columns).max(1);
         let mut result = vec![count..count; columns];
-        let (mode, category, _) = self.display_grouping(index);
+        let (mode, category, show_names) = self.display_grouping(index);
         if mode == "None" {
             for (column, range) in result.iter_mut().enumerate() {
                 let start = column.saturating_mul(per_column).min(count);
@@ -461,30 +677,18 @@ impl App {
             }
             return result;
         }
-        let mut column = 0;
-        let mut row = 0;
-        let mut keys = ndr::listing::GroupKeyStream::new(&mode, &category);
-        for end in 0..=count {
-            if end < count && !keys.advance(&pane.entries[end]).1 {
-                continue;
-            }
-            if end == 0 {
-                continue;
-            }
-            if column < columns - 1
-                && !result[column].is_empty()
-                && result[column].len() + (end - row) > per_column
-            {
-                column += 1;
-            }
-            if result[column].is_empty() {
-                result[column] = row..end;
-            } else {
-                result[column].end = end;
-            }
-            row = end;
+        if let Some(headers) = self.prepared_auto_headers(index, &mode, &category, show_names) {
+            return distribute_group_ends(
+                count,
+                columns,
+                headers
+                    .iter()
+                    .map(|(i, _)| *i)
+                    .skip(1)
+                    .chain(std::iter::once(count)),
+            );
         }
-        result
+        scan_group_ranges(&pane.entries, columns, &mode, &category)
     }
 
     /// Multiple columns of the Auto view (C# RebuildAutoColumns: one separately scrolling ListBox per column, group headers per column when grouped). Returns (activate, open, command).
@@ -518,21 +722,38 @@ impl App {
             }) {
             Arc::clone(&cached.rows)
         } else {
-            let lists: Arc<[AutoColumn]> = self
-                .auto_distribution_ranges(index, columns)
+            let lists: Arc<[AutoColumn]> = if let Some(headers) =
+                self.prepared_auto_headers(index, &mode, &category, show_names)
+            {
+                distribute_group_ends(
+                    self.panes[index].entries.len(),
+                    columns,
+                    headers
+                        .iter()
+                        .map(|(i, _)| *i)
+                        .skip(1)
+                        .chain(std::iter::once(self.panes[index].entries.len())),
+                )
                 .into_iter()
-                .map(|rows| {
-                    AutoColumn::build(
-                        rows,
-                        &self.panes[index].entries,
-                        &mode,
-                        &category,
-                        show_names,
-                        |key| self.group_caption(key),
-                    )
-                })
+                .map(|range| AutoColumn::from_prepared(range, &headers))
                 .collect::<Vec<_>>()
-                .into();
+                .into()
+            } else {
+                self.auto_distribution_ranges(index, columns)
+                    .into_iter()
+                    .map(|rows| {
+                        AutoColumn::build(
+                            rows,
+                            &self.panes[index].entries,
+                            &mode,
+                            &category,
+                            show_names,
+                            |key| self.group_caption(key),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            };
             self.panes[index].auto_rows_cache = Some(AutoRowsCache {
                 revision,
                 columns,

@@ -2497,6 +2497,58 @@ fn network_tab_index(app: &App, index: usize, name: &str) -> usize {
 }
 
 #[test]
+fn large_remote_find_rejects_changed_session_and_directory() {
+    let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, ctx, mut app) = network_tab_fixture("remote-large-find");
+    app.ftp_connect(0, tab_site("first", "FTP"), "first-secret".into());
+    wait_tab_active(&mut app, &ctx, 0, "first");
+    app.panes[0].entries = (0..20_000usize)
+        .map(|i| {
+            let name = format!("item-{i:05}.txt");
+            Entry {
+                path: PathBuf::from(&name),
+                name,
+                is_dir: false,
+                size: 0,
+                modified: None,
+                hidden: false,
+                attributes: 32,
+                drive: false,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    app.panes[0].cursor = 0;
+    let finish = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.pending_list_find.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_list_find(&ctx);
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    app.original_find("item-19999");
+    assert!(app.pending_list_find.is_some());
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 19999);
+    app.original_find("item-00001");
+    app.panes[0].remote.as_mut().unwrap().path = "/changed".into();
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 19999);
+    app.original_find("item-00001");
+    app.panes[0].remote.as_mut().unwrap().fs = Arc::new(Mutex::new(Box::new(TabTestFs {
+        name: "replacement".into(),
+    })));
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 19999);
+    app.original_find("item-00001");
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 1);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn network_tabs_preserve_independent_sessions_local_tabs_and_history() {
     let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, ctx, mut app) = network_tab_fixture("network-tab-sessions");

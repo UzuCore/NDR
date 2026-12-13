@@ -1301,6 +1301,7 @@ pub struct App {
     audio_preview: audio_preview::Preview,
     last_find: String,
     pending_list_find: Option<commands::PendingListFind>,
+    list_find_lane: panes::ListingLane,
     started: Instant,
     frames: u64,
     clipboard: Option<(Vec<PathBuf>, bool)>,
@@ -1759,6 +1760,7 @@ impl App {
             audio_preview: Default::default(),
             last_find: String::new(),
             pending_list_find: None,
+            list_find_lane: Default::default(),
             started: Instant::now(),
             frames: 0,
             clipboard: None,
@@ -4703,7 +4705,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(heartbeat));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.pending_list_find = None;
+        self.cancel_list_find();
         for index in 0..2 {
             self.cancel_large_sort(index);
         }

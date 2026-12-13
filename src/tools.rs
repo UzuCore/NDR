@@ -1599,16 +1599,49 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
     pub(super) fn fixture() -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "ndr-tools-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        p
+        // Windows wall-clock timestamps can repeat across test threads.
+        // Atomically claim a fresh directory rather than reusing one that
+        // another test may remove while this test still needs it.
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        loop {
+            let p = std::env::temp_dir().join(format!(
+                "ndr-tools-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            match fs::create_dir(&p) {
+                Ok(()) => return p,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create owned tool fixture {}: {e}", p.display()),
+            }
+        }
+    }
+    #[test]
+    fn parallel_tool_fixtures_are_exclusively_owned() {
+        let barrier = std::sync::Barrier::new(16);
+        let paths = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        (0..16).map(|_| fixture()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let distinct = paths.iter().collect::<std::collections::HashSet<_>>().len();
+        for p in &paths {
+            fs::remove_dir(p).unwrap();
+        }
+        assert_eq!(distinct, 256);
     }
     #[test]
     fn checksums_match_known_vectors() {

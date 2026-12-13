@@ -7639,12 +7639,45 @@ fn background_list_find_reveals_only_current_snapshot_and_coalesces_next() {
     assert_eq!(app.panes[0].cursor, 17);
     assert_eq!(app.last_find, "item-00001");
     app.original_find("hit-19999");
+    app.panes[0].item_pressed = true;
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 17);
+    app.original_find("hit-19999");
+    app.system_box("NDR", "Pending decision", ndr::msgbox::MB_OK, |_, _, _| {});
+    app.poll_list_find(&ctx);
+    assert!(app.pending_list_find.is_some());
+    assert_eq!(app.panes[0].cursor, 17);
+    app.msgboxes.clear();
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 19999);
+    // Archive location changes invalidate a result even if the row vector
+    // has not been swapped yet. No archive password enters the worker.
+    app.panes[0].archive = Some(ArchiveLocation {
+        file: root.join("owned.zip"),
+        prefix: "a/".into(),
+        password: String::new(),
+    });
+    app.panes[0].cursor = 0;
+    app.original_find("hit-19999");
+    assert!(app.pending_list_find.is_some());
+    app.panes[0].archive.as_mut().unwrap().prefix = "b/".into();
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 0);
+    for i in 0..100 {
+        app.original_find(&format!("absent-{i}"));
+    }
+    app.original_find("hit-06000");
+    finish(&mut app);
+    assert_eq!(app.panes[0].cursor, 6000);
+    assert_eq!(app.last_find, "hit-06000");
+    app.panes[0].archive = None;
+    app.original_find("hit-19999");
     assert!(app.pending_list_find.is_some());
     app.refresh(0);
     assert!(app.pending_list_find.is_none());
     wait(&mut app, &ctx);
     assert!(app.panes[0].entries.len() < 20_000);
-    assert_eq!(app.last_find, "item-00001");
+    assert_eq!(app.last_find, "hit-06000");
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

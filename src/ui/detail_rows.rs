@@ -250,6 +250,25 @@ impl DetailRows {
             }
         }
     }
+    /// The prepared sparse group header positions, without walking every
+    /// file row. A caller must also validate its grouping and row revision.
+    pub(crate) fn prepared_headers(
+        &self,
+        count: usize,
+    ) -> Option<impl Iterator<Item = (usize, &str)>> {
+        let Self::Explicit(rows) = self else {
+            return None;
+        };
+        if rows.items != count {
+            return None;
+        }
+        Some(
+            rows.headers
+                .iter()
+                .enumerate()
+                .map(|(i, h)| (h.line - i, h.label.as_ref())),
+        )
+    }
     pub(crate) fn is_identity(&self, len: usize) -> bool {
         match self {
             Self::Identity(n) => *n == len,
