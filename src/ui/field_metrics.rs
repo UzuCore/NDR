@@ -86,8 +86,18 @@ pub(super) const FIELD_MEASURE_ROWS: usize = 16_384;
 fn measure_field_cells(
     entries: &[Entry],
     view: &PaneView,
+    measure: impl FnMut(&[&str]) -> Option<Vec<f32>>,
+    cancel: Option<&AtomicBool>,
+) -> Option<FieldMax> {
+    measure_field_cells_impl(entries, view, measure, cancel, true)
+}
+
+fn measure_field_cells_impl(
+    entries: &[Entry],
+    view: &PaneView,
     mut measure: impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
+    uniform: bool,
 ) -> Option<FieldMax> {
     let mut fm = FieldMax::default();
     // Bound temporary name pointers, distinct text tables and the width
@@ -97,6 +107,16 @@ fn measure_field_cells(
     let count = entries.len().min(view.cells.len());
     for offset in (0..count).step_by(FIELD_MEASURE_ROWS) {
         let end = (offset + FIELD_MEASURE_ROWS).min(count);
+        if uniform && let Some(cells) = view.cells.uniform_field_cells(offset..end) {
+            measure_uniform_field_block(
+                &entries[offset..end],
+                cells,
+                &mut measure,
+                cancel,
+                &mut fm,
+            )?;
+            continue;
+        }
         measure_field_block(
             &entries[offset..end],
             view.cells.range(offset..end),
@@ -113,6 +133,82 @@ fn measure_field_cells(
     }
     Some(fm)
 }
+/// Common directories contain thousands of files of the same extension,
+/// size and modified date. The compressed columns already prove equality;
+/// skip repeated per-row hash lookups and run cursor traversal. Preserve
+/// the exact original floating-point name and extension summation order.
+fn measure_uniform_field_block(
+    entries: &[Entry],
+    cells: super::cell_rows::UniformFieldCells<'_>,
+    measure: &mut impl FnMut(&[&str]) -> Option<Vec<f32>>,
+    cancel: Option<&AtomicBool>,
+    fm: &mut FieldMax,
+) -> Option<()> {
+    let mut texts = Vec::with_capacity(entries.len() + 4);
+    let mut files = 0;
+    let mut needs_size = false;
+    for (row, (entry, name)) in entries.iter().zip(cells.names).enumerate() {
+        if row % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        if entry.drive {
+            continue;
+        }
+        texts.push(name.as_ref());
+        if !entry.is_dir {
+            files += 1;
+            needs_size |= entry.size > 0;
+        }
+    }
+    let count = texts.len();
+    let [extension, size, date, description] = cells.metadata;
+    let date = if date.contains(ndr::listing::LIST_DATE_TIME_GAP) {
+        std::borrow::Cow::Owned(date.replace(ndr::listing::LIST_DATE_TIME_GAP, "  "))
+    } else {
+        std::borrow::Cow::Borrowed(date)
+    };
+    let mut fields = [None; 4];
+    for (slot, (needed, text)) in [
+        (files > 0, extension),
+        (needs_size, size),
+        (count > 0, date.as_ref()),
+        (count > 0, description),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if needed {
+            fields[slot] = Some(texts.len());
+            texts.push(text);
+        }
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
+    let widths = measure(&texts)?;
+    if widths.len() != texts.len() {
+        return None;
+    }
+    for &width in &widths[..count] {
+        fm.max[0] = fm.max[0].max(width);
+        fm.name_sum += width;
+        fm.items += 1;
+    }
+    for (field, slot) in [1, 3, 4, 6].into_iter().zip(fields) {
+        if let Some(slot) = slot {
+            let width = widths[slot];
+            fm.max[field] = fm.max[field].max(width);
+            if field == 1 && width > 0.0 {
+                for _ in 0..files {
+                    fm.ext_sum += width;
+                }
+                fm.ext_count += files;
+            }
+        }
+    }
+    Some(())
+}
+
 fn measure_field_block<'a>(
     entries: &[Entry],
     cells: impl Iterator<Item = super::cell_rows::CellRowRef<'a>>,
@@ -263,6 +359,146 @@ fn measure_field_block<'a>(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+fn field_test_fixture(count: usize, kind: &str) -> (Vec<Entry>, PaneView) {
+    let mut entries = Vec::with_capacity(count);
+    let mut view = PaneView::default();
+    view.cells.reset_for_build(count, true);
+    let mut writer = view.cells.writer();
+    let constant: [Arc<str>; 7] = [
+        Arc::from(""),
+        Arc::from("txt"),
+        Arc::from("File"),
+        Arc::from("1,024"),
+        Arc::from(format!(
+            "2026-12-13{}17:00",
+            ndr::listing::LIST_DATE_TIME_GAP
+        )),
+        Arc::from("A"),
+        Arc::from("note"),
+    ];
+    for i in 0..count {
+        let mut entry = Entry::parent_item(PathBuf::from(format!("file-{i:07}.txt")), None);
+        entry.name = format!("file-{i:07}.txt");
+        entry.drive = kind == "roles" && i % 97 == 0;
+        entry.is_dir = kind == "roles" && i % 13 == 0;
+        entry.size = if kind == "roles" && i % 9 == 0 {
+            0
+        } else {
+            1024
+        };
+        let mut row = constant.clone();
+        row[0] = Arc::from(entry.name.as_str());
+        if kind == "mixed" && i >= count / 2 {
+            row[1] = Arc::from(if i % 3 == 0 { "png" } else { "log" });
+            row[3] = Arc::from(format!("{}", i));
+        }
+        if kind == "unique" {
+            row[4] = Arc::from(format!(
+                "date-{i:07}{}time",
+                ndr::listing::LIST_DATE_TIME_GAP
+            ));
+        }
+        if kind == "unicode" {
+            row[0] = Arc::from(format!("\u{d55c}\u{ae00}-{i:07}.txt"));
+        }
+        if kind == "empty" {
+            for field in [1, 3, 4, 6] {
+                row[field] = Arc::from("");
+            }
+        }
+        entries.push(entry);
+        writer.push(row);
+    }
+    (entries, view)
+}
+
+#[test]
+fn uniform_compressed_field_blocks_match_general_path_and_cancellation() {
+    let count = FIELD_MEASURE_ROWS * 2 + 19;
+    for kind in ["uniform", "roles", "mixed", "unique", "unicode", "empty"] {
+        let (entries, view) = field_test_fixture(count, kind);
+        assert_eq!(
+            view.cells
+                .uniform_field_cells(0..FIELD_MEASURE_ROWS)
+                .is_some(),
+            // A later high-cardinality run converts the whole column to
+            // dense/indexed storage, so mixed inputs use the general path.
+            matches!(kind, "uniform" | "roles" | "unicode" | "empty"),
+            "{kind}"
+        );
+        let width = |texts: &[&str]| {
+            Some(
+                texts
+                    .iter()
+                    .map(|s| {
+                        s.chars()
+                            .fold(0.0f32, |acc, c| acc + (c as u32 % 19) as f32 * 0.17)
+                    })
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            measure_field_cells_impl(&entries, &view, width, None, true),
+            measure_field_cells_impl(&entries, &view, width, None, false),
+            "{kind}"
+        );
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0;
+        assert!(
+            measure_field_cells(
+                &entries,
+                &view,
+                |texts| {
+                    calls += 1;
+                    cancelled.store(true, Ordering::Relaxed);
+                    width(texts)
+                },
+                Some(&cancelled)
+            )
+            .is_none()
+        );
+        assert_eq!(calls, 1);
+        assert!(measure_field_cells(&entries, &view, |_| None, None).is_none());
+    }
+}
+
+#[test]
+#[ignore = "explicit actual GDI field metrics A/B"]
+fn uniform_field_metrics_actual_gdi_ab() {
+    for kind in ["uniform", "roles", "mixed", "unique", "unicode"] {
+        let (entries, view) = field_test_fixture(200_000, kind);
+        let measure = |texts: &[&str]| {
+            native::gdi_text_widths("Tahoma", 16, 0, texts)
+                .map(|widths| widths.into_iter().map(|w| w as f32).collect())
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        let mut reference = None;
+        for round in 0..7 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                let fm =
+                    measure_field_cells_impl(&entries, &view, measure, None, mode == 1).unwrap();
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                if round > 0 {
+                    times[mode].push(elapsed);
+                }
+                if let Some(old) = reference {
+                    assert_eq!(fm, old, "{kind}");
+                } else {
+                    reference = Some(fm);
+                }
+            }
+        }
+        times.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        let (old, new) = (times[0][3], times[1][3]);
+        println!(
+            "FIELD_UNIFORM_AB {kind} old_ms={old:.3} new_ms={new:.3} improvement_pct={:.2}",
+            100.0 * (old - new) / old
+        );
+    }
 }
 
 #[test]

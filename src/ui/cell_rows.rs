@@ -6,6 +6,12 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 pub(super) type CellRow = [Arc<str>; 7];
 pub(super) type CellRowRef<'a> = [&'a Arc<str>; 7];
+/// Proof that the four measured metadata columns are constant across a
+/// block. Name strings remain in their original dense row order.
+pub(super) struct UniformFieldCells<'a> {
+    pub names: &'a [Arc<str>],
+    pub metadata: [&'a str; 4],
+}
 const COMPRESS_ROWS: usize = 4096;
 const DENSE_CHECK_ROWS: usize = 64;
 // One byte per row, at most 256 distinct strings. Only select a
@@ -392,6 +398,29 @@ impl CellRows {
                 CellRange(CellRangeInner::Columns(ColumnRange::new(columns, rows)))
             }
         }
+    }
+    pub(super) fn uniform_field_cells(&self, rows: Range<usize>) -> Option<UniformFieldCells<'_>> {
+        if rows.is_empty() || rows.end > self.len() {
+            return None;
+        }
+        let Storage::Columns { columns, .. } = self.0.as_ref() else {
+            return None;
+        };
+        let Column::Dense(names) = &columns[0] else {
+            return None;
+        };
+        let uniform = |field: usize| -> Option<&str> {
+            let Column::Runs(runs) = &columns[field] else {
+                return None;
+            };
+            let run = &runs[runs.partition_point(|r| r.end <= rows.start)];
+            (run.end >= rows.end).then_some(run.text.as_ref())
+        };
+        let metadata = [uniform(1)?, uniform(3)?, uniform(4)?, uniform(6)?];
+        Some(UniformFieldCells {
+            names: &names[rows],
+            metadata,
+        })
     }
     pub(super) fn iter(
         &self,

@@ -66,79 +66,77 @@ impl App {
                 cursor_rect: egui::Rect::from_min_size(rect.min, egui::vec2(1.0, 16.0)),
             })
         });
-        let ime: Vec<egui::ImeEvent> = ctx.input(|input| {
-            input
+        if self.panes[pane].loading {
+            return false;
+        }
+        let (events, plain, back_pressed) = ctx.input(|input| {
+            let plain = !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command;
+            let events: Vec<_> = input
                 .events
                 .iter()
-                .filter_map(|e| {
-                    if let egui::Event::Ime(ev) = e {
-                        Some(ev.clone())
-                    } else {
-                        None
-                    }
+                .filter(|event| {
+                    matches!(event, egui::Event::Ime(_))
+                        || (plain && matches!(event, egui::Event::Text(_)))
                 })
-                .collect()
+                .cloned()
+                .collect();
+            (events, plain, input.key_pressed(egui::Key::Backspace))
         });
-        // Backspace during IME composition belongs to the IME. Its Preedit
-        // event already describes the edited text; applying WMChar Backspace
-        // as well removes a second character (or runs history navigation
-        // after an empty preedit). Keep independent ordinary text unchanged.
+        // A preedit or commit owns Backspace for this frame. Ordinary
+        // independent text must keep its original event order, not be
+        // replayed after all IME results.
         let composing = self.typed_search[pane].ime_base.is_some()
-            || ime.iter().any(|event| {
+            || events.iter().any(|event| {
                 matches!(
                     event,
-                    egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)
+                    egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))
                 )
             });
-        let ime_handled = !self.panes[pane].loading && self.original_ime_search(pane, &ime);
-        let (texts, back) = ctx.input(|input| {
-            let plain = !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command;
-            let texts: Vec<char> = if plain {
-                // Some native input paths deliver the committed string as
-                // both Ime::Commit and Text in one frame. Consume just one
-                // matching echo per commit; unrelated ordinary text (and
-                // the explicit clear character) still belongs to the list.
-                let mut echoes = super::ime_input::CommitEchoes::new(ime.iter());
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| {
-                        if let egui::Event::Text(text) = event {
-                            if echoes.consume(text) {
-                                None
-                            } else {
-                                Some(text.chars())
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .flatten()
-                    .collect()
-            } else {
-                vec![]
-            };
-            (
-                texts,
-                plain && (has_text || composing) && input.key_pressed(egui::Key::Backspace),
-            )
-        });
-        if self.panes[pane].loading || (texts.is_empty() && !back) {
-            return ime_handled;
+        let back = plain && (has_text || composing) && back_pressed;
+        if events.is_empty() && !back {
+            return false;
         }
+        let mut echoes = super::ime_input::CommitEchoes::new(events.iter().filter_map(|event| {
+            if let egui::Event::Ime(ime) = event {
+                Some(ime)
+            } else {
+                None
+            }
+        }));
         let caps = native::caps_lock_state();
-        let mut handled = back || ime_handled;
-        let keys = (back && !composing)
-            .then_some('\u{8}')
-            .into_iter()
-            .chain(texts);
-        for c in keys {
-            let empty = self.typed_search[pane].query.is_empty();
-            let Some(key) = original_search_key(c, caps, empty) else {
-                continue;
-            };
-            handled = true;
-            self.original_quick_search_step(pane, key);
+        let mut handled = back;
+        if back && !composing {
+            self.original_quick_search_step(pane, OriginalSearchKey::Back);
+        }
+        for (i, event) in events.iter().enumerate() {
+            match event {
+                egui::Event::Ime(ime) => {
+                    if matches!(ime, egui::ImeEvent::Disabled)
+                        && super::ime_input::commit_follows(&events[i + 1..])
+                    {
+                        continue;
+                    }
+                    handled |= self.original_ime_search_event(pane, ime);
+                }
+                egui::Event::Text(text) if !echoes.consume(text) => {
+                    for c in text.chars() {
+                        let empty = self.typed_search[pane].query.is_empty();
+                        let Some(key) = original_search_key(c, caps, empty) else {
+                            continue;
+                        };
+                        if self.typed_search[pane].ime_base.is_some()
+                            && key != OriginalSearchKey::Clear
+                        {
+                            // The native IME owns text during composition.
+                            // Only the explicit clear key cancels our buffer.
+                            continue;
+                        }
+                        handled = true;
+                        self.original_quick_search_step(pane, key);
+                    }
+                }
+                _ => {}
+            }
         }
         handled
     }
@@ -196,66 +194,46 @@ impl App {
     /// Original WMIMEComposition (0x7d584c): starting a composition appends the composing character to the search text, a changed composition replaces the last character,
     /// and an empty composition removes it. The result text (GCS_RESULTSTR) ends the composition. Each message runs QuickSearch(composing character).
     /// egui: Preedit = composing, Commit = result, Disabled (without result) = empty composition.
-    pub(super) fn original_ime_search(&mut self, pane: usize, events: &[egui::ImeEvent]) -> bool {
-        let mut handled = false;
-        for (i, event) in events.iter().enumerate() {
-            // Disabled immediately before a result belongs to that
-            // commit. A later, independent composition can still be
-            // cancelled in the same frame.
-            let next_commit = || {
-                events[i + 1..]
-                    .iter()
-                    .find(|e| matches!(e, egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)))
-                    .is_some_and(|e| matches!(e, egui::ImeEvent::Commit(_)))
-            };
-            let (composition, result) = match event {
-                egui::ImeEvent::Preedit(text) => (text.clone(), false),
-                egui::ImeEvent::Commit(text) => (text.clone(), true),
-                egui::ImeEvent::Disabled
-                    if !next_commit() && self.typed_search[pane].ime_base.is_some() =>
-                {
-                    (String::new(), true)
-                }
-                _ => continue,
-            };
-            let base = match self.typed_search[pane].ime_base.take() {
-                Some(base) => base,
-                None if composition.is_empty() => continue,
-                None => std::mem::take(&mut self.typed_search[pane].query),
-            };
-            let text = format!("{base}{composition}");
-            if !result {
-                self.typed_search[pane].ime_base = Some(base.clone());
+    fn original_ime_search_event(&mut self, pane: usize, event: &egui::ImeEvent) -> bool {
+        let (composition, result) = match event {
+            egui::ImeEvent::Preedit(text) => (text.as_str(), false),
+            egui::ImeEvent::Commit(text) => (text.as_str(), true),
+            egui::ImeEvent::Disabled if self.typed_search[pane].ime_base.is_some() => ("", true),
+            _ => return false,
+        };
+        let base = match self.typed_search[pane].ime_base.take() {
+            Some(base) => base,
+            None if composition.is_empty() => return false,
+            None => std::mem::take(&mut self.typed_search[pane].query),
+        };
+        let text = format!("{base}{composition}");
+        if !result {
+            self.typed_search[pane].ime_base = Some(base);
+            // An intermediate IME character may have no match. Keep the
+            // buffer and cursor until the composition is committed.
+            if let Some(row) = original_quick_search_by(
+                &self.panes[pane].entries,
+                |e| &e.name,
+                self.panes[pane].cursor,
+                &text,
+                true,
+            ) {
+                self.panes[pane].cursor = row;
+                self.panes[pane].reveal = true;
             }
-            handled = true;
-            let typed: String = composition
+            let cursor = self.panes[pane].cursor;
+            let search = &mut self.typed_search[pane];
+            search.query = text;
+            search.cursor = Some(cursor);
+        } else {
+            let typed = composition
                 .chars()
                 .last()
                 .map(String::from)
                 .unwrap_or_default();
-            if !result {
-                // Fixed: the original cleared the search text when an intermediate composition character (for example "바" while typing "방") found nothing, which broke Korean search.
-                // NDR keeps the text and the cursor during composition even without a match, and searches by the original rules when the result arrives.
-                let names = &self.panes[pane].entries;
-                if let Some(row) = original_quick_search_by(
-                    names,
-                    |e| &e.name,
-                    self.panes[pane].cursor,
-                    &text,
-                    true,
-                ) {
-                    self.panes[pane].cursor = row;
-                    self.panes[pane].reveal = true;
-                }
-                let cursor = self.panes[pane].cursor;
-                let search = &mut self.typed_search[pane];
-                search.query = text;
-                search.cursor = Some(cursor);
-                continue;
-            }
             self.original_search_text(pane, text, typed);
         }
-        handled
+        true
     }
 
     /// Original tbMainMenuAdvancedCustomDraw (0x430e74): when the current pane has search text, draws it at the right end of the menu bar (right - text width - 10)

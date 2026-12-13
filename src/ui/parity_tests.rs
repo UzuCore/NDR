@@ -1826,6 +1826,36 @@ fn list_ime_commit_echo_is_consumed_once_without_losing_unrelated_text() {
 }
 
 #[test]
+fn list_ime_and_ordinary_text_keep_frame_order_across_commit_and_cancel() {
+    let (root, ctx, mut app) = fixture("list-ime-order", "ko");
+    let name = "a\u{d55c}b.txt";
+    fs::write(root.join("left").join(name), b"x").unwrap();
+    app.refresh(0);
+    wait_listing(&mut app, &ctx);
+    app.panes[0].cursor = 0;
+    let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Text("a".into()),
+            ime(egui::ImeEvent::Preedit("\u{314e}".into())),
+            ime(egui::ImeEvent::Disabled),
+            ime(egui::ImeEvent::Commit("\u{d55c}".into())),
+            egui::Event::Text("\u{d55c}".into()),
+            egui::Event::Text("b".into()),
+            ime(egui::ImeEvent::Preedit("\u{3131}".into())),
+            ime(egui::ImeEvent::Disabled),
+        ],
+    );
+    assert_eq!(app.typed_search[0].query, "a\u{d55c}b");
+    assert!(app.typed_search[0].ime_base.is_none());
+    assert_eq!(cursor_name(&app), name);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn list_ime_backspace_and_empty_composition_do_not_restore_stale_search() {
     let (root, ctx, mut app) = fixture("list-ime-backspace", "ko");
     let ime = |e: egui::ImeEvent| egui::Event::Ime(e);

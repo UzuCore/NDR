@@ -1500,6 +1500,9 @@ pub fn search_advanced_with_progress(
         )?;
     }
     progress(scanned, found.len(), Path::new(""));
+    // The last progress callback can request cancellation too. Never
+    // publish a successful search after observing that request.
+    check_cancel(cancel)?;
     Ok(found)
 }
 /// Decode UTF-8/UTF-16 BOM or Korean ANSI inputs, then write one selected encoding.
@@ -2401,6 +2404,15 @@ mod optimized_search_tests {
             ..Default::default()
         };
         assert_eq!(search_advanced(&criteria, &cancel).unwrap().len(), 4);
+        assert!(
+            search_advanced_with_progress(&criteria, &cancel, &mut |_, _, path| {
+                if path.as_os_str().is_empty() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .is_err(),
+            "cancellation at the final progress publication must win"
+        );
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(search_advanced(&criteria, &cancel).is_err());
         fs::remove_dir_all(root).unwrap();

@@ -1024,16 +1024,18 @@ impl App {
         cancelled: bool,
         folder_auto_volume: bool,
     ) {
+        // Cancellation can arrive between the engine's final check and
+        // publication of its completed result. Keep the committed pane.
+        if cancelled {
+            self.status = search_text(
+                &self.language_pack,
+                "Status.Cancelled",
+                "Search canceled.",
+                "검색을 취소했습니다.",
+            );
+            return;
+        }
         let results = match outcome {
-            Err(_) if cancelled => {
-                self.status = search_text(
-                    &self.language_pack,
-                    "Status.Cancelled",
-                    "Search canceled.",
-                    "검색을 취소했습니다.",
-                );
-                return;
-            }
             Err(error) => {
                 // SearchProgressWindow.Run: MessageBox(error, "search", OK, Warning).
                 let title = self.language_pack.text("RES.SEARCH", "Search");

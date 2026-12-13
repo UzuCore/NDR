@@ -1,6 +1,21 @@
 //! Shared IME event arbitration for file-list and folder-tree quick search.
 use eframe::egui;
 
+/// Native input may disable composition immediately before publishing its
+/// result. A later preedit starts another composition, so do not skip a
+/// genuine cancellation merely because there is some commit in the frame.
+pub(super) fn commit_follows(events: &[egui::Event]) -> bool {
+    events
+        .iter()
+        .find(|event| {
+            matches!(
+                event,
+                egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))
+            )
+        })
+        .is_some_and(|event| matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_))))
+}
+
 /// A native commit may also arrive as an ordinary Text event in the same
 /// frame. Consume only one exact echo for each nonempty commit.
 pub(super) struct CommitEchoes<'a>(Vec<&'a str>);

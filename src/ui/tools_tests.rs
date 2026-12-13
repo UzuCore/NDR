@@ -188,6 +188,39 @@ fn wait_until(app: &mut App, ctx: &egui::Context, done: impl Fn(&App) -> bool) {
         thread::sleep(Duration::from_millis(5));
     }
 }
+#[test]
+fn cancelled_completed_search_does_not_replace_committed_pane() {
+    let (root, _ctx, mut app) = fixture("cancelled-search-result", "en");
+    let pane = &mut app.panes[0];
+    let row = pane
+        .entries
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    pane.cursor = row;
+    pane.selected.insert(row);
+    let paths: Vec<_> = pane.entries.iter().map(|e| e.path.clone()).collect();
+    let generation = pane.generation;
+    let history = pane.back.clone();
+    let result = pane.entries[row].clone();
+    app.search_done(0, root.join("right"), Ok(vec![result]), true, true);
+    let pane = &app.panes[0];
+    assert_eq!(pane.path, root.join("left"));
+    assert_eq!(pane.generation, generation);
+    assert_eq!(pane.back, history);
+    assert_eq!(pane.cursor, row);
+    assert!(pane.selected.contains(&row));
+    assert_eq!(
+        pane.entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>(),
+        paths
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn wait_job(app: &mut App, ctx: &egui::Context) {
     wait_until(app, ctx, |app| app.job.as_ref().is_none_or(|j| j.finished));
     wait_until(app, ctx, |app| app.panes.iter().all(|p| !p.loading));

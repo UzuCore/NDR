@@ -4641,7 +4641,7 @@ impl FolderTreeForm {
                     egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))
                 )
             });
-        for event in events {
+        for (event_index, event) in events.iter().enumerate() {
             match event {
                 egui::Event::Text(text)
                     if !echoes.consume(text) && self.find_ime_base.is_none() =>
@@ -4677,7 +4677,9 @@ impl FolderTreeForm {
                         .extend(text.chars().filter(|c| Self::find_char(*c)));
                     changed = true;
                 }
-                egui::Event::Ime(egui::ImeEvent::Disabled) => {
+                egui::Event::Ime(egui::ImeEvent::Disabled)
+                    if !super::ime_input::commit_follows(&events[event_index + 1..]) =>
+                {
                     if let Some(base) = self.find_ime_base.take() {
                         self.find = base;
                         changed = true;
