@@ -50,7 +50,9 @@ impl App {
             // Original MouseDown (0x7d63c8) clears the search text on every item click (even the same item).
             let pressed = std::mem::take(&mut self.panes[pane].item_pressed);
             let search = &mut self.typed_search[pane];
-            if !search.query.is_empty() && (pressed || search.cursor != Some(cursor)) {
+            if (!search.query.is_empty() || search.ime_base.is_some())
+                && (pressed || search.cursor != Some(cursor))
+            {
                 *search = TypedSearch::default();
             }
         }
@@ -77,6 +79,14 @@ impl App {
                 })
                 .collect()
         });
+        // Backspace during IME composition belongs to the IME. Its Preedit
+        // event already describes the edited text; applying WMChar Backspace
+        // as well removes a second character (or runs history navigation
+        // after an empty preedit). Keep independent ordinary text unchanged.
+        let composing = self.typed_search[pane].ime_base.is_some()
+            || ime
+                .iter()
+                .any(|event| matches!(event, egui::ImeEvent::Preedit(_)));
         let ime_handled = !self.panes[pane].loading && self.original_ime_search(pane, &ime);
         let (texts, back) = ctx.input(|input| {
             let plain = !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.command;
@@ -98,7 +108,7 @@ impl App {
             };
             (
                 texts,
-                plain && has_text && input.key_pressed(egui::Key::Backspace),
+                plain && (has_text || composing) && input.key_pressed(egui::Key::Backspace),
             )
         });
         if self.panes[pane].loading || (texts.is_empty() && !back) {
@@ -106,7 +116,10 @@ impl App {
         }
         let caps = native::caps_lock_state();
         let mut handled = back || ime_handled;
-        let keys = back.then_some('\u{8}').into_iter().chain(texts);
+        let keys = (back && !composing)
+            .then_some('\u{8}')
+            .into_iter()
+            .chain(texts);
         for c in keys {
             let empty = self.typed_search[pane].query.is_empty();
             let Some(key) = original_search_key(c, caps, empty) else {
@@ -142,6 +155,7 @@ impl App {
         let search = &mut self.typed_search[pane];
         search.query = text;
         search.cursor = Some(cursor);
+        search.ime_base = None;
     }
 
     /// Original QuickSearch (0x7d5f9c): searches from the current item with the search text; if not found and the typed character is shorter than the search text, searches

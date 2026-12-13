@@ -1787,6 +1787,81 @@ fn original_quick_search_follows_the_file_list_view() {
     assert!(app.typed_search[0].ime_base.is_none());
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn list_ime_backspace_and_empty_composition_do_not_restore_stale_search() {
+    let (root, ctx, mut app) = fixture("list-ime-backspace", "ko");
+    let ime = |e: egui::ImeEvent| egui::Event::Ime(e);
+    app.panes[0].cursor = 0;
+    type_text(&mut app, &ctx, "a");
+    let base_cursor = app.panes[0].cursor;
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![ime(egui::ImeEvent::Preedit("\u{ac00}".into()))],
+    );
+    assert_eq!(app.typed_search[0].query, "a\u{ac00}");
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![
+            key(egui::Key::Backspace),
+            ime(egui::ImeEvent::Preedit(String::new())),
+        ],
+    );
+    assert_eq!(
+        app.typed_search[0].query, "a",
+        "IME already erased its character"
+    );
+    assert_eq!(app.panes[0].cursor, base_cursor);
+    keyboard_frame(&mut app, &ctx, vec![ime(egui::ImeEvent::Disabled)]);
+    assert_eq!(app.typed_search[0].query, "a");
+    assert!(app.typed_search[0].ime_base.is_none());
+    keyboard_frame(&mut app, &ctx, vec![key(egui::Key::Backspace)]);
+    assert!(app.typed_search[0].query.is_empty());
+    assert_eq!(app.panes[0].cursor, 0);
+
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![ime(egui::ImeEvent::Preedit("\u{ac00}".into()))],
+    );
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![ime(egui::ImeEvent::Preedit(String::new()))],
+    );
+    assert!(app.typed_search[0].query.is_empty());
+    assert!(app.typed_search[0].ime_base.is_some());
+    keyboard_frame(&mut app, &ctx, vec![key(egui::Key::Backspace)]);
+    assert_eq!(app.panes[0].path, root.join("left"));
+    let clicked = index_of(&app, "beta.txt");
+    app.panes[0].cursor = clicked;
+    app.panes[0].item_pressed = true;
+    keyboard_frame(&mut app, &ctx, vec![ime(egui::ImeEvent::Disabled)]);
+    assert!(app.typed_search[0].ime_base.is_none());
+    assert_eq!(
+        app.panes[0].cursor, clicked,
+        "late IME cancellation must not move the clicked row"
+    );
+
+    type_text(&mut app, &ctx, "a");
+    keyboard_frame(
+        &mut app,
+        &ctx,
+        vec![ime(egui::ImeEvent::Preedit("\u{ac00}".into()))],
+    );
+    type_text(&mut app, &ctx, "!");
+    assert!(app.typed_search[0].query.is_empty());
+    assert!(app.typed_search[0].ime_base.is_none());
+    keyboard_frame(&mut app, &ctx, vec![ime(egui::ImeEvent::Disabled)]);
+    assert!(
+        app.typed_search[0].query.is_empty(),
+        "clear must not resurrect the IME base"
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// In the original main window the list always takes keys. Even when an egui button gets key focus (Tab or arrow focus movement), list keys keep working,
 /// and Space/Enter on a focused button do not become clicks.
 #[test]

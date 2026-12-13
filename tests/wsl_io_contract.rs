@@ -292,6 +292,152 @@ fn wsl_alias_and_nested_move_contract() {
     }
 }
 
+/// Exercise retained WSL replacement receipts at a substantially larger
+/// scale than the small alias contract, including obsolete target files.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires NDR_WSL_IO_FIXTURE, an NDR-owned Ubuntu WSL directory"]
+fn wsl_replacement_pin_scale_contract() {
+    use ndr::fsops::{self, Event, Operation};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    fn handles() -> u32 {
+        let mut count = 0;
+        assert_ne!(
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+            0
+        );
+        count
+    }
+    let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+    );
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ndr-wsl-io-qa-")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+        "ndr-wsl-io-owned-qa"
+    );
+    let id = format!(
+        "pin-scale-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let linux = root.join(&id);
+    let windows = std::env::temp_dir().join(format!("ndr-wsl-{id}"));
+    fs::create_dir(&linux).unwrap();
+    fs::create_dir(&windows).unwrap();
+    struct Owned(PathBuf);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _owned_windows = Owned(windows.clone());
+    let _owned_linux = Owned(linux.clone());
+    const COUNT: usize = 1024;
+    let relative = |i: usize| format!("group-{:02}/file-{i:04}.bin", i % 16);
+    let source = linux.join("tree");
+    fs::create_dir(&source).unwrap();
+    for n in 0..16 {
+        fs::create_dir(source.join(format!("group-{n:02}"))).unwrap();
+    }
+    for i in 0..COUNT {
+        fs::write(source.join(relative(i)), (i as u64).to_le_bytes()).unwrap();
+    }
+    for (from, to) in [(&linux, &windows), (&windows, &linux)] {
+        let source = from.join("tree");
+        let target = to.join("tree");
+        fs::create_dir(&target).unwrap();
+        for i in 0..COUNT {
+            fs::write(target.join(format!("old-{i:04}.bin")), b"old").unwrap();
+        }
+        let baseline = handles();
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let src = source.clone();
+        let dest = to.clone();
+        let worker = std::thread::spawn(move || {
+            fsops::run(
+                Operation::Copy {
+                    sources: vec![src],
+                    destination: dest,
+                    move_files: true,
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+        });
+        let mut peak = baseline;
+        let mut errors = Vec::new();
+        let mut replaced = false;
+        let mut finished = false;
+        loop {
+            peak = peak.max(handles());
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Event::Conflict { reply, .. }) => {
+                    replaced = true;
+                    reply.send(fsops::ConflictChoice::ReplaceFolder).unwrap();
+                }
+                Ok(
+                    Event::Error { message, .. }
+                    | Event::Fatal(message)
+                    | Event::Failure { message, .. },
+                ) => errors.push(message),
+                Ok(Event::Finished {
+                    cancelled: false, ..
+                }) => finished = true,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        let final_handles = handles();
+        assert!(
+            replaced && finished && errors.is_empty(),
+            "{source:?}: {errors:?}"
+        );
+        assert!(!source.exists());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 16);
+        for i in 0..COUNT {
+            assert_eq!(
+                fs::read(target.join(relative(i))).unwrap(),
+                (i as u64).to_le_bytes()
+            );
+        }
+        for n in 0..16 {
+            assert_eq!(
+                fs::read_dir(target.join(format!("group-{n:02}")))
+                    .unwrap()
+                    .count(),
+                COUNT / 16
+            );
+        }
+        assert!(
+            final_handles <= baseline + 16,
+            "retained handles: {baseline} -> {final_handles}"
+        );
+        println!(
+            "WSL_PIN_SCALE files={COUNT} ms={:.3} baseline_handles={baseline} sampled_peak_handles={peak} final_handles={final_handles} from={source:?}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 /// Opt-in fixture: created under the test-owned Ubuntu directory, never in a
 /// user's source tree. Verify Linux inode relation, bytes, mode and mtime.
 #[cfg(windows)]
