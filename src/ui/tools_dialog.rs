@@ -776,7 +776,7 @@ impl App {
     /// via ExecuteFile("rundll32.exe", "shell32.dll,OpenAs_RunDLL path").
     pub(super) fn open_with_command(&mut self) {
         let pane = &self.panes[self.active];
-        if pane.archive.is_some() || pane.remote.is_some() {
+        if pane.loading || pane.archive.is_some() || pane.remote.is_some() || pane.vault.is_some() {
             return;
         }
         let Some(entry) = pane
@@ -787,6 +787,10 @@ impl App {
             return;
         };
         let path = entry.path.clone();
+        if let Err(error) = native::validate_shell_path(&path) {
+            self.status = error;
+            return;
+        }
         let directory = path.parent().map(Path::to_path_buf).unwrap_or_default();
         if let Err(error) = (self.shell_runner)(
             Path::new("rundll32.exe"),

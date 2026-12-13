@@ -3,6 +3,125 @@
 #[cfg(windows)]
 #[test]
 #[ignore = "requires NDR_WSL_IO_FIXTURE, an NDR-owned Ubuntu WSL test directory"]
+fn wsl_checksum_attribute_and_shred_contract() {
+    use ndr::{
+        fsops::{self, Event, Operation},
+        tools::{self, AttributeChanges},
+    };
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::{Arc, atomic::AtomicBool, mpsc},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    let root = PathBuf::from(std::env::var_os("NDR_WSL_IO_FIXTURE").expect("fixture"));
+    assert_eq!(
+        root.parent(),
+        Some(Path::new(r"\\wsl.localhost\Ubuntu\tmp"))
+    );
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ndr-wsl-io-qa-")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".ndr-fixture-owner")).unwrap(),
+        "ndr-wsl-io-owned-qa"
+    );
+    let owned = root.join(format!(
+        "tools-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&owned).unwrap();
+    struct Owned(PathBuf);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _owned = Owned(owned.clone());
+    let file = owned.join("data.txt");
+    fs::write(&file, b"abc").unwrap();
+    assert_eq!(
+        tools::checksums(&file, &AtomicBool::new(false))
+            .unwrap()
+            .crc32,
+        "352441C2"
+    );
+    let when = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let errors = tools::change_attributes_and_time(
+        &[file.clone()],
+        &AttributeChanges {
+            modified: Some(when),
+            ..Default::default()
+        },
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), when);
+    let run = |path: PathBuf| {
+        let (tx, rx) = mpsc::channel();
+        fsops::run(
+            Operation::Shred {
+                sources: vec![path],
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        rx.into_iter().collect::<Vec<_>>()
+    };
+    let alias = owned.join("alias.txt");
+    // The WSL redirector does not implement CreateHardLinkW. Create
+    // the link inside the owned Linux directory, as the transfer test does.
+    let linux = format!(
+        "/tmp/{}/{}",
+        root.file_name().unwrap().to_str().unwrap(),
+        owned.file_name().unwrap().to_str().unwrap()
+    );
+    assert!(
+        std::process::Command::new("wsl")
+            .args([
+                "-d",
+                "Ubuntu",
+                "--",
+                "ln",
+                "--",
+                &format!("{linux}/data.txt"),
+                &format!("{linux}/alias.txt")
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let events = run(file.clone());
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
+        "{events:?}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"abc");
+    assert_eq!(fs::read(&alias).unwrap(), b"abc");
+    fs::remove_file(alias).unwrap();
+    let events = run(file.clone());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
+        "{events:?}"
+    );
+    assert!(!file.exists());
+    assert_eq!(fs::read_dir(&owned).unwrap().count(), 0);
+    println!("WSL_TOOLS_PASS checksum timestamp shared_link_refusal single_link_shred");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires NDR_WSL_IO_FIXTURE, an NDR-owned Ubuntu WSL test directory"]
 fn wsl_cross_boundary_file_contract() {
     use ndr::fsops::{self, Event, Operation};
     use std::{

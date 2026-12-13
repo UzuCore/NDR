@@ -200,6 +200,75 @@ fn primed_ascii_thumbnail_geometry_ab() {
 }
 
 #[test]
+fn capped_row_height_preserves_late_drive_and_all_geometry() {
+    for mask in 0..32u32 {
+        let row: Vec<_> = (0..5)
+            .map(|n| {
+                let drive = mask & (1 << n) != 0;
+                let h = ((n + 2) % 4 + 1) as f32 * 16.0 + if drive { 8.0 } else { 0.0 };
+                (drive, h)
+            })
+            .collect();
+        let mut expected = |e: &(bool, f32)| e.1;
+        let old = thumbnail_row_max(&row, None, |e| e.0, &mut expected);
+        assert_eq!(
+            thumbnail_row_max(&row, Some(64.0), |e| e.0, &mut expected),
+            old
+        );
+    }
+    let row = [(false, 64.0), (false, 16.0), (true, 72.0)];
+    let mut measured = Vec::new();
+    let result = thumbnail_row_max(&row, Some(64.0), |e| e.0, &mut |e| {
+        measured.push(e.1);
+        e.1
+    });
+    assert_eq!(result, 72.0);
+    assert_eq!(measured, [64.0, 72.0]);
+}
+
+#[test]
+#[ignore = "controlled A/B of exact thumbnail row maxima with actual font widths"]
+fn capped_thumbnail_rows_actual_font_ab() {
+    let ctx = egui::Context::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        ctx.fonts_mut(|fonts| {
+            let font = egui::FontId::proportional(13.0);
+            for (kind, width) in [("short",120.0),("long",120.0),("long",32.0),("mixed",120.0),("unicode",120.0)] {
+                let rows: Vec<_> = (0..200_000usize).map(|i| {
+                    let drive = i % 4093 == 0;
+                    let name = if drive { format!("Drive volume {} {}", "W".repeat(120), i) } else { match kind {
+                        "long" => format!("{}_file_{i:07}.txt", "abcdefGHIJK_".repeat(8)),
+                        "unicode" => format!("{}-{i:07}.png", "\u{ac00}\u{b098}\u{03a3}\u{1f680}".repeat(20)),
+                        "mixed" if i % 3 == 0 => format!("{}-{i:07}.png", "\u{ac00}\u{b098}\u{1f680}".repeat(20)),
+                        _ => format!("file{i:07}.txt"),
+                    }};
+                    (name, drive)
+                }).collect();
+                let mut samples = [Vec::new(),Vec::new()];
+                let mut gated = false;
+                for round in 0..7 {
+                    let mut expected = None;
+                    for mode in if round % 2 == 0 { [0,1] } else { [1,0] } {
+                        let mut memo = ThumbnailGlyphMemo::new();
+                        let start = Instant::now();
+                        let table = should_prime_ascii(&rows, |e| e.0.as_str()).then(|| ascii_width_table(|c| fonts.glyph_width(&font,c)));
+                        let mut measure = |e: &(String,bool)| memo.caption_height_with_table(table.as_ref(), &e.0, width,4,2.0,14.0,e.1,|c| fonts.glyph_width(&font,c));
+                        let cap = (mode == 1 && should_short_circuit_rows(&rows,5,64.0,|e| e.1,&mut measure)).then_some(64.0);
+                        if mode == 1 { gated = cap.is_some(); }
+                        let heights: Vec<_> = rows.chunks(5).map(|row| thumbnail_row_max(row,cap,|e|e.1,&mut measure)).collect();
+                        if round > 0 { samples[mode].push(start.elapsed().as_secs_f64()*1000.0); }
+                        if let Some(ref old) = expected { assert_eq!(old,&heights); } else { expected = Some(heights); }
+                    }
+                }
+                samples.iter_mut().for_each(|s|s.sort_by(f64::total_cmp));
+                let (a,b) = (samples[0][3],samples[1][3]);
+                println!("THUMB_CAPPED_AB kind={kind} width={width} gated={gated} old_ms={a:.3} new_ms={b:.3} improvement_pct={:.2}",100.0*(a-b)/a);
+            }
+        });
+    });
+}
+
+#[test]
 fn direct_ascii_thumbnail_height_matches_existing_wrap() {
     for text in [
         "",

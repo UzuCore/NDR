@@ -802,10 +802,7 @@ pub fn unprotect_secret(text: &str) -> Result<String, String> {
 pub fn shell_open(path: &Path, args: Option<&str>, verb: &str) -> Result<(), String> {
     // The legacy shell may resolve a different DOS alias even if the
     // caller supplied a verbatim name. Never invoke it on that alias.
-    if crate::fsops::delete_requires_literal_path(path) {
-        return Err(win32_message(123));
-    }
-    reject_nul(&path.to_string_lossy())?;
+    validate_shell_path(path)?;
     reject_nul(verb)?;
     reject_nul(args.unwrap_or(""))?;
     // Single-file, drive and folder-info properties need the same
@@ -925,9 +922,7 @@ fn photos_view_uri(path: &Path) -> Option<String> {
 /// Photos association; every other default application retains the file verb.
 /// https://learn.microsoft.com/windows/apps/develop/launch/launch-default-app#photos-app-uri-scheme
 pub fn open_default_file(path: &Path) -> Result<(), String> {
-    if crate::fsops::delete_requires_literal_path(path) {
-        return Err(win32_message(123));
-    }
+    validate_shell_path(path)?;
     let extension = path.extension().and_then(OsStr::to_str);
     if let Some(extension) = extension.filter(|e| !e.is_empty() && !e.contains('\0')) {
         let association = format!(".{extension}");
@@ -1011,7 +1006,8 @@ mod photos_open_tests {
 /// (default verb), fMask SEE_MASK_UNICODE (0x4000; with the wait flag also SEE_MASK_NOCLOSEPROCESS and a message loop until the process ends).
 /// Without SEE_MASK_FLAG_NO_UI, the shell reports failures itself.
 pub fn shell_execute(path: &Path, parameters: &str, directory: &Path) -> Result<(), String> {
-    reject_nul(&path.to_string_lossy())?;
+    validate_shell_path(path)?;
+    validate_shell_path(directory)?;
     reject_nul(parameters)?;
     let filename = wide(path.as_os_str());
     let parameters = wide(parameters);
@@ -1029,6 +1025,19 @@ pub fn shell_execute(path: &Path, parameters: &str, directory: &Path) -> Result<
     } else {
         Ok(())
     }
+}
+
+/// A shell adapter may normalize a reserved or trailing-dot/space name.
+/// Apply the same guard to executable paths, working directories and
+/// selected-file arguments before they leave NDR's exact I/O routes.
+pub fn validate_shell_path(path: &Path) -> Result<(), String> {
+    if crate::fsops::delete_requires_literal_path(path)
+        || matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::DeviceNS(_)))
+    {
+        return Err(win32_message(123));
+    }
+    reject_nul(&path.to_string_lossy())
 }
 
 /// C# PlayOperationCompletionSound: SystemSounds.Asterisk = MessageBeep(MB_ICONASTERISK).

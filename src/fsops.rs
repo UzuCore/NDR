@@ -4138,33 +4138,13 @@ impl Job {
             }
             return fs::remove_dir(p).map_err(|e| e.to_string());
         }
-        clear_read_only(p, &m);
         // Original FUN_00414884 (flag 0x8) + FUN_00415128: one pass of zeros over the whole file in 0xffff-byte blocks (memset 0) with byte
         // progress per block (FUN_00412688), FlushFileBuffers, then reopened with TRUNCATE_EXISTING so the size is 0; FUN_00414808 then moves it
         // to a random name in the same folder (8 letters A..Y) and DeleteFileW removes it. The cancel flag is checked after every block.
-        let mut options = OpenOptions::new();
-        options.write(true);
-        // Special NTFS names require a pinned handle all the way through
-        // overwrite, rename and disposition, not a second DOS lookup.
-        #[cfg(windows)]
-        let pinned = delete_requires_literal_path(p);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::{
-                Foundation::GENERIC_WRITE,
-                Storage::FileSystem::{
-                    DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-                },
-            };
-            options
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .share_mode(FILE_SHARE_READ);
-            if pinned {
-                options.access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES);
-            }
-        }
-        let mut file = options.open(p).map_err(|e| e.to_string())?;
+        // Keep the opened object pinned throughout the destructive
+        // operation, including ordinary names. Refuse shared hardlinks
+        // before changing either their content or their attributes.
+        let mut file = open_shred_target(p)?;
         {
             let opened = file.metadata().map_err(|e| e.to_string())?;
             if !opened.is_file() || is_reparse(&opened) {
@@ -4188,7 +4168,8 @@ impl Job {
             file.set_len(0).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
         }
-        let parent = p
+        let absolute = std::path::absolute(p).map_err(|e| e.to_string())?;
+        let parent = absolute
             .parent()
             .ok_or("Cannot resolve the shredded file's parent folder")?;
         let mut randomized = None;
@@ -4208,7 +4189,7 @@ impl Job {
         let randomized =
             randomized.ok_or("Could not create a unique temporary name for the shredded file")?;
         #[cfg(windows)]
-        if pinned {
+        {
             rename_shredded_handle(&file, &randomized)?;
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
@@ -4225,7 +4206,7 @@ impl Job {
             } == 0
             {
                 let error = std::io::Error::last_os_error();
-                return match rename_shredded_handle(&file, p) {
+                return match rename_shredded_handle(&file, &absolute) {
                     Ok(()) => Err(error.to_string()),
                     Err(restore) => Err(format!(
                         "Shredded file retained at {}: {error}; {restore}",
@@ -4238,20 +4219,23 @@ impl Job {
             self.progress(p);
             return Ok(());
         }
-        drop(file);
-        rename_new(p, &randomized)?;
-        if let Err(delete) = fs::remove_file(&randomized) {
-            return match rename_new(&randomized, p) {
-                Ok(()) => Err(delete.to_string()),
-                Err(restore) => Err(format!(
-                    "The shredded file could not be deleted or restored to its original name. It remains at: {} ({delete}; {restore})",
-                    randomized.display()
-                )),
-            };
+        #[cfg(not(windows))]
+        {
+            drop(file);
+            rename_new(p, &randomized)?;
+            if let Err(delete) = fs::remove_file(&randomized) {
+                return match rename_new(&randomized, p) {
+                    Ok(()) => Err(delete.to_string()),
+                    Err(restore) => Err(format!(
+                        "The shredded file could not be deleted or restored to its original name. It remains at: {} ({delete}; {restore})",
+                        randomized.display()
+                    )),
+                };
+            }
+            self.files += 1;
+            self.progress(p);
+            Ok(())
         }
-        self.files += 1;
-        self.progress(p);
-        Ok(())
     }
     /// C# ResumeFileAsync: an error when the existing file is larger than the source or its front differs; otherwise writes the rest and matches times and attributes.
     /// A move deletes the source afterwards.
@@ -4653,6 +4637,95 @@ impl Job {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn open_shred_target(path: &Path) -> Result<File, String> {
+    use std::os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::*,
+    };
+    // An attribute handle pins the object even if it is initially
+    // read-only. ReOpenFile requests write/delete on that same object.
+    let pinned = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(pinned.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("Shred target changed before overwrite".into());
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(
+            "Secure overwrite refused: the file has shared or unverifiable hardlinks".into(),
+        );
+    }
+    let original = pinned.metadata().map_err(|e| e.to_string())?.permissions();
+    if original.readonly() {
+        let mut writable = original.clone();
+        writable.set_readonly(false);
+        pinned
+            .set_permissions(writable)
+            .map_err(|e| e.to_string())?;
+    }
+    let raw = unsafe {
+        ReOpenFile(
+            pinned.as_raw_handle(),
+            GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        if original.readonly() {
+            pinned
+                .set_permissions(original)
+                .map_err(|restore| format!("{error}; could not restore read-only: {restore}"))?;
+        }
+        return Err(error.to_string());
+    }
+    let file = unsafe { File::from_raw_handle(raw) };
+    // Recheck the link count after acquiring exclusive data-write/delete
+    // access. Never write when ownership cannot be verified.
+    let result = if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        Err("Secure overwrite refused: the file identity or link count changed".into())
+    } else {
+        Ok(())
+    };
+    if let Err(error) = result {
+        drop(file);
+        if original.readonly() {
+            pinned
+                .set_permissions(original)
+                .map_err(|restore| format!("{error}; could not restore read-only: {restore}"))?;
+        }
+        return Err(error);
+    }
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_shred_target(path: &Path) -> Result<File, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    clear_read_only(path, &metadata);
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]

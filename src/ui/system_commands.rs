@@ -660,6 +660,10 @@ impl App {
             } else {
                 item.path.clone()
             };
+            if let Err(error) = native::validate_shell_path(&actual) {
+                self.status = error;
+                continue;
+            }
             // Never persist a decrypted file's mount path in run history.
             if self.panes[i].vault.is_none() {
                 ndr::command_line::remember_opened_executable(&mut rows, &actual.to_string_lossy());
@@ -1012,7 +1016,7 @@ impl App {
         let i = self.active;
         // Original miTextViewerClick/miTextEditorClick -> FUN_00430304: only when the cursor item is a file (kind 3), on local and archive panes.
         let pane = &self.panes[i];
-        if pane.remote.is_some() {
+        if pane.loading || pane.remote.is_some() {
             return;
         }
         let Some(entry) = pane
@@ -1056,6 +1060,10 @@ impl App {
                 return self.system_box("NDR", &error, MB_OK | MB_ICONEXCLAMATION, |_, _, _| {});
             }
         };
+        if let Err(error) = native::validate_shell_path(&path) {
+            self.status = error;
+            return;
+        }
         let mut program = ndr::command_line::expand_setting(&self.settings.text(
             if edit {
                 "TextEditorPath"

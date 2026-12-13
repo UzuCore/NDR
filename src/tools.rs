@@ -21,8 +21,8 @@ pub struct Checksums {
 pub fn checksums(path: &Path, cancel: &AtomicBool) -> Result<Checksums, String> {
     use md5::Digest;
     check_cancel(cancel)?;
-    ensure_plain_path(path)?;
-    let input = fsops::open_read_sequential(path, 1024 * 1024)?;
+    let exact = fsops::checked_literal_path(path)?;
+    let input = fsops::open_read_sequential(&exact, 1024 * 1024)?;
     let mut input = input;
     check_cancel(cancel)?;
     let (mut md5, mut sha1, mut sha256, mut crc) = (
@@ -56,8 +56,8 @@ pub fn checksums(path: &Path, cancel: &AtomicBool) -> Result<Checksums, String> 
     })
 }
 pub fn checksum(path: &Path, algorithm: &str) -> Result<String, String> {
-    ensure_plain_path(path)?;
-    let mut input = open_read(path)?;
+    let exact = fsops::checked_literal_path(path)?;
+    let mut input = open_read(&exact)?;
     let mut md5 = md5::Md5::new();
     let mut sha1 = sha1::Sha1::new();
     let mut sha256 = sha2::Sha256::new();
@@ -945,17 +945,18 @@ pub struct AttributeChanges {
     pub apply_to_folders: bool,
 }
 
-/// C# FileSystemService.EnumerateSafeEntries: depth first (stack); reparse points are yielded but not descended into.
+/// Depth first (stack); reparse points are never attribute-change targets.
 fn safe_entries(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
     let mut pending = vec![root.to_path_buf()];
     while let Some(folder) = pending.pop() {
-        for entry in fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))? {
+        let exact = fsops::checked_literal_path(&folder)?;
+        for entry in fs::read_dir(&exact).map_err(|e| format!("{}: {e}", folder.display()))? {
             let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
             // DirEntry::metadata (on Windows the FindNextFileW values, not following links) = same meaning as symlink_metadata, without opening each file.
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
+            let metadata = entry
+                .metadata()
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
             let attributes = metadata.file_attributes();
             if attributes & 0x400 != 0 {
                 continue;
@@ -969,31 +970,46 @@ fn safe_entries(root: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
-/// C# FileOperationService.ChangeAttributesAndTime: for each target (everything inside with subfolders, duplicates once case-insensitively)
-/// sets and clears attribute bits, then changes the modification time. Folders are skipped when "apply to folders" is off. Errors are collected as "path: message".
+/// Change attributes and time on the same exact opened object. Folders
+/// are skipped when "apply to folders" is off; links are not followed.
 pub fn change_attributes_and_time(paths: &[PathBuf], changes: &AttributeChanges) -> Vec<String> {
     use std::os::windows::fs::MetadataExt;
     let mut errors = Vec::new();
     let mut targets = Vec::new();
     for path in paths {
-        let Ok(metadata) = fs::symlink_metadata(path) else {
-            continue;
+        let exact = match fsops::checked_literal_path(path) {
+            Ok(exact) => exact,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
         };
-        targets.push(path.clone());
+        let metadata = match fs::symlink_metadata(&exact) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        targets.push(exact.to_path_buf());
         if changes.recursive
             && metadata.file_attributes() & (0x10 | 0x400) == 0x10
-            && let Err(error) = safe_entries(path, &mut targets)
+            && let Err(error) = safe_entries(&exact, &mut targets)
         {
             errors.push(error);
         }
     }
     let mut seen = std::collections::HashSet::new();
     for path in targets {
-        if !seen.insert(path.to_string_lossy().to_lowercase()) {
+        // Preserve case-sensitive NTFS names. Deduplicate exact paths,
+        // not distinct files which merely differ by case.
+        if !seen.insert(path.clone()) {
             continue;
         }
         let result = (|| {
-            let attributes = fs::metadata(&path)
+            let handle = attribute_handle(&path)?;
+            let attributes = handle
+                .metadata()
                 .map_err(|e| e.to_string())?
                 .file_attributes();
             if !changes.apply_to_folders && attributes & 0x10 != 0 {
@@ -1009,14 +1025,7 @@ pub fn change_attributes_and_time(paths: &[PathBuf], changes: &AttributeChanges)
             value = update(value, 0x2, changes.hidden);
             value = update(value, 0x4, changes.system);
             value = update(value, 0x1, changes.read_only);
-            // Bits SetFileAttributesW does not accept (directory, reparse, compressed, encrypted, sparse etc.) are removed.
-            let settable = value
-                & !(0x10 | 0x40 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x8000 | 0x40000 | 0x400000);
-            set_raw_attributes(&path, if settable == 0 { 0x80 } else { settable })?;
-            if let Some(modified) = changes.modified {
-                set_write_time(&path, modified)?;
-            }
-            Ok::<_, String>(())
+            update_attribute_handle(&handle, value, changes.modified)
         })();
         if let Err(message) = result {
             errors.push(format!("{}: {message}", path.display()));
@@ -1025,93 +1034,99 @@ pub fn change_attributes_and_time(paths: &[PathBuf], changes: &AttributeChanges)
     errors
 }
 
-/// .NET File/Directory.SetLastWriteTime: opens with FILE_WRITE_ATTRIBUTES only and calls SetFileTime (works for read-only items and folders).
-fn set_write_time(path: &Path, time: std::time::SystemTime) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
-        Storage::FileSystem::*,
-    };
-    let since = time
-        .duration_since(std::time::UNIX_EPOCH)
+fn attribute_handle(path: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let exact = fsops::checked_literal_path(path)?;
+    let handle = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&exact)
         .map_err(|e| e.to_string())?;
-    let ticks = since.as_nanos() / 100 + 116_444_736_000_000_000;
-    let filetime = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: NUL-terminated path; the handle is closed before returning.
-    unsafe {
-        let handle = CreateFileW(
-            wide.as_ptr(),
-            FILE_WRITE_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let ok = SetFileTime(handle, std::ptr::null(), std::ptr::null(), &filetime);
-        let error = std::io::Error::last_os_error();
-        CloseHandle(handle);
-        if ok == 0 {
-            Err(error.to_string())
-        } else {
-            Ok(())
-        }
+    if handle
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .file_attributes()
+        & FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+    {
+        return Err("Attribute target is a reparse point".into());
     }
+    Ok(handle)
 }
 
-fn set_raw_attributes(path: &Path, bits: u32) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: NUL-terminated path for the duration of the call.
-    if unsafe { windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), bits) }
-        == 0
+/// A single handle update prevents a rename between attribute and
+/// timestamp writes. Zero timestamps leave existing times unchanged.
+fn update_attribute_handle(
+    handle: &fs::File,
+    bits: u32,
+    modified: Option<std::time::SystemTime>,
+) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let ticks = match modified {
+        Some(time) => {
+            let elapsed = time
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?;
+            i64::try_from(elapsed.as_nanos() / 100 + 116_444_736_000_000_000)
+                .map_err(|e| e.to_string())?
+        }
+        None => 0,
+    };
+    let settable =
+        bits & !(0x10 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x8000 | 0x40000 | 0x400000);
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: ticks,
+        ChangeTime: 0,
+        FileAttributes: if settable == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            settable
+        },
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&info as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
     {
-        Err(std::io::Error::last_os_error().to_string())
-    } else {
-        Ok(())
+        return Err(std::io::Error::last_os_error().to_string());
     }
+    Ok(())
 }
 
 /// Toggle only the read-only bit, preserving all other attributes.
 pub fn set_readonly(path: &Path, readonly: bool) -> Result<(), String> {
-    ensure_plain_path(path)?;
-    let mut permissions = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
+    let handle = attribute_handle(path)?;
+    let mut permissions = handle.metadata().map_err(|e| e.to_string())?.permissions();
     permissions.set_readonly(readonly);
-    fs::set_permissions(path, permissions).map_err(|e| e.to_string())
+    handle
+        .set_permissions(permissions)
+        .map_err(|e| e.to_string())
 }
 /// Read native Windows attribute bits (hidden/system/archive/read-only etc.).
 #[cfg(windows)]
 pub fn attributes(path: &Path) -> Result<u32, String> {
     use std::os::windows::fs::MetadataExt;
-    fs::symlink_metadata(path)
+    let exact = fsops::literal_io_path(path).map_err(|e| e.to_string())?;
+    fs::symlink_metadata(&exact)
         .map(|m| m.file_attributes())
         .map_err(|e| e.to_string())
 }
 /// Change explicit Windows attribute bits; reparse points are always rejected.
 #[cfg(windows)]
 pub fn set_attributes(path: &Path, bits: u32) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    ensure_plain_path(path)?;
     if bits & !0x20a7 != 0 {
         return Err("Unsupported attribute bits".into());
     }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetFileAttributesW(path: *const u16, bits: u32) -> i32;
-    }
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { SetFileAttributesW(wide.as_ptr(), if bits == 0 { 0x80 } else { bits }) } == 0 {
-        Err(std::io::Error::last_os_error().to_string())
-    } else {
-        Ok(())
-    }
+    update_attribute_handle(&attribute_handle(path)?, bits, None)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchCategory {

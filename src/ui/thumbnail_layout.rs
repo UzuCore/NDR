@@ -225,5 +225,55 @@ pub(super) fn should_prime_ascii<T>(rows: &[T], name: impl Fn(&T) -> &str) -> bo
         && super::row_sampling::probe_indices(rows.len()).all(|row| name(&rows[row]).is_ascii())
 }
 
+/// Sample the actual font/width, not merely name length. Large rows with
+/// many capped four-line captions can stop measuring ordinary captions
+/// once the exact maximum has been reached.
+pub(super) fn should_short_circuit_rows<T>(
+    entries: &[T],
+    columns: usize,
+    max_plain: f32,
+    is_drive: impl Fn(&T) -> bool,
+    measure: &mut impl FnMut(&T) -> f32,
+) -> bool {
+    if entries.len() < 100_000 || columns < 2 || !max_plain.is_finite() || max_plain <= 0.0 {
+        return false;
+    }
+    let mut sampled = 0usize;
+    let mut capped = 0usize;
+    for index in super::row_sampling::probe_indices(entries.len()) {
+        let entry = &entries[index];
+        if !is_drive(entry) {
+            sampled += 1;
+            capped += usize::from(measure(entry) >= max_plain);
+        }
+    }
+    sampled > 0 && capped * 4 >= sampled * 3
+}
+
+pub(super) fn thumbnail_row_max<T>(
+    entries: &[T],
+    cap: Option<f32>,
+    is_drive: impl Fn(&T) -> bool,
+    measure: &mut impl FnMut(&T) -> f32,
+) -> f32 {
+    let Some(cap) = cap else {
+        return entries.iter().map(measure).fold(0.0f32, f32::max);
+    };
+    let mut max = 0.0f32;
+    let mut iter = entries.iter();
+    for entry in iter.by_ref() {
+        max = max.max(measure(entry));
+        if max >= cap {
+            // Drives have an extra eight pixels of caption height. Do
+            // not assume drive positions or a nonempty label/cache.
+            return iter
+                .filter(|entry| is_drive(entry))
+                .map(measure)
+                .fold(max, f32::max);
+        }
+    }
+    max
+}
+
 #[cfg(test)]
 mod tests;

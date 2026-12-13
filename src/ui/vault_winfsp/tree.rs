@@ -2380,6 +2380,16 @@ mod tests {
         filetime::set_file_mtime(&file, time).unwrap();
         ndr::native::set_attributes(&file, true, true).unwrap();
         ndr::native::set_attributes(&folder, false, true).unwrap();
+        // Exercise the application's single-handle attribute/timestamp
+        // route with an already read-only encrypted file.
+        let changes = ndr::tools::AttributeChanges {
+            modified: Some(std::time::SystemTime::from(time)),
+            hidden: Some(true),
+            read_only: Some(true),
+            ..Default::default()
+        };
+        let errors = ndr::tools::change_attributes_and_time(std::slice::from_ref(&file), &changes);
+        assert!(errors.is_empty(), "{errors:?}");
         let m = std::fs::metadata(&file).unwrap();
         assert_ne!(
             m.file_attributes() & 0x1,

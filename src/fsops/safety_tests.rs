@@ -39,6 +39,94 @@ impl Drop for LiteralDeleteFixture {
 
 #[cfg(windows)]
 #[test]
+fn literal_ntfs_tools_use_exact_checksum_and_attribute_targets() {
+    use crate::tools::{self, AttributeChanges};
+    let fixture = LiteralDeleteFixture::new();
+    let normal = fixture.root.join("tail");
+    let special = fixture.root.join("tail.");
+    let reserved = fixture.root.join("nul");
+    fs::write(&normal, b"ordinary").unwrap();
+    fs::write(fixture.exact.join("tail."), b"special").unwrap();
+    fs::write(fixture.exact.join("nul"), [7; 54]).unwrap();
+    let cancel = AtomicBool::new(false);
+    let expected = tools::checksums(&fixture.exact.join("tail."), &cancel).unwrap();
+    assert_eq!(tools::checksums(&special, &cancel).unwrap(), expected);
+    assert_eq!(
+        tools::checksum(&special, "sha256").unwrap(),
+        expected.sha256
+    );
+    assert_ne!(tools::checksum(&normal, "sha256").unwrap(), expected.sha256);
+    assert_eq!(
+        tools::checksum(&reserved, "sha256").unwrap(),
+        tools::checksum(&fixture.exact.join("nul"), "sha256").unwrap()
+    );
+    let before = fs::metadata(&normal).unwrap().modified().unwrap();
+    let when = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let errors = tools::change_attributes_and_time(
+        &[special.clone(), reserved.clone()],
+        &AttributeChanges {
+            hidden: Some(true),
+            read_only: Some(true),
+            modified: Some(when),
+            ..Default::default()
+        },
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(tools::attributes(&special).unwrap() & 3, 3);
+    assert_eq!(tools::attributes(&reserved).unwrap() & 3, 3);
+    assert_eq!(tools::attributes(&normal).unwrap() & 3, 0);
+    assert_eq!(
+        fs::metadata(fixture.exact.join("tail."))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        when
+    );
+    assert_eq!(fs::metadata(&normal).unwrap().modified().unwrap(), before);
+    tools::set_readonly(&special, false).unwrap();
+    tools::set_attributes(&reserved, 0).unwrap();
+    assert_eq!(tools::attributes(&special).unwrap() & 1, 0);
+    assert_eq!(tools::attributes(&reserved).unwrap() & 3, 0);
+    assert_eq!(fs::read(&normal).unwrap(), b"ordinary");
+}
+
+#[cfg(windows)]
+#[test]
+fn shred_refuses_shared_hardlinks_without_changing_data_or_flags() {
+    let fixture = LiteralDeleteFixture::new();
+    let selected = fixture.root.join("selected.bin");
+    let alias = fixture.root.join("other.bin");
+    fs::write(&selected, b"shared original data").unwrap();
+    fs::hard_link(&selected, &alias).unwrap();
+    crate::tools::set_readonly(&selected, true).unwrap();
+    let events = fixture.run(Operation::Shred {
+        sources: vec![selected.clone()],
+    });
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Error { .. })),
+        "{events:?}"
+    );
+    assert_eq!(fs::read(&selected).unwrap(), b"shared original data");
+    assert_eq!(fs::read(&alias).unwrap(), b"shared original data");
+    assert!(fs::metadata(&alias).unwrap().permissions().readonly());
+    crate::tools::set_readonly(&selected, false).unwrap();
+    fs::remove_file(&alias).unwrap();
+    crate::tools::set_readonly(&selected, true).unwrap();
+    let events = fixture.run(Operation::Shred {
+        sources: vec![selected.clone()],
+    });
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
+        "{events:?}"
+    );
+    assert!(!selected.exists());
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
 fn literal_ntfs_creation_never_uses_ordinary_parent_alias() {
     let fixture = LiteralDeleteFixture::new();
     let ordinary = fixture.root.join("folder");

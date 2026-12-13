@@ -606,6 +606,47 @@ fn boxed(app: &App) -> (String, String) {
 }
 
 #[test]
+fn literal_ntfs_external_commands_never_launch_the_normal_alias() {
+    let (root, ctx, mut app) = fixture("literal-shell", "en");
+    let left = root.join("left");
+    let mut exact = std::ffi::OsString::from(r"\\?\");
+    exact.push(left.as_os_str());
+    let exact = PathBuf::from(exact);
+    fs::write(left.join("ordinary.txt"), b"ordinary").unwrap();
+    fs::write(exact.join("ordinary.txt."), b"exact").unwrap();
+    app.refresh(0);
+    wait_until(&mut app, &ctx, |app| !app.panes[0].loading);
+    app.panes[0].cursor = row(&app, "ordinary.txt.");
+    app.panes[0].selected.clear();
+    let _ = launched();
+    for command in [
+        "openWith",
+        "openAll",
+        "textView",
+        "textEdit",
+        "openWithParameters",
+    ] {
+        app.dispatch(command, &ctx);
+        assert!(
+            launched().is_empty(),
+            "{command} launched an ambiguous file"
+        );
+        assert!(
+            app.original_dialogs.is_empty(),
+            "{command} prompted for a rejected file"
+        );
+    }
+    app.panes[0].cursor = row(&app, "ordinary.txt");
+    app.dispatch("openWith", &ctx);
+    assert_eq!(launched().len(), 1);
+    assert_eq!(fs::read(left.join("ordinary.txt")).unwrap(), b"ordinary");
+    assert_eq!(fs::read(exact.join("ordinary.txt.")).unwrap(), b"exact");
+    fs::remove_file(exact.join("ordinary.txt.")).unwrap();
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn command_line_find_and_open_with_follow_the_original() {
     let (root, ctx, mut app) = fixture("command", "ko");
     let left = root.join("left");

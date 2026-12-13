@@ -1,7 +1,7 @@
 use super::filename_metrics::GlyphMetricsKey;
 use super::thumbnail_layout::{
-    ThumbnailGlyphMemo, ascii_width_table, should_prime_ascii, thumbnail_caption, thumbnail_lines,
-    thumbnail_text_height,
+    ThumbnailGlyphMemo, ascii_width_table, should_prime_ascii, should_short_circuit_rows,
+    thumbnail_caption, thumbnail_lines, thumbnail_row_max, thumbnail_text_height,
 };
 use super::*;
 
@@ -988,30 +988,42 @@ impl App {
                         // native font glyph lookups. Small lists stay lazy.
                         let ascii = should_prime_ascii(&pane.entries, |entry| entry.name.as_str())
                             .then(|| ascii_width_table(|c| fonts.glyph_width(&font, c)));
+                        let mut measure = |entry: &Entry| {
+                            let label = if entry.drive {
+                                pane.drive_infos.get(&entry.path).map(|i| i.0.as_str())
+                            } else {
+                                None
+                            };
+                            let caption = thumbnail_caption(&entry.name, label);
+                            widths.caption_height_with_table(
+                                ascii.as_ref(),
+                                &caption,
+                                thumb,
+                                4,
+                                2.0,
+                                line_height,
+                                entry.drive,
+                                |c| fonts.glyph_width(&font, c),
+                            )
+                        };
+                        let max_plain = 4.0 * (line_height + 2.0);
+                        let cap = should_short_circuit_rows(
+                            &pane.entries,
+                            columns,
+                            max_plain,
+                            |entry| entry.drive,
+                            &mut measure,
+                        )
+                        .then_some(max_plain);
                         (0..rows)
                             .map(|r| {
-                                let tallest = pane.entries
-                                    [r * columns..((r + 1) * columns).min(entry_count)]
-                                    .iter()
-                                    .map(|entry| {
-                                        let label = if entry.drive {
-                                            pane.drive_infos.get(&entry.path).map(|i| i.0.as_str())
-                                        } else {
-                                            None
-                                        };
-                                        let caption = thumbnail_caption(&entry.name, label);
-                                        widths.caption_height_with_table(
-                                            ascii.as_ref(),
-                                            &caption,
-                                            thumb,
-                                            4,
-                                            2.0,
-                                            line_height,
-                                            entry.drive,
-                                            |c| fonts.glyph_width(&font, c),
-                                        )
-                                    })
-                                    .fold(0.0f32, f32::max);
+                                let tallest = thumbnail_row_max(
+                                    &pane.entries
+                                        [r * columns..((r + 1) * columns).min(entry_count)],
+                                    cap,
+                                    |entry| entry.drive,
+                                    &mut measure,
+                                );
                                 thumb + 12.0 + tallest
                             })
                             .collect()

@@ -676,6 +676,10 @@ impl App {
         } else {
             focused.path.clone()
         };
+        if let Err(error) = native::validate_shell_path(&path) {
+            self.status = error;
+            return;
+        }
         let location = location_key(&self.panes[pane]);
         let tab = self.panes[pane].tab;
         let generation = self.panes[pane].generation;

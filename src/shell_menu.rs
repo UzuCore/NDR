@@ -19,8 +19,8 @@ use windows::{
         UI::{
             Shell::{
                 CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX, Common::ITEMIDLIST, IContextMenu,
-                IContextMenu2, IContextMenu3, IShellFolder, SHBindToParent, SHParseDisplayName,
-                SUBCLASSPROC,
+                IContextMenu2, IContextMenu3, ILClone, ILIsEqual, ILRemoveLastID, IShellFolder,
+                SHBindToParent, SHParseDisplayName, SUBCLASSPROC,
             },
             WindowsAndMessaging::*,
         },
@@ -39,14 +39,9 @@ fn prepare_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         return Err("Too many selected items".into());
     }
     let mut result = Vec::with_capacity(paths.len());
-    let mut parent = None;
+    let mut parent: Option<PathBuf> = None;
     for path in paths {
-        if crate::fsops::delete_requires_literal_path(path) {
-            return Err(crate::native::win32_message(123));
-        }
-        if path.as_os_str().encode_wide().any(|unit| unit == 0) {
-            return Err("A shell path cannot contain NUL".into());
-        }
+        crate::native::validate_shell_path(path)?;
         let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
         let mut path = PathBuf::new();
         for component in absolute.components() {
@@ -75,19 +70,26 @@ fn prepare_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let folder = path
             .parent()
-            .ok_or("The selected item has no containing folder")?
-            .to_string_lossy()
-            .to_lowercase();
+            .ok_or("The selected item has no containing folder")?;
         if let Some(parent) = &parent {
-            if parent != &folder {
+            // Case-folding can merge two distinct directories in a
+            // case-sensitive NTFS folder. For alternate spellings only,
+            // require the filesystem to resolve both to the same path.
+            if parent != folder && !same_resolved_parent(parent, folder) {
                 return Err("Explorer menu items must share one containing folder".into());
             }
         } else {
-            parent = Some(folder);
+            parent = Some(folder.to_path_buf());
         }
         result.push(path);
     }
     Ok(result)
+}
+fn same_resolved_parent(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 fn validate_owner_identity(
     owner_pid: u32,
@@ -145,6 +147,13 @@ impl Pidl {
             return Err("The shell returned an empty item identifier".into());
         }
         Ok(pidl)
+    }
+    fn parent(&self) -> Result<Self, String> {
+        let parent = Self(unsafe { ILClone(self.0) });
+        if parent.0.is_null() || !unsafe { ILRemoveLastID(Some(parent.0)) }.as_bool() {
+            return Err("The shell item has no valid parent identifier".into());
+        }
+        Ok(parent)
     }
 }
 impl Drop for Pidl {
@@ -338,9 +347,18 @@ impl ShellSelection {
     fn bind(owner: HWND, paths: &[PathBuf]) -> Result<Self, String> {
         let mut pidls = Vec::with_capacity(paths.len());
         let mut folder = None;
+        let mut parent_id: Option<Pidl> = None;
         let mut children = Vec::with_capacity(paths.len());
         for path in paths {
             let pidl = Pidl::parse(path)?;
+            let actual_parent = pidl.parent()?;
+            if let Some(first) = &parent_id {
+                if !unsafe { ILIsEqual(first.0, actual_parent.0) }.as_bool() {
+                    return Err("Explorer menu items resolved to different shell parents".into());
+                }
+            } else {
+                parent_id = Some(actual_parent);
+            }
             let mut child = ptr::null_mut();
             let parent: IShellFolder =
                 unsafe { SHBindToParent(pidl.0, Some(&mut child)) }.map_err(|e| e.to_string())?;
@@ -854,6 +872,14 @@ mod tests {
                 )
             }
             .unwrap(),
+        );
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let third = other.join("different-parent.txt");
+        std::fs::write(&third, "owned different parent").unwrap();
+        assert!(
+            ShellSelection::bind(owner.0, &[path.clone(), third]).is_err(),
+            "a child from another shell folder cannot be used with the first parent"
         );
         let paths = prepare_paths(&[path, second]).unwrap();
         let selection = ShellSelection::bind(owner.0, &paths).unwrap();
