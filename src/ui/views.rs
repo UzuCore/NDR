@@ -114,6 +114,58 @@ pub(super) struct CachedThumbnail {
     completed: Instant,
 }
 
+impl ThumbnailGlyphMemo {
+    fn caption_height(
+        &mut self,
+        text: &str,
+        width: f32,
+        max_lines: usize,
+        spacing: f32,
+        line_height: f32,
+        drive: bool,
+        mut measure: impl FnMut(char) -> f32,
+    ) -> f32 {
+        if !text.is_ascii() {
+            return thumbnail_text_height(
+                text,
+                width,
+                max_lines,
+                spacing,
+                line_height,
+                drive,
+                &mut |c| self.width(c, &mut measure),
+            );
+        }
+        // Same glyph widths and addition order, without the UTF-8
+        // iterator, peekable, or per-character dynamic dispatch.
+        let bytes = text.as_bytes();
+        let mut pos = 0;
+        let mut lines = 0;
+        loop {
+            lines += 1;
+            let start = pos;
+            let mut total = 0.0;
+            while pos < bytes.len() {
+                let byte = bytes[pos];
+                let glyph = *self.ascii[byte as usize].get_or_insert_with(|| measure(byte as char));
+                total += glyph;
+                if total <= width {
+                    pos += 1;
+                } else {
+                    if pos == start {
+                        pos += 1;
+                    }
+                    break;
+                }
+            }
+            if pos == bytes.len() || lines >= max_lines.max(1) {
+                break;
+            }
+        }
+        lines as f32 * (line_height + spacing) + if drive { 8.0 } else { 0.0 }
+    }
+}
+
 impl App {
     pub(super) fn thumbnail_for(
         &mut self,
@@ -1140,7 +1192,6 @@ impl App {
                         // Glyph widths are invariant within this font/layout
                         // pass. Bound the memo even for diverse Unicode names.
                         let mut widths = ThumbnailGlyphMemo::new();
-                        let mut glyph = |c| widths.width(c, |c| fonts.glyph_width(&font, c));
                         (0..rows)
                             .map(|r| {
                                 let tallest = pane.entries
@@ -1162,14 +1213,14 @@ impl App {
                                         } else {
                                             std::borrow::Cow::Borrowed(entry.name.as_str())
                                         };
-                                        thumbnail_text_height(
+                                        widths.caption_height(
                                             &caption,
                                             thumb,
                                             4,
                                             2.0,
                                             line_height,
                                             entry.drive,
-                                            &mut glyph,
+                                            |c| fonts.glyph_width(&font, c),
                                         )
                                     })
                                     .fold(0.0f32, f32::max);
@@ -2974,6 +3025,70 @@ mod tests {
         }
         assert!(memo.unicode.len() <= 4096 - 128);
         assert_eq!(memo.width('a', |_| panic!("already cached")), 0.0);
+    }
+
+    #[test]
+    fn direct_ascii_thumbnail_height_matches_existing_wrap() {
+        for text in [
+            "",
+            "abc",
+            "W W-WW.txt",
+            "\0\t",
+            "file-123456789.txt",
+            "\u{ac00}a\u{1f680}.txt",
+            "a\u{0301}b",
+        ] {
+            for width in [-1.0, 0.0, 3.0, 11.2, 32.0, 120.0, f32::NAN] {
+                for max in [0, 1, 2, 4] {
+                    for drive in [false, true] {
+                        let measure = |c: char| {
+                            if c == ' ' {
+                                0.0
+                            } else {
+                                1.0 + (c as u32 % 7) as f32 * 0.9
+                            }
+                        };
+                        let mut old = ThumbnailGlyphMemo::new();
+                        let mut new = ThumbnailGlyphMemo::new();
+                        let expected =
+                            thumbnail_text_height(text, width, max, 2.0, 14.0, drive, &mut |c| {
+                                old.width(c, measure)
+                            });
+                        assert_eq!(
+                            new.caption_height(text, width, max, 2.0, 14.0, drive, measure),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit same-font thumbnail ASCII wrapping A/B"]
+    fn direct_ascii_thumbnail_height_ab() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                let font = egui::FontId::proportional(13.0);
+                for mixed in [false,true] {
+                    let names: Vec<_> = (0..100_000usize).map(|i| if mixed && i%3==0 {format!("\u{ac00}\u{b098}\u{03a3}-{i:07}-\u{1f680}.png")} else {format!("file{i:07}.txt")}).collect();
+                    let mut samples = [Vec::new(),Vec::new()];
+                    for round in 0..5 {
+                        let mut expected = None;
+                        for mode in if round%2==0 {[0,1]} else {[1,0]} {
+                            let mut memo = ThumbnailGlyphMemo::new();
+                            let t = Instant::now();
+                            let heights: Vec<_> = names.iter().map(|s| if mode == 1 { memo.caption_height(s, 120.0, 4, 2.0, 14.0, false, |c| fonts.glyph_width(&font,c)) } else { thumbnail_text_height(s,120.0,4,2.0,14.0,false,&mut |c| memo.width(c,|c| fonts.glyph_width(&font,c))) }).collect();
+                            samples[mode].push(t.elapsed().as_secs_f64()*1000.0);
+                            if let Some(previous) = expected.take() { assert_eq!(heights,previous); } else { expected = Some(heights); }
+                        }
+                    }
+                    samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+                    eprintln!("THUMB_ASCII_AB mixed={mixed} old_ms={:.3} new_ms={:.3} samples={samples:?}",samples[0][2],samples[1][2]);
+                }
+            });
+        });
     }
 
     #[test]

@@ -4,7 +4,11 @@ use crate::fsops::Entry;
 use crate::parity::{list_extension, list_stem};
 use serde_json::Value;
 use std::{
-    borrow::Cow, cmp::Ordering, collections::HashMap, ffi::OsStr, os::windows::ffi::OsStrExt,
+    borrow::{Borrow, Cow},
+    cmp::Ordering,
+    collections::HashMap,
+    ffi::OsStr,
+    os::windows::ffi::OsStrExt,
     time::SystemTime,
 };
 
@@ -705,7 +709,14 @@ pub fn compare_ordered_files(a: &Entry, b: &Entry, options: &SortOptions) -> Ord
 /// C# SortPaneItems (before grouping): folders (folder mode) then files (priority rank ascending, then the file mode within). The sort is stable, so
 /// "None" is the received order. Descending reverses the whole key except the rank (OrderByDescending.ThenByDescending).
 pub fn sort_entries(entries: &mut [Entry], options: &SortOptions, color: &dyn Fn(&Entry) -> u32) {
-    let split = stable_partition_prefix(entries, |e| e.is_dir);
+    sort_entry_rows(entries, options, color);
+}
+fn sort_entry_rows(
+    entries: &mut [impl Borrow<Entry>],
+    options: &SortOptions,
+    color: &dyn Fn(&Entry) -> u32,
+) {
+    let split = stable_partition_prefix(entries, |e| e.borrow().is_dir);
     let (folders, files) = entries.split_at_mut(split);
     let (folder_mode, folder_descending) = effective_folder_sort(options);
     sort_group(
@@ -783,18 +794,68 @@ pub fn sort_pane_entries(
     category_mode: &str,
     group_descending: bool,
 ) {
+    sort_pane_rows(
+        entries,
+        options,
+        color,
+        group_mode,
+        category_mode,
+        group_descending,
+    );
+}
+
+/// Sort borrowed rows using the exact same stable native ordering.
+pub fn sort_pane_order(
+    entries: &[Entry],
+    options: &SortOptions,
+    color: &dyn Fn(&Entry) -> u32,
+    group_mode: &str,
+    category_mode: &str,
+    group_descending: bool,
+) -> Option<Vec<u32>> {
+    struct Row<'a>(&'a Entry, u32);
+    impl Borrow<Entry> for Row<'_> {
+        fn borrow(&self) -> &Entry {
+            self.0
+        }
+    }
+    u32::try_from(entries.len()).ok()?;
+    let mut rows: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| Row(e, i as u32))
+        .collect();
+    sort_pane_rows(
+        &mut rows,
+        options,
+        color,
+        group_mode,
+        category_mode,
+        group_descending,
+    );
+    Some(rows.into_iter().map(|r| r.1).collect())
+}
+
+fn sort_pane_rows(
+    entries: &mut [impl Borrow<Entry>],
+    options: &SortOptions,
+    color: &dyn Fn(&Entry) -> u32,
+    group_mode: &str,
+    category_mode: &str,
+    group_descending: bool,
+) {
     if group_mode == "None"
         && options.file_mode == "None"
         && effective_folder_sort(options).0 == "None"
     {
         return sort_unsorted_pane(entries);
     }
-    let parents = stable_partition_prefix(entries, Entry::is_parent);
+    let parents = stable_partition_prefix(entries, |e| e.borrow().is_parent());
     let rows = &mut entries[parents..];
-    sort_entries(rows, options, color);
-    sort_groups(rows, group_mode, category_mode, group_descending);
-    let drives = stable_partition_prefix(rows, |e| !e.drive);
-    rows[drives..].sort_by(|a, b| a.path.cmp(&b.path));
+    sort_entry_rows(rows, options, color);
+    sort_group_rows(rows, group_mode, category_mode, group_descending);
+    let drives = stable_partition_prefix(rows, |e| !e.borrow().drive);
+    rows[drives..].sort_by(|a, b| a.borrow().path.cmp(&b.borrow().path));
 }
 
 // No grouping or explicit sort: compose the three stable partitions
@@ -815,12 +876,12 @@ fn unsorted_pane_rank(e: &Entry) -> usize {
         priority_rank(e) as usize
     }
 }
-fn sort_unsorted_pane(entries: &mut [Entry]) {
+fn sort_unsorted_pane(entries: &mut [impl Borrow<Entry>]) {
     let mut counts = [0usize; 9];
     let mut ordered = true;
     let mut previous = 0;
     for entry in entries.iter() {
-        let rank = unsorted_pane_rank(entry);
+        let rank = unsorted_pane_rank(entry.borrow());
         ordered &= rank >= previous;
         previous = rank;
         counts[rank] += 1;
@@ -837,7 +898,7 @@ fn sort_unsorted_pane(entries: &mut [Entry]) {
         if let Ok(n) = u32::try_from(entries.len()) {
             let mut order = vec![0u32; n as usize];
             for (i, row) in entries.iter().enumerate() {
-                let at = &mut next[unsorted_pane_rank(row)];
+                let at = &mut next[unsorted_pane_rank(row.borrow())];
                 order[*at] = i as u32;
                 *at += 1;
             }
@@ -845,14 +906,14 @@ fn sort_unsorted_pane(entries: &mut [Entry]) {
         } else {
             let mut order = vec![0usize; entries.len()];
             for (i, row) in entries.iter().enumerate() {
-                let at = &mut next[unsorted_pane_rank(row)];
+                let at = &mut next[unsorted_pane_rank(row.borrow())];
                 order[*at] = i;
                 *at += 1;
             }
             apply_order(entries, &mut order);
         }
     }
-    entries[drive_start..].sort_by(|a, b| a.path.cmp(&b.path));
+    entries[drive_start..].sort_by(|a, b| a.borrow().path.cmp(&b.borrow().path));
 }
 
 /// Folder sort "Auto" = original foldersort 0 (the default). TNXFileList sort FUN_007d3350: with folder type 0 the folders take the file
@@ -877,7 +938,12 @@ pub fn effective_folder_sort(options: &SortOptions) -> (&str, bool) {
 /// Check a large, already ordered Name listing with the exact Windows
 /// comparator, but only two reusable UTF-16 keys. NTFS often returns name
 /// order; do not allocate a whole-directory key pool merely to discover it.
-fn streamed_name_order(list: &[Entry], descending: bool, logical: bool, priority: bool) -> bool {
+fn streamed_name_order(
+    list: &[impl Borrow<Entry>],
+    descending: bool,
+    logical: bool,
+    priority: bool,
+) -> bool {
     #[derive(Default)]
     struct Key {
         words: Vec<u16>,
@@ -920,21 +986,21 @@ fn streamed_name_order(list: &[Entry], descending: bool, logical: bool, priority
     // before spending a full linear pass; the final scan remains exact.
     if list.len() >= 4096 {
         for i in (list.len() / 32..list.len()).step_by((list.len() / 32).max(1)) {
-            a.load(&list[i - 1], priority);
-            b.load(&list[i], priority);
+            a.load(list[i - 1].borrow(), priority);
+            b.load(list[i].borrow(), priority);
             if a.compare(&b, logical, descending) == Ordering::Greater {
                 return false;
             }
         }
-        a.load(&list[list.len() - 2], priority);
-        b.load(&list[list.len() - 1], priority);
+        a.load(list[list.len() - 2].borrow(), priority);
+        b.load(list[list.len() - 1].borrow(), priority);
         if a.compare(&b, logical, descending) == Ordering::Greater {
             return false;
         }
     }
-    a.load(first, priority);
+    a.load(first.borrow(), priority);
     for entry in &list[1..] {
-        b.load(entry, priority);
+        b.load(entry.borrow(), priority);
         if a.compare(&b, logical, descending) == Ordering::Greater {
             return false;
         }
@@ -972,7 +1038,7 @@ impl NameTieComparison {
 // name ties, without rescanning the prefix when the first tie is late.
 // Fall back at the first inversion.
 fn ordered_metadata_with_ties(
-    list: &[Entry],
+    list: &[impl Borrow<Entry>],
     mode: &str,
     descending: bool,
     logical: bool,
@@ -983,7 +1049,7 @@ fn ordered_metadata_with_ties(
     }
     let mut names = NameTieComparison::default();
     for pair in list.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
+        let (a, b) = (pair[0].borrow(), pair[1].borrow());
         if priority {
             match priority_rank(a).cmp(&priority_rank(b)) {
                 Ordering::Less => continue,
@@ -1009,7 +1075,7 @@ fn ordered_metadata_with_ties(
 /// runs with the exact native tie-breaker. Dense ties retain the pooled
 /// comparator instead of repeatedly encoding names in a large tie group.
 fn sparse_metadata_sort(
-    list: &mut [Entry],
+    list: &mut [impl Borrow<Entry>],
     mode: &str,
     descending: bool,
     logical: bool,
@@ -1022,7 +1088,7 @@ fn sparse_metadata_sort(
         return false;
     };
     let primary = |i: u32, j: u32| {
-        let (a, b) = (&list[i as usize], &list[j as usize]);
+        let (a, b) = (list[i as usize].borrow(), list[j as usize].borrow());
         let rank = if priority {
             priority_rank(a).cmp(&priority_rank(b))
         } else {
@@ -1068,7 +1134,7 @@ fn sparse_metadata_sort(
         }
         if end - start > 1 {
             order[start..end].sort_unstable_by(|&i, &j| {
-                let (a, b) = (&list[i as usize], &list[j as usize]);
+                let (a, b) = (list[i as usize].borrow(), list[j as usize].borrow());
                 let order = names.compare(a, b, logical);
                 (if descending { order.reverse() } else { order }).then_with(|| i.cmp(&j))
             });
@@ -1080,7 +1146,7 @@ fn sparse_metadata_sort(
 }
 
 fn sort_group(
-    list: &mut [Entry],
+    list: &mut [impl Borrow<Entry>],
     mode: &str,
     descending: bool,
     logical: bool,
@@ -1111,7 +1177,7 @@ fn sort_group(
     // they contain millions of rows. Keep a full-width fallback instead
     // of truncating offsets for exceptionally large lists.
     let capacity = list.iter().fold(0usize, |sum, e| {
-        sum.saturating_add(e.name.len().saturating_add(2))
+        sum.saturating_add(e.borrow().name.len().saturating_add(2))
     });
     if u32::try_from(capacity).is_ok() {
         sort_group_words::<u32>(list, mode, descending, logical, color, priority, capacity);
@@ -1119,16 +1185,16 @@ fn sort_group(
         sort_group_words::<usize>(list, mode, descending, logical, color, priority, capacity);
     }
 }
-fn stable_priority_buckets(list: &mut [Entry]) {
+fn stable_priority_buckets(list: &mut [impl Borrow<Entry>]) {
     if list
         .windows(2)
-        .all(|pair| priority_rank(&pair[0]) <= priority_rank(&pair[1]))
+        .all(|pair| priority_rank(pair[0].borrow()) <= priority_rank(pair[1].borrow()))
     {
         return;
     }
     let mut counts = [0usize; 5];
     for row in list.iter() {
-        counts[priority_rank(row) as usize] += 1;
+        counts[priority_rank(row.borrow()) as usize] += 1;
     }
     let mut next = 0;
     for count in &mut counts {
@@ -1139,7 +1205,7 @@ fn stable_priority_buckets(list: &mut [Entry]) {
     if let Ok(n) = u32::try_from(list.len()) {
         let mut order = vec![0u32; n as usize];
         for (i, row) in list.iter().enumerate() {
-            let dest = &mut counts[priority_rank(row) as usize];
+            let dest = &mut counts[priority_rank(row.borrow()) as usize];
             order[*dest] = i as u32;
             *dest += 1;
         }
@@ -1147,7 +1213,7 @@ fn stable_priority_buckets(list: &mut [Entry]) {
     } else {
         let mut order = vec![0usize; list.len()];
         for (i, row) in list.iter().enumerate() {
-            let dest = &mut counts[priority_rank(row) as usize];
+            let dest = &mut counts[priority_rank(row.borrow()) as usize];
             order[*dest] = i;
             *dest += 1;
         }
@@ -1211,7 +1277,7 @@ struct SortWordKey<I> {
     rank: u8,
 }
 fn sort_group_words<I: WordOffset>(
-    list: &mut [Entry],
+    list: &mut [impl Borrow<Entry>],
     mode: &str,
     descending: bool,
     logical: bool,
@@ -1223,6 +1289,7 @@ fn sort_group_words<I: WordOffset>(
     let keys: Vec<SortWordKey<I>> = list
         .iter()
         .map(|entry| {
+            let entry = entry.borrow();
             let start = words.len();
             words.extend(sort_base(entry).encode_utf16().chain(Some(0)));
             let extension = words.len();
@@ -1238,7 +1305,7 @@ fn sort_group_words<I: WordOffset>(
     let compare = |i: usize, j: usize| {
         let (ka, kb) = (&keys[i], &keys[j]);
         ka.rank.cmp(&kb.rank).then_with(|| {
-            let (a, b) = (&list[i], &list[j]);
+            let (a, b) = (list[i].borrow(), list[j].borrow());
             let base = || {
                 let (a, b) = (
                     &words[ka.start.offset()..ka.extension.offset()],
@@ -1594,6 +1661,14 @@ pub fn sort_groups(
     folder_category_mode: &str,
     descending: bool,
 ) {
+    sort_group_rows(entries, mode, folder_category_mode, descending);
+}
+fn sort_group_rows(
+    entries: &mut [impl Borrow<Entry>],
+    mode: &str,
+    folder_category_mode: &str,
+    descending: bool,
+) {
     if mode == "None" || entries.len() < 2 {
         return;
     }
@@ -1607,7 +1682,7 @@ pub fn sort_groups(
 }
 
 fn sort_groups_ids<I: WordOffset>(
-    entries: &mut [Entry],
+    entries: &mut [impl Borrow<Entry>],
     mode: &str,
     folder_category_mode: &str,
     descending: bool,
@@ -1625,6 +1700,7 @@ fn sort_groups_ids<I: WordOffset>(
     let row_groups: Vec<I> = entries
         .iter()
         .map(|e| {
+            let e = e.borrow();
             let mut intern = || {
                 let key = group_key_cow(e, mode, folder_category_mode);
                 *ids.entry(key).or_insert_with_key(|key| {
@@ -2233,6 +2309,15 @@ mod tests {
                                     !reverse,
                                 );
                                 assert_same_rows(&expected, &actual);
+                                let order = sort_pane_order(
+                                    &original, &opts, &color, group, category, !reverse,
+                                )
+                                .unwrap();
+                                let borrowed: Vec<_> = order
+                                    .into_iter()
+                                    .map(|i| original[i as usize].clone())
+                                    .collect();
+                                assert_same_rows(&expected, &borrowed);
                                 assert_eq!(
                                     actual.as_ptr(),
                                     address,

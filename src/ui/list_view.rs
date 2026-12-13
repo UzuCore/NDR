@@ -94,6 +94,7 @@ pub(super) struct PaneView {
     pub cells: super::cell_rows::CellRows,
     pub colors: SharedRows<Option<(u8, u8, u8)>>,
     pub rows: DetailRows,
+    pub(super) grouping: Option<(String, String, bool)>,
     sensitive: bool,
 }
 
@@ -135,6 +136,7 @@ impl PaneView {
             cells: self.cells.clone(),
             colors: self.colors.clone(),
             rows: self.rows.clone(),
+            grouping: self.grouping.clone(),
             sensitive: false,
         }
     }
@@ -959,6 +961,11 @@ pub(super) fn build_view(
     view.cells.reset_for_build(count, local && !sensitive);
     view.colors.reset(count);
     view.rows = plan.build_group_rows(entries, view.rows, cancel)?;
+    view.grouping = Some((
+        plan.group_mode.clone(),
+        plan.category_mode.clone(),
+        plan.show_group_name,
+    ));
     let now = std::time::SystemTime::now();
     let mut date_texts = CellCache::<_, Arc<str>>::default();
     let mut size_texts = CellCache::<_, Arc<str>>::default();

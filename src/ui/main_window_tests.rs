@@ -6954,9 +6954,15 @@ fn big_folder_frame_time() {
         .clamp(20_000, 1_000_000);
     let big = root.join("big");
     fs::create_dir_all(&big).unwrap();
+    let grouped_ab = std::env::var_os("NDR_QA_GROUP_SORT_AB").is_some();
     let created = Instant::now();
     for i in 0..count {
-        fs::write(big.join(format!("file{i:07}.txt")), b"").unwrap();
+        let ext = if grouped_ab && i + 1 != count {
+            ["txt", "png", "zip", "log"][i % 4]
+        } else {
+            "txt"
+        };
+        fs::write(big.join(format!("file{i:07}.{ext}")), b"").unwrap();
     }
     eprintln!(
         "LIST_FIXTURE count={count} create_ms={:.3}",
@@ -6971,12 +6977,20 @@ fn big_folder_frame_time() {
     );
     assert_eq!(app.panes[0].entries.len(), count + 1);
     assert!(app.panes[0].error.is_none());
-    if std::env::var_os("NDR_QA_SORT_AB").is_some() {
+    if std::env::var_os("NDR_QA_SORT_AB").is_some() || grouped_ab {
         let source = app.panes[0].entries.to_vec();
-        app.settings.set_text("LeftGroupMode", "None");
+        app.settings.set_text(
+            "LeftGroupMode",
+            if grouped_ab { "Extension" } else { "None" },
+        );
         app.settings.set_text("LeftFolderSortMode", "Name");
         app.settings.set_flag("LeftFolderSortDescending", false);
-        app.settings.set_text("LeftSortMode", "Name");
+        app.settings
+            .set_text("LeftSortMode", if grouped_ab { "Color" } else { "Name" });
+        if grouped_ab {
+            app.settings.set_flag("LeftShowGroupName", true);
+            app.settings.values.insert("ExtensionColors".into(), serde_json::json!({".txt":"#e4e4e4", ".png":"#e6a72a", ".zip":"#1d4ed8", ".log":"#008800"}));
+        }
         app.settings.set_flag("LeftSortDescending", true);
         let mut samples = [Vec::new(), Vec::new()];
         let mut elapsed = [Vec::new(), Vec::new()];
@@ -7051,10 +7065,15 @@ fn big_folder_frame_time() {
             set.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
         }
         eprintln!(
-            "SORT_UI_AB count={count} old_peak_ms={:.3} new_peak_ms={:.3} old_complete_ms={:.3} new_complete_ms={:.3} old_field_ms={:.3} new_field_ms={:.3} peak={samples:?} elapsed={elapsed:?} field={widths:?}",
+            "SORT_UI_AB count={count} grouped={grouped_ab} old_peak_ms={:.3} new_peak_ms={:.3} old_complete_ms={:.3} new_complete_ms={:.3} old_field_ms={:.3} new_field_ms={:.3} peak={samples:?} elapsed={elapsed:?} field={widths:?}",
             samples[0][2], samples[1][2], elapsed[0][2], elapsed[1][2], widths[0][2], widths[1][2]
         );
         app.panes[0].selected.clear();
+        if grouped_ab {
+            app.settings.set_text("LeftGroupMode", "None");
+            app.resort_pane(0);
+            wait(&mut app, &ctx);
+        }
     }
     for command in [
         "sort:Size",
@@ -7452,6 +7471,87 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
     assert!(app.pending_sorts[0].is_none());
     wait(&mut app, &ctx);
     assert!(app.panes[0].entries.len() < 20_000);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn background_group_and_color_sort_match_sync_and_keep_committed_grouping() {
+    let (root, ctx, mut app) = fixture("background-group-color-sort");
+    app.active = 0;
+    app.settings.set_text("Theme", "Classic");
+    app.settings.values.insert(
+        "ExtensionColors".into(),
+        serde_json::json!({".txt":"#e4e4e4", ".png":"#e6a72a", ".zip":"#1d4ed8", ".log":"#008800"}),
+    );
+    app.settings.set_text("LeftGroupMode", "None");
+    app.settings.set_text("LeftSortMode", "Name");
+    app.settings.set_flag("LeftShowGroupName", true);
+    let source: Vec<_> = (0..20_000usize)
+        .map(|i| {
+            let name = format!("file-{i:06}.{}", ["txt", "png", "zip", "log"][i % 4]);
+            Entry {
+                path: root.join("left").join(&name),
+                name,
+                is_dir: i % 101 == 0,
+                size: (i % 1024) as u64,
+                modified: None,
+                hidden: false,
+                attributes: 32,
+                drive: false,
+            }
+        })
+        .collect();
+    for group in ["Extension", "Size", "Category", "Time", "None"] {
+        let old_group = app.side_text(0, "GroupMode", "None");
+        app.panes[0].entries = source.clone().into();
+        app.panes[0].cursor = 117;
+        app.panes[0].selected = [7, 117, 19999].into_iter().collect();
+        app.compute_view(0);
+        app.settings.set_text("LeftGroupMode", group);
+        app.settings.set_text("LeftSortMode", "Color");
+        app.settings.set_flag("LeftSortDescending", true);
+        app.resort_pane(0);
+        assert!(app.pending_sorts[0].is_some());
+        assert_eq!(app.display_grouping(0).0, old_group);
+        wait(&mut app, &ctx);
+        assert_eq!(app.display_grouping(0).0, group);
+        assert_eq!(
+            app.panes[0].entries[app.panes[0].cursor].path,
+            source[117].path
+        );
+        let expected: Vec<_> = app.panes[0]
+            .entries
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        let prepared = app.panes[0].view.clone_local_shared();
+        app.panes[0].entries = source.clone().into();
+        app.panes[0].cursor = 117;
+        app.panes[0].selected = [7, 117, 19999].into_iter().collect();
+        app.sort_pane(0);
+        assert!(
+            app.panes[0]
+                .entries
+                .iter()
+                .map(|e| &e.path)
+                .eq(expected.iter())
+        );
+        assert_eq!(app.panes[0].view.cells, prepared.cells);
+        assert_eq!(app.panes[0].view.colors, prepared.colors);
+        assert_eq!(app.panes[0].view.rows.len(), prepared.rows.len());
+        assert_eq!(
+            app.panes[0]
+                .selected
+                .iter()
+                .map(|&i| app.panes[0].entries[i].path.clone())
+                .collect::<BTreeSet<_>>(),
+            [7, 117, 19999]
+                .into_iter()
+                .map(|i| source[i].path.clone())
+                .collect()
+        );
+    }
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

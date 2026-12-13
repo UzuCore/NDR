@@ -1792,6 +1792,7 @@ pub(super) struct LocalListingPlan {
     theme: String,
     group_descending: bool,
     filter: String,
+    sort_colors: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
     nexus_colors: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
     view: super::list_view::ViewPlan,
     field: FieldMaxPlan,
@@ -1830,6 +1831,236 @@ fn sort_identity(entry: &Entry) -> (&Path, u8) {
         },
     )
 }
+
+// Store a thin reference, not a fat Path reference plus a role byte.
+// Hash/equality still use the complete path and role, never a hash alone.
+#[derive(Clone, Copy)]
+struct SortIdentity<'a>(&'a Entry);
+impl PartialEq for SortIdentity<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        sort_identity(self.0) == sort_identity(other.0)
+    }
+}
+impl Eq for SortIdentity<'_> {}
+impl std::hash::Hash for SortIdentity<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&sort_identity(self.0), state);
+    }
+}
+
+fn sorted_worker_rows(
+    source: &[Entry],
+    options: &ndr::listing::SortOptions,
+    color: &dyn Fn(&Entry) -> u32,
+    group_mode: &str,
+    category: &str,
+    group_descending: bool,
+    cancel: &AtomicBool,
+) -> Option<(Vec<Entry>, Vec<u32>)> {
+    // Duplicate path/role identities still take the historical synchronous
+    // path. Retire the validation set before allocating the sorted copy.
+    {
+        let mut seen = HashSet::with_capacity(source.len());
+        for (i, entry) in source.iter().enumerate() {
+            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if !seen.insert(SortIdentity(entry)) {
+                return None;
+            }
+        }
+    }
+    let order = ndr::listing::sort_pane_order(
+        source,
+        options,
+        color,
+        group_mode,
+        category,
+        group_descending,
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(source.len());
+    let mut old_to_new = vec![0u32; source.len()];
+    for (i, old) in order.into_iter().enumerate() {
+        if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        old_to_new[old as usize] = i as u32;
+        entries.push(source[old as usize].clone());
+    }
+    Some((entries, old_to_new))
+}
+#[cfg(test)]
+mod borrowed_sort_tests {
+    use super::*;
+    fn rows(n: usize) -> Vec<Entry> {
+        (0..n)
+            .map(|i| {
+                let name = format!("file-{:07}.{}", i, ["txt", "png", "zip", "log"][i % 4]);
+                Entry {
+                    path: PathBuf::from(r"D:\owned-qa\directory").join(&name),
+                    name,
+                    is_dir: i % 101 == 0,
+                    size: ((i * 7919) % 8192) as u64,
+                    modified: None,
+                    hidden: false,
+                    attributes: 32,
+                    drive: false,
+                }
+            })
+            .collect()
+    }
+    fn options() -> ndr::listing::SortOptions {
+        ndr::listing::SortOptions {
+            folder_mode: "Name".into(),
+            folder_descending: false,
+            file_mode: "Name".into(),
+            file_descending: true,
+            logical: true,
+        }
+    }
+    fn previous(source: &[Entry], opts: &ndr::listing::SortOptions) -> (Vec<Entry>, Vec<u32>) {
+        let mut entries = source.to_vec();
+        ndr::listing::sort_pane_entries(&mut entries, opts, &|_| u32::MAX, "None", "Auto", false);
+        let mut positions = HashMap::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            assert!(positions.insert(sort_identity(e), i as u32).is_none());
+        }
+        let inverse = source
+            .iter()
+            .map(|e| positions[&sort_identity(e)])
+            .collect();
+        drop(positions);
+        (entries, inverse)
+    }
+    #[test]
+    fn borrowed_worker_order_matches_exact_identity_mapping_and_refuses_duplicates() {
+        let mut rows = rows(20_000);
+        let opts = options();
+        let cancel = AtomicBool::new(false);
+        let expected = previous(&rows, &opts);
+        let actual =
+            sorted_worker_rows(&rows, &opts, &|_| u32::MAX, "None", "Auto", false, &cancel)
+                .unwrap();
+        assert_eq!(expected.1, actual.1);
+        assert!(
+            expected
+                .0
+                .iter()
+                .map(|e| &e.path)
+                .eq(actual.0.iter().map(|e| &e.path))
+        );
+        rows.push(rows[1].clone());
+        assert!(
+            sorted_worker_rows(&rows, &opts, &|_| u32::MAX, "None", "Auto", false, &cancel)
+                .is_none()
+        );
+        cancel.store(true, Ordering::Relaxed);
+        assert!(
+            sorted_worker_rows(
+                &rows[..20_000],
+                &opts,
+                &|_| u32::MAX,
+                "None",
+                "Auto",
+                false,
+                &cancel
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    #[ignore = "controlled sort worker timing and separate-process million-row peak memory"]
+    fn borrowed_worker_sort_ab() {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        fn memory() -> (usize, usize) {
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            m.cb = std::mem::size_of_val(&m) as u32;
+            assert_ne!(
+                unsafe {
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        m.cb,
+                    )
+                },
+                0
+            );
+            (m.PrivateUsage, m.PeakPagefileUsage)
+        }
+        let mode = std::env::var("NDR_QA_SORT_MAP_MODE").unwrap_or_default();
+        let n = if mode.is_empty() { 100_000 } else { 1_000_000 };
+        let source = rows(n);
+        let opts = options();
+        let cancel = AtomicBool::new(false);
+        let start_memory = memory();
+        let run = |new: bool| {
+            if new {
+                sorted_worker_rows(
+                    &source,
+                    &opts,
+                    &|_| u32::MAX,
+                    "None",
+                    "Auto",
+                    false,
+                    &cancel,
+                )
+                .unwrap()
+            } else {
+                previous(&source, &opts)
+            }
+        };
+        if !mode.is_empty() {
+            let start = Instant::now();
+            let (entries, inverse) = run(mode == "new");
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            let end_memory = memory();
+            assert_eq!(entries.len(), n);
+            assert!(
+                source
+                    .iter()
+                    .zip(&inverse)
+                    .all(|(e, &i)| e.path == entries[i as usize].path)
+            );
+            eprintln!(
+                "SORT_MAP_MEMORY mode={mode} count={n} elapsed_ms={elapsed:.3} start_private={} start_peak={} end_private={} end_peak={}",
+                start_memory.0, start_memory.1, end_memory.0, end_memory.1
+            );
+        } else {
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                let mut reference = None;
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let t = Instant::now();
+                    let (entries, inverse) = run(mode == 1);
+                    samples[mode].push(t.elapsed().as_secs_f64() * 1000.0);
+                    assert!(
+                        source
+                            .iter()
+                            .zip(&inverse)
+                            .all(|(e, &i)| e.path == entries[i as usize].path)
+                    );
+                    if let Some(expected) = reference.take() {
+                        assert_eq!(inverse, expected);
+                    } else {
+                        reference = Some(inverse);
+                    }
+                }
+            }
+            samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+            eprintln!(
+                "SORT_MAP_AB count={n} old_ms={:.3} new_ms={:.3} samples={samples:?}",
+                samples[0][2], samples[1][2]
+            );
+        }
+    }
+}
+
 impl LocalListingPlan {
     fn sort_snapshot(
         &self,
@@ -1841,47 +2072,24 @@ impl LocalListingPlan {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let mut entries = Vec::with_capacity(source.len());
-        for chunk in source.chunks(4096) {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            entries.extend_from_slice(chunk);
-        }
-        ndr::listing::sort_pane_entries(
-            &mut entries,
+        let palette = (self.options.file_mode == "Color" || self.options.folder_mode == "Color")
+            .then(|| {
+                ndr::listing::ColorSortPlan::new(
+                    self.sort_colors.as_deref(),
+                    self.nexus_colors.as_deref(),
+                    &self.theme,
+                )
+            });
+        let color = |entry: &Entry| palette.as_ref().map_or(u32::MAX, |p| p.key(entry));
+        let (entries, old_to_new) = sorted_worker_rows(
+            source,
             &self.options,
-            &|_| u32::MAX,
+            &color,
             &self.view.group_mode,
             &self.view.category_mode,
             self.group_descending,
-        );
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        // Reuse row indices rather than cloning the user's selected paths.
-        // Refuse ambiguous identities; the existing synchronous path
-        // preserves its historical duplicate-path semantics in that case.
-        let mut positions = HashMap::with_capacity(entries.len());
-        for (i, entry) in entries.iter().enumerate() {
-            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            if positions
-                .insert(sort_identity(entry), u32::try_from(i).ok()?)
-                .is_some()
-            {
-                return None;
-            }
-        }
-        let mut old_to_new = Vec::with_capacity(source.len());
-        for (i, entry) in source.iter().enumerate() {
-            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            old_to_new.push(*positions.get(&sort_identity(entry))?);
-        }
-        drop(positions);
+            cancel,
+        )?;
         let view = super::list_view::build_view(
             &self.view,
             &entries,
@@ -2156,17 +2364,23 @@ pub(super) fn test_large_twin_rendezvous(app: &App) {
 
 impl LocalListingPlan {
     pub(super) fn capture(app: &App, index: usize) -> Self {
+        let folder_mode = app.side_text(index, "FolderSortMode", "Auto");
+        let file_mode = app.side_text(index, "SortMode", "Name");
+        let color_sort = folder_mode == "Color" || file_mode == "Color";
         Self {
             options: ndr::listing::SortOptions {
-                folder_mode: app.side_text(index, "FolderSortMode", "Auto"),
+                folder_mode,
                 folder_descending: app.side_flag(index, "FolderSortDescending", false),
-                file_mode: app.side_text(index, "SortMode", "Name"),
+                file_mode,
                 file_descending: app.side_flag(index, "SortDescending", false),
                 logical: app.settings.flag("UseLogicalSort", true),
             },
             theme: app.settings.text("Theme", ndr::styles::DEFAULT_THEME),
             group_descending: app.side_flag(index, "GroupDescending", false),
             filter: app.panes[index].filter.clone(),
+            sort_colors: color_sort
+                .then(|| app.color_maps().0.cloned().map(Arc::new))
+                .flatten(),
             nexus_colors: app.color_maps().1.cloned().map(Arc::new),
             view: super::list_view::ViewPlan::capture(app, index),
             field: FieldMaxPlan::capture(app, index),
@@ -2261,7 +2475,7 @@ impl LocalListingPlan {
         let palette = (self.options.file_mode == "Color" || self.options.folder_mode == "Color")
             .then(|| {
                 ndr::listing::ColorSortPlan::new(
-                    self.view.extension_colors.as_deref(),
+                    self.sort_colors.as_deref(),
                     self.nexus_colors.as_deref(),
                     &self.theme,
                 )
@@ -3770,11 +3984,25 @@ impl App {
         self.pending_sorts[index] = None;
         self.sort_lanes[index].cancel_pending();
     }
+    /// While a sort is pending, paint the committed grouping rather than
+    /// scanning the old list using a not-yet-applied group mode.
+    pub(super) fn display_grouping(&self, index: usize) -> (String, String, bool) {
+        if self.pending_sorts[index].is_some() {
+            if let Some(grouping) = &self.panes[index].view.grouping {
+                return grouping.clone();
+            }
+        }
+        (
+            self.side_text(index, "GroupMode", "None"),
+            self.side_text(index, "FolderCategoryMode", "Auto"),
+            self.side_flag(index, "ShowGroupName", true),
+        )
+    }
     fn start_large_sort(&mut self, index: usize) -> bool {
         self.cancel_large_sort(index);
         self.cancel_list_find_for(index);
         let pane = &self.panes[index];
-        // Keep virtual, grouped, color-sorted and uncommon large metadata
+        // Keep virtual and uncommon large metadata
         // cases on their established path. The background sort never
         // reads the filesystem or changes the visible snapshot early.
         if pane.loading
@@ -3791,12 +4019,6 @@ impl App {
             return false;
         }
         let plan = LocalListingPlan::capture(self, index);
-        if plan.view.group_mode != "None"
-            || plan.options.file_mode == "Color"
-            || plan.options.folder_mode == "Color"
-        {
-            return false;
-        }
         let rows = Arc::clone(&pane.entries.0);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -4157,7 +4379,7 @@ impl App {
                 );
                 let tiles = matches!(view.as_str(), "Thumbnails" | "viewThumbnails");
                 let names = matches!(view.as_str(), "Names" | "viewNames");
-                let grouped = self.side_text(index, "GroupMode", "None") != "None";
+                let grouped = self.display_grouping(index).0 != "None";
                 // Original UpdateDisplayAuto: if there is more than one column or a single column does not fit (horizontal bar), a column-flowing list (no header);
                 // if one column fits, a single column like Details. Group view (C# version only) uses C# RebuildAutoColumns (per-column scrolling) as-is.
                 let (auto_columns, auto_bar) = if matches!(view.as_str(), "Auto" | "viewAuto") {

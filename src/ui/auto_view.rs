@@ -453,9 +453,7 @@ impl App {
         let count = pane.entries.len();
         let per_column = count.div_ceil(columns).max(1);
         let mut result = vec![count..count; columns];
-        let mode = self
-            .settings
-            .text(&Self::side_key(index, "GroupMode"), "None");
+        let (mode, category, _) = self.display_grouping(index);
         if mode == "None" {
             for (column, range) in result.iter_mut().enumerate() {
                 let start = column.saturating_mul(per_column).min(count);
@@ -463,9 +461,6 @@ impl App {
             }
             return result;
         }
-        let category = self
-            .settings
-            .text(&Self::side_key(index, "FolderCategoryMode"), "Auto");
         let mut column = 0;
         let mut row = 0;
         let mut keys = ndr::listing::GroupKeyStream::new(&mode, &category);
@@ -510,15 +505,7 @@ impl App {
         let width = ui.available_width();
         let column_width = (width / columns as f32).floor().max(1.0);
         // Row list per column (with group headers inserted, C# ApplyGroupView + GroupStyle).
-        let mode = self
-            .settings
-            .text(&Self::side_key(index, "GroupMode"), "None");
-        let category = self
-            .settings
-            .text(&Self::side_key(index, "FolderCategoryMode"), "Auto");
-        let show_names = self
-            .settings
-            .flag(&Self::side_key(index, "ShowGroupName"), true);
+        let (mode, category, show_names) = self.display_grouping(index);
         let revision = self.panes[index].thumb_content_revision;
         let lists = if let Some(cached) =
             self.panes[index].auto_rows_cache.as_ref().filter(|cached| {
