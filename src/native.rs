@@ -261,6 +261,55 @@ fn batch6482_native_folder_watch_notifies_and_releases_on_cancel() {
         "cancelled watcher retained its token"
     );
 }
+
+#[test]
+fn native_folder_watch_distinguishes_literal_ntfs_siblings() {
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!(
+        "ndr-watch-literal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let exact = crate::fsops::verbatim_disk_path(&root)
+        .unwrap()
+        .into_owned();
+    struct Fixture(PathBuf, std::sync::Arc<FolderWatchStop>);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.1.cancel();
+            let due = Instant::now() + Duration::from_secs(2);
+            while std::sync::Arc::strong_count(&self.1) > 1 && Instant::now() < due {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir(&exact).unwrap();
+    let fixture = Fixture(exact, std::sync::Arc::new(FolderWatchStop::new()));
+    let ordinary = fixture.0.join("folder");
+    let special = fixture.0.join("folder.");
+    std::fs::create_dir(&ordinary).unwrap();
+    std::fs::create_dir(&special).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_folder_watch(root.join("folder."), fixture.1.clone(), move || {
+        let _ = tx.send(());
+    });
+    std::fs::write(ordinary.join("ordinary.txt"), b"ordinary").unwrap();
+    let unrelated = rx.recv_timeout(Duration::from_millis(500));
+    std::fs::write(special.join("special.txt"), b"special").unwrap();
+    let related = rx.recv_timeout(Duration::from_secs(3));
+    assert!(
+        matches!(unrelated, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+        "watch observed a different directory or failed to start: {unrelated:?}"
+    );
+    assert!(
+        related.is_ok(),
+        "exact directory change not observed: {related:?}"
+    );
+}
 fn wsl_watch_sample(
     path: &Path,
     stop: &std::sync::atomic::AtomicBool,
@@ -463,6 +512,11 @@ pub fn spawn_folder_watch(
     if crate::wsl_path::is_wsl(&path) {
         return spawn_wsl_folder_watch(path, stop, on_change);
     }
+    // Use the same exact filesystem spelling as the listing. DOS normalization
+    // can otherwise watch "folder" while the pane is displaying "folder.".
+    let Ok(path) = crate::fsops::literal_io_path(&path) else {
+        return;
+    };
     let path = wide(path.as_os_str());
     // SAFETY: the path buffer lives through the call; the returned change handle is moved to the watch thread and closed there.
     let handle = unsafe {
@@ -675,6 +729,7 @@ pub use font_metrics::{gdi_text_height, gdi_text_widths};
 /// ftLastWriteTime (NTFS reports the parent folder there, so below a drive root it carries the root's hidden and system bits).
 /// Stops at that entry. None when the listing has no ".." (the original then adds its own ".." with attribute 0x10 and GetFolderTime).
 pub fn dot_dot_entry(folder: &Path) -> Option<(u32, Option<std::time::SystemTime>)> {
+    let folder = crate::fsops::literal_io_path(folder).ok()?;
     let pattern = folder.join("*");
     reject_nul(&pattern.to_string_lossy()).ok()?;
     let dot_dot: Vec<u16> = "..".encode_utf16().collect();
@@ -4899,6 +4954,50 @@ mod tests {
             .unwrap_or_else(|e| e.duration());
         assert!(gap.as_secs() < 2, "{gap:?}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dot_dot_entry_distinguishes_literal_ntfs_parents() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "ndr-dotdot-literal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let exact = crate::fsops::verbatim_disk_path(&root)
+            .unwrap()
+            .into_owned();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        std::fs::create_dir(&exact).unwrap();
+        let fixture = Fixture(exact);
+        let ordinary = fixture.0.join("folder");
+        let special = fixture.0.join("folder.");
+        std::fs::create_dir_all(ordinary.join("child")).unwrap();
+        std::fs::create_dir_all(special.join("child")).unwrap();
+        filetime::set_file_mtime(
+            &ordinary,
+            filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        )
+        .unwrap();
+        filetime::set_file_mtime(
+            &special,
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .unwrap();
+        for (name, seconds) in [("folder", 1_600_000_000), ("folder.", 1_700_000_000)] {
+            let (attributes, time) =
+                super::dot_dot_entry(&root.join(name).join("child")).expect("NTFS lists ..");
+            assert_ne!(attributes & 0x10, 0);
+            assert_eq!(time, Some(UNIX_EPOCH + Duration::from_secs(seconds)));
+        }
     }
     /// A generic folder icon must be available independently of file-system
     /// paths. This is the last-resort fallback for an archive/FTP pane when
