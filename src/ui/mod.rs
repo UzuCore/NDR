@@ -1488,6 +1488,8 @@ pub struct App {
     folder_size_cache: HashMap<PathBuf, pane_chrome::FolderSizeObservation>,
     // Prior-session hints are presentation-only, including across navigation.
     folder_size_hints: HashMap<PathBuf, (u64, Instant)>,
+    /// Known mutations invalidate old totals and hints until a fresh scan.
+    folder_mutation_dirty: HashSet<PathBuf>,
     folder_hint_checked: HashMap<PathBuf, Instant>,
     folder_hint_pending: bool,
     folder_hint_epoch: u64,
@@ -1863,6 +1865,7 @@ impl App {
             folder_size_done: Vec::new(),
             folder_size_cache: HashMap::new(),
             folder_size_hints: HashMap::new(),
+            folder_mutation_dirty: HashSet::new(),
             folder_hint_checked: HashMap::new(),
             folder_hint_pending: false,
             folder_hint_epoch: 0,
@@ -3165,7 +3168,9 @@ impl App {
                     self.folder_hint_pending = false;
                     if epoch == self.folder_hint_epoch {
                         for (path, bytes) in values {
-                            if !self.folder_size_cache.contains_key(&path) {
+                            if !self.folder_size_cache.contains_key(&path)
+                                && !self.folder_mutation_dirty.contains(&path)
+                            {
                                 self.remember_folder_hint(path, bytes);
                             }
                         }
@@ -3187,7 +3192,8 @@ impl App {
                     // A disk hint is a previously completed observation of
                     // this identity. It is presentation only until verified;
                     // do not insert it into folder_bytes or suppress a scan.
-                    if !cancel.load(Ordering::Relaxed)
+                    if !self.folder_mutation_dirty.contains(&path)
+                        && !cancel.load(Ordering::Relaxed)
                         && p.folder_auto_pending
                             .get(&path)
                             .is_some_and(|token| Arc::ptr_eq(token, &cancel))
@@ -3249,6 +3255,9 @@ impl App {
                         if track && complete && stable {
                             self.folder_size_hints.remove(&path);
                             self.cache_folder_size(path.clone(), bytes, watch, audit_at, media);
+                        }
+                        if track && complete && stable {
+                            self.folder_mutation_dirty.remove(&path);
                         }
                         if automatic {
                             self.panes[pane].folder_auto_pending.remove(&path);

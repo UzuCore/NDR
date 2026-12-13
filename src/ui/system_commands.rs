@@ -637,6 +637,9 @@ impl App {
     /// ShellExecute (working folder = current folder). The shell reports failures itself. Inside an archive (approved fix) only files are extracted temporarily and opened.
     pub(super) fn open_all_command(&mut self) {
         let i = self.active;
+        if self.panes[i].remote.is_some() || !self.vault_has_filesystem(i) {
+            return;
+        }
         let items = self.target_entries(i);
         if items.is_empty() {
             return;
@@ -657,8 +660,16 @@ impl App {
             } else {
                 item.path.clone()
             };
-            ndr::command_line::remember_opened_executable(&mut rows, &actual.to_string_lossy());
-            let _ = (self.shell_runner)(&actual, "", &directory);
+            // Never persist a decrypted file's mount path in run history.
+            if self.panes[i].vault.is_none() {
+                ndr::command_line::remember_opened_executable(&mut rows, &actual.to_string_lossy());
+            }
+            let working = if self.panes[i].search_results {
+                actual.parent().unwrap_or(&directory)
+            } else {
+                &directory
+            };
+            let _ = (self.shell_runner)(&actual, "", working);
         }
         self.settings.set_strings("ExecutableHistory", rows);
     }

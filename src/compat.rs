@@ -515,6 +515,10 @@ pub struct MacroPane {
     pub path: PathBuf,
     pub focused: Option<String>,
     pub selected: Vec<String>,
+    /// Some (including an empty list) is an authoritative physical target
+    /// list, not basenames to be joined to the displayed folder.
+    pub selected_paths: Option<Vec<PathBuf>>,
+    pub focused_is_dir: Option<bool>,
 }
 
 fn drive(path: &str) -> String {
@@ -538,13 +542,23 @@ fn split_name(name: &str) -> (&str, &str) {
 fn pane_value(group: &str, pane: &MacroPane) -> String {
     let path = pane.path.to_string_lossy();
     let focused = pane.focused.as_deref().unwrap_or("");
-    let (stem, ext) = if pane.path.join(focused).is_dir() {
+    let (stem, ext) = if pane
+        .focused_is_dir
+        .unwrap_or_else(|| pane.path.join(focused).is_dir())
+    {
         (focused, "")
     } else {
         split_name(focused)
     };
     match group {
         "SELECTED" => {
+            if let Some(paths) = &pane.selected_paths {
+                return paths
+                    .iter()
+                    .map(|path| format!("\"{}\"", path.to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
             let selected = if pane.selected.is_empty() {
                 pane.focused.iter().map(String::as_str).collect::<Vec<_>>()
             } else {
@@ -2923,6 +2937,7 @@ mod tests {
             path: PathBuf::from(r"C:\한 글"),
             focused: Some("문서.txt".into()),
             selected: vec!["a b.txt".into(), "문서.txt".into()],
+            ..Default::default()
         };
         assert_eq!(
             expand_command(

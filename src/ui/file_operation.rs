@@ -1443,6 +1443,13 @@ impl App {
         } else {
             message
         };
+        // The last failed child has no follow-up continue question, so
+        // the first error box must identify its exact physical path too.
+        let detail = if path.as_os_str().is_empty() {
+            detail
+        } else {
+            format!("{}\n\n{detail}", path.display())
+        };
         self.system_box(&title.clone(), &detail, MB_OK | MB_ICONHAND, move |app, _, _| {
             if !can_continue {
                 let _ = reply.send(true);

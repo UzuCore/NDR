@@ -21,6 +21,28 @@ struct RenameRun {
     focus_after: Option<String>,
 }
 
+struct DescriptionRun {
+    pane: usize,
+    location: String,
+    tab: usize,
+    generation: u64,
+    search: bool,
+    directory: PathBuf,
+    items: Vec<Entry>,
+    index: usize,
+    include_legacy: bool,
+}
+impl DescriptionRun {
+    fn matches(&self, app: &App) -> bool {
+        let p = &app.panes[self.pane];
+        p.tab == self.tab
+            && location_key(p) == self.location
+            && p.pending_local_navigation.is_none()
+            && p.search_results == self.search
+            && (!self.search || p.generation == self.generation)
+    }
+}
+
 /// Non-modal, cancellable delete preflight with an immutable path reservation.
 pub(super) struct DeletePreparation {
     pub serial: u64,
@@ -440,35 +462,58 @@ impl App {
     /// Cancel stops. OK saves the description (empty removes it) and unmarks the item. At the end descript.ion is moved and the pane refreshed.
     pub(super) fn edit_descriptions(&mut self) {
         let pane = self.active;
-        if self.panes[pane].archive.is_some() {
+        if self.panes[pane].archive.is_some() || self.panes[pane].remote.is_some() {
             return self.warn_operation(&self.language_pack.text(
                 "NDR.OP_FILE_COMMENTS_CANNOT_BE_CHANGED_INSIDE_AN_ARCHIVE_OR_A",
                 "Comments cannot be changed inside an archive or a remote folder.",
             ));
         }
-        let items: Vec<String> = self
-            .target_entries(pane)
-            .into_iter()
-            .map(|e| e.name)
-            .collect();
+        if !self.vault_has_filesystem(pane) {
+            return;
+        }
+        let items = self.target_entries(pane);
         if items.is_empty() {
             return;
         }
-        let directory = self.command_directory(pane);
-        self.description_step(pane, directory, items, 0);
+        let p = &self.panes[pane];
+        self.description_step(DescriptionRun {
+            pane,
+            location: location_key(p),
+            tab: p.tab,
+            generation: p.generation,
+            search: p.search_results,
+            directory: self.command_directory(pane),
+            items,
+            index: 0,
+            include_legacy: self.settings.flag("UseDescriptionFile", true),
+        });
     }
 
-    fn description_step(
-        &mut self,
-        pane: usize,
-        directory: PathBuf,
-        items: Vec<String>,
-        index: usize,
-    ) {
-        let include_legacy = self.settings.flag("UseDescriptionFile", true);
-        let Some(name) = items.get(index).cloned() else {
-            return self.finish_descriptions(pane, &directory, include_legacy);
+    fn description_step(&mut self, mut run: DescriptionRun) {
+        if !run.matches(self) {
+            return;
+        }
+        let Some(entry) = run.items.get(run.index).cloned() else {
+            return self.finish_descriptions(run);
         };
+        // Recursive hits can have identical basenames in different folders.
+        let (directory, target) = if run.search {
+            let Some(parent) = entry.path.parent() else {
+                return;
+            };
+            (parent.to_path_buf(), entry.path.clone())
+        } else {
+            (
+                run.directory.clone(),
+                if self.panes[run.pane].vault.is_some() {
+                    run.directory.join(&entry.name)
+                } else {
+                    entry.path.clone()
+                },
+            )
+        };
+        let name = entry.name;
+        let include_legacy = run.include_legacy;
         let current = compat::read_descriptions(&directory, include_legacy)
             .ok()
             .and_then(|map| {
@@ -488,10 +533,14 @@ impl App {
             None,
             false,
             move |app, value, _| {
+                if !run.matches(app) {
+                    return;
+                }
                 let Some(value) = value else {
-                    return app.finish_descriptions(pane, &directory, include_legacy);
+                    return app.finish_descriptions(run);
                 };
-                if !app.mutation_paths_available(&[directory.join(&name)]) {
+                if !app.mutation_paths_available(&[target.clone(), directory.join("descript.dat")])
+                {
                     return;
                 }
                 if let Err(message) =
@@ -501,41 +550,63 @@ impl App {
                     app.status = message;
                     return;
                 }
-                let p = &mut app.panes[pane];
-                if let Some(row) = p.entries.iter().position(|e| e.name == name) {
+                let p = &mut app.panes[run.pane];
+                if let Some(row) = p
+                    .entries
+                    .iter()
+                    .position(|e| e.path == target && e.name == name)
+                {
                     p.selected.remove(&row);
                 }
-                app.description_step(pane, directory, items, index + 1);
+                run.index += 1;
+                app.description_step(run);
             },
         );
     }
 
-    fn finish_descriptions(&mut self, pane: usize, directory: &Path, include_legacy: bool) {
-        let listed: Vec<String> = self.panes[pane]
-            .entries
-            .iter()
-            .map(|e| e.name.clone())
-            .collect();
-        if let Err(message) =
-            compat::migrate_legacy_descriptions(directory, &listed, include_legacy)
-        {
-            self.status = message;
+    fn finish_descriptions(&mut self, run: DescriptionRun) {
+        if !run.matches(self) {
+            return;
         }
-        self.refresh(pane);
+        // Only an ordinary listing is a directory-wide migration source.
+        if !run.search {
+            let listed: Vec<String> = self.panes[run.pane]
+                .entries
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            if let Err(message) =
+                compat::migrate_legacy_descriptions(&run.directory, &listed, run.include_legacy)
+            {
+                self.status = message;
+            }
+        }
+        self.refresh(run.pane);
     }
 
     /// Both pane states for macro expansion (current folder, marked names, cursor item).
     pub(super) fn macro_panes(&self) -> [compat::MacroPane; 2] {
         std::array::from_fn(|i| {
             let p = &self.panes[i];
+            let focused = p.entries.get(p.cursor);
+            let directory = if p.search_results {
+                focused
+                    .and_then(|e| e.path.parent())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.command_directory(i))
+            } else {
+                self.command_directory(i)
+            };
             compat::MacroPane {
-                path: self.command_directory(i),
-                focused: p.entries.get(p.cursor).map(|e| e.name.clone()),
+                path: directory,
+                focused: focused.map(|e| e.name.clone()),
                 selected: p
                     .selected
                     .iter()
                     .filter_map(|row| p.entries.get(*row).map(|e| e.name.clone()))
                     .collect(),
+                selected_paths: p.search_results.then(|| p.targets()),
+                focused_is_dir: p.search_results.then(|| focused.is_some_and(|e| e.is_dir)),
             }
         })
     }
@@ -579,8 +650,11 @@ impl App {
             }
             return;
         }
-        if self.panes[pane].archive.is_some() {
+        if self.panes[pane].archive.is_some() || self.panes[pane].remote.is_some() {
             return self.open_current();
+        }
+        if !self.vault_has_filesystem(pane) {
+            return;
         }
         let title = self.root_text("OPEN_WITH_PARAM", "Open with parameters");
         let message = self
@@ -589,13 +663,31 @@ impl App {
                 "Type parameters to be used with this file execution\n<b>%s</b>",
             )
             .replace("%s", &focused.name);
-        let directory = self.command_directory(pane);
+        let panes = self.macro_panes();
+        let directory = panes[pane].path.clone();
+        let path = if self.panes[pane].vault.is_some() {
+            self.command_directory(pane).join(&focused.name)
+        } else {
+            focused.path.clone()
+        };
+        let location = location_key(&self.panes[pane]);
+        let tab = self.panes[pane].tab;
+        let generation = self.panes[pane].generation;
+        let search = self.panes[pane].search_results;
         self.prompt(&title, &message, "", None, false, move |app, value, _| {
             let Some(parameters) = value else { return };
-            let panes = app.macro_panes();
+            let p = &app.panes[pane];
+            if p.tab != tab
+                || location_key(p) != location
+                || p.search_results != search
+                || (search && p.generation != generation)
+                || p.pending_local_navigation.is_some()
+                || !app.vault_has_filesystem(pane)
+            {
+                return;
+            }
             let expanded = compat::expand_command(&parameters, &panes[pane], &panes[0], &panes[1]);
-            let path = names::combine_typed_name(&directory.to_string_lossy(), &focused.name);
-            let _ = (app.shell_runner)(Path::new(&path), &expanded, &directory);
+            let _ = (app.shell_runner)(&path, &expanded, &directory);
         });
     }
 

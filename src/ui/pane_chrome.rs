@@ -2465,7 +2465,10 @@ impl App {
         // Always restore a known display before checking cooldown, busy
         // state or pending tokens. This is also the very first paint after
         // navigation. No filesystem access or recursive scan is required.
-        if let Some(observation) = self.folder_size_cache.get_mut(path) {
+        if self.folder_mutation_dirty.contains(path) {
+            // A known obsolete total must not be displayed as current.
+            // Ordinary notification-only checks keep the last value.
+        } else if let Some(observation) = self.folder_size_cache.get_mut(path) {
             observation.last_used = Instant::now();
             let bytes = observation.bytes;
             let no_value = !pane.folder_sizes.get(path).is_some_and(Option::is_some);
@@ -2567,6 +2570,7 @@ impl App {
                 if pane.folder_sizes.get(path).is_some_and(Option::is_some)
                     || self.folder_size_cache.contains_key(path)
                     || self.folder_size_hints.contains_key(path)
+                    || self.folder_mutation_dirty.contains(path)
                     || self.folder_hint_checked.get(path).is_some_and(|at| {
                         now.saturating_duration_since(*at) < Duration::from_secs(30)
                     })
@@ -2665,6 +2669,7 @@ impl App {
                 if let Some(e) = pane.entries.get(row) {
                     let measured = pane.folder_sizes.get(&e.path).is_some_and(Option::is_some);
                     candidates.push((
+                        !self.folder_mutation_dirty.contains(&e.path),
                         measured,
                         rank,
                         (index + 2 - self.folder_schedule_turn) % 2,
@@ -2679,7 +2684,7 @@ impl App {
         // enqueue handles the 48 queued/25 per-pane cap, a clean cached
         // observation, foreground activity and duplicate tokens. In the
         // next frame unmeasured rows still rank ahead of measured rows.
-        for (_, _, _, index, row) in candidates {
+        for (_, _, _, _, index, row) in candidates {
             self.enqueue_folder_size_job(index, row, true);
         }
     }
@@ -2874,16 +2879,86 @@ impl App {
             .fetch_add(1, Ordering::Relaxed);
         for (path, observation) in &mut self.folder_size_cache {
             if scope.affects(path) {
+                self.folder_mutation_dirty.insert(path.clone());
                 observation.invalidate_verification();
-                if observation.watch.as_ref().is_none_or(|w| w.unchanged()) {
-                    observation.audit_at = Instant::now() - ndr::folder_cache::FULL_AUDIT_AGE;
-                }
+                // Known changes (even partial failed deletes) require a
+                // fresh audit, not reuse of delayed notification proofs.
+                observation.audit_at = Instant::now() - ndr::folder_cache::FULL_AUDIT_AGE;
             }
+        }
+        self.folder_hint_epoch = self.folder_hint_epoch.wrapping_add(1);
+        self.folder_size_hints.retain(|path, _| {
+            if scope.affects(path) {
+                self.folder_mutation_dirty.insert(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for root in &scope.roots {
+            // Suppress persisted hints for ancestors revisited later.
+            self.folder_mutation_dirty.extend(
+                root.ancestors()
+                    .filter(|p| p.parent().is_some())
+                    .take(257)
+                    .map(Path::to_path_buf),
+            );
         }
         for pane in &mut self.panes {
             pane.folder_auto_times
                 .retain(|path, _| !scope.affects(path));
+            for pending in [
+                &mut pane.folder_auto_pending,
+                &mut pane.folder_manual_pending,
+            ] {
+                pending.retain(|path, token| {
+                    if scope.affects(path) {
+                        self.folder_mutation_dirty.insert(path.clone());
+                        token.store(true, Ordering::Relaxed);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            pane.folder_sizes.retain(|path, _| {
+                if scope.affects(path) {
+                    self.folder_mutation_dirty.insert(path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            pane.folder_bytes.retain(|path, _| !scope.affects(path));
+            pane.folder_hint_bytes
+                .retain(|path, _| !scope.affects(path));
         }
+        const MAX_DIRTY: usize = 8192;
+        if self.folder_mutation_dirty.len() > MAX_DIRTY {
+            let excess = self.folder_mutation_dirty.len() - MAX_DIRTY;
+            let retired: Vec<_> = self
+                .folder_mutation_dirty
+                .iter()
+                .filter(|path| {
+                    !self.folder_size_cache.contains_key(*path)
+                        && !self.panes.iter().any(|p| {
+                            p.folder_auto_paths.contains(*path)
+                                || p.folder_auto_visible.contains(*path)
+                        })
+                })
+                .take(excess)
+                .cloned()
+                .collect();
+            for path in retired {
+                self.folder_mutation_dirty.remove(&path);
+            }
+        }
+        let (queue, signal, _) = &*self.folder_size_queue;
+        queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|job| !job.cancel.load(Ordering::Relaxed));
+        signal.notify_all();
         self.egui_ctx.request_repaint();
     }
 
@@ -3055,6 +3130,7 @@ impl App {
             return; // The encrypted container is already a file on disk.
         }
         let mut prior = None;
+        let urgent = self.folder_mutation_dirty.contains(&entry.path);
         if automatic {
             // No automatic enumeration of encrypted virtual folders,
             // reparse points, UNC shares, or mapped network drives.
@@ -3067,7 +3143,7 @@ impl App {
             if !local {
                 return;
             }
-            if let Some(observation) = self.folder_size_cache.get_mut(&entry.path) {
+            if !urgent && let Some(observation) = self.folder_size_cache.get_mut(&entry.path) {
                 let bytes = observation.bytes;
                 observation.last_used = Instant::now();
                 // Last-known-good display is independent of freshness.
@@ -3150,12 +3226,14 @@ impl App {
                 .insert(entry.path.clone(), cancel.clone());
         }
         let hint_needed = automatic
+            && !urgent
             && !pane
                 .folder_sizes
                 .get(&entry.path)
                 .is_some_and(Option::is_some);
         let job = FolderSizeJob {
             bulk_only: !automatic,
+            urgent,
             hint_needed,
             pane: index,
             path: entry.path.clone(),
@@ -3411,6 +3489,7 @@ impl FolderSizeObservation {
 
 pub(super) struct FolderSizeJob {
     bulk_only: bool,
+    urgent: bool,
     pane: usize,
     pub(super) path: PathBuf,
     pub(super) cancel: Arc<AtomicBool>,
@@ -3621,11 +3700,15 @@ fn select_folder_job(
     } else {
         HashSet::new()
     };
-    jobs.iter().position(|j| {
-        !j.cancel.load(Ordering::Relaxed)
-            && !active.contains_key(&j.path)
-            && (!quick || j.automatic && !j.bulk_only && !deferred.contains(j.path.as_path()))
-    })
+    jobs.iter()
+        .enumerate()
+        .filter(|(_, j)| {
+            !j.cancel.load(Ordering::Relaxed)
+                && !active.contains_key(&j.path)
+                && (!quick || j.automatic && !j.bulk_only && !deferred.contains(j.path.as_path()))
+        })
+        .min_by_key(|(_, j)| (j.automatic, !j.urgent))
+        .map(|(index, _)| index)
 }
 fn defer_folder_job(
     queue: &Mutex<std::collections::VecDeque<FolderSizeJob>>,
@@ -3681,6 +3764,7 @@ fn take_matching_automatic_jobs(
 fn matching_folder_size_jobs_only_reuse_complete_live_automatic_results() {
     let job = |pane, path: &str, automatic: bool, cancelled| FolderSizeJob {
         bulk_only: !automatic,
+        urgent: false,
         pane,
         path: PathBuf::from(path),
         cancel: Arc::new(AtomicBool::new(cancelled)),
@@ -3725,6 +3809,7 @@ fn matching_folder_size_jobs_only_reuse_complete_live_automatic_results() {
 #[test]
 fn short_lane_skips_active_aliases_deferred_jobs_and_manual_work() {
     let job = |path: &str, automatic, bulk_only| FolderSizeJob {
+        urgent: false,
         pane: 0,
         path: path.into(),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -3930,17 +4015,18 @@ fn folder_size_worker(
             // A second-pane job can arrive just after the worker posted
             // its first result, but before the UI applied that result.
             // Share a bounded recent observation rather than scan twice.
-            if job.prior.is_none() {
+            if job.prior.is_none() && !job.urgent {
                 let recent = stats.recent.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(r) = recent.find(&job.path, purge_seen, reset_seen) {
                     job.prior = Some((r.bytes, r.watch.clone(), r.audit_at, r.media));
                 }
             }
         }
-        let force_full = job
-            .prior
-            .as_ref()
-            .is_none_or(|(_, _, audit_at, _)| audit_at.elapsed() >= FULL_AUDIT_AGE);
+        let force_full = job.urgent
+            || job
+                .prior
+                .as_ref()
+                .is_none_or(|(_, _, audit_at, _)| audit_at.elapsed() >= FULL_AUDIT_AGE);
         let (bytes, complete, watch, mut stable, scanned, work, audit_at, media) =
             if let Some((bytes, watch, audit_at, media)) = job
                 .prior
@@ -3995,7 +4081,7 @@ fn folder_size_worker(
                 } else {
                     None
                 };
-                let promoted = if !quick && job.automatic && job.prior.is_none() {
+                let promoted = if !quick && job.automatic && job.prior.is_none() && !job.urgent {
                     watch
                         .as_ref()
                         .and_then(|w| engine.reuse_checkpoint(&job.path, &job.cancel, w))

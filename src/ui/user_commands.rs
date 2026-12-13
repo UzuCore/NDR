@@ -408,15 +408,7 @@ impl App {
         binding: &ndr::commands::FunctionBinding,
         ctx: &egui::Context,
     ) {
-        let panes = self.panes.each_ref().map(|p| compat::MacroPane {
-            path: p.path.clone(),
-            focused: p.entries.get(p.cursor).map(|e| e.name.clone()),
-            selected: p
-                .selected
-                .iter()
-                .filter_map(|i| p.entries.get(*i).map(|e| e.name.clone()))
-                .collect(),
-        });
+        let panes = self.macro_panes();
         let executable = std::env::current_exe().unwrap_or_default();
         let program_dir = executable.parent().unwrap_or(Path::new("."));
         match ndr::commands::prepare_function_key(

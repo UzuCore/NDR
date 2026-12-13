@@ -16,6 +16,7 @@ mod tests {
             path: PathBuf::from(r"C:\한 글"),
             focused: Some("a b.txt".into()),
             selected: vec![],
+            ..Default::default()
         };
         let result = prepare_function_key(&binding, &pane, &pane, &pane, Path::new(r"C:\NDR"));
         assert_eq!(
@@ -140,6 +141,7 @@ mod tests {
             path: PathBuf::from(r"C:\자료"),
             focused: Some("a b.txt".into()),
             selected: vec![],
+            ..Default::default()
         };
         assert_eq!(
             prepare_function_key(&binding, &pane, &pane, &pane, Path::new(".")),

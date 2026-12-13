@@ -884,6 +884,91 @@ fn description_prompt_per_item_and_empty_clears() {
 }
 
 #[test]
+fn recursive_search_commands_use_exact_physical_paths_for_duplicate_basenames() {
+    use super::search_dialog::{SearchOrigin, SearchResults};
+    let (root, ctx, mut app) = fixture("search-command-paths", "en");
+    let left = root.join("left");
+    let nested_dir = left.join("folder1");
+    let nested = nested_dir.join("alpha.txt");
+    let top = left.join("alpha.txt");
+    fs::write(&nested, b"nested").unwrap();
+    compat::set_description(&left, "alpha.txt", "root comment", true).unwrap();
+    compat::set_description(&nested_dir, "alpha.txt", "nested comment", true).unwrap();
+    let origin = SearchOrigin::capture(&app, 0).unwrap();
+    let entries = ndr::tools::search_advanced(
+        &ndr::tools::SearchCriteria {
+            roots: vec![left.clone()],
+            name_patterns: "alpha.txt".into(),
+            recursive: true,
+            include_files: true,
+            include_folders: false,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 2);
+    app.search_done(
+        origin,
+        left.clone(),
+        Ok(SearchResults {
+            entries,
+            prepared: None,
+        }),
+        false,
+        true,
+    );
+    let nested_row = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.path == nested)
+        .unwrap();
+    let top_row = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.path == top)
+        .unwrap();
+    app.panes[0].cursor = nested_row;
+    app.panes[0].selected = [nested_row, top_row].into_iter().collect();
+    let panes = app.macro_panes();
+    let selected = compat::expand_command("$(SELECTED)", &panes[0], &panes[0], &panes[1]);
+    assert!(selected.contains(&format!("\"{}\"", nested.display())));
+    assert!(selected.contains(&format!("\"{}\"", top.display())));
+    assert_eq!(panes[0].path, nested_dir);
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    app.dispatch("openWithParameters", &ctx);
+    answer_text(&mut app, &ctx, Some("test"));
+    LAUNCHED.with(|l| {
+        assert_eq!(
+            l.borrow().as_slice(),
+            &[(nested.clone(), "test".to_owned(), nested_dir.clone())]
+        )
+    });
+    app.panes[0].selected = [nested_row].into_iter().collect();
+    app.dispatch("description", &ctx);
+    assert_eq!(prompt_of(&app).2, "nested comment");
+    answer_text(&mut app, &ctx, Some("changed nested"));
+    wait_listing(&mut app, &ctx);
+    assert_eq!(
+        compat::read_descriptions(&left, true)
+            .unwrap()
+            .get("alpha.txt")
+            .map(String::as_str),
+        Some("root comment")
+    );
+    assert_eq!(
+        compat::read_descriptions(&nested_dir, true)
+            .unwrap()
+            .get("alpha.txt")
+            .map(String::as_str),
+        Some("changed nested")
+    );
+    assert_eq!(fs::read(&nested).unwrap(), b"nested");
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn open_with_parameters_uses_the_focused_item() {
     let (root, ctx, mut app) = fixture("openparams", "en");
     let left = root.join("left");

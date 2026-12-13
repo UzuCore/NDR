@@ -2747,11 +2747,11 @@ fn folder_cache_job_scope_updates_only_affected_totals() {
             move_files: false,
         },
     );
-    assert_eq!(
-        app.panes[0].folder_bytes.get(&a),
-        Some(&100),
-        "retain display during foreground copy"
-    );
+    // The operation has finished, not merely started. Its affected
+    // total is now known obsolete, while the unrelated sibling stays.
+    assert!(!app.panes[0].folder_bytes.contains_key(&a));
+    assert!(app.folder_mutation_dirty.contains(&a));
+    assert_eq!(app.panes[0].folder_bytes.get(&b), Some(&200));
     update(&mut app, 400, 200);
     assert_eq!(
         app.panes[0].folder_auto_scans,
@@ -2990,6 +2990,245 @@ fn automatic_folder_sizes_expire_live_and_invalidate_both_panes() {
     app.folder_size_workers = true;
     app.queue_folder_size(0, row(&app, 0));
     assert_eq!(app.panes[0].folder_bytes.get(&folder), Some(&4096));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn partial_delete_recounts_ancestor_to_exact_remaining_54_bytes_without_cooldown() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let (root, ctx, mut app) = fixture("folder-partial-delete-54");
+    let folder = root.join("left/folder");
+    let child = folder.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let locked_path = child.join("keep.bin");
+    fs::write(&locked_path, [7u8; 54]).unwrap();
+    for i in 0..64 {
+        fs::write(child.join(format!("data-{i:03}.bin")), [1u8; 4096]).unwrap();
+    }
+    let initial = 64 * 4096 + 54;
+    app.settings.set_flag("LeftAutoFolderSize", true);
+    app.settings.set_flag("RightAutoFolderSize", true);
+    app.refresh(0);
+    app.navigate(1, folder.clone(), true);
+    wait(&mut app, &ctx);
+    let row = |app: &App, i: usize, path: &Path| {
+        app.panes[i]
+            .entries
+            .iter()
+            .position(|e| e.path == path)
+            .unwrap()
+    };
+    app.queue_folder_size(0, row(&app, 0, &folder));
+    app.queue_folder_size(1, row(&app, 1, &child));
+    wait_for_folder_idle(&mut app, &ctx, 0);
+    wait_for_folder_idle(&mut app, &ctx, 1);
+    assert_eq!(app.panes[0].folder_bytes.get(&folder), Some(&initial));
+    assert_eq!(app.panes[1].folder_bytes.get(&child), Some(&initial));
+    // Windows denies unlink but still allows metadata enumeration.
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&locked_path)
+        .unwrap();
+    // Start a real delete job; answer its error/continue prompts without
+    // permitting deletion of the deliberately locked leaf.
+    app.start_job(
+        "Delete".into(),
+        Operation::Delete {
+            sources: vec![child.clone()],
+            recycle: false,
+        },
+        super::file_operation::JobReport::Delete {
+            recycle: false,
+            skipped: 0,
+        },
+        Some(super::file_operation::delete_progress(
+            std::slice::from_ref(&child),
+            false,
+        )),
+    );
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut saw_path = false;
+    while app.native_jobs_busy() {
+        assert!(Instant::now() < end, "partial delete timed out");
+        app.poll(&ctx);
+        if let Some(box_) = app.msgboxes.last() {
+            saw_path |= box_.text.contains(locked_path.to_string_lossy().as_ref());
+            let answer = if box_.flags & 0xf == ndr::msgbox::MB_YESNO {
+                ndr::msgbox::IDYES
+            } else {
+                ndr::msgbox::IDOK
+            };
+            app.answer_message_box(answer, &ctx);
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        saw_path,
+        "the failure dialog must identify the remaining leaf"
+    );
+    assert_eq!(fs::read_dir(&child).unwrap().count(), 1);
+    assert_eq!(fs::metadata(&locked_path).unwrap().len(), 54);
+    let started = Instant::now();
+    assert!(app.folder_mutation_dirty.contains(&folder));
+    assert!(app.folder_mutation_dirty.contains(&child));
+    assert!(!app.panes[0].folder_bytes.contains_key(&folder));
+    assert!(!app.panes[1].folder_bytes.contains_key(&child));
+    wait(&mut app, &ctx);
+    // Re-enter the ordinary visible-row scheduling path, with no forced
+    // expiry, F5, or user recalculation.
+    app.queue_folder_size(0, row(&app, 0, &folder));
+    app.queue_folder_size(1, row(&app, 1, &child));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.panes[0].folder_bytes.get(&folder) != Some(&54)
+        || app.panes[1].folder_bytes.get(&child) != Some(&54)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "ancestor did not update: {:?}",
+            app.panes[0].folder_bytes
+        );
+        app.poll(&ctx);
+        if app.panes[0].folder_auto_pending.is_empty() {
+            app.queue_folder_size(0, row(&app, 0, &folder));
+        }
+        if app.panes[1].folder_auto_pending.is_empty() {
+            app.queue_folder_size(1, row(&app, 1, &child));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app.folder_mutation_dirty.contains(&folder));
+    assert!(!app.folder_mutation_dirty.contains(&child));
+    println!(
+        "PARTIAL_DELETE_54 initial={initial} remaining=54 refresh_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    drop(locked);
+    // A subsequent explicitly requested deletion succeeds once the
+    // locking process releases the file; never force-close foreign handles.
+    let (tx, rx) = mpsc::channel();
+    fsops::run(
+        Operation::Delete {
+            sources: vec![child.clone()],
+            recycle: false,
+        },
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert!(rx.try_iter().any(|event| matches!(
+        event,
+        Event::Finished {
+            cancelled: false,
+            ..
+        }
+    )));
+    assert!(!child.exists());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn folder_mutation_rejects_delayed_old_size_and_disk_hint_without_touching_siblings() {
+    let (root, ctx, mut app) = fixture("folder-mutation-mailbox");
+    let folder = root.join("left/folder");
+    let sibling = root.join("left/sibling");
+    let leaf = folder.join("keep.bin");
+    fs::write(&leaf, [7; 54]).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    app.refresh(0);
+    wait(&mut app, &ctx);
+    app.settings.set_flag("LeftAutoFolderSize", true);
+    app.folder_size_workers = true; // deterministic queue; no scanning thread
+    let row = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.path == folder)
+        .unwrap();
+    let old = 1_202_590_720;
+    app.queue_folder_size(0, row);
+    let token = app.panes[0].folder_auto_pending[&folder].clone();
+    app.cache_folder_size(
+        folder.clone(),
+        old,
+        None,
+        Instant::now(),
+        native::FolderSizeMedia::Fast,
+    );
+    app.cache_folder_size(
+        sibling.clone(),
+        123,
+        None,
+        Instant::now(),
+        native::FolderSizeMedia::Fast,
+    );
+    app.panes[0].folder_bytes.insert(folder.clone(), old);
+    app.panes[0]
+        .folder_sizes
+        .insert(folder.clone(), Some("1.12 GB".into()));
+    app.panes[0].folder_bytes.insert(sibling.clone(), 123);
+    app.panes[0]
+        .folder_sizes
+        .insert(sibling.clone(), Some("123 B".into()));
+    let epoch = app.folder_hint_epoch;
+    app.async_tx
+        .send(AsyncResult::FolderSizeRow {
+            pane: 0,
+            path: folder.clone(),
+            bytes: old,
+            automatic: true,
+            complete: true,
+            watch: None,
+            stable: true,
+            scanned: true,
+            work: ndr::folder_cache::ScanWork::default(),
+            audit_at: Instant::now(),
+            media: native::FolderSizeMedia::Fast,
+            cancel: token.clone(),
+        })
+        .unwrap();
+    app.async_tx
+        .send(AsyncResult::FolderHintBatch {
+            epoch,
+            values: vec![(folder.clone(), old)],
+        })
+        .unwrap();
+    app.invalidate_folder_mutations(&super::pane_chrome::FolderMutationScope::from_operation(
+        &Operation::Delete {
+            sources: vec![leaf],
+            recycle: false,
+        },
+    ));
+    app.poll(&ctx);
+    assert!(token.load(Ordering::Relaxed));
+    assert!(app.folder_mutation_dirty.contains(&folder));
+    assert!(!app.panes[0].folder_bytes.contains_key(&folder));
+    assert!(!app.folder_size_hints.contains_key(&folder));
+    assert_eq!(app.panes[0].folder_bytes.get(&sibling), Some(&123));
+    app.queue_folder_size(0, row);
+    let fresh = app.panes[0].folder_auto_pending[&folder].clone();
+    assert!(!Arc::ptr_eq(&token, &fresh));
+    assert_ne!(app.panes[0].folder_size_display(&folder), Some("1.12 GB"));
+    app.async_tx
+        .send(AsyncResult::FolderSizeRow {
+            pane: 0,
+            path: folder.clone(),
+            bytes: 54,
+            automatic: true,
+            complete: true,
+            watch: None,
+            stable: true,
+            scanned: true,
+            work: ndr::folder_cache::ScanWork::default(),
+            audit_at: Instant::now(),
+            media: native::FolderSizeMedia::Fast,
+            cancel: fresh,
+        })
+        .unwrap();
+    app.poll(&ctx);
+    assert_eq!(app.panes[0].folder_bytes.get(&folder), Some(&54));
+    assert!(!app.folder_mutation_dirty.contains(&folder));
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
