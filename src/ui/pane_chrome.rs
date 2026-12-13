@@ -2877,15 +2877,16 @@ impl App {
         }
         self.folder_size_recent_reset
             .fetch_add(1, Ordering::Relaxed);
-        for (path, observation) in &mut self.folder_size_cache {
+        self.folder_size_cache.retain(|path, _observation| {
             if scope.affects(path) {
                 self.folder_mutation_dirty.insert(path.clone());
-                observation.invalidate_verification();
-                // Known changes (even partial failed deletes) require a
-                // fresh audit, not reuse of delayed notification proofs.
-                observation.audit_at = Instant::now() - ndr::folder_cache::FULL_AUDIT_AGE;
+                // A known obsolete total must not reappear when its
+                // dirty-history entry is evicted or another alias scans.
+                false
+            } else {
+                true
             }
-        }
+        });
         self.folder_hint_epoch = self.folder_hint_epoch.wrapping_add(1);
         self.folder_size_hints.retain(|path, _| {
             if scope.affects(path) {
@@ -2933,6 +2934,18 @@ impl App {
             pane.folder_hint_bytes
                 .retain(|path, _| !scope.affects(path));
         }
+        // A mutation may have been issued through an extended-length
+        // path while the user's next tab uses ordinary DOS spelling.
+        // Mark both spellings, but clear each only after its own scan.
+        // Do not fold filename case: NTFS can contain case-sensitive
+        // folders, and persisted size hints use exact UTF-16 names.
+        let aliases: Vec<_> = self
+            .folder_mutation_dirty
+            .iter()
+            .filter(|path| scope.affects(path))
+            .filter_map(|path| alternate_disk_spelling(path))
+            .collect();
+        self.folder_mutation_dirty.extend(aliases);
         const MAX_DIRTY: usize = 8192;
         if self.folder_mutation_dirty.len() > MAX_DIRTY {
             let excess = self.folder_mutation_dirty.len() - MAX_DIRTY;
@@ -3464,6 +3477,30 @@ impl FolderMutationScope {
                 .iter()
                 .any(|root| native::folder_paths_related(root, path))
     }
+}
+
+fn alternate_disk_spelling(path: &Path) -> Option<PathBuf> {
+    use std::path::{Component, Prefix};
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let mut alternate = match prefix.kind() {
+        Prefix::Disk(letter) => PathBuf::from(format!(r"\\?\{}:\", letter as char)),
+        Prefix::VerbatimDisk(letter) => PathBuf::from(format!(r"{}:\", letter as char)),
+        _ => return None,
+    };
+    for part in parts {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => alternate.push(name),
+            _ => return None,
+        }
+    }
+    Some(alternate)
 }
 
 pub(super) struct FolderSizeObservation {

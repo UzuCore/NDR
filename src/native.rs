@@ -800,6 +800,11 @@ pub fn unprotect_secret(text: &str) -> Result<String, String> {
 }
 
 pub fn shell_open(path: &Path, args: Option<&str>, verb: &str) -> Result<(), String> {
+    // The legacy shell may resolve a different DOS alias even if the
+    // caller supplied a verbatim name. Never invoke it on that alias.
+    if crate::fsops::delete_requires_literal_path(path) {
+        return Err(win32_message(123));
+    }
     reject_nul(&path.to_string_lossy())?;
     reject_nul(verb)?;
     reject_nul(args.unwrap_or(""))?;
@@ -920,6 +925,9 @@ fn photos_view_uri(path: &Path) -> Option<String> {
 /// Photos association; every other default application retains the file verb.
 /// https://learn.microsoft.com/windows/apps/develop/launch/launch-default-app#photos-app-uri-scheme
 pub fn open_default_file(path: &Path) -> Result<(), String> {
+    if crate::fsops::delete_requires_literal_path(path) {
+        return Err(win32_message(123));
+    }
     let extension = path.extension().and_then(OsStr::to_str);
     if let Some(extension) = extension.filter(|e| !e.is_empty() && !e.contains('\0')) {
         let association = format!(".{extension}");

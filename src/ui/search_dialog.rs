@@ -857,6 +857,9 @@ impl App {
     /// C# SearchAsync: not inside archives. Passes the saved locations, name history and work folder 2.
     pub(super) fn search_command(&mut self) {
         let i = self.active;
+        if self.panes[i].remote.is_some() || self.panes[i].vault.is_some() {
+            return self.virtual_name_search_command(i);
+        }
         if self.panes[i].archive.is_some() {
             let text = search_text(
                 &self.language_pack,

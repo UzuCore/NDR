@@ -39,6 +39,32 @@ impl Drop for LiteralDeleteFixture {
 
 #[cfg(windows)]
 #[test]
+fn literal_ntfs_creation_never_uses_ordinary_parent_alias() {
+    let fixture = LiteralDeleteFixture::new();
+    let ordinary = fixture.root.join("folder");
+    let special = fixture.root.join("folder.");
+    let exact = fixture.exact.join("folder.");
+    fs::create_dir(&ordinary).unwrap();
+    fs::create_dir(&exact).unwrap();
+    fs::write(ordinary.join("sentinel"), b"ordinary").unwrap();
+    let child = crate::names::combine_typed_name(&special.to_string_lossy(), "child");
+    assert_eq!(crate::names::create_directory(&child), 0);
+    let empty = crate::names::combine_typed_name(&special.to_string_lossy(), "empty.txt");
+    assert_eq!(crate::names::create_empty_file(&empty), 0);
+    assert!(exact.join("child").is_dir());
+    assert_eq!(fs::metadata(exact.join("empty.txt")).unwrap().len(), 0);
+    assert!(!ordinary.join("child").exists());
+    assert!(!ordinary.join("empty.txt").exists());
+    let reserved = crate::names::combine_typed_name(&special.to_string_lossy(), "nul");
+    assert_ne!(crate::names::create_empty_file(&reserved), 0);
+    assert!(!exact.join("nul").exists());
+    assert_eq!(fs::read(ordinary.join("sentinel")).unwrap(), b"ordinary");
+    assert!(crate::native::open_default_file(&special.join("empty.txt")).is_err());
+    assert!(crate::native::shell_open(&special.join("empty.txt"), None, "open").is_err());
+}
+
+#[cfg(windows)]
+#[test]
 fn literal_ntfs_transfer_and_rename_preserve_exact_names_and_comments() {
     let fixture = LiteralDeleteFixture::new();
     let source = fixture.root.join("tree.");
@@ -264,7 +290,7 @@ fn literal_ntfs_conflicts_keep_distinct_nul_files_and_exact_snapshot() {
 
 #[cfg(windows)]
 #[test]
-fn literal_ntfs_unconverted_shred_reports_refusal_and_preserves_both_names() {
+fn literal_ntfs_shred_overwrites_exact_objects_and_preserves_normal_alias() {
     let fixture = LiteralDeleteFixture::new();
     fs::write(fixture.exact.join("nul"), [7; 54]).unwrap();
     fs::write(fixture.root.join("tail"), b"ordinary").unwrap();
@@ -272,17 +298,107 @@ fn literal_ntfs_unconverted_shred_reports_refusal_and_preserves_both_names() {
     let events = fixture.run(Operation::Shred {
         sources: vec![fixture.root.join("nul"), fixture.root.join("tail.")],
     });
-    assert_eq!(
-        events
+    assert!(
+        !events
             .iter()
-            .filter(|e| matches!(e, Event::Error { .. }))
-            .count(),
-        2,
+            .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
         "{events:?}"
     );
-    assert_eq!(fs::read(fixture.exact.join("nul")).unwrap(), [7; 54]);
-    assert_eq!(fs::read(fixture.exact.join("tail.")).unwrap(), b"special");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Finished {
+            files: 2,
+            bytes: 61,
+            cancelled: false
+        }
+    )));
+    assert!(!fixture.exact.join("nul").exists());
+    assert!(!fixture.exact.join("tail.").exists());
     assert_eq!(fs::read(fixture.root.join("tail")).unwrap(), b"ordinary");
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn literal_ntfs_replace_folder_verifies_both_exact_inventories() {
+    for moving in [false, true] {
+        let fixture = LiteralDeleteFixture::new();
+        let source = fixture.root.join("tree");
+        let destination = fixture.root.join("out");
+        let target = destination.join("tree");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let exact_source = fixture.exact.join("tree");
+        let exact_target = fixture.exact.join("out").join("tree");
+        fs::write(exact_source.join("nul"), [7; 54]).unwrap();
+        fs::write(source.join("tail"), b"ordinary").unwrap();
+        fs::write(exact_source.join("tail."), b"special").unwrap();
+        fs::create_dir(exact_source.join("CON")).unwrap();
+        fs::write(exact_source.join("CON").join("COM1.txt"), b"nested").unwrap();
+        fs::write(exact_target.join("nul"), [3; 19]).unwrap();
+        fs::write(exact_target.join("tail "), b"old").unwrap();
+        fs::write(target.join("old"), b"old").unwrap();
+        compat::set_description(&source, "nul", "exact comment", true).unwrap();
+        compat::set_description(&source, "tail.", "dot comment", true).unwrap();
+        let original_description = fs::read(source.join("descript.dat")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let s = source.clone();
+        let d = destination.clone();
+        let worker = std::thread::spawn(move || {
+            run(
+                Operation::Copy {
+                    sources: vec![s],
+                    destination: d,
+                    move_files: moving,
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            )
+        });
+        let mut errors = Vec::new();
+        let mut conflicts = 0;
+        for event in rx {
+            match event {
+                Event::Conflict { reply, .. } => {
+                    conflicts += 1;
+                    reply.send(ConflictChoice::ReplaceFolder).unwrap();
+                }
+                Event::Error { message, .. } | Event::Fatal(message) => errors.push(message),
+                Event::Failure { message, reply, .. } => {
+                    errors.push(message);
+                    let _ = reply.send(false);
+                }
+                _ => {}
+            }
+        }
+        worker.join().unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(conflicts, 1);
+        assert_eq!(fs::read(exact_target.join("nul")).unwrap(), [7; 54]);
+        assert_eq!(fs::read(exact_target.join("tail.")).unwrap(), b"special");
+        assert_eq!(fs::read(target.join("tail")).unwrap(), b"ordinary");
+        assert_eq!(
+            fs::read(exact_target.join("CON").join("COM1.txt")).unwrap(),
+            b"nested"
+        );
+        assert!(!exact_target.join("tail ").exists());
+        assert!(!target.join("old").exists());
+        assert_eq!(source.exists(), !moving);
+        assert_eq!(
+            compat::read_descriptions(&target, true)
+                .unwrap()
+                .get("nul")
+                .map(String::as_str),
+            Some("exact comment")
+        );
+        if moving {
+            assert_eq!(
+                fs::read(target.join("descript.dat")).unwrap(),
+                original_description
+            );
+        }
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    }
 }
 
 #[cfg(windows)]

@@ -3234,6 +3234,40 @@ fn folder_mutation_rejects_delayed_old_size_and_disk_hint_without_touching_sibli
 }
 
 #[test]
+fn folder_mutation_suppresses_unseen_alternate_disk_hint() {
+    let (root, ctx, mut app) = fixture("folder-mutation-alias");
+    let folder = root.join("left/folder");
+    let mut verbatim = std::ffi::OsString::from(r"\\?\");
+    verbatim.push(folder.as_os_str());
+    let exact = PathBuf::from(verbatim);
+    let sibling = root.join("left/sibling");
+    app.invalidate_folder_mutations(&super::pane_chrome::FolderMutationScope::from_operation(
+        &Operation::Delete {
+            sources: vec![exact.join("removed.bin")],
+            recycle: false,
+        },
+    ));
+    assert!(app.folder_mutation_dirty.contains(&folder));
+    assert!(app.folder_mutation_dirty.contains(&exact));
+    app.async_tx
+        .send(AsyncResult::FolderHintBatch {
+            epoch: app.folder_hint_epoch,
+            values: vec![
+                (folder.clone(), 1_202_590_720),
+                (exact.clone(), 1_202_590_720),
+                (sibling.clone(), 123),
+            ],
+        })
+        .unwrap();
+    app.poll(&ctx);
+    assert!(!app.folder_size_hints.contains_key(&folder));
+    assert!(!app.folder_size_hints.contains_key(&exact));
+    assert!(app.folder_size_hints.contains_key(&sibling));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn scrolling_cancels_obsolete_automatic_jobs_but_not_manual_requests() {
     let (root, ctx, mut app) = fixture("auto-folder-scroll");
     let left = root.join("left");

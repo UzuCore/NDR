@@ -247,7 +247,27 @@ pub(super) struct OriginalDialog {
     pub kind: DialogKind,
     pub serial: u64,
     pub focused: bool,
+    pub(super) vault_search_pane: Option<usize>,
     on_result: Option<DialogCallback>,
+}
+
+impl OriginalDialog {
+    pub(super) fn wipe_vault_search(&mut self) {
+        use zeroize::Zeroize;
+        if self.vault_search_pane.is_none() {
+            return;
+        }
+        match &mut self.kind {
+            DialogKind::Prompt { value, history, .. } => {
+                value.zeroize();
+                if let Some(history) = history {
+                    history.zeroize();
+                }
+            }
+            DialogKind::Choice(form) => form.options.zeroize(),
+            _ => {}
+        }
+    }
 }
 
 /// Converts Delphi TOpenDialog.Filter ("name|pattern|name|pattern") into (name, pattern) pairs. An unpaired trailing fragment is discarded.
@@ -450,6 +470,7 @@ impl App {
             kind,
             serial: self.msgbox_serial,
             focused: false,
+            vault_search_pane: None,
             on_result: Some(on_result),
         });
     }
@@ -680,6 +701,7 @@ impl App {
             return;
         }
         let mut current = self.original_dialogs.pop().expect("a dialog is open");
+        current.wipe_vault_search();
         let closed_settings = matches!(current.kind, DialogKind::Settings(_));
         if closed_settings {
             egui::Popup::close_all(ctx);

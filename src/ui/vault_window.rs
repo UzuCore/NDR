@@ -116,6 +116,7 @@ impl App {
     /// Wipe the decrypted presentation and optionally retain authentication.
     /// An externally removed container must never enter the session cache.
     fn forget_vault_pane(&mut self, pane: usize, keep_session: bool) {
+        self.purge_vault_name_search(pane);
         let Some(mut container) = self.panes[pane].vault.take() else {
             return;
         };
@@ -491,6 +492,7 @@ impl App {
     }
 
     pub(super) fn refresh_vault(&mut self, pane: usize) {
+        self.purge_vault_name_search(pane);
         self.panes[pane]
             .listing_cancel
             .store(true, Ordering::Relaxed);
@@ -2016,6 +2018,55 @@ impl Drop for VaultDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_recursive_name_search_is_scoped_and_purged_on_lock() {
+        use super::super::original_dialogs::{DialogKind, DialogResult};
+        let (root, ctx, mut app) = super::super::tools_tests::fixture("vault-name-search", "ko");
+        let path = root.join("left/private.ndr");
+        let mut database = Vault::create(&path, "search fixture password".into()).unwrap();
+        let docs = database.add_folder(1, "documents").unwrap();
+        let reports = database.add_folder(docs, "reports").unwrap();
+        let other = database.add_folder(1, "other").unwrap();
+        database.add_file(reports, "hit.txt", b"protected").unwrap();
+        let outside = database.add_file(other, "hit.txt", b"outside").unwrap();
+        assert!(database.search_name_location(docs, outside).is_err());
+        app.attach_vault(0, PaneVault::new(path.clone(), database));
+        app.active = 0;
+        app.navigate_address(0, &path.join("documents").to_string_lossy());
+        app.dispatch("search", &ctx);
+        assert!(matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(DialogKind::Prompt { .. })
+        ));
+        app.answer_dialog(DialogResult::Text(Some("hit.txt".into())), &ctx);
+        let Some(DialogKind::Choice(choice)) = app.original_dialogs.last().map(|d| &d.kind) else {
+            panic!("missing search results")
+        };
+        assert_eq!(choice.options.len(), 1);
+        assert_eq!(
+            Path::new(&choice.options[0]),
+            Path::new("documents/reports/hit.txt")
+        );
+        app.answer_dialog(DialogResult::Choice(Some(0)), &ctx);
+        assert_eq!(app.panes[0].vault.as_ref().unwrap().folder(), reports);
+        assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, "hit.txt");
+        app.dispatch("search", &ctx);
+        app.answer_dialog(DialogResult::Text(Some("*".into())), &ctx);
+        assert!(matches!(
+            app.original_dialogs.last().map(|d| &d.kind),
+            Some(DialogKind::Choice(_))
+        ));
+        app.discard_vault(0);
+        assert!(app.panes[0].vault.is_none());
+        assert!(
+            app.original_dialogs
+                .iter()
+                .all(|d| d.vault_search_pane != Some(0))
+        );
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn batch45083_vault_crumbs_and_address_roundtrip_without_leaving_session() {

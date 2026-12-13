@@ -2979,6 +2979,17 @@ impl App {
         if self.panes[i].vault.is_some() {
             return self.enter_vault_item(i, &entry);
         }
+        if self.panes[i].remote.is_none()
+            && self.panes[i].archive.is_none()
+            && !entry.is_dir
+            && fsops::delete_requires_literal_path(&entry.path)
+        {
+            // External file associations and archive/audio adapters do
+            // not all guarantee literal NTFS access. Do not open a
+            // different object while those adapters are unverified.
+            self.status = native::win32_message(123);
+            return;
+        }
         if entry
             .path
             .extension()

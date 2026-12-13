@@ -765,19 +765,12 @@ pub fn run_with_locale(
                 }
                 for p in sources {
                     check_cancel(&j.cancel)?;
-                    // The secure-overwrite route must not silently treat
-                    // a real reserved-name file as absent.
-                    if delete_requires_literal_path(&p)
-                        && literal_io_path(&p)
-                            .is_ok_and(|exact| matches!(exact, std::borrow::Cow::Owned(_)))
-                    {
-                        let _ = j.events.send(Event::Error {
-                            path: p,
-                            message: std::io::Error::from_raw_os_error(123).to_string(),
-                        });
-                        continue;
-                    }
-                    if fs::symlink_metadata(&p).is_err() {
+                    // A missing source is still an idempotent no-op, but
+                    // do not mistake a DOS device lookup failure for one.
+                    if literal_io_path(&p).is_ok_and(|exact| {
+                        fs::symlink_metadata(&exact)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    }) {
                         continue;
                     }
                     match j.shred(&p, 0) {
@@ -789,8 +782,9 @@ pub fn run_with_locale(
                 }
             }
             Operation::Mkdir { path } => {
-                ensure_plain_path(&path)?;
-                fs::create_dir(&path).map_err(|e| e.to_string())?;
+                let exact = literal_io_path(&path).map_err(|e| e.to_string())?;
+                ensure_plain_path(&exact)?;
+                fs::create_dir(&exact).map_err(|e| e.to_string())?;
                 j.progress(&path);
             }
             Operation::Rename {
@@ -2631,16 +2625,8 @@ fn replacement_inventory(
         if depth > 256 {
             return Err("Replacement nesting exceeds safe limit".into());
         }
-        let path = root.join(relative);
-        // Do not take receipts for a different DOS alias. Replacement
-        // is a separate transaction: reject unconverted special children
-        // before staging or displacing an existing tree.
-        if matches!(
-            literal_io_path(&path).map_err(|e| e.to_string())?,
-            std::borrow::Cow::Owned(_)
-        ) {
-            return Err(std::io::Error::from_raw_os_error(123).to_string());
-        }
+        let joined = root.join(relative);
+        let path = literal_io_path(&joined).map_err(|e| e.to_string())?;
         let handle = replacement_metadata_handle(&path, !(inventory.wsl && retain))?;
         let receipt = replacement_receipt(&handle, relative.to_owned(), inventory.wsl)?;
         let directory = receipt.file.is_none();
@@ -4135,14 +4121,12 @@ impl Job {
             return Err(Diag::DeleteDepth.render(self.language.as_ref()));
         }
         check_cancel(&self.cancel)?;
-        // Secure overwrite must never resolve a different DOS alias.
-        // Ordinary delete has an exact-path implementation; keep this
-        // unconverted overwrite route fail-closed until explicitly audited.
-        if matches!(
-            literal_io_path(p).map_err(|e| e.to_string())?,
-            std::borrow::Cow::Owned(_)
-        ) {
-            return Err(std::io::Error::from_raw_os_error(123).to_string());
+        let exact = literal_io_path(p).map_err(|e| e.to_string())?;
+        let p = exact.as_ref();
+        // The selected leaf may itself be a link (unlink only), but an
+        // ancestor must never redirect an overwrite into another tree.
+        if let Some(parent) = p.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_plain_path(parent)?;
         }
         let m = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
         if is_reparse(&m) {
@@ -4158,12 +4142,35 @@ impl Job {
         // Original FUN_00414884 (flag 0x8) + FUN_00415128: one pass of zeros over the whole file in 0xffff-byte blocks (memset 0) with byte
         // progress per block (FUN_00412688), FlushFileBuffers, then reopened with TRUNCATE_EXISTING so the size is 0; FUN_00414808 then moves it
         // to a random name in the same folder (8 letters A..Y) and DeleteFileW removes it. The cancel flag is checked after every block.
+        let mut options = OpenOptions::new();
+        options.write(true);
+        // Special NTFS names require a pinned handle all the way through
+        // overwrite, rename and disposition, not a second DOS lookup.
+        #[cfg(windows)]
+        let pinned = delete_requires_literal_path(p);
+        #[cfg(windows)]
         {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(p)
-                .map_err(|e| e.to_string())?;
-            let length = m.len();
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::{
+                Foundation::GENERIC_WRITE,
+                Storage::FileSystem::{
+                    DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+                },
+            };
+            options
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(FILE_SHARE_READ);
+            if pinned {
+                options.access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES);
+            }
+        }
+        let mut file = options.open(p).map_err(|e| e.to_string())?;
+        {
+            let opened = file.metadata().map_err(|e| e.to_string())?;
+            if !opened.is_file() || is_reparse(&opened) {
+                return Err("Shred target changed before overwrite".into());
+            }
+            let length = opened.len();
             // Immutable zero block shared by every file/job; preserve the cancel unit.
             static BUFFER: [u8; 0xffff] = [0; 0xffff];
             let buffer = &BUFFER;
@@ -4191,16 +4198,50 @@ impl Job {
             crate::native::random_bytes(&mut bytes)?;
             let name: String = bytes.iter().map(|b| char::from(b'A' + b % 25)).collect();
             let candidate = parent.join(name);
-            if fs::symlink_metadata(&candidate).is_err() {
+            if fs::symlink_metadata(&candidate)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
                 randomized = Some(candidate);
                 break;
             }
         }
         let randomized =
             randomized.ok_or("Could not create a unique temporary name for the shredded file")?;
-        fs::rename(p, &randomized).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if pinned {
+            rename_shredded_handle(&file, &randomized)?;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                let error = std::io::Error::last_os_error();
+                return match rename_shredded_handle(&file, p) {
+                    Ok(()) => Err(error.to_string()),
+                    Err(restore) => Err(format!(
+                        "Shredded file retained at {}: {error}; {restore}",
+                        randomized.display()
+                    )),
+                };
+            }
+            drop(file);
+            self.files += 1;
+            self.progress(p);
+            return Ok(());
+        }
+        drop(file);
+        rename_new(p, &randomized)?;
         if let Err(delete) = fs::remove_file(&randomized) {
-            return match fs::rename(&randomized, p) {
+            return match rename_new(&randomized, p) {
                 Ok(()) => Err(delete.to_string()),
                 Err(restore) => Err(format!(
                     "The shredded file could not be deleted or restored to its original name. It remains at: {} ({delete}; {restore})",
@@ -4356,7 +4397,7 @@ impl Job {
         let staged_transfers = self.transfers.split_off(checkpoint);
         let staged_transfers: Vec<_> = staged_transfers
             .into_iter()
-            .filter(|t| t.destination_directory.starts_with(&stage))
+            .filter(|t| same_or_inside(&t.destination_directory, &stage))
             .collect();
         let mut swapped = false;
         let result = (|| {
@@ -4485,7 +4526,8 @@ impl Job {
         for index in (0..inventory.receipts.len()).rev() {
             let receipt = inventory.receipts[index].clone();
             check_cancel(&self.cancel)?;
-            let source = root.join(&receipt.relative);
+            let joined = root.join(&receipt.relative);
+            let source = literal_io_path(&joined).map_err(|e| e.to_string())?;
             let changed = || format!("Replacement object changed; retained: {}", source.display());
             ensure_plain_path(&source)?;
             let destination = published.map(|(target, entries)| {
@@ -4504,8 +4546,8 @@ impl Job {
                 }
                 let mut pinned_target = None;
                 if let Some((path, expected, wsl)) = destination {
-                    ensure_plain_path(&path)?;
-                    let mut target = open_read_sequential(&path, len)?;
+                    let exact = checked_literal_path(&path)?;
+                    let mut target = open_read_sequential(&exact, len)?;
                     if replacement_receipt(&target, expected.relative.clone(), wsl)? != *expected {
                         return Err(changed());
                     }
@@ -4554,12 +4596,12 @@ impl Job {
                         };
                         let expected = &inventory.receipts[next];
                         let path = root.join(&expected.relative);
-                        ensure_plain_path(&path)?;
+                        let exact = checked_literal_path(&path)?;
                         let handle = OpenOptions::new()
                             .read(true)
                             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
                             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                            .open(path)
+                            .open(&exact)
                             .map_err(|e| e.to_string())?;
                         if replacement_receipt(&handle, expected.relative.clone(), inventory.wsl)?
                             != *expected
@@ -4594,8 +4636,8 @@ impl Job {
                     return Err(changed());
                 }
                 let pinned_target = if let Some((path, expected, wsl)) = destination {
-                    ensure_plain_path(&path)?;
-                    let handle = replacement_metadata_handle(&path, true)?;
+                    let exact = checked_literal_path(&path)?;
+                    let handle = replacement_metadata_handle(&exact, true)?;
                     if replacement_identity(&handle, wsl) != Some(expected.identity) {
                         return Err(changed());
                     }
@@ -4612,6 +4654,43 @@ impl Job {
         Ok(())
     }
 }
+
+#[cfg(windows)]
+fn rename_shredded_handle(file: &File, target: &Path) -> Result<(), String> {
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+    };
+    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(std::io::Error::from_raw_os_error(123).to_string());
+    }
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let bytes = (offset + name.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
+    let mut buffer = vec![0u64; bytes.div_ceil(8)];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // The zeroed union selects no-replace; keep the aligned allocation
+    // and UTF-16 tail alive for the synchronous handle rename.
+    unsafe {
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+            name.len(),
+        );
+        if SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            info.cast(),
+            bytes as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    Ok(())
+}
+
 /// C# GetAvailableTarget: the first free name from "name (2).ext" for files and "name (2)" for folders.
 fn available_target(path: &Path, directory: bool) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("No destination parent")?;

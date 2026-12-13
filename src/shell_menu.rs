@@ -41,6 +41,9 @@ fn prepare_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut result = Vec::with_capacity(paths.len());
     let mut parent = None;
     for path in paths {
+        if crate::fsops::delete_requires_literal_path(path) {
+            return Err(crate::native::win32_message(123));
+        }
         if path.as_os_str().encode_wide().any(|unit| unit == 0) {
             return Err("A shell path cannot contain NUL".into());
         }

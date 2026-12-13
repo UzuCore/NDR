@@ -1189,6 +1189,70 @@ fn wait_ftp_clipboard(app: &mut App, ctx: &egui::Context) {
 }
 
 #[test]
+fn remote_recursive_name_search_selects_parent_without_replacing_local_rows() {
+    let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, ctx, mut app) = ftp_clipboard_fixture("remote-name-search");
+    {
+        let mut store = FAKE_FTP.lock().unwrap();
+        for path in ["/pub/a", "/pub/b", "/outside"] {
+            store.insert(path.into(), (true, Vec::new()));
+        }
+        for path in ["/pub/a/hit.txt", "/pub/b/hit.txt", "/outside/hit.txt"] {
+            store.insert(path.into(), (false, b"owned".to_vec()));
+        }
+    }
+    app.refresh(1);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    app.active = 1;
+    let local = app.panes[0].path.clone();
+    app.dispatch("search", &ctx);
+    assert!(matches!(
+        app.original_dialogs.last().map(|d| &d.kind),
+        Some(DialogKind::Prompt { .. })
+    ));
+    app.answer_dialog(DialogResult::Text(Some("hit.txt".into())), &ctx);
+    wait_until(&mut app, &ctx, |app| {
+        app.job.is_none()
+            && matches!(
+                app.original_dialogs.last().map(|d| &d.kind),
+                Some(DialogKind::Choice(_))
+            )
+    });
+    let Some(DialogKind::Choice(choice)) = app.original_dialogs.last().map(|d| &d.kind) else {
+        panic!("missing search results")
+    };
+    assert_eq!(choice.options.len(), 2);
+    let selected = choice
+        .options
+        .iter()
+        .position(|s| s == "/pub/b/hit.txt")
+        .unwrap();
+    app.answer_dialog(DialogResult::Choice(Some(selected)), &ctx);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    assert_eq!(app.panes[1].remote.as_ref().unwrap().path, "/pub/b");
+    assert_eq!(app.panes[1].entries[app.panes[1].cursor].name, "hit.txt");
+    assert_eq!(app.panes[0].path, local);
+    app.panes[1].remote.as_mut().unwrap().path = "/pub".into();
+    app.refresh(1);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    app.dispatch("search", &ctx);
+    app.answer_dialog(DialogResult::Text(Some("hit.txt".into())), &ctx);
+    wait_until(&mut app, &ctx, |app| {
+        app.job.is_none()
+            && matches!(
+                app.original_dialogs.last().map(|d| &d.kind),
+                Some(DialogKind::Choice(_))
+            )
+    });
+    app.panes[1].generation += 1;
+    app.answer_dialog(DialogResult::Choice(Some(0)), &ctx);
+    assert_eq!(app.panes[1].remote.as_ref().unwrap().path, "/pub");
+    FAKE_FTP.lock().unwrap().clear();
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn batch46584_remote_hidden_heavy_projection_releases_unused_capacity() {
     let _guard = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, _ctx, app) = ftp_clipboard_fixture("remote-hidden-heavy");

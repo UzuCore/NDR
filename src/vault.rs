@@ -1490,6 +1490,66 @@ impl Vault {
     pub fn entry_info(&self, id: i64) -> Result<VaultItem, String> {
         self.item(id)?.public()
     }
+    /// Bounded name-only query of the authenticated index. No decrypted
+    /// files, paths or results are persisted.
+    pub fn search_name_ids(
+        &self,
+        folder: i64,
+        masks: &[regex::Regex],
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<(Vec<i64>, bool), String> {
+        self.folder(folder)?;
+        let mut hits = Vec::new();
+        for (examined, item) in self.index.items.values().enumerate() {
+            if examined >= 100_000 || Instant::now() >= deadline || hits.len() >= limit {
+                return Ok((hits, true));
+            }
+            if item.id != folder
+                && item.id != 1
+                && (masks.is_empty() || masks.iter().any(|mask| mask.is_match(&item.name)))
+                && self.search_item_under(folder, item.id)
+            {
+                hits.push(item.id);
+            }
+        }
+        Ok((hits, false))
+    }
+
+    fn search_item_under(&self, folder: i64, id: i64) -> bool {
+        if id == folder || id == 1 {
+            return false;
+        }
+        let Ok(item) = self.item(id) else {
+            return false;
+        };
+        let mut parent = item.parent;
+        for _ in 0..65 {
+            if parent == folder {
+                return true;
+            }
+            if parent == 1 {
+                return false;
+            }
+            let Ok(item) = self.item(parent) else {
+                return false;
+            };
+            if !item.folder || item.parent == parent {
+                return false;
+            }
+            parent = item.parent;
+        }
+        false
+    }
+
+    /// Recheck the ID and original subtree before navigating to a hit.
+    pub fn search_name_location(&self, folder: i64, id: i64) -> Result<(PathBuf, String), String> {
+        if !self.search_item_under(folder, id) {
+            return Err("Encrypted search item is no longer in this folder".into());
+        }
+        let item = self.item(id)?;
+        Ok((self.relative_folder_path(item.parent)?, item.name.clone()))
+    }
     pub fn find_child(&self, parent: i64, name: &str) -> Result<Option<VaultItem>, String> {
         self.folder(parent)?;
         self.child(parent, name).map(Item::public).transpose()

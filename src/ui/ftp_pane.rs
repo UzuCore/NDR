@@ -1914,6 +1914,7 @@ pub(super) fn ftp_allows(id: &str) -> bool {
         "refresh",
         "goParent",
         "goRoot",
+        "search",
         "open",
         "selectAll",
         "invertSelection",

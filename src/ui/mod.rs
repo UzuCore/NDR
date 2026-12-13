@@ -64,6 +64,7 @@ mod vault_transfer_ui;
 mod vault_window;
 #[cfg(feature = "winfsp-vault")]
 mod vault_winfsp;
+mod virtual_search;
 
 mod dinosaur_names;
 #[cfg(test)]
@@ -1091,6 +1092,11 @@ enum AsyncResult {
         outcome: Result<search_dialog::SearchResults, String>,
         cancelled: bool,
         folder_auto_volume: bool,
+    },
+    RemoteNameSearch {
+        origin: virtual_search::RemoteSearchOrigin,
+        outcome: Result<virtual_search::RemoteSearchResults, String>,
+        cancel: Arc<AtomicBool>,
     },
     CompareDone(
         compare_dialog::CompareRun,
@@ -3093,6 +3099,11 @@ impl App {
                     cancelled,
                     folder_auto_volume,
                 } => self.search_done(origin, root, outcome, cancelled, folder_auto_volume),
+                AsyncResult::RemoteNameSearch {
+                    origin,
+                    outcome,
+                    cancel,
+                } => self.remote_name_search_done(origin, outcome, cancel.load(Ordering::Acquire)),
                 AsyncResult::CompareDone(run, outcome, cancelled) => {
                     self.compare_done(run, outcome, cancelled)
                 }

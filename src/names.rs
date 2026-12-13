@@ -340,7 +340,10 @@ fn last_error() -> u32 {
 
 /// CreateDirectoryW: no intermediate folders, fails when the name exists. 0 = success, otherwise a Win32 error code.
 pub fn create_directory(path: &str) -> u32 {
-    let path = wide(path);
+    let Ok(path) = checked_creation_path(path) else {
+        return 123;
+    };
+    let path = wide_native(path.as_os_str());
     // SAFETY: NUL-terminated path, no security attributes.
     if unsafe {
         windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(path.as_ptr(), std::ptr::null())
@@ -403,7 +406,10 @@ pub fn create_empty_file(path: &str) -> u32 {
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         Storage::FileSystem::*,
     };
-    let path = wide(path);
+    let Ok(path) = checked_creation_path(path) else {
+        return 123;
+    };
+    let path = wide_native(path.as_os_str());
     // SAFETY: NUL-terminated path; the handle is closed immediately.
     unsafe {
         let handle = CreateFileW(
@@ -426,6 +432,12 @@ pub fn create_empty_file(path: &str) -> u32 {
 /// Original PathCombineW(current folder, typed name): '\' at the start means the current drive root, "x:..." stays as is, "." and ".." are resolved.
 /// Beyond MAX_PATH it falls back to a simple join (the same approved fix as C# NDR).
 pub fn combine_typed_name(directory: &str, name: &str) -> String {
+    // PathCombineW may trim a real NTFS directory's trailing dot/space.
+    // Keep the exact components for native creation and validation.
+    let joined = std::path::Path::new(directory).join(name);
+    if crate::fsops::delete_requires_literal_path(&joined) {
+        return joined.to_string_lossy().into_owned();
+    }
     let (directory_wide, name_wide) = (wide(directory), wide(name));
     let mut buffer = vec![0u16; 260];
     // SAFETY: the destination holds MAX_PATH characters as the API requires.
@@ -443,6 +455,22 @@ pub fn combine_typed_name(directory: &str, name: &str) -> String {
             .into_owned();
     }
     from_wide_ptr(buffer.as_ptr())
+}
+
+fn checked_creation_path(path: &str) -> Result<std::borrow::Cow<'_, std::path::Path>, ()> {
+    let path = std::path::Path::new(path);
+    if !path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| crate::compat::validate_name(name).is_ok())
+    {
+        return Err(());
+    }
+    let exact = crate::fsops::literal_io_path(path).map_err(|_| ())?;
+    if crate::fsops::delete_requires_literal_path(path) {
+        crate::fsops::ensure_plain_path(&exact).map_err(|_| ())?;
+    }
+    Ok(exact)
 }
 
 /// PathRemoveExtensionW(name): removes only the last extension (an extension containing a space is not an extension).

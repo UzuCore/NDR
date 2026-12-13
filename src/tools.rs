@@ -1173,6 +1173,11 @@ impl Default for SearchCriteria {
         }
     }
 }
+/// The same wildcard syntax for local and session-scoped name searches.
+pub fn search_name_masks(patterns: &str, case: bool) -> Result<Vec<regex::Regex>, String> {
+    masks(patterns, case)
+}
+
 fn masks(patterns: &str, case: bool) -> Result<Vec<regex::Regex>, String> {
     patterns
         .split([';', ',', '|'])
