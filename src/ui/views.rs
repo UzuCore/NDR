@@ -2152,7 +2152,7 @@ impl App {
             return;
         }
         let target = parent.join(&text);
-        let error = ndr::names::move_file(&folder.to_string_lossy(), &target.to_string_lossy());
+        let error = ndr::names::move_file_path(&folder, &target);
         if error != 0 {
             return self.show_name_operation_error(error, false, |_, _, _| {});
         }

@@ -39,6 +39,254 @@ impl Drop for LiteralDeleteFixture {
 
 #[cfg(windows)]
 #[test]
+fn literal_ntfs_transfer_and_rename_preserve_exact_names_and_comments() {
+    let fixture = LiteralDeleteFixture::new();
+    let source = fixture.root.join("tree.");
+    let exact_source = fixture.exact.join("tree.");
+    let ordinary = fixture.root.join("tree");
+    let target = fixture.root.join("target");
+    let exact_target = fixture.exact.join("target");
+    for directory in [&exact_source, &ordinary, &target] {
+        fs::create_dir(directory).unwrap();
+    }
+    fs::write(ordinary.join("sentinel"), b"ordinary").unwrap();
+    fs::write(exact_source.join("nul"), [7; 54]).unwrap();
+    fs::write(exact_source.join("tail"), b"ordinary tail").unwrap();
+    fs::write(exact_source.join("tail."), b"exact dot").unwrap();
+    fs::write(exact_source.join("tail "), b"exact space").unwrap();
+    fs::create_dir(exact_source.join("CON")).unwrap();
+    fs::write(exact_source.join("CON").join("COM1.txt"), b"nested").unwrap();
+    compat::set_description(&source, "nul", "NUL comment", true).unwrap();
+    compat::set_description(&source, "tail.", "dot comment", true).unwrap();
+    compat::set_description(&ordinary, "sentinel", "ordinary comment", true).unwrap();
+    let run = |op| {
+        let (tx, rx) = mpsc::channel();
+        run_with_options(
+            op,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            OperationOptions {
+                use_descriptions: true,
+                ..Default::default()
+            },
+        );
+        rx.into_iter().collect::<Vec<_>>()
+    };
+    let assert_success = |events: &[Event]| {
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Error { .. } | Event::Fatal(_))),
+            "{events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Finished {
+                cancelled: false,
+                ..
+            }
+        )));
+    };
+    let forbidden = source.join("new").join("nested");
+    let denied = run(Operation::Copy {
+        sources: vec![source.clone()],
+        destination: forbidden.clone(),
+        move_files: false,
+    });
+    assert!(
+        denied.iter().any(|e| matches!(e, Event::Fatal(_))),
+        "{denied:?}"
+    );
+    assert!(!exact_source.join("new").exists());
+    assert_success(&run(Operation::Copy {
+        sources: vec![source.clone()],
+        destination: target.clone(),
+        move_files: false,
+    }));
+    let copied = exact_target.join("tree.");
+    assert_eq!(fs::read(copied.join("nul")).unwrap(), [7; 54]);
+    assert_eq!(fs::read(copied.join("tail")).unwrap(), b"ordinary tail");
+    assert_eq!(fs::read(copied.join("tail.")).unwrap(), b"exact dot");
+    assert_eq!(fs::read(copied.join("tail ")).unwrap(), b"exact space");
+    assert_eq!(
+        fs::read(copied.join("CON").join("COM1.txt")).unwrap(),
+        b"nested"
+    );
+    let comments = compat::read_descriptions(&target.join("tree."), true).unwrap();
+    assert_eq!(comments.get("nul").map(String::as_str), Some("NUL comment"));
+    assert_eq!(
+        comments.get("tail.").map(String::as_str),
+        Some("dot comment")
+    );
+    // Same-volume move of a reserved-name file into an ordinary parent.
+    assert_success(&run(Operation::Copy {
+        sources: vec![source.join("nul")],
+        destination: target.clone(),
+        move_files: true,
+    }));
+    assert!(!exact_source.join("nul").exists());
+    assert_eq!(fs::read(exact_target.join("nul")).unwrap(), [7; 54]);
+    assert!(
+        !compat::read_descriptions(&source, true)
+            .unwrap()
+            .contains_key("nul")
+    );
+    assert_eq!(
+        compat::read_descriptions(&target, true)
+            .unwrap()
+            .get("nul")
+            .map(String::as_str),
+        Some("NUL comment")
+    );
+    // Rename away from the reserved name and retain its description.
+    assert_success(&run(Operation::Rename {
+        source: target.join("nul"),
+        destination: target.join("restored.bin"),
+    }));
+    assert_eq!(fs::read(target.join("restored.bin")).unwrap(), [7; 54]);
+    assert!(!exact_target.join("nul").exists());
+    let comments = compat::read_descriptions(&target, true).unwrap();
+    assert_eq!(
+        comments.get("restored.bin").map(String::as_str),
+        Some("NUL comment")
+    );
+    assert!(!comments.contains_key("nul"));
+    assert_eq!(fs::read(ordinary.join("sentinel")).unwrap(), b"ordinary");
+    assert_eq!(
+        compat::read_descriptions(&ordinary, true)
+            .unwrap()
+            .get("sentinel")
+            .map(String::as_str),
+        Some("ordinary comment")
+    );
+    // Batch rename canonicalizes the exact special parent, not the alias.
+    compat::apply_renames(&[source.join("tail.")], &["dot-renamed".into()]).unwrap();
+    assert_eq!(
+        fs::read(exact_source.join("dot-renamed")).unwrap(),
+        b"exact dot"
+    );
+    assert_eq!(
+        fs::read(exact_source.join("tail")).unwrap(),
+        b"ordinary tail"
+    );
+    assert_eq!(
+        compat::read_descriptions(&source, true)
+            .unwrap()
+            .get("dot-renamed")
+            .map(String::as_str),
+        Some("dot comment")
+    );
+    // The synchronous UI path also retains the exact source.
+    assert_eq!(
+        crate::names::move_file_path(&source.join("tail "), &source.join("space-renamed")),
+        0
+    );
+    assert_eq!(
+        fs::read(exact_source.join("space-renamed")).unwrap(),
+        b"exact space"
+    );
+    assert_ne!(
+        crate::names::move_file_path(&source.join("tail"), &source.join("nul")),
+        0
+    );
+    assert_eq!(
+        fs::read(exact_source.join("tail")).unwrap(),
+        b"ordinary tail"
+    );
+    assert!(!exact_source.join("nul").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn literal_ntfs_conflicts_keep_distinct_nul_files_and_exact_snapshot() {
+    let fixture = LiteralDeleteFixture::new();
+    let source = fixture.root.join("source");
+    let target = fixture.root.join("target");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    let exact_source = fixture.exact.join("source").join("nul");
+    let exact_target = fixture.exact.join("target").join("nul");
+    fs::write(&exact_source, [7; 54]).unwrap();
+    fs::write(&exact_target, [8; 19]).unwrap();
+    fs::write(target.join("ordinary"), b"keep").unwrap();
+    let copy = |destination: PathBuf, choice, moving, expected| {
+        let (tx, rx) = mpsc::channel();
+        let source = source.join("nul");
+        let worker = std::thread::spawn(move || {
+            run(
+                Operation::Copy {
+                    sources: vec![source],
+                    destination,
+                    move_files: moving,
+                },
+                tx,
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+        let mut conflicts = 0;
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(10)) {
+            match event {
+                Event::Conflict {
+                    snapshot, reply, ..
+                } => {
+                    conflicts += 1;
+                    assert_eq!(snapshot.source.size, Some(54));
+                    assert_eq!(snapshot.destination.size, Some(expected));
+                    reply.send(choice).unwrap();
+                }
+                Event::Failure { reply, message, .. } => {
+                    let _ = reply.send(false);
+                    panic!("unexpected copy failure: {message}");
+                }
+                Event::Error { message, .. } | Event::Fatal(message) => panic!("{message}"),
+                Event::Finished { cancelled, .. } => {
+                    assert!(!cancelled);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        worker.join().unwrap();
+        assert_eq!(conflicts, 1);
+    };
+    // Two NUL files in different parents are a real conflict, not
+    // a same-device/same-path no-op. Preserve the original source.
+    copy(target.clone(), ConflictChoice::Overwrite, false, 19);
+    assert_eq!(fs::read(&exact_source).unwrap(), [7; 54]);
+    assert_eq!(fs::read(&exact_target).unwrap(), [7; 54]);
+    // The same-folder branch must show the exact original size and
+    // generate a safe new name rather than overwrite the source.
+    copy(source.clone(), ConflictChoice::Rename, false, 54);
+    assert_eq!(fs::read(source.join("nul (2)")).unwrap(), [7; 54]);
+    assert_eq!(fs::read(&exact_source).unwrap(), [7; 54]);
+    assert_eq!(fs::read(target.join("ordinary")).unwrap(), b"keep");
+}
+
+#[cfg(windows)]
+#[test]
+fn literal_ntfs_unconverted_shred_reports_refusal_and_preserves_both_names() {
+    let fixture = LiteralDeleteFixture::new();
+    fs::write(fixture.exact.join("nul"), [7; 54]).unwrap();
+    fs::write(fixture.root.join("tail"), b"ordinary").unwrap();
+    fs::write(fixture.exact.join("tail."), b"special").unwrap();
+    let events = fixture.run(Operation::Shred {
+        sources: vec![fixture.root.join("nul"), fixture.root.join("tail.")],
+    });
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Error { .. }))
+            .count(),
+        2,
+        "{events:?}"
+    );
+    assert_eq!(fs::read(fixture.exact.join("nul")).unwrap(), [7; 54]);
+    assert_eq!(fs::read(fixture.exact.join("tail.")).unwrap(), b"special");
+    assert_eq!(fs::read(fixture.root.join("tail")).unwrap(), b"ordinary");
+}
+
+#[cfg(windows)]
+#[test]
 fn literal_ntfs_nul_54_byte_file_and_parent_are_deleted() {
     let fixture = LiteralDeleteFixture::new();
     fs::create_dir(fixture.root.join("tree")).unwrap();

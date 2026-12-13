@@ -658,6 +658,47 @@ fn new_folder_and_empty_file_follow_the_original() {
 }
 
 #[test]
+fn literal_ntfs_rename_ui_preserves_native_source_and_comment() {
+    let (root, ctx, mut app) = fixture("literal-rename-ui", "en");
+    let left = root.join("left");
+    let mut exact_root = std::ffi::OsString::from(r"\\?\");
+    exact_root.push(root.as_os_str());
+    let exact_root = PathBuf::from(exact_root);
+    let exact_left = exact_root.join("left");
+    fs::write(exact_left.join("nul"), [7; 54]).unwrap();
+    fs::write(left.join("tail"), b"ordinary").unwrap();
+    fs::write(exact_left.join("tail."), b"special").unwrap();
+    compat::set_description(&left, "nul", "reserved comment", true).unwrap();
+    app.refresh(0);
+    wait_listing(&mut app, &ctx);
+    app.panes[0].cursor = row(&app, 0, "nul");
+    app.dispatch("rename", &ctx);
+    app.set_dialog_text("restored", "bin");
+    app.submit_rename(&ctx);
+    wait_listing(&mut app, &ctx);
+    assert_eq!(fs::read(left.join("restored.bin")).unwrap(), [7; 54]);
+    assert!(!exact_left.join("nul").exists());
+    assert_eq!(cursor_name(&app, 0), "restored.bin");
+    let comments = compat::read_descriptions(&left, true).unwrap();
+    assert_eq!(
+        comments.get("restored.bin").map(String::as_str),
+        Some("reserved comment")
+    );
+    assert!(!comments.contains_key("nul"));
+    app.panes[0].cursor = row(&app, 0, "tail.");
+    app.dispatch("rename", &ctx);
+    app.set_dialog_text("dot-renamed", "");
+    app.submit_rename(&ctx);
+    wait_listing(&mut app, &ctx);
+    assert_eq!(fs::read(left.join("dot-renamed")).unwrap(), b"special");
+    assert_eq!(fs::read(left.join("tail")).unwrap(), b"ordinary");
+    assert!(!exact_left.join("tail.").exists());
+    assert_eq!(cursor_name(&app, 0), "dot-renamed");
+    drop(app);
+    fs::remove_dir_all(&exact_root).unwrap();
+}
+
+#[test]
 fn rename_asks_once_per_item_and_moves_comments() {
     let (root, ctx, mut app) = fixture("rename", "en");
     let left = root.join("left");

@@ -361,11 +361,17 @@ impl App {
                 {
                     return app.finish_rename(run);
                 }
-                let error = names::move_file(
-                    &entry.path.to_string_lossy(),
-                    &directory.join(&target_name).to_string_lossy(),
-                );
+                let target = directory.join(&target_name);
+                let error = names::move_file_path(&entry.path, &target);
                 if error == 0 {
+                    app.invalidate_folder_mutations(
+                        &super::pane_chrome::FolderMutationScope::from_operation(
+                            &Operation::Rename {
+                                source: entry.path.clone(),
+                                destination: target,
+                            },
+                        ),
+                    );
                     app.completion_notice_operation(
                         app.language_pack
                             .text("NDR.OP_FILE_RENAME_COMPLETED", "Rename completed"),

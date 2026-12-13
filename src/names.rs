@@ -354,7 +354,37 @@ pub fn create_directory(path: &str) -> u32 {
 
 /// MoveFileW: does not replace an existing item, but changing only the letter case is allowed. 0 = success.
 pub fn move_file(source: &str, destination: &str) -> u32 {
-    let (source, destination) = (wide(source), wide(destination));
+    move_file_path(
+        std::path::Path::new(source),
+        std::path::Path::new(destination),
+    )
+}
+
+/// Rename an enumerated native name without converting it to lossy text.
+/// The newly typed basename must still be an ordinary Windows name.
+pub fn move_file_path(source: &std::path::Path, destination: &std::path::Path) -> u32 {
+    const INVALID_NAME: u32 = 123;
+    if !destination
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| crate::compat::validate_name(name).is_ok())
+    {
+        return INVALID_NAME;
+    }
+    let (Ok(source), Ok(destination)) = (
+        crate::fsops::literal_io_path(source),
+        crate::fsops::literal_io_path(destination),
+    ) else {
+        return INVALID_NAME;
+    };
+    let (source, destination) = (
+        wide_native(source.as_os_str()),
+        wide_native(destination.as_os_str()),
+    );
+    if source[..source.len() - 1].contains(&0) || destination[..destination.len() - 1].contains(&0)
+    {
+        return INVALID_NAME;
+    }
     // SAFETY: both NUL-terminated.
     if unsafe {
         windows_sys::Win32::Storage::FileSystem::MoveFileW(source.as_ptr(), destination.as_ptr())

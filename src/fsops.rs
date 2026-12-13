@@ -208,7 +208,10 @@ pub struct ConflictSide {
 }
 impl ConflictSide {
     pub fn read(path: &Path) -> Self {
-        let Ok(m) = fs::symlink_metadata(path) else {
+        let Ok(exact) = literal_io_path(path) else {
+            return Self::default();
+        };
+        let Ok(m) = fs::symlink_metadata(&exact) else {
             return Self::default();
         };
         #[cfg(windows)]
@@ -423,6 +426,9 @@ pub fn run_with_locale(
                 destination,
                 move_files,
             } => {
+                let destination = literal_io_path(&destination)
+                    .map_err(|e| e.to_string())?
+                    .into_owned();
                 ensure_plain_path(&destination)?;
                 // Preflight before creating ANY destination folders. The
                 // previous order created `source/subdir/...` first and only
@@ -519,7 +525,8 @@ pub fn run_with_locale(
                                     // Original FUN_004134e0: copying into the same folder finds the destination (itself), so it asks TfFileExists, and for rename (0x10)
                                     // gets a new name from FUN_00411bb4 and copies under it. Fixed: other answers such as overwrite could destroy the source, so they
                                     // skip (the original tries CopyFileW onto itself).
-                                    let is_dir = fs::symlink_metadata(&s)
+                                    let exact = literal_io_path(s).map_err(|e| e.to_string())?;
+                                    let is_dir = fs::symlink_metadata(&exact)
                                         .map(|m| m.is_dir())
                                         .map_err(|e| e.to_string())?;
                                     match j.conflict(&s, &target, false)? {
@@ -529,13 +536,18 @@ pub fn run_with_locale(
                                             {
                                                 Some(new)
                                                     if !new.trim().is_empty()
-                                                        && !new.contains(['\\', '/'])
+                                                        && compat::validate_name(&new).is_ok()
                                                         && !new.eq_ignore_ascii_case(
                                                             &name.to_string_lossy(),
                                                         ) =>
                                                 {
                                                     target = target.with_file_name(new);
-                                                    if fs::symlink_metadata(&target).is_ok() {
+                                                    if fs::symlink_metadata(
+                                                        literal_io_path(&target)
+                                                            .map_err(|e| e.to_string())?,
+                                                    )
+                                                    .is_ok()
+                                                    {
                                                         target = available_target(&target, is_dir)?;
                                                     }
                                                 }
@@ -753,6 +765,18 @@ pub fn run_with_locale(
                 }
                 for p in sources {
                     check_cancel(&j.cancel)?;
+                    // The secure-overwrite route must not silently treat
+                    // a real reserved-name file as absent.
+                    if delete_requires_literal_path(&p)
+                        && literal_io_path(&p)
+                            .is_ok_and(|exact| matches!(exact, std::borrow::Cow::Owned(_)))
+                    {
+                        let _ = j.events.send(Event::Error {
+                            path: p,
+                            message: std::io::Error::from_raw_os_error(123).to_string(),
+                        });
+                        continue;
+                    }
                     if fs::symlink_metadata(&p).is_err() {
                         continue;
                     }
@@ -773,6 +797,12 @@ pub fn run_with_locale(
                 source,
                 destination,
             } => {
+                let source = literal_io_path(&source)
+                    .map_err(|e| e.to_string())?
+                    .into_owned();
+                let destination = literal_io_path(&destination)
+                    .map_err(|e| e.to_string())?
+                    .into_owned();
                 ensure_plain_path(&source)?;
                 ensure_plain_path(&destination)?;
                 if destination.exists() {
@@ -979,15 +1009,18 @@ fn tree_totals_before(
     let (mut files, mut bytes) = (0u64, 0u64);
     for source in sources {
         count_entry()?;
-        let Ok(meta) = fs::symlink_metadata(source) else {
+        let exact = literal_io_path(source).ok()?;
+        let Ok(meta) = fs::symlink_metadata(&exact) else {
             return None;
         };
         if destination_root
             .as_ref()
             .is_some_and(|dst| *dst == root(source))
             && source.file_name().is_some_and(|name| {
-                fs::symlink_metadata(destination.join(name))
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                literal_io_path(&destination.join(name)).is_ok_and(|target| {
+                    fs::symlink_metadata(&target)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
             })
         {
             files += 1;
@@ -1000,7 +1033,7 @@ fn tree_totals_before(
         }
         // One directory iterator per nesting level bounds memory even
         // for a very wide tree. Do not intentionally traverse reparse points.
-        let Ok(read) = fs::read_dir(source) else {
+        let Ok(read) = fs::read_dir(&exact) else {
             return None;
         };
         let mut pending = vec![read];
@@ -1030,6 +1063,7 @@ fn tree_totals_before(
             }
             if m.is_dir() {
                 let child = item.path();
+                let child = literal_io_path(&child).ok()?;
                 let Ok(meta) = fs::symlink_metadata(&child) else {
                     return None;
                 };
@@ -2598,6 +2632,15 @@ fn replacement_inventory(
             return Err("Replacement nesting exceeds safe limit".into());
         }
         let path = root.join(relative);
+        // Do not take receipts for a different DOS alias. Replacement
+        // is a separate transaction: reject unconverted special children
+        // before staging or displacing an existing tree.
+        if matches!(
+            literal_io_path(&path).map_err(|e| e.to_string())?,
+            std::borrow::Cow::Owned(_)
+        ) {
+            return Err(std::io::Error::from_raw_os_error(123).to_string());
+        }
         let handle = replacement_metadata_handle(&path, !(inventory.wsl && retain))?;
         let receipt = replacement_receipt(&handle, relative.to_owned(), inventory.wsl)?;
         let directory = receipt.file.is_none();
@@ -3239,6 +3282,12 @@ impl Job {
             return Err(Diag::CopyDepth.render(self.language.as_ref()));
         }
         self.check()?;
+        // All serial mutation and metadata calls use the same exact path.
+        // Speculative stages fail closed on unconverted special names
+        // and return those files to this worker.
+        let source_io = literal_io_path(s).map_err(|e| e.to_string())?;
+        let destination_io = literal_io_path(d).map_err(|e| e.to_string())?;
+        let (s, d) = (source_io.as_ref(), destination_io.as_ref());
         let m = plain_metadata(s)?
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).to_string())?;
         let existing = plain_metadata(d)?;
@@ -3259,7 +3308,9 @@ impl Job {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     match self.ask_rename(name)? {
-                        Some(new) if !new.trim().is_empty() && !new.contains(['\\', '/']) => {
+                        Some(new)
+                            if !new.trim().is_empty() && compat::validate_name(&new).is_ok() =>
+                        {
                             d = d.with_file_name(new)
                         }
                         _ => {
@@ -4578,14 +4629,17 @@ fn available_target(path: &Path, directory: bool) -> Result<PathBuf, String> {
     let stem = &name[..name.len() - extension.len()];
     for suffix in 2u64.. {
         let candidate = parent.join(format!("{stem} ({suffix}){extension}"));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
+        let exact = literal_io_path(&candidate).map_err(|e| e.to_string())?;
+        match fs::symlink_metadata(&exact) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(exact.into_owned()),
+            Err(e) => return Err(e.to_string()),
         }
     }
     unreachable!()
 }
 fn absolute(path: &Path) -> Result<PathBuf, String> {
-    let p = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let p = delete_absolute(path).map_err(|e| e.to_string())?;
     let mut clean = PathBuf::with_capacity(p.as_os_str().len());
     for c in p.components() {
         match c {
@@ -4619,7 +4673,7 @@ fn same_existing_directory(source: &Path, target: &Path) -> bool {
 /// A conservative lexical overlap key, not a file identity. Standard and
 /// extended-length spellings of DOS/UNC paths must agree. Other device
 /// namespaces are deliberately not reinterpreted.
-fn literal_guard_key(path: &Path) -> String {
+pub(crate) fn literal_guard_key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
     #[cfg(windows)]
     {
@@ -4717,7 +4771,8 @@ fn recursive_transfer(
         (Some(d), Some(s)) => inside_absolute(&s, d),
         _ => true,
     };
-    if !fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) {
+    let exact = literal_io_path(source).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(&exact).is_ok_and(|meta| meta.is_dir()) {
         return Ok(false);
     }
     if candidate && inside(source, destination)? {

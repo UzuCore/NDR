@@ -1706,16 +1706,9 @@ fn apply_rename_rule(value: &str, rule: &RenameRule, item_index: usize) -> Resul
     }
 }
 pub fn validate_name(name: &str) -> Result<(), String> {
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|p| {
-            stem.strip_prefix(p).is_some_and(|s| {
-                matches!(
-                    s,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            })
-        });
+    let reserved = crate::names::is_reserved_device_name(name)
+        || name.eq_ignore_ascii_case("CONIN$")
+        || name.eq_ignore_ascii_case("CONOUT$");
     if name.is_empty()
         || name.ends_with([' ', '.'])
         || name.chars().any(|c| c < ' ' || "\\/:*?\"<>|".contains(c))
@@ -1832,7 +1825,14 @@ fn move_no_replace(source: &Path, destination: &Path) -> Result<(), String> {
     fs::rename(source, destination).map_err(|e| e.to_string())
 }
 fn path_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+    #[cfg(windows)]
+    {
+        crate::fsops::literal_guard_key(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
 }
 
 /// Preflights the entire batch, stages same-directory temporary names, then commits; supports cycles.
@@ -1859,6 +1859,8 @@ fn apply_renames_inner(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let parent_io = crate::fsops::literal_io_path(source_parent).map_err(|e| e.to_string())?;
+        let source_parent = parent_io.as_ref();
         let parent = match fs::canonicalize(source_parent) {
             Ok(parent) => parent,
             Err(error) => {
@@ -1894,6 +1896,9 @@ fn apply_renames_inner(
         };
         let file_name = path.file_name().ok_or("Cannot rename a filesystem root")?;
         let source = parent.join(file_name);
+        let source = crate::fsops::literal_io_path(&source)
+            .map_err(|e| e.to_string())?
+            .into_owned();
         fs::symlink_metadata(&source).map_err(|e| format!("{}: {e}", source.display()))?;
         let target = parent.join(name);
         if !sources.insert(path_key(&source)) {
@@ -2029,6 +2034,8 @@ pub fn is_description_file(name: &str) -> bool {
     name.eq_ignore_ascii_case("descript.dat") || name.eq_ignore_ascii_case("descript.ion")
 }
 fn description_data(directory: &Path) -> Result<Vec<(String, String)>, String> {
+    let exact = crate::fsops::literal_io_path(directory).map_err(|e| e.to_string())?;
+    let directory = exact.as_ref();
     let path = directory.join("descript.dat");
     let bytes = match fs::read(&path) {
         Ok(v) => v,
@@ -2051,6 +2058,8 @@ fn description_data(directory: &Path) -> Result<Vec<(String, String)>, String> {
 /// Fixed: for a quoted name the original shifted the rest left by one without shortening it, so the last character appeared twice,
 /// and it kept the spaces after the first one; the text is trimmed here.
 fn description_legacy(directory: &Path) -> Result<Vec<(String, String)>, String> {
+    let exact = crate::fsops::literal_io_path(directory).map_err(|e| e.to_string())?;
+    let directory = exact.as_ref();
     let bytes = match fs::read(directory.join("descript.ion")) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2099,6 +2108,19 @@ fn normalized_description(value: &str) -> Option<String> {
         Some(value.replace(['\r', '\n'], " "))
     }
 }
+// Description keys refer to existing names, not newly created DOS names.
+// Preserve literal NTFS names while rejecting record/path separators.
+fn validate_description_key(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.encode_utf16().count() > 255
+        || name.chars().any(|c| c < ' ' || "\\/:*?\"<>|=".contains(c))
+    {
+        return Err(format!("Invalid description name: {name}"));
+    }
+    Ok(())
+}
+
 /// Original FUN_0040edf8 saves a description by rewriting descript.dat from the pane's items ("%s=%s" for every item with text;
 /// deleted when none). Fixed: entries of names not in the listing (hidden, filtered) were lost that way; only this name changes here.
 pub fn set_description(
@@ -2107,10 +2129,7 @@ pub fn set_description(
     value: &str,
     include_legacy: bool,
 ) -> Result<(), String> {
-    validate_name(name)?;
-    if name.contains('=') {
-        return Err("Description names cannot contain '='".into());
-    }
+    validate_description_key(name)?;
     let _write = description_write_guard()?;
     let mut entries = description_data(directory)?;
     entries.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
@@ -2170,9 +2189,7 @@ fn rename_descriptions_locked(
     for (name, value) in entries {
         if let Some(new) = map.get(&name.to_lowercase()) {
             if written.insert(new.to_lowercase()) {
-                if new.contains('=') {
-                    return Err("Description names cannot contain '='".into());
-                }
+                validate_description_key(new)?;
                 output.push(((*new).clone(), value));
             }
         } else if !targets.contains(&name.to_lowercase()) {
@@ -2363,10 +2380,7 @@ pub fn apply_description_transfers(transfers: &[DescriptionTransfer]) -> Vec<Str
             let mut changed = entries.len() != original;
             for (name, value) in changes.updates.into_values() {
                 if let Some(value) = value {
-                    validate_name(&name)?;
-                    if name.contains('=') {
-                        return Err("Description names cannot contain '='".into());
-                    }
+                    validate_description_key(&name)?;
                     entries.push((name, value));
                     changed = true;
                 }
@@ -2409,10 +2423,7 @@ pub fn migrate_legacy_descriptions(
             continue;
         }
         if let Some(value) = legacy.get(&name.to_lowercase()) {
-            validate_name(name)?;
-            if name.contains('=') {
-                return Err("Description names cannot contain '='".into());
-            }
+            validate_description_key(name)?;
             entries.push((name.clone(), value.clone()));
             known.insert(name.to_lowercase());
             changed = true;
@@ -2424,6 +2435,8 @@ pub fn migrate_legacy_descriptions(
     Ok(())
 }
 fn write_descriptions(directory: &Path, entries: &[(String, String)]) -> Result<(), String> {
+    let exact = crate::fsops::literal_io_path(directory).map_err(|e| e.to_string())?;
+    let directory = exact.as_ref();
     let path = directory.join("descript.dat");
     if entries.is_empty() {
         return remove_description_file(&path);
