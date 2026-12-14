@@ -91,15 +91,16 @@ fn measure_field_cells(
     measure: impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
 ) -> Option<FieldMax> {
-    measure_field_cells_impl(entries, view, measure, cancel, true)
+    measure_field_cells_impl(entries, view, measure, cancel, true, true)
 }
 
-fn measure_field_cells_impl(
+pub(super) fn measure_field_cells_impl(
     entries: &[impl Borrow<Entry>],
     view: &PaneView,
     mut measure: impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
     uniform: bool,
+    projected_uniform: bool,
 ) -> Option<FieldMax> {
     let mut fm = FieldMax::default();
     // Bound temporary name pointers, distinct text tables and the width
@@ -109,6 +110,26 @@ fn measure_field_cells_impl(
     let count = entries.len().min(view.cells.len());
     for offset in (0..count).step_by(FIELD_MEASURE_ROWS) {
         let end = (offset + FIELD_MEASURE_ROWS).min(count);
+        let block = &entries[offset..end];
+        if uniform && projected_uniform && view.is_projected() {
+            if let Some(proof) = view.uniform_projected_fields(block, cancel) {
+                measure_uniform_field_block(
+                    block,
+                    block.iter().map(|entry| {
+                        let name = &entry.borrow().name;
+                        &name[..name.len() - proof.name_suffix]
+                    }),
+                    proof.metadata(),
+                    &mut measure,
+                    cancel,
+                    &mut fm,
+                )?;
+                continue;
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+        }
         let projected_block;
         let (cells, range) = if view.is_projected() {
             projected_block = view.measurement_block(&entries[offset..end], cancel)?;
@@ -119,7 +140,8 @@ fn measure_field_cells_impl(
         if uniform && let Some(cells) = cells.uniform_field_cells(range.clone()) {
             measure_uniform_field_block(
                 &entries[offset..end],
-                cells,
+                cells.names.iter().map(|name| name.as_ref()),
+                cells.metadata,
                 &mut measure,
                 cancel,
                 &mut fm,
@@ -146,9 +168,10 @@ fn measure_field_cells_impl(
 /// size and modified date. The compressed columns already prove equality;
 /// skip repeated per-row hash lookups and run cursor traversal. Preserve
 /// the exact original floating-point name and extension summation order.
-fn measure_uniform_field_block(
+fn measure_uniform_field_block<'a>(
     entries: &[impl Borrow<Entry>],
-    cells: super::cell_rows::UniformFieldCells<'_>,
+    names: impl Iterator<Item = &'a str>,
+    metadata: [&'a str; 4],
     measure: &mut impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
     fm: &mut FieldMax,
@@ -156,7 +179,7 @@ fn measure_uniform_field_block(
     let mut texts = Vec::with_capacity(entries.len() + 4);
     let mut files = 0;
     let mut needs_size = false;
-    for (row, (entry, name)) in entries.iter().zip(cells.names).enumerate() {
+    for (row, (entry, name)) in entries.iter().zip(names).enumerate() {
         let entry = entry.borrow();
         if row % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
@@ -164,14 +187,14 @@ fn measure_uniform_field_block(
         if entry.drive {
             continue;
         }
-        texts.push(name.as_ref());
+        texts.push(name);
         if !entry.is_dir {
             files += 1;
             needs_size |= entry.size > 0;
         }
     }
     let count = texts.len();
-    let [extension, size, date, description] = cells.metadata;
+    let [extension, size, date, description] = metadata;
     let date = if date.contains(ndr::listing::LIST_DATE_TIME_GAP) {
         std::borrow::Cow::Owned(date.replace(ndr::listing::LIST_DATE_TIME_GAP, "  "))
     } else {
@@ -452,8 +475,8 @@ fn uniform_compressed_field_blocks_match_general_path_and_cancellation() {
             )
         };
         assert_eq!(
-            measure_field_cells_impl(&entries, &view, width, None, true),
-            measure_field_cells_impl(&entries, &view, width, None, false),
+            measure_field_cells_impl(&entries, &view, width, None, true, true),
+            measure_field_cells_impl(&entries, &view, width, None, false, true),
             "{kind}"
         );
         let cancelled = AtomicBool::new(false);
@@ -490,8 +513,8 @@ fn uniform_field_metrics_actual_gdi_ab() {
         for round in 0..7 {
             for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
                 let start = Instant::now();
-                let fm =
-                    measure_field_cells_impl(&entries, &view, measure, None, mode == 1).unwrap();
+                let fm = measure_field_cells_impl(&entries, &view, measure, None, mode == 1, true)
+                    .unwrap();
                 let elapsed = start.elapsed().as_secs_f64() * 1000.0;
                 if round > 0 {
                     times[mode].push(elapsed);

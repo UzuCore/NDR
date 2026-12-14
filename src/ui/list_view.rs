@@ -104,6 +104,15 @@ impl PaneView {
     pub(super) fn is_projected(&self) -> bool {
         self.projected.is_some()
     }
+    /// Only a proven uniform projected block can bypass the temporary
+    /// full display cells used by exact field-width measurement.
+    pub(super) fn uniform_projected_fields<'a>(
+        &'a self,
+        entries: &[impl Borrow<Entry>],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<UniformProjectedFields<'a>> {
+        self.projected.as_ref()?.uniform_fields(entries, cancel)
+    }
     pub(super) fn display_row<'a>(&'a self, row: usize, entry: &Entry) -> DisplayRow<'a> {
         if let Some(projected) = &self.projected {
             DisplayRow::Owned(projected.visible(row, entry))
@@ -205,6 +214,18 @@ impl DisplayRow<'_> {
 }
 
 type ExtDisplay = (Arc<str>, Arc<str>, (u8, u8, u8));
+pub(super) struct UniformProjectedFields<'a> {
+    pub(super) name_suffix: usize,
+    extension: &'a str,
+    size: String,
+    date: String,
+    description: &'a str,
+}
+impl UniformProjectedFields<'_> {
+    pub(super) fn metadata(&self) -> [&str; 4] {
+        [self.extension, &self.size, &self.date, self.description]
+    }
+}
 struct VisibleCell {
     name: String,
     size: u64,
@@ -281,6 +302,172 @@ mod projected_tests {
                 }
             })
             .collect()
+    }
+    #[test]
+    fn projected_uniform_fields_match_original_and_reject_heterogeneous_blocks() {
+        use super::super::field_metrics::{FIELD_MEASURE_ROWS, measure_field_cells_impl};
+        let now = UNIX_EPOCH + Duration::from_secs(1800000000);
+        let mut entries = uniform_rows(PROJECTED_ROWS + 19);
+        let cancel = AtomicBool::new(false);
+        let mut p = plan();
+        let measure = |texts: &[&str]| {
+            Some(
+                texts
+                    .iter()
+                    .map(|s| {
+                        s.chars()
+                            .fold(0.0f32, |sum, c| sum + (c as u32 % 23) as f32 * 0.19)
+                    })
+                    .collect(),
+            )
+        };
+        for attach in [false, true] {
+            p.attach = attach;
+            p.show_file_type = !attach;
+            let view = build_view_at(
+                &p,
+                &entries,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                None,
+                true,
+                true,
+                PaneView::default(),
+                Some(&cancel),
+                now,
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(view.is_projected());
+            let proof = view
+                .uniform_projected_fields(&entries[..FIELD_MEASURE_ROWS], None)
+                .unwrap();
+            assert_eq!(proof.name_suffix, if attach { 0 } else { 4 });
+            let old = measure_field_cells_impl(&entries, &view, measure, None, true, false);
+            assert!(old.is_some());
+            assert_eq!(
+                old,
+                measure_field_cells_impl(&entries, &view, measure, None, true, true)
+            );
+            let saved = entries[83].size;
+            entries[83].size = 0;
+            assert!(
+                view.uniform_projected_fields(&entries[..FIELD_MEASURE_ROWS], None)
+                    .is_none()
+            );
+            assert_eq!(
+                measure_field_cells_impl(&entries, &view, measure, None, true, false),
+                measure_field_cells_impl(&entries, &view, measure, None, true, true)
+            );
+            entries[83].size = saved;
+            entries[83].is_dir = true;
+            assert!(
+                view.uniform_projected_fields(&entries[..FIELD_MEASURE_ROWS], None)
+                    .is_none()
+            );
+            entries[83].is_dir = false;
+            let saved_name = std::mem::replace(&mut entries[83].name, "Different.TXT".into());
+            assert!(
+                view.uniform_projected_fields(&entries[..FIELD_MEASURE_ROWS], None)
+                    .is_none()
+            );
+            entries[83].name = saved_name;
+            let cancelled = AtomicBool::new(false);
+            let mut calls = 0;
+            assert!(
+                measure_field_cells_impl(
+                    &entries,
+                    &view,
+                    |texts| {
+                        calls += 1;
+                        cancelled.store(true, Ordering::Relaxed);
+                        measure(texts)
+                    },
+                    Some(&cancelled),
+                    true,
+                    true
+                )
+                .is_none()
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+    fn uniform_rows(count: usize) -> Vec<Entry> {
+        let now = UNIX_EPOCH + Duration::from_secs(1800000000);
+        let mut entries = rows(count);
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.name = format!("File-{i:07}-\u{ac00}.txt");
+            entry.is_dir = false;
+            entry.size = 1024;
+            entry.modified = Some(now);
+            entry.attributes = (i % 32) as u32;
+        }
+        entries
+    }
+    #[test]
+    #[ignore = "exact projected uniform field width A/B using the real Windows font API"]
+    fn projected_uniform_fields_actual_gdi_ab() {
+        use super::super::field_metrics::measure_field_cells_impl;
+        let now = UNIX_EPOCH + Duration::from_secs(1800000000);
+        let mut p = plan();
+        p.group_mode = "None".into();
+        let cancel = AtomicBool::new(false);
+        for kind in ["mixed", "uniform"] {
+            let entries = if kind == "mixed" {
+                rows(200_000)
+            } else {
+                uniform_rows(200_000)
+            };
+            let view = build_view_at(
+                &p,
+                &entries,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                None,
+                true,
+                true,
+                PaneView::default(),
+                Some(&cancel),
+                now,
+                true,
+                None,
+            )
+            .unwrap();
+            let measure = |texts: &[&str]| {
+                native::gdi_text_widths("Tahoma", 16, 0, texts)
+                    .map(|values| values.into_iter().map(|w| w as f32).collect())
+            };
+            let mut times = [Vec::new(), Vec::new()];
+            let mut expected = None;
+            for round in 0..6 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let start = Instant::now();
+                    let result =
+                        measure_field_cells_impl(&entries, &view, measure, None, true, mode == 1)
+                            .unwrap();
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                    if round != 0 {
+                        times[mode].push(elapsed);
+                    }
+                    if let Some(old) = expected {
+                        assert_eq!(old, result, "{kind}");
+                    } else {
+                        expected = Some(result);
+                    }
+                }
+            }
+            times
+                .iter_mut()
+                .for_each(|samples| samples.sort_by(f64::total_cmp));
+            let (old, new) = (times[0][2], times[1][2]);
+            eprintln!(
+                "PROJECTED_UNIFORM_AB kind={kind} old_ms={old:.3} new_ms={new:.3} improvement_pct={:.2} samples={times:?}",
+                100.0 * (old - new) / old
+            );
+        }
     }
     #[test]
     fn projected_cells_match_eager_text_color_group_and_bounded_field_blocks() {
@@ -413,6 +600,68 @@ mod projected_tests {
 const PROJECTED_ROWS: usize = 100_001;
 const PROJECTED_VISIBLE_LIMIT: usize = 512;
 impl ProjectedCells {
+    fn uniform_fields<'a>(
+        &'a self,
+        entries: &[impl Borrow<Entry>],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<UniformProjectedFields<'a>> {
+        let p = &self.plan;
+        // Case-transformed names and per-file descriptions keep the
+        // original exact formatter. Small tails need no extra pass.
+        if p.case != 0 || !self.descriptions.is_empty() || entries.len() < 4096 {
+            return None;
+        }
+        let first = entries.first()?.borrow();
+        if first.is_dir || first.drive {
+            return None;
+        }
+        let ext = ndr::parity::list_extension(&first.name);
+        let (extension, kind, _) = self.extensions.get(ext)?;
+        let same = |entry: &Entry| {
+            !entry.is_dir
+                && !entry.drive
+                && entry.size == first.size
+                && entry.modified == first.modified
+                && ndr::parity::list_extension(&entry.name) == ext
+        };
+        // Cheap rejection of heterogeneous blocks is not a proof. The
+        // entire bounded block must still match, including unsampled rows.
+        for i in [entries.len() / 2, entries.len() - 1] {
+            if !same(entries[i].borrow()) {
+                return None;
+            }
+        }
+        for (i, entry) in entries.iter().enumerate() {
+            if i % 128 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            if !same(entry.borrow()) {
+                return None;
+            }
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        Some(UniformProjectedFields {
+            name_suffix: if p.attach { 0 } else { ext.len() },
+            extension: extension.as_ref(),
+            size: ndr::parity::size_to_str(first.size, &p.unit, p.thousands),
+            date: ndr::listing::ListDateFormatter::new(
+                &p.date_format,
+                &p.time_format,
+                p.use_age.then(|| {
+                    [
+                        p.age_labels[0].as_str(),
+                        p.age_labels[1].as_str(),
+                        p.age_labels[2].as_str(),
+                    ]
+                }),
+                self.now,
+            )
+            .format(first.modified),
+            description: if p.show_file_type { kind.as_ref() } else { "" },
+        })
+    }
     fn build(
         plan: &ViewPlan,
         entries: &[impl Borrow<Entry>],
