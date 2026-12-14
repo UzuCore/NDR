@@ -348,6 +348,9 @@ struct Pane {
     folder_auto_visible: HashSet<PathBuf>,
     folder_auto_candidates: Vec<(u64, usize, usize)>,
     folder_auto_times: HashMap<PathBuf, Instant>,
+    // Subset of folder_auto_times reserved for expensive unsuccessful
+    // scans. Passive parent relists must not defeat their quiet period.
+    folder_auto_backoff: HashSet<PathBuf>,
     folder_auto_paths: HashSet<PathBuf>,
     folder_auto_volume: Option<bool>,
     folder_auto_requests: u64,
@@ -446,6 +449,7 @@ impl Pane {
         self.folder_auto_visible.clear();
         self.folder_auto_candidates.clear();
         self.folder_auto_times.clear();
+        self.folder_auto_backoff.clear();
     }
 
     /// Keep the normal localized folder marker until an automatic result is
@@ -505,6 +509,7 @@ impl Pane {
             folder_auto_visible: HashSet::new(),
             folder_auto_candidates: Vec::new(),
             folder_auto_times: HashMap::new(),
+            folder_auto_backoff: HashSet::new(),
             folder_auto_paths: HashSet::new(),
             folder_auto_volume: None,
             folder_auto_requests: 0,
@@ -1142,6 +1147,7 @@ enum AsyncResult {
         stable: bool,
         scanned: bool,
         work: ndr::folder_cache::ScanWork,
+        elapsed: Duration,
         audit_at: Instant,
         media: native::FolderSizeMedia,
         cancel: Arc<AtomicBool>,
@@ -2716,7 +2722,9 @@ impl App {
                                 .get(e.path.as_path())
                                 .is_some_and(|v| *v != (e.attributes, e.modified))
                             {
-                                pane.folder_auto_times.remove(&e.path);
+                                if !pane.folder_auto_backoff.contains(&e.path) {
+                                    pane.folder_auto_times.remove(&e.path);
+                                }
                                 self.folder_size_hints.remove(&e.path);
                                 self.folder_hint_checked.remove(&e.path);
                                 self.folder_hint_epoch = self.folder_hint_epoch.wrapping_add(1);
@@ -2881,6 +2889,8 @@ impl App {
                     .retain(|path| directories.get(path.as_path()) == Some(&true));
                 pane.folder_auto_times
                     .retain(|path, _| pane.folder_auto_paths.contains(path));
+                pane.folder_auto_backoff
+                    .retain(|path| pane.folder_auto_times.contains_key(path));
                 pane.folder_auto_visible
                     .retain(|path| directories.get(path.as_path()) == Some(&true));
                 pane.folder_manual_pending.retain(|path, token| {
@@ -3233,6 +3243,7 @@ impl App {
                     stable,
                     scanned,
                     work,
+                    elapsed,
                     audit_at,
                     media,
                     cancel,
@@ -3283,15 +3294,24 @@ impl App {
                             }
                             self.panes[pane].folder_auto_visited += work.visited;
                             self.panes[pane].folder_auto_reused += work.reused;
-                            let interval = if !complete {
-                                media.verify_interval()
-                            } else if !stable {
-                                media.check_interval() * 2
-                            } else {
-                                media.check_interval()
-                            };
-                            let due = self.folder_check_deadline(interval);
+                            let due = pane_chrome::automatic_folder_result_deadline(
+                                self.started,
+                                Instant::now(),
+                                media,
+                                complete,
+                                stable,
+                                elapsed,
+                                work.visited,
+                            );
                             self.record_folder_size_time(pane, &path, due);
+                            if pane_chrome::expensive_folder_retry(
+                                complete,
+                                stable,
+                                elapsed,
+                                work.visited,
+                            ) {
+                                self.panes[pane].folder_auto_backoff.insert(path.clone());
+                            }
                             // Automatic displays are last-known-good values.
                             // Never publish partial sums, or change a known
                             // value to a tilde/marker while auditing it. A
@@ -3316,6 +3336,7 @@ impl App {
                                 // while the manual scan ran. Let automatic
                                 // verification enroll the row on the next paint.
                                 self.panes[pane].folder_auto_times.remove(&path);
+                                self.panes[pane].folder_auto_backoff.remove(&path);
                             }
                             if !complete || !stable {
                                 // A partial manual sum is not an exact byte

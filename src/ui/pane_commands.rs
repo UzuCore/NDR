@@ -471,6 +471,7 @@ impl App {
                 token.store(true, Ordering::Relaxed);
             }
             self.panes[i].folder_auto_times.remove(&path);
+            self.panes[i].folder_auto_backoff.remove(&path);
             self.panes[i].folder_auto_visible.remove(&path);
             self.panes[i].folder_auto_paths.remove(&path);
             self.folder_size_cache.remove(&path);

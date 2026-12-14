@@ -2184,6 +2184,8 @@ impl App {
                     for pane in &mut self.panes {
                         pane.folder_auto_times
                             .retain(|path, _| !native::folder_paths_related(path, &parent));
+                        pane.folder_auto_backoff
+                            .retain(|path| pane.folder_auto_times.contains_key(path));
                     }
                 }
             } else {

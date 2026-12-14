@@ -2706,6 +2706,7 @@ impl App {
                     pane.folder_auto_paths.remove(path);
                     pane.folder_sizes.remove(path);
                     pane.folder_auto_times.remove(path);
+                    pane.folder_auto_backoff.remove(path);
                 }
                 cancelled = true;
                 false
@@ -2732,6 +2733,7 @@ impl App {
                 let evict: Vec<_> = evictable.into_iter().take(excess).cloned().collect();
                 for path in evict {
                     pane.folder_auto_times.remove(&path);
+                    pane.folder_auto_backoff.remove(&path);
                     pane.folder_auto_paths.remove(&path);
                     pane.folder_sizes.remove(&path);
                     pane.folder_bytes.remove(&path);
@@ -2778,9 +2780,9 @@ impl App {
     }
 
     pub(super) fn record_folder_size_time(&mut self, index: usize, path: &Path, time: Instant) {
-        self.panes[index]
-            .folder_auto_times
-            .insert(path.to_path_buf(), time);
+        let pane = &mut self.panes[index];
+        pane.folder_auto_backoff.remove(path);
+        pane.folder_auto_times.insert(path.to_path_buf(), time);
     }
 
     /// Coalesce the periodic checks of all visible rows. A notification may
@@ -2855,6 +2857,7 @@ impl App {
             // verification. Revalidate as soon as foreground I/O ends.
             for pane in &mut self.panes {
                 pane.folder_auto_times.clear();
+                pane.folder_auto_backoff.clear();
             }
             for observation in self.folder_size_cache.values_mut() {
                 if observation.watch.is_none() {
@@ -2910,6 +2913,8 @@ impl App {
         for pane in &mut self.panes {
             pane.folder_auto_times
                 .retain(|path, _| !scope.affects(path));
+            pane.folder_auto_backoff
+                .retain(|path| pane.folder_auto_times.contains_key(path));
             for pending in [
                 &mut pane.folder_auto_pending,
                 &mut pane.folder_manual_pending,
@@ -3115,6 +3120,7 @@ impl App {
                     pane.folder_auto_paths.remove(&path);
                     pane.folder_sizes.remove(&path);
                     pane.folder_auto_times.remove(&path);
+                    pane.folder_auto_backoff.remove(&path);
                 }
             }
         }
@@ -3369,6 +3375,47 @@ impl App {
     }
 }
 
+/// A large scan of an actively changing directory may never produce an
+/// exact observation. Repeating that scan immediately only consumes I/O
+/// and delays other visible folders. Retain the last proved total and
+/// leave a real quiet interval after expensive unsuccessful attempts.
+/// Explicit mutations clear the existing per-row deadline, and manual
+/// calculation bypasses it. Stable and cheap results keep their cadence.
+pub(super) fn expensive_folder_retry(
+    complete: bool,
+    stable: bool,
+    elapsed: Duration,
+    visited: u64,
+) -> bool {
+    (!complete || !stable) && (visited >= 16_384 || elapsed >= Duration::from_millis(500))
+}
+
+pub(super) fn automatic_folder_result_deadline(
+    epoch: Instant,
+    now: Instant,
+    media: native::FolderSizeMedia,
+    complete: bool,
+    stable: bool,
+    elapsed: Duration,
+    visited: u64,
+) -> Instant {
+    let interval = if !complete {
+        media.verify_interval()
+    } else if !stable {
+        media.check_interval() * 2
+    } else {
+        media.check_interval()
+    };
+    if expensive_folder_retry(complete, stable, elapsed, visited) {
+        let quiet = elapsed.saturating_mul(4).min(Duration::from_secs(120));
+        // Do not align this retry to a common tick: the first tick could
+        // be only 150ms away, defeating the minimum recovery period.
+        now + interval.max(media.verify_interval()).max(quiet)
+    } else {
+        coalesced_folder_deadline(epoch, now, interval)
+    }
+}
+
 fn coalesced_folder_deadline(epoch: Instant, now: Instant, interval: Duration) -> Instant {
     let period = interval.as_millis().max(1) as u64;
     let elapsed = now.saturating_duration_since(epoch).as_millis() as u64;
@@ -3376,6 +3423,211 @@ fn coalesced_folder_deadline(epoch: Instant, now: Instant, interval: Duration) -
     // a few milliseconds before the common tick.
     let next = ((elapsed.saturating_add(150) / period) + 1).saturating_mul(period);
     epoch + Duration::from_millis(next)
+}
+
+#[test]
+fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
+    use native::FolderSizeMedia::{External, Fast};
+    let epoch = Instant::now();
+    let now = epoch + Duration::from_millis(14_800);
+    for (complete, stable) in [(true, true), (true, false), (false, true), (false, false)] {
+        let original = if !complete {
+            Fast.verify_interval()
+        } else if !stable {
+            Fast.check_interval() * 2
+        } else {
+            Fast.check_interval()
+        };
+        assert_eq!(
+            automatic_folder_result_deadline(
+                epoch,
+                now,
+                Fast,
+                complete,
+                stable,
+                Duration::from_millis(10),
+                128
+            ),
+            coalesced_folder_deadline(epoch, now, original)
+        );
+    }
+    assert_eq!(
+        automatic_folder_result_deadline(
+            epoch,
+            now,
+            Fast,
+            true,
+            false,
+            Duration::from_millis(20),
+            16_384
+        ),
+        now + Duration::from_secs(15)
+    );
+    assert_eq!(
+        automatic_folder_result_deadline(
+            epoch,
+            now,
+            Fast,
+            false,
+            false,
+            Duration::from_secs(9),
+            100
+        ),
+        now + Duration::from_secs(36)
+    );
+    assert_eq!(
+        automatic_folder_result_deadline(
+            epoch,
+            now,
+            External,
+            true,
+            false,
+            Duration::from_secs(1),
+            1
+        ),
+        now + Duration::from_secs(30)
+    );
+    assert_eq!(
+        automatic_folder_result_deadline(
+            epoch,
+            now,
+            Fast,
+            true,
+            false,
+            Duration::from_secs(900),
+            1
+        ),
+        now + Duration::from_secs(120)
+    );
+    assert_eq!(
+        automatic_folder_result_deadline(
+            epoch,
+            now,
+            Fast,
+            true,
+            true,
+            Duration::from_secs(900),
+            u64::MAX
+        ),
+        coalesced_folder_deadline(epoch, now, Fast.check_interval())
+    );
+}
+
+#[test]
+#[ignore = "actual owned large-directory unstable scan and scheduling A/B"]
+fn expensive_folder_retry_actual_scan_ab() {
+    use ndr::folder_cache::ScanEngine;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    fn cpu_ms() -> f64 {
+        let (mut created, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        assert_ne!(
+            unsafe {
+                GetThreadTimes(
+                    GetCurrentThread(),
+                    &mut created,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            },
+            0
+        );
+        let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        (ticks(kernel) + ticks(user)) as f64 / 10_000.0
+    }
+    struct Owned(PathBuf);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "ndr-expensive-retry-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&path).unwrap();
+    let _owned = Owned(path.clone());
+    const FILES: u64 = 16_384;
+    for i in 0..FILES {
+        fs::write(path.join(format!("file-{i:05}.bin")), b"fixture").unwrap();
+    }
+    let marker = path.join("marker");
+    fs::write(&marker, b"x").unwrap();
+    let cancel = AtomicBool::new(false);
+    let media = native::FolderSizeMedia::Fast;
+    for adaptive in [false, true, true, false] {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(9);
+        let cpu = cpu_ms();
+        let mut attempts = 0;
+        let mut visited = 0;
+        let mut marker_size = fs::metadata(&marker).unwrap().len();
+        let mut engine = ScanEngine::default();
+        loop {
+            let watch = native::FolderSizeWatch::open(&path).unwrap();
+            // Model a real mutation AFTER arming the root proof and
+            // BEFORE reading it, as on an active workspace.
+            marker_size = if marker_size == 2 { 3 } else { 2 };
+            fs::write(&marker, vec![1u8; marker_size as usize]).unwrap();
+            let before = Instant::now();
+            let (summary, work) = engine
+                .scan_for_media(&path, &cancel, true, &watch, media)
+                .unwrap();
+            let elapsed = before.elapsed();
+            assert!(summary.errors.is_empty());
+            assert!(
+                !work.root_stable,
+                "a changed root must not publish an exact total"
+            );
+            assert_eq!(summary.files, FILES + 1);
+            assert_eq!(summary.total_bytes, FILES * 7 + marker_size);
+            visited += work.visited;
+            attempts += 1;
+            let now = Instant::now();
+            let due = if adaptive {
+                automatic_folder_result_deadline(
+                    start,
+                    now,
+                    media,
+                    true,
+                    false,
+                    elapsed,
+                    work.visited,
+                )
+            } else {
+                coalesced_folder_deadline(start, now, media.check_interval() * 2)
+            };
+            if due >= end {
+                thread::sleep(end.saturating_duration_since(now));
+                break;
+            }
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        let worker_cpu = cpu_ms() - cpu;
+        // A newly quiet directory must still produce an exact total.
+        let watch = native::FolderSizeWatch::open(&path).unwrap();
+        let (summary, work) = engine
+            .scan_for_media(&path, &cancel, true, &watch, media)
+            .unwrap();
+        assert!(work.root_stable && summary.errors.is_empty());
+        assert_eq!(summary.total_bytes, FILES * 7 + marker_size);
+        eprintln!(
+            "EXPENSIVE_FOLDER_RETRY_AB adaptive={adaptive} attempts={attempts} visited={visited} cpu_ms={worker_cpu:.3}"
+        );
+        if adaptive {
+            assert_eq!(attempts, 1);
+        }
+    }
 }
 
 #[test]
@@ -4077,6 +4329,7 @@ fn folder_size_worker(
                 }
             }
         }
+        let attempt_started = Instant::now();
         let force_full = job.urgent
             || job
                 .prior
@@ -4240,6 +4493,7 @@ fn folder_size_worker(
                     media,
                 )
             };
+        let elapsed = attempt_started.elapsed();
         if job.cancel.load(Ordering::Relaxed) {
             continue;
         }
@@ -4315,6 +4569,7 @@ fn folder_size_worker(
                     stable,
                     scanned,
                     work,
+                    elapsed,
                     audit_at,
                     media,
                     cancel: job.cancel,

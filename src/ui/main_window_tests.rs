@@ -3183,6 +3183,7 @@ fn folder_mutation_rejects_delayed_old_size_and_disk_hint_without_touching_sibli
             stable: true,
             scanned: true,
             work: ndr::folder_cache::ScanWork::default(),
+            elapsed: Duration::ZERO,
             audit_at: Instant::now(),
             media: native::FolderSizeMedia::Fast,
             cancel: token.clone(),
@@ -3221,6 +3222,7 @@ fn folder_mutation_rejects_delayed_old_size_and_disk_hint_without_touching_sibli
             stable: true,
             scanned: true,
             work: ndr::folder_cache::ScanWork::default(),
+            elapsed: Duration::ZERO,
             audit_at: Instant::now(),
             media: native::FolderSizeMedia::Fast,
             cancel: fresh,
@@ -9093,6 +9095,7 @@ fn automatic_folder_display_never_reverts_or_publishes_partial_totals() {
                 watch: None,
                 scanned: true,
                 work: ndr::folder_cache::ScanWork::default(),
+                elapsed: Duration::ZERO,
                 audit_at: Instant::now(),
                 media: native::FolderSizeMedia::Fast,
                 cancel,
@@ -9206,6 +9209,95 @@ fn automatic_folder_display_never_reverts_or_publishes_partial_totals() {
         (1, 0, 0, 1)
     );
     assert!(trace.samples >= 50);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn expensive_folder_retry_preserves_display_and_known_mutation_bypasses_wait() {
+    let (root, ctx, mut app) = fixture("expensive-retry-mutation");
+    let path = root.join("left/folder");
+    let file = path.join("marker");
+    fs::write(&file, [1u8; 54]).unwrap();
+    app.settings.set_flag("LeftAutoFolderSize", true);
+    app.folder_size_workers = true;
+    let row = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.path == path)
+        .unwrap();
+    app.panes[0].folder_auto_paths.insert(path.clone());
+    app.panes[0]
+        .folder_sizes
+        .insert(path.clone(), Some("4.00 KB".into()));
+    app.panes[0].folder_bytes.insert(path.clone(), 4096);
+    let token = Arc::new(AtomicBool::new(false));
+    app.panes[0]
+        .folder_auto_pending
+        .insert(path.clone(), token.clone());
+    app.async_tx
+        .send(AsyncResult::FolderSizeRow {
+            pane: 0,
+            path: path.clone(),
+            bytes: 128,
+            automatic: true,
+            complete: true,
+            watch: None,
+            stable: false,
+            scanned: true,
+            work: ndr::folder_cache::ScanWork {
+                visited: 50_000,
+                ..Default::default()
+            },
+            elapsed: Duration::from_secs(3),
+            audit_at: Instant::now(),
+            media: native::FolderSizeMedia::Fast,
+            cancel: token,
+        })
+        .unwrap();
+    app.poll(&ctx);
+    assert_eq!(app.panes[0].folder_bytes.get(&path), Some(&4096));
+    let due = app.panes[0].folder_auto_times[&path];
+    assert!(due >= Instant::now() + Duration::from_secs(14));
+    assert!(app.panes[0].folder_auto_backoff.contains(&path));
+    app.queue_folder_size(0, row);
+    assert!(!app.panes[0].folder_auto_pending.contains_key(&path));
+    // A passive parent relist can observe a new timestamp for the busy
+    // directory. It must not continually erase the expensive retry delay.
+    thread::sleep(Duration::from_millis(50));
+    fs::write(path.join("late.bin"), b"new child").unwrap();
+    app.panes[0].local_snapshot = None;
+    app.refresh_after_folder_change(0);
+    wait(&mut app, &ctx);
+    assert_eq!(app.panes[0].folder_auto_times.get(&path), Some(&due));
+    assert!(app.panes[0].folder_auto_backoff.contains(&path));
+    app.refresh(0);
+    wait(&mut app, &ctx);
+    assert!(!app.panes[0].folder_auto_times.contains_key(&path));
+    assert!(!app.panes[0].folder_auto_backoff.contains(&path));
+    // Model another expensive failure after the explicit refresh.
+    app.panes[0].folder_auto_times.insert(path.clone(), due);
+    app.panes[0].folder_auto_backoff.insert(path.clone());
+    app.invalidate_folder_mutations(&super::pane_chrome::FolderMutationScope::from_operation(
+        &Operation::Delete {
+            sources: vec![file.clone()],
+            recycle: false,
+        },
+    ));
+    assert!(!app.panes[0].folder_auto_times.contains_key(&path));
+    assert!(!app.panes[0].folder_auto_backoff.contains(&path));
+    assert!(!app.panes[0].folder_bytes.contains_key(&path));
+    let row = app.panes[0]
+        .entries
+        .iter()
+        .position(|e| e.path == path)
+        .unwrap();
+    app.queue_folder_size(0, row);
+    assert!(app.panes[0].folder_auto_pending.contains_key(&path));
+    app.enqueue_folder_size(0, row);
+    assert!(!app.panes[0].folder_auto_pending.contains_key(&path));
+    assert!(app.panes[0].folder_manual_pending.contains_key(&path));
+    assert_eq!(fs::read(&file).unwrap(), [1u8; 54]);
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
@@ -10456,6 +10548,7 @@ fn folder_size_pending_job_and_cooldown_survive_same_location_watch_relists() {
             stable: true,
             scanned: true,
             work: ndr::folder_cache::ScanWork::default(),
+            elapsed: Duration::ZERO,
             audit_at: Instant::now(),
             media: native::FolderSizeMedia::Fast,
             cancel: token.clone(),
@@ -10658,6 +10751,7 @@ fn manual_pending_and_exact_bytes_are_not_lost_on_same_folder_refresh() {
                 watch: None,
                 scanned: true,
                 work: Default::default(),
+                elapsed: Duration::ZERO,
                 audit_at: Instant::now(),
                 media: native::FolderSizeMedia::Fast,
                 cancel: token.clone(),
