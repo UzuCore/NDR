@@ -539,6 +539,195 @@ fn press(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
     ]
 }
 
+#[test]
+fn copy_name_collision_layer_resets_input_and_preserves_existing_items() {
+    for (label, same_folder, directory, screen) in [
+        ("copy-retry-other", false, false, egui::vec2(1400.0, 850.0)),
+        ("copy-retry-same", true, false, egui::vec2(320.0, 250.0)),
+        (
+            "copy-retry-other-dir",
+            false,
+            true,
+            egui::vec2(320.0, 250.0),
+        ),
+        ("copy-retry-same-dir", true, true, egui::vec2(1400.0, 850.0)),
+    ] {
+        let (root, ctx, mut app) = fixture(label);
+        let left = root.join("left");
+        let destination = if same_folder {
+            left.clone()
+        } else {
+            root.join("right")
+        };
+        let (original, occupied, available) = if directory {
+            ("folder", "occupied-dir", "retry-dir")
+        } else {
+            ("a.txt", "occupied.txt", "retry.txt")
+        };
+        if directory {
+            fs::create_dir(destination.join(occupied)).unwrap();
+            fs::write(destination.join(occupied).join("keep.txt"), b"keep").unwrap();
+        } else {
+            fs::write(destination.join(occupied), b"keep").unwrap();
+        }
+        let initial_names = fs::read_dir(&destination)
+            .unwrap()
+            .map(|item| item.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        app.settings.set_flag("ShowCompletionToast", false);
+        app.local_transfer_native(
+            vec![left.join(original)],
+            destination.clone(),
+            false,
+            super::file_operation::TransferKind::Folder,
+            None,
+        );
+        wait(&mut app, &ctx, |app| conflict(app).is_some());
+        app.answer_dialog(
+            DialogResult::FileConflict(Some((ConflictChoice::Rename, false))),
+            &ctx,
+        );
+        let renaming = |app: &App| {
+            app.original_dialogs
+                .last()
+                .is_some_and(|dialog| matches!(dialog.kind, DialogKind::Prompt { .. }))
+        };
+        wait(&mut app, &ctx, renaming);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events| {
+            time += 0.08;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.file_progress_ui(ctx);
+                    app.original_dialog_ui(ctx);
+                    app.msgbox_ui(ctx);
+                    app.completion_toasts_ui(ctx);
+                },
+            );
+        };
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        // Reusing the original name is also a collision, even for an
+        // ordinary same-directory copy of the source itself.
+        frame(&mut app, press(egui::Key::Enter, egui::Modifiers::NONE));
+        wait(&mut app, &ctx, renaming);
+        assert!(app.msgboxes.is_empty());
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,
+            DialogKind::Prompt { value, .. } if value == original));
+        assert_eq!(
+            app.completion_toasts.entries.last().unwrap().kind,
+            super::completion_toast::NoticeKind::Error
+        );
+        frame(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        // No click or focus command is needed to replace the selected name.
+        frame(&mut app, vec![egui::Event::Text(occupied.into())]);
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,
+            DialogKind::Prompt { value, .. } if value == occupied));
+        frame(&mut app, press(egui::Key::Enter, egui::Modifiers::NONE));
+        wait(&mut app, &ctx, renaming);
+        assert!(app.msgboxes.is_empty());
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,
+            DialogKind::Prompt { value, .. } if value == original));
+        assert!(
+            app.completion_toasts
+                .entries
+                .last()
+                .unwrap()
+                .detail
+                .contains(occupied)
+        );
+        assert_eq!(
+            fs::read_dir(&destination)
+                .unwrap()
+                .map(|item| item.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            initial_names
+        );
+        frame(&mut app, vec![]);
+        assert!(
+            !app.completion_toasts.entries.is_empty(),
+            "required layer remains visible"
+        );
+        frame(&mut app, vec![egui::Event::Text(available.into())]);
+        assert!(matches!(&app.original_dialogs.last().unwrap().kind,
+            DialogKind::Prompt { value, .. } if value == available));
+        frame(&mut app, press(egui::Key::Enter, egui::Modifiers::NONE));
+        wait(&mut app, &ctx, finished);
+        assert!(app.original_dialogs.is_empty() && app.msgboxes.is_empty());
+        if directory {
+            assert_eq!(
+                fs::read(destination.join(available).join("x.txt")).unwrap(),
+                b"x"
+            );
+            assert_eq!(
+                fs::read(destination.join(occupied).join("keep.txt")).unwrap(),
+                b"keep"
+            );
+            assert_eq!(fs::read(left.join(original).join("x.txt")).unwrap(), b"x");
+        } else {
+            assert_eq!(
+                fs::read(destination.join(available)).unwrap(),
+                b"resumable payload"
+            );
+            assert_eq!(fs::read(destination.join(occupied)).unwrap(), b"keep");
+            assert_eq!(fs::read(left.join(original)).unwrap(), b"resumable payload");
+            if !same_folder {
+                assert_eq!(fs::read(destination.join(original)).unwrap(), b"resumable");
+            }
+        }
+        let mut expected = initial_names;
+        expected.insert(available.into());
+        assert_eq!(
+            fs::read_dir(&destination)
+                .unwrap()
+                .map(|item| item.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn copy_name_collision_cancel_skips_only_the_conflicted_item() {
+    let (root, ctx, mut app) = fixture("copy-retry-cancel");
+    let left = root.join("left");
+    let right = root.join("right");
+    copy_to_other(&mut app, &ctx, &["a.txt", "b.txt"]);
+    wait(&mut app, &ctx, |app| conflict(app).is_some());
+    app.answer_dialog(
+        DialogResult::FileConflict(Some((ConflictChoice::Rename, false))),
+        &ctx,
+    );
+    let renaming = |app: &App| {
+        app.original_dialogs
+            .last()
+            .is_some_and(|dialog| matches!(dialog.kind, DialogKind::Prompt { .. }))
+    };
+    wait(&mut app, &ctx, renaming);
+    app.answer_dialog(DialogResult::Text(Some("a.txt".into())), &ctx);
+    wait(&mut app, &ctx, renaming);
+    assert!(app.msgboxes.is_empty());
+    app.answer_dialog(DialogResult::Text(None), &ctx);
+    wait(&mut app, &ctx, finished);
+    assert!(app.original_dialogs.is_empty() && app.msgboxes.is_empty());
+    assert_eq!(fs::read(left.join("a.txt")).unwrap(), b"resumable payload");
+    assert_eq!(fs::read(right.join("a.txt")).unwrap(), b"resumable");
+    assert_eq!(fs::read(right.join("b.txt")).unwrap(), b"bee");
+    assert_eq!(fs::read_dir(&right).unwrap().count(), 3);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// VCL CM_DIALOGCHAR: TfFileExists "덮어쓰기(&W)" is pressed by W alone and "건너뛰기(&S)" also by Alt+S.
 #[test]
 fn file_exists_buttons_answer_their_access_keys() {

@@ -406,6 +406,14 @@ impl App {
                     }
                 }
                 Event::RenameTarget { name, reply } => self.ask_rename_target(name, reply),
+                Event::RenameTargetRetry {
+                    name,
+                    occupied,
+                    reply,
+                } => {
+                    self.rename_collision_notice(&occupied);
+                    self.ask_rename_target(name, reply);
+                }
                 Event::Fatal(message) => job.fatal = Some(message),
                 Event::Password { archive, reply } => {
                     self.password_request = Some(PasswordRequest { archive, reply });

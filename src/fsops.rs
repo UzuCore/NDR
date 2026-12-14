@@ -370,6 +370,13 @@ pub enum Event {
         name: String,
         reply: Sender<Option<String>>,
     },
+    /// An explicitly typed copy name is occupied. Retry the original input
+    /// without reopening the conflict chooser or inventing a numbered name.
+    RenameTargetRetry {
+        name: String,
+        occupied: String,
+        reply: Sender<Option<String>>,
+    },
     /// Original 0x439593: the next volume (name) is missing -> TfMsgBox(TITLE_ERROR, ARC_CHANGEVOL %s, MB_OKCANCEL | MB_ICONEXCLAMATION). Answer true (OK) = retry.
     ChangeVolume {
         volume: String,
@@ -531,27 +538,9 @@ pub fn run_with_locale(
                                         .map_err(|e| e.to_string())?;
                                     match j.conflict(&s, &target, false)? {
                                         ConflictChoice::Rename if j.options.prompt_rename => {
-                                            match j
-                                                .ask_rename(name.to_string_lossy().into_owned())?
-                                            {
-                                                Some(new)
-                                                    if !new.trim().is_empty()
-                                                        && compat::validate_name(&new).is_ok()
-                                                        && !new.eq_ignore_ascii_case(
-                                                            &name.to_string_lossy(),
-                                                        ) =>
-                                                {
-                                                    target = target.with_file_name(new);
-                                                    if fs::symlink_metadata(
-                                                        literal_io_path(&target)
-                                                            .map_err(|e| e.to_string())?,
-                                                    )
-                                                    .is_ok()
-                                                    {
-                                                        target = available_target(&target, is_dir)?;
-                                                    }
-                                                }
-                                                _ => {
+                                            match j.ask_unused_rename_target(&target)? {
+                                                Some(new) => target = new,
+                                                None => {
                                                     j.skipped(&s);
                                                     return Ok(());
                                                 }
@@ -3181,10 +3170,18 @@ impl Job {
             });
         }
     }
-    fn ask_rename(&self, name: String) -> Result<Option<String>, String> {
+    fn ask_rename(&self, name: String, occupied: Option<String>) -> Result<Option<String>, String> {
         let (tx, rx) = mpsc::channel();
+        let event = match occupied {
+            Some(occupied) => Event::RenameTargetRetry {
+                name,
+                occupied,
+                reply: tx,
+            },
+            None => Event::RenameTarget { name, reply: tx },
+        };
         self.events
-            .send(Event::RenameTarget { name, reply: tx })
+            .send(event)
             .map_err(|_| "UI disconnected".to_string())?;
         loop {
             check_cancel(&self.cancel)?;
@@ -3192,6 +3189,32 @@ impl Job {
                 Ok(answer) => return Ok(answer),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return Ok(None),
+            }
+        }
+    }
+
+    fn ask_unused_rename_target(&self, original: &Path) -> Result<Option<PathBuf>, String> {
+        let name = original
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut occupied = None;
+        loop {
+            self.check()?;
+            let Some(new) = self.ask_rename(name.clone(), occupied.take())? else {
+                return Ok(None);
+            };
+            if new.trim().is_empty() || compat::validate_name(&new).is_err() {
+                return Ok(None);
+            }
+            let target = original.with_file_name(&new);
+            let exact = literal_io_path(&target).map_err(|e| e.to_string())?;
+            match fs::symlink_metadata(&exact) {
+                Ok(_) => occupied = Some(new),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some(target));
+                }
+                Err(error) => return Err(error.to_string()),
             }
         }
     }
@@ -3289,24 +3312,12 @@ impl Job {
                 }
                 ConflictChoice::Rename if self.options.prompt_rename => {
                     // Original FUN_00411bb4: only the file name of the destination path becomes the typed name. Cancel skips (the original proceeds as is).
-                    let name = d
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    match self.ask_rename(name)? {
-                        Some(new)
-                            if !new.trim().is_empty() && compat::validate_name(&new).is_ok() =>
-                        {
-                            d = d.with_file_name(new)
-                        }
-                        _ => {
+                    match self.ask_unused_rename_target(&d)? {
+                        Some(new) => d = new,
+                        None => {
                             self.skipped(s);
                             return Ok(false);
                         }
-                    }
-                    // If the new name exists too, use a free C#-style name instead of overwriting (difference: the original overwrites).
-                    if fs::symlink_metadata(&d).is_ok() {
-                        d = available_target(&d, m.is_dir())?;
                     }
                 }
                 ConflictChoice::Rename => d = available_target(&d, m.is_dir())?,
