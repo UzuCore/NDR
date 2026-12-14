@@ -2017,7 +2017,7 @@ fn space_marks_and_moves_like_the_original() {
         .map(|e| e.name.clone())
         .collect();
     assert_eq!(names, ["..", "folder1", "a.txt", "b.txt"]);
-    let marks = |app: &App| app.panes[0].selected.iter().copied().collect::<Vec<_>>();
+    let marks = |app: &App| app.panes[0].selected.iter().collect::<Vec<_>>();
     app.panes[0].cursor = 0;
     press(&mut app, &ctx, egui::Key::Space, NONE);
     assert_eq!(
@@ -2133,7 +2133,7 @@ fn list_keys_follow_the_original_arrowkey() {
         .filter(|&i| !app.panes[0].entries[i].is_parent())
         .collect();
     assert_eq!(
-        app.panes[0].selected.iter().copied().collect::<Vec<_>>(),
+        app.panes[0].selected.iter().collect::<Vec<_>>(),
         expected,
         "the range shrinks back (\"..\" is never marked)"
     );
@@ -2427,13 +2427,13 @@ fn drive_items_follow_the_original_list_end() {
         app.panes[0]
             .selected
             .iter()
-            .all(|&i| !app.panes[0].entries[i].drive),
+            .all(|i| !app.panes[0].entries[i].drive),
         "drive items are never marked"
     );
     app.panes[0].selected.clear();
     app.cycle_selection(true);
     assert_eq!(
-        app.panes[0].selected.iter().copied().collect::<Vec<_>>(),
+        app.panes[0].selected.iter().collect::<Vec<_>>(),
         [1, 2, 3],
         "select all skips the drives and \"..\""
     );
@@ -2469,7 +2469,7 @@ fn names(app: &App, pane: usize) -> Vec<String> {
     let mut v: Vec<String> = app.panes[pane]
         .selected
         .iter()
-        .map(|&i| app.panes[pane].entries[i].name.clone())
+        .map(|i| app.panes[pane].entries[i].name.clone())
         .collect();
     v.sort();
     v

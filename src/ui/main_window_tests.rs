@@ -333,7 +333,7 @@ fn sort_keeps_cursor_on_drive_when_parent_has_the_same_path() {
     assert_eq!(
         pane.selected
             .iter()
-            .map(|&row| pane.entries[row].name.as_str())
+            .map(|row| pane.entries[row].name.as_str())
             .collect::<Vec<_>>(),
         ["..", "a.txt"]
     );
@@ -366,7 +366,7 @@ fn sort_preserves_range_anchors_and_discards_old_pointer_drag() {
     assert_eq!(
         pane.selected
             .iter()
-            .map(|&i| pane.entries[i].name.as_str())
+            .map(|i| pane.entries[i].name.as_str())
             .collect::<Vec<_>>(),
         ["c.log", "b.txt", "a.txt"]
     );
@@ -395,7 +395,7 @@ fn replacement_listing_resets_range_anchor_to_restored_cursor() {
     assert!(pane.range_drag.is_none());
     pane.selected.clear();
     panes::row_pressed(pane, 0, egui::Modifiers::SHIFT, false, false);
-    assert!(pane.selected.iter().all(|&i| i < pane.entries.len()));
+    assert!(pane.selected.iter().all(|i| i < pane.entries.len()));
     app.panes[0].anchor = 100_000;
     app.navigate(0, root.join("right"), true);
     wait(&mut app, &ctx);
@@ -491,13 +491,13 @@ fn large_marked_list_survives_refresh_and_ignores_removed_names() {
     let kept: Vec<String> = app.panes[0]
         .selected
         .iter()
-        .map(|&index| app.panes[0].entries[index].name.clone())
+        .map(|index| app.panes[0].entries[index].name.clone())
         .collect();
     assert_eq!(kept.len(), 159);
     assert!(!kept.contains(&"bulk_178_Sample.txt".into()));
     assert!(!kept.contains(&"bulk_320_Sample.txt".into()));
     assert!(kept.contains(&"bulk_184_Sample.txt".into()));
-    assert!(app.panes[0].selected.iter().all(|&index| {
+    assert!(app.panes[0].selected.iter().all(|index| {
         let entry = &app.panes[0].entries[index];
         !entry.is_parent() && !entry.drive
     }));
@@ -3453,7 +3453,7 @@ fn refresh_keeps_marks_and_folder_sizes_like_the_original() {
         app.panes[0]
             .selected
             .iter()
-            .map(|&r| app.panes[0].entries[r].name.clone())
+            .map(|r| app.panes[0].entries[r].name.clone())
             .collect::<Vec<_>>()
     };
     // Original FUN_00487ce8(1, 1): marks are restored by name, and counted folder sizes are restored too.
@@ -7472,7 +7472,7 @@ fn big_folder_frame_time() {
                 let marked: BTreeSet<_> = app.panes[0]
                     .selected
                     .iter()
-                    .map(|&i| app.panes[0].entries[i].path.clone())
+                    .map(|i| app.panes[0].entries[i].path.clone())
                     .collect();
                 assert_eq!(
                     marked,
@@ -7824,7 +7824,7 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
     assert_eq!(
         pane.selected
             .iter()
-            .map(|&i| pane.entries[i].path.clone())
+            .map(|i| pane.entries[i].path.clone())
             .collect::<BTreeSet<_>>(),
         [7, 301, 17000]
             .into_iter()
@@ -7869,6 +7869,29 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
             .map(|e| &e.path)
             .eq(ascending.iter().map(|e| &e.path))
     );
+    // Dense, noncontiguous live marks must survive a real asynchronous
+    // permutation, and operations must still use exactly the marked rows.
+    app.panes[0].selected = (0..ascending.len()).step_by(2).collect();
+    let dense_paths: BTreeSet<_> = app.panes[0]
+        .selected
+        .iter()
+        .map(|i| app.panes[0].entries[i].path.clone())
+        .collect();
+    app.settings.set_flag("LeftSortDescending", true);
+    app.resort_pane(0);
+    finish(&mut app);
+    assert_eq!(app.panes[0].selected.len(), dense_paths.len());
+    assert!(
+        app.panes[0]
+            .selected
+            .iter()
+            .all(|i| dense_paths.contains(&app.panes[0].entries[i].path))
+    );
+    assert_eq!(
+        app.panes[0].targets().into_iter().collect::<BTreeSet<_>>(),
+        dense_paths
+    );
+    app.panes[0].selected.clear();
     // A search initiated while sorting keeps its chosen row at commit.
     app.settings.set_flag("LeftSortDescending", true);
     app.resort_pane(0);
@@ -7966,7 +7989,7 @@ fn background_group_and_color_sort_match_sync_and_keep_committed_grouping() {
             app.panes[0]
                 .selected
                 .iter()
-                .map(|&i| app.panes[0].entries[i].path.clone())
+                .map(|i| app.panes[0].entries[i].path.clone())
                 .collect::<BTreeSet<_>>(),
             [7, 117, 19999]
                 .into_iter()
@@ -8165,7 +8188,7 @@ fn batch78_repeated_navigation_and_selection_soak() {
         let marked: BTreeSet<_> = app.panes[0]
             .selected
             .iter()
-            .map(|&i| app.panes[0].entries[i].name.clone())
+            .map(|i| app.panes[0].entries[i].name.clone())
             .collect();
         app.dispatch("sort:Size", &ctx);
         app.dispatch("sortDescending", &ctx);
@@ -8175,7 +8198,7 @@ fn batch78_repeated_navigation_and_selection_soak() {
             app.panes[0]
                 .selected
                 .iter()
-                .map(|&i| app.panes[0].entries[i].name.clone())
+                .map(|i| app.panes[0].entries[i].name.clone())
                 .collect()
         );
         app.quick_filter(0, "*.log");

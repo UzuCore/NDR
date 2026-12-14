@@ -6,11 +6,15 @@ use std::collections::BTreeSet;
 /// FUN_00485bbc(focusedOnly false), C# `OpenAllSelectedItems`: marked items in list order, otherwise the focused item.
 /// The Rust list has no ".." or drive rows, so their exclusion rules are not needed.
 pub fn collect_items(len: usize, marked: &BTreeSet<usize>, cursor: Option<usize>) -> Vec<usize> {
-    let marked: Vec<usize> = marked
-        .iter()
-        .copied()
-        .filter(|index| *index < len)
-        .collect();
+    collect_ordered_items(len, marked.iter().copied(), cursor)
+}
+/// The same cursor fallback for an ordered, distinct stream of marked rows.
+pub fn collect_ordered_items(
+    len: usize,
+    marked: impl Iterator<Item = usize>,
+    cursor: Option<usize>,
+) -> Vec<usize> {
+    let marked: Vec<usize> = marked.filter(|index| *index < len).collect();
     if !marked.is_empty() {
         return marked;
     }

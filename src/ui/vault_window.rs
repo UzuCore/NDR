@@ -580,7 +580,7 @@ impl App {
             self.panes[pane]
                 .selected
                 .iter()
-                .filter_map(|row| self.panes[pane].entries.get(*row))
+                .filter_map(|row| self.panes[pane].entries.get(row))
                 .filter(|entry| !entry.is_parent())
                 .map(|entry| entry.name.clone())
                 .collect()
@@ -2383,7 +2383,7 @@ mod tests {
         let selected_names: Vec<_> = app.panes[1]
             .selected
             .iter()
-            .map(|&i| app.panes[1].entries[i].name.clone())
+            .map(|i| app.panes[1].entries[i].name.clone())
             .collect();
         // External editor saves should not wipe the user's active marks.
         app.refresh_vault(1);

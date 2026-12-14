@@ -1125,7 +1125,7 @@ impl App {
         }
         // No file/folder index vectors: scan the sorted marks and rows
         // together in linear time instead of N tree lookups.
-        let mut marks = pane.selected.iter().copied().peekable();
+        let mut marks = pane.selected.iter().peekable();
         let mut all_files_marked = true;
         let mut any_folder = false;
         let mut folder_marked = false;

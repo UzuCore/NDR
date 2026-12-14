@@ -368,9 +368,9 @@ impl App {
             return self.ftp_copy_paths(self.active, part);
         }
         let pane = &self.panes[self.active];
-        let indices = ndr::parity::collect_items(
+        let indices = ndr::parity::collect_ordered_items(
             pane.entries.len(),
-            &pane.selected,
+            pane.selected.iter(),
             (!pane.loading).then_some(pane.cursor),
         );
         let archive_file = pane

@@ -863,7 +863,7 @@ mod tests {
         // that pass so a huge linked tree can reconcile all its aliases.
         let early: Vec<_> = fs::read_dir(&leaf)
             .unwrap()
-            .take(32)
+            .take(native::FOLDER_LINK_LIMIT + 16)
             .map(|e| e.unwrap().path())
             .collect();
         let aliases = root.join("outside-aliases");
@@ -1309,13 +1309,165 @@ mod tests {
     }
 
     #[test]
+    fn expanded_alias_proof_checks_every_name_and_merges_child_checkpoints() {
+        let base = fixture("moderate-hardlinks");
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Owned(base.clone());
+        let root = base.join("root");
+        let child = root.join("child");
+        fs::create_dir_all(&child).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut outside = Vec::new();
+        for i in 0..48 {
+            let path = base.join(format!("source-{i:02}.bin"));
+            fs::write(&path, [1u8; 23]).unwrap();
+            fs::hard_link(
+                &path,
+                if i % 2 == 0 { &root } else { &child }.join(format!("link-{i:02}.bin")),
+            )
+            .unwrap();
+            outside.push(path);
+        }
+        for i in 0..140 {
+            fs::write(child.join(format!("normal-{i:03}.bin")), b"123").unwrap();
+        }
+        let watch = FolderSizeWatch::open(&root).unwrap();
+        let (summary, work) = ScanEngine::default()
+            .scan(&root, &cancel, true, &watch)
+            .unwrap();
+        assert_eq!(summary.total_bytes, 48 * 23 + 140 * 3);
+        assert_eq!(summary.files, 188);
+        assert_eq!(summary.links.len(), 48);
+        assert!(!summary.link_overflow && work.root_stable);
+        assert!(watch.reusable(&root));
+        // The last alias exceeds the old 16-name cap. A write via that
+        // external name must invalidate the otherwise quiet subtree.
+        fs::write(&outside[47], [2u8; 111]).unwrap();
+        assert!(!watch.reusable(&root));
+        let exact = folder_size_summary(std::slice::from_ref(&root), &cancel).unwrap();
+        assert_eq!(exact.total_bytes, summary.total_bytes - 23 + 111);
+        assert_eq!(exact.files, summary.files);
+        let fresh = FolderSizeWatch::open(&root).unwrap();
+        let (again, work) = ScanEngine::default()
+            .scan(&root, &cancel, true, &fresh)
+            .unwrap();
+        assert_eq!(
+            (again.total_bytes, again.files, again.folders),
+            (exact.total_bytes, exact.files, exact.folders)
+        );
+        assert!(again.errors.is_empty() && exact.errors.is_empty());
+        let mut left = again.links.clone();
+        let mut right = exact.links.clone();
+        left.sort_by(|a, b| a.path.cmp(&b.path));
+        right.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(left, right);
+        assert!(work.root_stable && fresh.reusable(&root));
+        drop((watch, fresh));
+    }
+
+    #[test]
+    #[ignore = "actual repeated verified alias-heavy folder scan A/B"]
+    fn expanded_alias_proof_actual_ab() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        fn cpu_ms() -> f64 {
+            let (mut c, mut e, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            assert_ne!(
+                unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) },
+                0
+            );
+            let ticks =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            (ticks(k) + ticks(u)) as f64 / 10000.0
+        }
+        let base = fixture("moderate-links-ab");
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Owned(base.clone());
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        for i in 0..32768 {
+            fs::write(root.join(format!("normal-{i:06}.bin")), [3u8; 9]).unwrap();
+        }
+        for i in 0..48 {
+            let outside = base.join(format!("source-{i:03}.bin"));
+            fs::write(&outside, [1u8; 23]).unwrap();
+            fs::hard_link(outside, root.join(format!("alias-{i:03}.bin"))).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let watch = FolderSizeWatch::open(&root).unwrap();
+        let (reference, work) = ScanEngine::default()
+            .scan(&root, &cancel, true, &watch)
+            .unwrap();
+        assert!(work.root_stable && !reference.link_overflow && watch.reusable(&root));
+        assert_eq!(reference.files, 32768 + 48);
+        assert_eq!(reference.total_bytes, 32768 * 9 + 48 * 23);
+        let legacy = FolderSizeWatch::open(&root).unwrap();
+        legacy.remember_links(&reference.links[..16], true);
+        assert!(!legacy.reusable(&root));
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let t = Instant::now();
+                let cpu = cpu_ms();
+                let visited = if mode == 0 {
+                    assert!(!legacy.reusable(&root));
+                    let new_watch = FolderSizeWatch::open(&root).unwrap();
+                    let (actual, work) = ScanEngine::default()
+                        .scan(&root, &cancel, true, &new_watch)
+                        .unwrap();
+                    assert_eq!(actual.total_bytes, reference.total_bytes);
+                    assert_eq!(actual.files, reference.files);
+                    assert!(work.root_stable);
+                    work.visited
+                } else {
+                    assert!(watch.reusable(&root));
+                    0
+                };
+                let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+                let cpu = cpu_ms() - cpu;
+                if round > 0 {
+                    samples[mode].push((elapsed, cpu));
+                }
+                eprintln!(
+                    "ALIAS_PROOF_AB round={round} mode={mode} wall_ms={elapsed:.3} cpu_ms={cpu:.3} visited={visited}"
+                );
+            }
+        }
+        for (mode, s) in samples.iter_mut().enumerate() {
+            s.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let wall = s[3].0;
+            s.sort_by(|a, b| a.1.total_cmp(&b.1));
+            eprintln!(
+                "ALIAS_PROOF_MEDIAN mode={mode} wall_ms={wall:.3} cpu_ms={:.3}",
+                s[3].1
+            );
+        }
+    }
+
+    #[test]
     fn known_alias_probe_overflow_is_bounded_and_cannot_be_reused() {
         let base = fixture("many-hardlinks");
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         let a = base.join("source.bin");
         fs::write(&a, [0; 123]).unwrap();
-        for i in 0..40 {
+        let count = native::FOLDER_LINK_LIMIT + 24;
+        for i in 0..count {
             fs::hard_link(&a, root.join(format!("alias-{i}"))).unwrap();
         }
         let cancel = AtomicBool::new(false);
@@ -1323,7 +1475,7 @@ mod tests {
         let watch = FolderSizeWatch::open(&root).unwrap();
         let (summary, work) = engine.scan(&root, &cancel, true, &watch).unwrap();
         assert!(work.root_stable && summary.errors.is_empty());
-        assert_eq!(summary.total_bytes, 40 * 123);
+        assert_eq!(summary.total_bytes, count as u64 * 123);
         assert!(summary.link_overflow);
         assert_eq!(summary.links.len(), native::FOLDER_LINK_LIMIT);
         assert!(!watch.reusable(&root));

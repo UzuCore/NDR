@@ -938,7 +938,7 @@ fn copying_marked_items_moves_the_marks_to_restore_selection() {
     let names: Vec<_> = app.panes[0]
         .selected
         .iter()
-        .map(|&r| app.panes[0].entries[r].name.clone())
+        .map(|r| app.panes[0].entries[r].name.clone())
         .collect();
     assert_eq!(names, vec!["alpha.txt", "beta.txt"]);
     fs::remove_dir_all(root).unwrap();
@@ -1862,10 +1862,7 @@ fn recursive_attribute_skip_unmarks_only_the_exact_search_hit() {
         Some(DialogKind::Attributes(_))
     ));
     app.submit_attributes(AttributeAction::Cancel, &ctx);
-    assert_eq!(
-        app.panes[0].selected.iter().copied().collect::<Vec<_>>(),
-        vec![1]
-    );
+    assert_eq!(app.panes[0].selected.iter().collect::<Vec<_>>(), vec![1]);
     wait_listing(&mut app, &ctx);
     drop(app);
     fs::remove_dir_all(root).unwrap();
@@ -3524,7 +3521,7 @@ fn advanced_select_follows_advancedselectasync() {
         let mut v: Vec<String> = app.panes[0]
             .selected
             .iter()
-            .map(|i| app.panes[0].entries[*i].name.clone())
+            .map(|i| app.panes[0].entries[i].name.clone())
             .collect();
         v.sort();
         v

@@ -620,7 +620,7 @@ impl App {
                 selected: p
                     .selected
                     .iter()
-                    .filter_map(|row| p.entries.get(*row).map(|e| e.name.clone()))
+                    .filter_map(|row| p.entries.get(row).map(|e| e.name.clone()))
                     .collect(),
                 selected_paths: p.search_results.then(|| p.targets()),
                 focused_is_dir: p.search_results.then(|| focused.is_some_and(|e| e.is_dir)),

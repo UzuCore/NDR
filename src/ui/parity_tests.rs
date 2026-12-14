@@ -639,7 +639,7 @@ fn keyboard_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) 
 fn original_row_press_keeps_marks() {
     let (root, _ctx, mut app) = fixture("rowpress", "ko");
     let marks = |pane: &Pane| {
-        let mut list: Vec<usize> = pane.selected.iter().copied().collect();
+        let mut list: Vec<usize> = pane.selected.iter().collect();
         list.sort();
         list
     };
@@ -780,7 +780,7 @@ fn original_selection_area_toggles_and_drags() {
         hit
     };
     let marks = |pane: &Pane| {
-        let mut list: Vec<usize> = pane.selected.iter().copied().collect();
+        let mut list: Vec<usize> = pane.selected.iter().collect();
         list.sort();
         list
     };
@@ -2691,7 +2691,7 @@ fn original_selection_commands_follow_the_handlers() {
         let mut v: Vec<String> = app.panes[0]
             .selected
             .iter()
-            .map(|i| app.panes[0].entries[*i].name.clone())
+            .map(|i| app.panes[0].entries[i].name.clone())
             .collect();
         v.sort();
         v

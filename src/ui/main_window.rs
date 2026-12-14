@@ -397,8 +397,8 @@ fn marked_totals(pane: &Pane) -> (usize, u64, bool) {
     let count = end.saturating_sub(first);
     if count != 0
         && pane.selected.len() == count
-        && pane.selected.first() == Some(&first)
-        && pane.selected.last() == Some(&(end - 1))
+        && pane.selected.first() == Some(first)
+        && pane.selected.last() == Some(end - 1)
     {
         if let Some(summary) = pane
             .summary
@@ -410,7 +410,7 @@ fn marked_totals(pane: &Pane) -> (usize, u64, bool) {
     }
     pane.selected
         .iter()
-        .filter_map(|&i| pane.entries.get(i))
+        .filter_map(|i| pane.entries.get(i))
         .filter(|e| !e.drive && !e.is_parent())
         .fold((0usize, 0u64, false), |(count, bytes, folder), e| {
             (
@@ -452,7 +452,7 @@ fn batch555_selection_totals_match_reference_without_allocating() {
         let marked: Vec<_> = pane
             .selected
             .iter()
-            .filter_map(|&i| pane.entries.get(i))
+            .filter_map(|i| pane.entries.get(i))
             .filter(|e| !e.drive && !e.is_parent())
             .collect();
         let expected = (
@@ -1079,7 +1079,6 @@ impl App {
         } else {
             pane.selected
                 .iter()
-                .copied()
                 .filter(|i| *i < pane.entries.len())
                 .collect()
         };

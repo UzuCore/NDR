@@ -2060,7 +2060,7 @@ impl App {
             pane.shift_anchor = None;
         }
         // Drive marks are never legal. Split only the small suffix.
-        drop(pane.selected.split_off(&prefix));
+        pane.selected.retain_below(prefix);
         if let Some((row, keep)) = pane.adjust {
             pane.adjust = Some((row.min(last), keep));
         }
@@ -3301,7 +3301,7 @@ impl App {
         // Ctrl+A is common in large directories. These two exact selection
         // patterns can be recreated after sorting without cloning N paths.
         let all_items = !pane.selected.is_empty()
-            && pane.selected.iter().copied().eq(pane
+            && pane.selected.iter().eq(pane
                 .entries
                 .iter()
                 .enumerate()
@@ -3309,7 +3309,7 @@ impl App {
                 .map(|(i, _)| i));
         let all_files = !all_items
             && !pane.selected.is_empty()
-            && pane.selected.iter().copied().eq(pane
+            && pane.selected.iter().eq(pane
                 .entries
                 .iter()
                 .enumerate()
@@ -3318,7 +3318,7 @@ impl App {
         let mut marked = HashMap::<PathBuf, u8>::new();
         if !all_items && !all_files {
             marked.reserve(pane.selected.len());
-            for entry in pane.selected.iter().filter_map(|&i| pane.entries.get(i)) {
+            for entry in pane.selected.iter().filter_map(|i| pane.entries.get(i)) {
                 *marked.entry(entry.path.clone()).or_default() |= role(entry);
             }
         }
@@ -3522,7 +3522,7 @@ impl App {
             let cursor = position(pane.cursor).unwrap_or(0);
             pane.anchor = position(pane.anchor).unwrap_or(cursor);
             pane.shift_anchor = pane.shift_anchor.and_then(position);
-            pane.selected = pane.selected.iter().filter_map(|&i| position(i)).collect();
+            pane.selected = pane.selected.iter().filter_map(|i| position(i)).collect();
             pane.cursor = cursor;
             pane.range_drag = None;
             let retired = std::mem::replace(&mut pane.entries, result.entries.into());
@@ -4958,7 +4958,7 @@ impl App {
         };
         let final_len = old_len - removed.len() + changed.len();
         let clamp = |n: usize| n.min(final_len.saturating_sub(1));
-        let selected = pane.selected.iter().filter_map(|&i| remap(i)).collect();
+        let selected = pane.selected.iter().filter_map(|i| remap(i)).collect();
         let cursor = remap(pane.cursor).unwrap_or_else(|| clamp(pane.cursor));
         let anchor = remap(pane.anchor).unwrap_or(cursor);
         let shift_anchor = pane.shift_anchor.and_then(remap);

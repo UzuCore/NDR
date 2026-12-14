@@ -723,7 +723,10 @@ pub(crate) struct FolderLinkProbe {
     pub id: u64,
     pub bytes: u64,
 }
-pub(crate) const FOLDER_LINK_LIMIT: usize = 16;
+// Preserve the exact per-name alias proof for moderately linked trees.
+// Each path is still limited to 1024 bytes and overflow is never reusable.
+// A small extra metadata audit can replace a full scan of a huge tree.
+pub(crate) const FOLDER_LINK_LIMIT: usize = 64;
 
 /// The directory notification handle follows the original object if it is
 /// renamed. Check the actual path's volume/file ID and creation time too.
@@ -802,7 +805,17 @@ impl FolderSizeWatch {
     /// Only the worker calls this metadata check. A known external alias
     /// can change without a notification in this subtree.
     pub(crate) fn remember_links(&self, probes: &[FolderLinkProbe], overflow: bool) {
-        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = (probes.to_vec(), overflow);
+        // An overflowing proof cannot be reused, even if all retained
+        // aliases agree. Do not keep or clone its incomplete inventory.
+        let overflow = overflow || probes.len() > FOLDER_LINK_LIMIT;
+        *self.links.lock().unwrap_or_else(|e| e.into_inner()) = (
+            if overflow {
+                Vec::new()
+            } else {
+                probes.to_vec()
+            },
+            overflow,
+        );
     }
     pub fn reusable(&self, path: &Path) -> bool {
         if !self.matches_path(path) {

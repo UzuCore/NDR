@@ -582,7 +582,7 @@ impl App {
         let pane = &self.panes[i];
         let marked = !pane.selected.is_empty();
         let mut marks: Vec<usize> = if marked {
-            pane.selected.iter().copied().collect()
+            pane.selected.iter().collect()
         } else {
             Vec::new()
         };

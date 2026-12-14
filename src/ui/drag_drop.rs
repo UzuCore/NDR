@@ -83,7 +83,7 @@ impl App {
             return;
         }
         let rows: Vec<usize> = if !pane.selected.is_empty() {
-            pane.selected.iter().copied().collect()
+            pane.selected.iter().collect()
         } else {
             vec![row]
         };

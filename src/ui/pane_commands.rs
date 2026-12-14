@@ -48,8 +48,8 @@ impl AttributeRun {
 /// Merge the existing ordered marks with the row order. Bulk collection
 /// avoids N tree insert/remove pairs and preserves skipped or stale marks
 /// exactly as the original loop did.
-fn inverted_marks(entries: &[Entry], selected: &BTreeSet<usize>, folders: bool) -> BTreeSet<usize> {
-    let mut marks = selected.iter().copied().peekable();
+fn inverted_marks(entries: &[Entry], selected: &RowMarks, folders: bool) -> RowMarks {
+    let mut marks = selected.iter().peekable();
     let mut rows = Vec::with_capacity(entries.len().saturating_sub(selected.len()));
     for (index, entry) in entries.iter().enumerate() {
         let marked = marks.next_if_eq(&index).is_some();
@@ -59,7 +59,7 @@ fn inverted_marks(entries: &[Entry], selected: &BTreeSet<usize>, folders: bool) 
         }
     }
     rows.extend(marks);
-    rows.into_iter().collect()
+    RowMarks::from_rows(rows)
 }
 
 /// Reference implementation retained only for exact regression comparisons.
@@ -92,11 +92,11 @@ fn button_marks_reference(entries: &[Entry], selected: &mut BTreeSet<usize>, fol
 
 /// A linear merge determines the toggle state and builds the next ordered
 /// mark set in bulk. Avoid per-row B-tree lookup or insertion.
-fn button_marks(entries: &[Entry], selected: &mut BTreeSet<usize>, folders_too: bool) {
+fn button_marks(entries: &[Entry], selected: &mut RowMarks, folders_too: bool) {
     let (include_folders, retain_old) = if selected.is_empty() {
         (folders_too, false)
     } else {
-        let mut marks = selected.iter().copied().peekable();
+        let mut marks = selected.iter().peekable();
         let (mut all_files, mut all_folders) = (true, true);
         for (i, entry) in entries.iter().enumerate() {
             let marked = marks.next_if_eq(&i).is_some();
@@ -118,7 +118,7 @@ fn button_marks(entries: &[Entry], selected: &mut BTreeSet<usize>, folders_too: 
             (all_files, true)
         }
     };
-    let mut marks = selected.iter().copied().peekable();
+    let mut marks = selected.iter().peekable();
     let mut output = Vec::with_capacity(entries.len());
     for (i, entry) in entries.iter().enumerate() {
         let marked = marks.next_if_eq(&i).is_some();
@@ -130,7 +130,7 @@ fn button_marks(entries: &[Entry], selected: &mut BTreeSet<usize>, folders_too: 
     if retain_old {
         output.extend(marks);
     }
-    *selected = output.into_iter().collect();
+    *selected = RowMarks::from_rows(output);
 }
 
 #[cfg(test)]
@@ -173,12 +173,13 @@ mod invert_marks_tests {
             for marks in cases {
                 for folders in [false, true] {
                     let mut small = marks.clone();
-                    let mut large = marks.clone();
+                    let mut large: RowMarks = marks.iter().copied().collect();
                     for _ in 0..3 {
                         button_marks_reference(&entries, &mut small, folders);
                         button_marks(&entries, &mut large, folders);
                         assert_eq!(
-                            large, small,
+                            large.iter().collect::<BTreeSet<_>>(),
+                            small,
                             "rows={count}, initial={marks:?}, folders={folders}"
                         );
                     }
@@ -205,9 +206,13 @@ mod invert_marks_tests {
             for stride in [1, 2, 7, 17, 4097] {
                 let marks: BTreeSet<_> = (0..n + 3).step_by(stride).collect();
                 for folders in [false, true] {
-                    let actual = inverted_marks(&rows, &marks, folders);
-                    assert_eq!(actual, previous(&rows, marks.clone(), folders));
-                    assert_eq!(inverted_marks(&rows, &actual, folders), marks);
+                    let compact: RowMarks = marks.iter().copied().collect();
+                    let actual = inverted_marks(&rows, &compact, folders);
+                    assert_eq!(
+                        actual.iter().collect::<BTreeSet<_>>(),
+                        previous(&rows, marks.clone(), folders)
+                    );
+                    assert_eq!(inverted_marks(&rows, &actual, folders), compact);
                 }
             }
         }
@@ -215,6 +220,19 @@ mod invert_marks_tests {
     #[test]
     #[ignore = "explicit million-row selection inversion A/B"]
     fn invert_marks_million_ab() {
+        // Build234's linear bulk algorithm, not the older N-insert loop.
+        fn previous_bulk(entries: &[Entry], selected: &BTreeSet<usize>) -> BTreeSet<usize> {
+            let mut marks = selected.iter().copied().peekable();
+            let mut rows = Vec::with_capacity(entries.len().saturating_sub(selected.len()));
+            for (index, entry) in entries.iter().enumerate() {
+                let marked = marks.next_if_eq(&index).is_some();
+                if marked != (!entry.drive) {
+                    rows.push(index);
+                }
+            }
+            rows.extend(marks);
+            rows.into_iter().collect()
+        }
         let rows = fixture(1_000_000);
         for (label, marks) in [
             ("all", (0..rows.len()).collect::<BTreeSet<_>>()),
@@ -225,15 +243,17 @@ mod invert_marks_tests {
             let mut samples = [Vec::new(), Vec::new()];
             for round in 0..5 {
                 for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
-                    let mut input = marks.clone();
+                    let compact: RowMarks = marks.iter().copied().collect();
                     let start = Instant::now();
                     if mode == 0 {
-                        input = previous(&rows, input, true);
+                        let result = previous_bulk(&rows, &marks);
+                        samples[mode].push(start.elapsed().as_secs_f64() * 1000.0);
+                        assert_eq!(result, expected);
                     } else {
-                        input = inverted_marks(&rows, &input, true);
+                        let result = inverted_marks(&rows, &compact, true);
+                        samples[mode].push(start.elapsed().as_secs_f64() * 1000.0);
+                        assert!(result.iter().eq(expected.iter().copied()));
                     }
-                    samples[mode].push(start.elapsed().as_secs_f64() * 1000.0);
-                    assert_eq!(input, expected);
                 }
             }
             samples.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
@@ -334,7 +354,7 @@ impl App {
     /// Original CopySelection (list -> +0xd08): when a file job starts, the current marks are saved for "Restore Selection" (miRestoreLastSel).
     pub(super) fn remember_marks(&mut self) {
         let pane = &self.panes[self.active];
-        let mut rows: Vec<usize> = pane.selected.iter().copied().collect();
+        let mut rows: Vec<usize> = pane.selected.iter().collect();
         rows.sort_unstable();
         self.last_selection[self.active] = rows
             .into_iter()
@@ -453,7 +473,7 @@ impl App {
         let mut rows: Vec<usize> = if pane.selected.is_empty() {
             vec![pane.cursor]
         } else {
-            pane.selected.iter().copied().collect()
+            pane.selected.iter().collect()
         };
         rows.sort_unstable();
         rows.retain(|&r| {

@@ -682,7 +682,7 @@ impl App {
             }
         } else {
             for row in &pane.selected {
-                if let Some(entry) = pane.entries.get(*row) {
+                if let Some(entry) = pane.entries.get(row) {
                     visit(entry);
                 }
             }

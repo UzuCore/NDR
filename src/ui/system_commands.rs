@@ -214,7 +214,7 @@ impl MenuTargets {
             }
         } else {
             for row in &pane.selected {
-                if let Some(e) = pane.entries.get(*row) {
+                if let Some(e) = pane.entries.get(row) {
                     visit(e);
                 }
             }

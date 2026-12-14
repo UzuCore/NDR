@@ -48,6 +48,7 @@ mod remote_sites;
 mod remote_tree;
 mod remote_window;
 mod rename_dialog;
+mod row_marks;
 mod row_sampling;
 mod search_dialog;
 mod select_dialog;
@@ -100,8 +101,11 @@ use ndr::{
     native,
     settings::Settings,
 };
+use row_marks::RowMarks;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -287,7 +291,7 @@ struct Pane {
     path: PathBuf,
     address: String,
     entries: PaneEntries,
-    selected: BTreeSet<usize>,
+    selected: RowMarks,
     cursor: usize,
     anchor: usize,
     tabs: Vec<PathBuf>,
@@ -468,7 +472,7 @@ impl Pane {
             address: path.to_string_lossy().into_owned(),
             path: path.clone(),
             entries: PaneEntries::default(),
-            selected: BTreeSet::new(),
+            selected: RowMarks::default(),
             cursor: 0,
             anchor: 0,
             tabs: vec![path],
@@ -575,7 +579,7 @@ impl Pane {
             .is_empty()
             .then_some(self.cursor)
             .into_iter()
-            .chain(self.selected.iter().copied())
+            .chain(self.selected.iter())
             .filter_map(|i| self.entries.get(i))
             .filter(|entry| !entry.drive && !entry.is_parent())
     }
@@ -2639,7 +2643,7 @@ impl App {
                 let marks: Vec<String> = pane
                     .selected
                     .iter()
-                    .filter_map(|&row| pane.entries.get(row))
+                    .filter_map(|row| pane.entries.get(row))
                     .filter(|e| !e.drive && !e.is_parent())
                     .map(|e| e.name.clone())
                     .collect();

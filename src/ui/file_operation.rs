@@ -1204,7 +1204,7 @@ impl App {
         self.last_selection[i] = pane
             .selected
             .iter()
-            .filter_map(|&row| pane.entries.get(row))
+            .filter_map(|row| pane.entries.get(row))
             .filter(|e| !e.drive && !e.is_parent())
             .map(|e| e.path.clone())
             .collect();
