@@ -166,7 +166,7 @@ fn merging_an_archive_folder_honors_nested_skips_without_losing_existing_files()
             &[p.join("incoming/dir")],
             None,
             &cancel,
-            &mut |source, entry| {
+            &mut |source, entry, _| {
                 asked.push((source.to_path_buf(), entry.key.replace('\\', "/")));
                 if entry.key.ends_with("locked.txt") {
                     AddConflict::Skip
@@ -256,7 +256,7 @@ fn archive_entries_can_be_added_renamed_and_deleted_in_place() {
         &[p.join("new.txt")],
         None,
         &cancel,
-        &mut |source, entry| {
+        &mut |source, entry, _| {
             seen.push((
                 source.to_path_buf(),
                 entry.key.replace('\\', "/"),
@@ -279,12 +279,14 @@ fn archive_entries_can_be_added_renamed_and_deleted_in_place() {
         &[p.join("new.txt")],
         None,
         &cancel,
-        &mut |_, entry| {
+        &mut |_, entry, retry| {
             asked += 1;
             // If the first new name exists too, it asks again.
             if asked == 1 {
+                assert!(!retry);
                 AddConflict::Rename("a.txt".into())
             } else {
+                assert!(retry);
                 assert_eq!(entry.key, "a.txt");
                 AddConflict::Rename("new (2).txt".into())
             }
@@ -319,7 +321,7 @@ fn archive_entries_can_be_added_renamed_and_deleted_in_place() {
         &[p.join("other/dir")],
         None,
         &cancel,
-        &mut |_, entry| {
+        &mut |_, entry, _| {
             assert!(entry.is_dir);
             AddConflict::Replace
         },
@@ -338,7 +340,7 @@ fn archive_entries_can_be_added_renamed_and_deleted_in_place() {
             &[p.join("new.txt")],
             None,
             &cancel,
-            &mut |_, _| AddConflict::Cancel
+            &mut |_, _, _| AddConflict::Cancel
         )
         .is_err()
     );
@@ -349,7 +351,7 @@ fn archive_entries_can_be_added_renamed_and_deleted_in_place() {
         &[p.join("src/dir")],
         None,
         &cancel,
-        &mut |_, _| AddConflict::Replace,
+        &mut |_, _, _| AddConflict::Replace,
     )
     .unwrap();
     add_entries(&zip, "dir/sub/", &[p.join("new.txt")], None, &cancel).unwrap();

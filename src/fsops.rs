@@ -3392,7 +3392,16 @@ impl Job {
             } else {
                 None
             };
-            fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+            // An absent or explicitly renamed target is not permission to
+            // merge into a directory created by another process after the
+            // conflict check. All parents have already been created.
+            if overwrite {
+                ensure_plain_path(&d)?;
+                fs::create_dir_all(&d)
+            } else {
+                fs::create_dir(&d)
+            }
+            .map_err(|e| e.to_string())?;
             let mut all = true;
             // C# CopyDirectoryAsync: subfolders first, then files.
             let mut directories = Vec::new();

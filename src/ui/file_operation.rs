@@ -1419,6 +1419,16 @@ impl App {
         });
     }
 
+    pub(super) fn retry_rename_target(
+        &mut self,
+        original: String,
+        occupied: &str,
+        reply: Sender<Option<String>>,
+    ) {
+        self.rename_collision_notice(occupied);
+        self.ask_rename_target(original, reply);
+    }
+
     /// C# FileOperationErrorDialog: error box (TITLE_FILEOPERROR, error icon), with MSG_WANTTOCONTINUE yes/no when it can continue.
     /// Original FUN_0041468c: MessageBoxW(TITLE_FILEOPERROR, FormatMessageW text or MSG_UNKNOWN_ERROR, 0x42010 = MB_ICONHAND | topmost).
     /// Original FUN_00414590: MessageBoxW(wsprintf(MSG_WANTTOCONTINUE, path), NULL caption, 0x24 = MB_YESNO | MB_ICONQUESTION); IDYES continues.

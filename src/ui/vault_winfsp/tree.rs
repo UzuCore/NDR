@@ -1212,7 +1212,7 @@ mod tests {
             &[drive.join("move-folder")],
             None,
             &cancel,
-            &mut |_, _| AddConflict::Merge,
+            &mut |_, _, _| AddConflict::Merge,
         )
         .unwrap();
         assert!(
@@ -1262,7 +1262,7 @@ mod tests {
                 &[drive.join("cancel.txt")],
                 None,
                 &cancel,
-                &mut |_, _| AddConflict::Merge
+                &mut |_, _, _| AddConflict::Merge
             )
             .is_err()
         );

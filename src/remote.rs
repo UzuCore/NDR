@@ -227,6 +227,10 @@ pub struct ConflictInfo<'a> {
     /// True for downloads (remote = source), false for uploads (remote = destination).
     pub remote_is_source: bool,
     pub can_resume: bool,
+    /// The initial destination name when an explicitly typed alternative
+    /// collided. UI callers can retry the name instead of reopening conflict
+    /// choices (particularly a directory merge).
+    pub rename_origin: Option<&'a str>,
     /// New name the asking side fills in for "rename" (original FUN_00467658 input window). When empty, a free name like " (1)" is chosen.
     pub new_name: std::cell::RefCell<Option<String>>,
 }
@@ -2869,10 +2873,10 @@ impl Client {
         progress: &mut dyn FnMut(TransferProgress),
     ) -> Result<(), String> {
         use crate::fsops::ConflictChoice;
-        let mut pending = vec![(remote.to_owned(), local.to_owned())];
+        let mut pending = vec![(remote.to_owned(), local.to_owned(), None::<String>)];
         let mut merged_directory_times = Vec::new();
         let (mut bytes, mut files) = (0u64, 0u64);
-        while let Some((source, mut destination)) = pending.pop() {
+        while let Some((source, mut destination, rename_origin)) = pending.pop() {
             check_cancel(cancel)?;
             let entry = self
                 .remote_entry(&source)?
@@ -2888,15 +2892,22 @@ impl Client {
                     local_dir: meta.is_dir(),
                     remote_is_source: true,
                     can_resume,
+                    rename_origin: rename_origin.as_deref(),
                     new_name: Default::default(),
                 };
                 let mut choice = resolve(&source, &destination.to_string_lossy(), &info);
                 if choice == ConflictChoice::Rename
                     && let Some(name) = info.new_name.take()
                 {
-                    // Original FUN_00469210 (0x10): after renaming to the typed name, the same item runs again (asking again when that name exists too).
                     validate_local_name(&name)?;
-                    pending.push((source, destination.with_file_name(name)));
+                    let original = rename_origin.unwrap_or_else(|| {
+                        destination
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    pending.push((source, destination.with_file_name(name), Some(original)));
                     continue;
                 }
                 if choice == ConflictChoice::OverwriteNewer {
@@ -2954,6 +2965,7 @@ impl Client {
                             pending.push((
                                 remote_child(&source, &child.name),
                                 destination.join(&child.name),
+                                None,
                             ));
                         }
                         continue;
@@ -3085,10 +3097,10 @@ impl Client {
         mut proofs: Option<&mut UploadedSources>,
     ) -> Result<(), String> {
         use crate::fsops::ConflictChoice;
-        let mut pending = vec![(local.to_owned(), remote.to_owned())];
+        let mut pending = vec![(local.to_owned(), remote.to_owned(), None::<String>)];
         let mut merged_directory_times = Vec::new();
         let (mut bytes, mut files) = (0u64, 0u64);
-        while let Some((source, mut destination)) = pending.pop() {
+        while let Some((source, mut destination, rename_origin)) = pending.pop() {
             check_cancel(cancel)?;
             let meta = local_regular_metadata(&source)?;
             if let Some(entry) = self.remote_entry(&destination)? {
@@ -3099,6 +3111,7 @@ impl Client {
                     local_dir: meta.is_dir(),
                     remote_is_source: false,
                     can_resume,
+                    rename_origin: rename_origin.as_deref(),
                     new_name: Default::default(),
                 };
                 let mut choice = resolve(&source.to_string_lossy(), &destination, &info);
@@ -3110,9 +3123,17 @@ impl Client {
                         .rsplit_once('/')
                         .map_or("", |(parent, _)| parent)
                         .to_owned();
+                    let original = rename_origin.unwrap_or_else(|| {
+                        destination
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&destination)
+                            .to_owned()
+                    });
                     pending.push((
                         source,
                         remote_child(if parent.is_empty() { "/" } else { &parent }, &name),
+                        Some(original),
                     ));
                     continue;
                 }
@@ -3182,7 +3203,7 @@ impl Client {
                                 .map_err(|_| "Non-Unicode local filename")?;
                             validate_name(&name)?;
                             local_regular_metadata(&child.path())?;
-                            pending.push((child.path(), remote_child(&destination, &name)));
+                            pending.push((child.path(), remote_child(&destination, &name), None));
                         }
                         continue;
                     }

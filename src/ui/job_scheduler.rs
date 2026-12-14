@@ -410,10 +410,7 @@ impl App {
                     name,
                     occupied,
                     reply,
-                } => {
-                    self.rename_collision_notice(&occupied);
-                    self.ask_rename_target(name, reply);
-                }
+                } => self.retry_rename_target(name, &occupied, reply),
                 Event::Fatal(message) => job.fatal = Some(message),
                 Event::Password { archive, reply } => {
                     self.password_request = Some(PasswordRequest { archive, reply });

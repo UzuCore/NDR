@@ -2592,13 +2592,32 @@ fn owned_resume_fixture() {
             "{protocol}: a newer local file overwrites"
         );
         // Rename: download and upload under the name the asking side gave.
+        fs::write(local.join("occupied.txt"), b"keep-local").unwrap();
+        fs::write(fixture.root.join("occupied.bin"), b"keep-remote").unwrap();
+        let mut download_attempts = 0;
         client
             .download_tree_with_conflicts(
                 &remote("old.txt"),
                 &local.join("old.txt"),
                 &cancel,
                 &mut |_, _, info| {
-                    *info.new_name.borrow_mut() = Some("renamed.txt".into());
+                    download_attempts += 1;
+                    let name = match download_attempts {
+                        1 => {
+                            assert_eq!(info.rename_origin, None);
+                            "occupied.txt"
+                        }
+                        2 => {
+                            assert_eq!(info.rename_origin, Some("old.txt"));
+                            "old.txt"
+                        }
+                        3 => {
+                            assert_eq!(info.rename_origin, Some("old.txt"));
+                            "renamed.txt"
+                        }
+                        _ => panic!("unexpected extra rename prompt"),
+                    };
+                    *info.new_name.borrow_mut() = Some(name.into());
                     ConflictChoice::Rename
                 },
                 &mut |_| {},
@@ -2609,13 +2628,33 @@ fn owned_resume_fixture() {
             b"local",
             "{protocol}: download to the typed name"
         );
+        assert_eq!(download_attempts, 3);
+        assert_eq!(fs::read(local.join("occupied.txt")).unwrap(), b"keep-local");
+        assert_eq!(fs::read(local.join("old.txt")).unwrap(), b"local");
+        let mut upload_attempts = 0;
         client
             .upload_tree_with_conflicts(
                 &local.join("big.bin"),
                 &remote("big.bin"),
                 &cancel,
                 &mut |_, _, info| {
-                    *info.new_name.borrow_mut() = Some("copy.bin".into());
+                    upload_attempts += 1;
+                    let name = match upload_attempts {
+                        1 => {
+                            assert_eq!(info.rename_origin, None);
+                            "occupied.bin"
+                        }
+                        2 => {
+                            assert_eq!(info.rename_origin, Some("big.bin"));
+                            "big.bin"
+                        }
+                        3 => {
+                            assert_eq!(info.rename_origin, Some("big.bin"));
+                            "copy.bin"
+                        }
+                        _ => panic!("unexpected extra rename prompt"),
+                    };
+                    *info.new_name.borrow_mut() = Some(name.into());
                     ConflictChoice::Rename
                 },
                 &mut |_| {},
@@ -2626,6 +2665,12 @@ fn owned_resume_fixture() {
             content,
             "{protocol}: upload to the typed name"
         );
+        assert_eq!(upload_attempts, 3);
+        assert_eq!(
+            fs::read(fixture.root.join("occupied.bin")).unwrap(),
+            b"keep-remote"
+        );
+        assert_eq!(fs::read(fixture.root.join("big.bin")).unwrap(), content);
         let _ = client.close();
     }
 }

@@ -44,7 +44,7 @@ pub(super) fn ask_remote_conflict(
     destination: &str,
     info: &ndr::remote::ConflictInfo,
 ) -> ConflictChoice {
-    if info.remote.is_dir && info.local_dir {
+    if info.rename_origin.is_none() && info.remote.is_dir && info.local_dir {
         return ConflictChoice::Overwrite;
     }
     let modified = info
@@ -76,14 +76,18 @@ pub(super) fn ask_remote_conflict(
                 remote: true,
             }
         };
-        let choice = super::commands::ask_conflict_snapshot(
-            events,
-            cancel,
-            Path::new(source),
-            Path::new(destination),
-            info.can_resume,
-            snapshot,
-        );
+        let choice = if info.rename_origin.is_some() {
+            ConflictChoice::Rename
+        } else {
+            super::commands::ask_conflict_snapshot(
+                events,
+                cancel,
+                Path::new(source),
+                Path::new(destination),
+                info.can_resume,
+                snapshot,
+            )
+        };
         if choice != ConflictChoice::Rename {
             break choice;
         }
@@ -94,10 +98,15 @@ pub(super) fn ask_remote_conflict(
             .unwrap_or(destination)
             .to_owned();
         let (tx, rx) = mpsc::channel();
-        if events
-            .send(Event::RenameTarget { name, reply: tx })
-            .is_err()
-        {
+        let event = match info.rename_origin {
+            Some(original) => Event::RenameTargetRetry {
+                name: original.to_owned(),
+                occupied: name,
+                reply: tx,
+            },
+            None => Event::RenameTarget { name, reply: tx },
+        };
+        if events.send(event).is_err() {
             break ConflictChoice::Cancel;
         }
         let answer = loop {
@@ -116,6 +125,7 @@ pub(super) fn ask_remote_conflict(
                 *info.new_name.borrow_mut() = Some(new);
                 break ConflictChoice::Rename;
             }
+            Ok(_) if info.rename_origin.is_some() => break ConflictChoice::Skip,
             Ok(_) => continue,
         }
     };

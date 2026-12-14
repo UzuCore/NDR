@@ -2947,9 +2947,14 @@ pub fn add_entries(
     password: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    add_entries_with(archive, prefix, sources, password, cancel, &mut |_, _| {
-        AddConflict::Merge
-    })
+    add_entries_with(
+        archive,
+        prefix,
+        sources,
+        password,
+        cancel,
+        &mut |_, _, _| AddConflict::Merge,
+    )
     .map(|_| ())
 }
 
@@ -3026,7 +3031,7 @@ fn stage_merged_archive_folder(
     key: &str,
     existing: &ExistingArchiveIndex<'_>,
     cancel: &AtomicBool,
-    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry, bool) -> AddConflict,
     skipped: &mut Vec<PathBuf>,
     removals: &mut Vec<String>,
     copy_buffer: &mut Vec<u8>,
@@ -3063,12 +3068,13 @@ fn stage_merged_archive_folder(
         validate_key(&name)?;
         let mut merge_folder = false;
         let mut skip = false;
+        let mut rename_retry = false;
         loop {
             let child_key = format!("{key}/{name}");
             let Some(entry) = existing.find(&child_key) else {
                 break;
             };
-            match conflicts(&child_path, &entry) {
+            match conflicts(&child_path, &entry, rename_retry) {
                 AddConflict::Merge if entry.is_dir == directory => {
                     merge_folder = directory;
                     break;
@@ -3087,6 +3093,7 @@ fn stage_merged_archive_folder(
                         return Err(format!("Unsafe archive entry: {new_name:?}"));
                     }
                     name = new_name;
+                    rename_retry = true;
                 }
                 AddConflict::Cancel => return Err("Archive add cancelled".into()),
             }
@@ -3122,7 +3129,7 @@ fn stage_merged_archive_folder(
     Ok(())
 }
 
-/// add_entries plus name conflict handling (`conflicts(source, existing item)`).
+/// add_entries plus name conflict handling (`conflicts(source, existing item, rename_retry)`).
 /// Builds that path shape in a staging folder and copies into it (source files are not touched), then passes only the top names.
 pub fn add_entries_with(
     archive: &Path,
@@ -3130,7 +3137,7 @@ pub fn add_entries_with(
     sources: &[PathBuf],
     password: Option<&str>,
     cancel: &AtomicBool,
-    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry, bool) -> AddConflict,
 ) -> Result<Vec<PathBuf>, String> {
     add_entries_with_impl(
         archive, prefix, sources, password, cancel, conflicts, false, None,
@@ -3146,7 +3153,7 @@ pub fn move_entries_with(
     sources: &[PathBuf],
     password: Option<&str>,
     cancel: &AtomicBool,
-    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry, bool) -> AddConflict,
 ) -> Result<Vec<PathBuf>, String> {
     add_entries_with_impl(
         archive, prefix, sources, password, cancel, conflicts, true, None,
@@ -3170,7 +3177,7 @@ pub fn transfer_entries_within_archive(
     revision: &ArchiveEditRevision,
     password: Option<&str>,
     cancel: &AtomicBool,
-    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry, bool) -> AddConflict,
     moving: bool,
 ) -> Result<(Vec<PathBuf>, Option<ArchiveEditRevision>), String> {
     validate_same_archive_transfer(keys, prefix)?;
@@ -3213,7 +3220,7 @@ fn add_entries_with_impl(
     sources: &[PathBuf],
     password: Option<&str>,
     cancel: &AtomicBool,
-    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry) -> AddConflict,
+    conflicts: &mut dyn FnMut(&Path, &ArchiveEntry, bool) -> AddConflict,
     moving: bool,
     within: Option<SameArchiveTransfer<'_>>,
 ) -> Result<(Vec<PathBuf>, Option<ArchiveEditRevision>), String> {
@@ -3277,6 +3284,7 @@ fn add_entries_with_impl(
             let source_dir = source.is_dir();
             let mut skip = false;
             let mut merge_folder = false;
+            let mut rename_retry = false;
             loop {
                 let key = if prefix.is_empty() {
                     text.clone()
@@ -3299,7 +3307,7 @@ fn add_entries_with_impl(
                     }
                 }
                 let Some(entry) = find(&key) else { break };
-                match conflicts(source, &entry) {
+                match conflicts(source, &entry, rename_retry) {
                     AddConflict::Merge if entry.is_dir == source_dir => {
                         merge_folder = source_dir;
                         break;
@@ -3318,6 +3326,7 @@ fn add_entries_with_impl(
                             return Err(format!("Unsafe archive entry: {new_name:?}"));
                         }
                         text = new_name;
+                        rename_retry = true;
                     }
                     AddConflict::Cancel => return Err("Archive add cancelled".into()),
                 }

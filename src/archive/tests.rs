@@ -75,7 +75,7 @@ fn archive_move_rejects_changed_destination_during_conflict_prompt() {
         std::slice::from_ref(&source),
         None,
         &cancel,
-        &mut |_, _| {
+        &mut |_, _, _| {
             fs::copy(&replacement, &archive).unwrap();
             called = true;
             AddConflict::Merge
@@ -156,7 +156,7 @@ fn same_archive_transfer_rejects_renamed_ancestor_and_retries_partial_move() {
             &revision,
             None,
             &cancel,
-            &mut |_, _| AddConflict::Rename("b".into()),
+            &mut |_, _, _| AddConflict::Rename("b".into()),
             true,
         )
         .unwrap_err();
@@ -173,7 +173,7 @@ fn same_archive_transfer_rejects_renamed_ancestor_and_retries_partial_move() {
             &revision,
             None,
             &cancel,
-            &mut |_, _| AddConflict::Skip,
+            &mut |_, _, _| AddConflict::Skip,
             true,
         )
         .unwrap();
@@ -193,7 +193,7 @@ fn same_archive_transfer_rejects_renamed_ancestor_and_retries_partial_move() {
             &updated,
             None,
             &cancel,
-            &mut |_, _| AddConflict::Rename("new-a.txt".into()),
+            &mut |_, _, _| AddConflict::Rename("new-a.txt".into()),
             true,
         )
         .unwrap();
@@ -248,7 +248,7 @@ fn archive_move_preserves_late_edits_and_new_children() {
             &[folder.clone(), trigger.clone()],
             None,
             &cancel,
-            &mut |source, _| {
+            &mut |source, _, _| {
                 assert_eq!(source, &trigger);
                 called = true;
                 // The first source has already been copied into the
@@ -314,7 +314,7 @@ fn archive_move_verified_tree_and_skipped_merge() {
         std::slice::from_ref(&source),
         None,
         &cancel,
-        &mut |_, entry| {
+        &mut |_, entry, _| {
             if entry.is_dir {
                 AddConflict::Merge
             } else {
@@ -334,7 +334,7 @@ fn archive_move_verified_tree_and_skipped_merge() {
         std::slice::from_ref(&source),
         None,
         &cancel,
-        &mut |_, _| AddConflict::Rename("moved".into()),
+        &mut |_, _, _| AddConflict::Rename("moved".into()),
     )
     .unwrap();
     assert!(!source.exists());

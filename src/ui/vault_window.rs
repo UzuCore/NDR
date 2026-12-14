@@ -3641,6 +3641,8 @@ mod tests {
         a.add_file(1, "same.txt", b"new encrypted version").unwrap();
         let mut b = Vault::create(&right, "right password 123456".into()).unwrap();
         b.add_file(1, "same.txt", b"old encrypted version").unwrap();
+        b.add_file(1, "occupied.txt", b"keep encrypted version")
+            .unwrap();
         app.attach_vault(0, PaneVault::new(left, a));
         app.attach_vault(1, PaneVault::new(right, b));
         app.active = 0;
@@ -3712,6 +3714,29 @@ mod tests {
             dialog.kind,
             super::super::original_dialogs::DialogKind::Prompt { .. }
         )));
+        app.settings.set_flag("ShowCompletionToast", false);
+        app.answer_dialog(
+            super::super::original_dialogs::DialogResult::Text(Some("occupied.txt".into())),
+            &ctx,
+        );
+        app.vault_transfer_tick(&ctx);
+        assert!(app.msgboxes.is_empty());
+        assert!(matches!(
+            &app.original_dialogs.last().unwrap().kind,
+            super::super::original_dialogs::DialogKind::Prompt { value, .. } if value == "same.txt"
+        ));
+        assert!(
+            app.completion_toasts
+                .entries
+                .last()
+                .unwrap()
+                .detail
+                .contains("occupied.txt")
+        );
+        assert_eq!(
+            target_bytes(&mut app, "occupied.txt"),
+            b"keep encrypted version"
+        );
         app.answer_dialog(
             super::super::original_dialogs::DialogResult::Text(Some("renamed.txt".into())),
             &ctx,
@@ -3867,6 +3892,29 @@ mod tests {
             &ctx,
         );
         finish_transfer(&mut app);
+        assert_eq!(
+            std::fs::read(root.join("left/export.txt")).unwrap(),
+            b"new plaintext contents"
+        );
+        // A typed name is a basename, never a path outside the destination.
+        app.dispatch("copyToOther", &ctx);
+        app.answer_message_box(ndr::msgbox::IDYES, &ctx);
+        advance_to_conflict(&mut app, &ctx);
+        app.answer_dialog(
+            super::super::original_dialogs::DialogResult::FileConflict(Some((
+                ConflictChoice::Rename,
+                false,
+            ))),
+            &ctx,
+        );
+        app.vault_transfer_tick(&ctx);
+        app.answer_dialog(
+            super::super::original_dialogs::DialogResult::Text(Some("../escaped.txt".into())),
+            &ctx,
+        );
+        app.vault_transfer_tick(&ctx);
+        assert!(app.vault_transfer.as_ref().unwrap().cancelled);
+        assert!(!root.join("escaped.txt").exists());
         assert_eq!(
             std::fs::read(root.join("left/export.txt")).unwrap(),
             b"new plaintext contents"

@@ -2314,6 +2314,7 @@ fn remote_conflicts_merge_folders_and_describe_the_remote_file() {
         local_dir: true,
         remote_is_source: true,
         can_resume: true,
+        rename_origin: None,
         new_name: Default::default(),
     };
     assert_eq!(
@@ -2339,6 +2340,7 @@ fn remote_conflicts_merge_folders_and_describe_the_remote_file() {
             local_dir: false,
             remote_is_source: true,
             can_resume: true,
+            rename_origin: None,
             new_name: Default::default(),
         };
         super::ftp_pane::ask_remote_conflict(&events, &cancel, "/pub/big.bin", &local_text, &info)
@@ -2397,6 +2399,7 @@ fn remote_conflict_rename_asks_for_the_new_name() {
             local_dir: false,
             remote_is_source: false,
             can_resume: false,
+            rename_origin: None,
             new_name: Default::default(),
         };
         let choice = super::ftp_pane::ask_remote_conflict(
@@ -2434,6 +2437,55 @@ fn remote_conflict_rename_asks_for_the_new_name() {
         worker.join().unwrap(),
         (ConflictChoice::Rename, Some("b.txt".into()))
     );
+}
+
+#[test]
+fn remote_explicit_name_retry_never_merges_into_an_occupied_folder() {
+    for cancel_retry in [false, true] {
+        let (events, received) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let folder = RemoteEntry {
+                name: "occupied".into(),
+                is_dir: true,
+                ..Default::default()
+            };
+            let info = ndr::remote::ConflictInfo {
+                remote: &folder,
+                local_dir: true,
+                remote_is_source: false,
+                can_resume: false,
+                rename_origin: Some("original"),
+                new_name: Default::default(),
+            };
+            let choice = super::ftp_pane::ask_remote_conflict(
+                &events,
+                &cancel,
+                "C:\\local\\original",
+                "/pub/occupied",
+                &info,
+            );
+            (choice, info.new_name.take())
+        });
+        let Event::RenameTargetRetry {
+            name,
+            occupied,
+            reply,
+        } = received.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected nonmodal rename retry, not merge or conflict chooser");
+        };
+        assert_eq!(name, "original");
+        assert_eq!(occupied, "occupied");
+        let answer = (!cancel_retry).then(|| "unused".to_owned());
+        reply.send(answer.clone()).unwrap();
+        let expected = if cancel_retry {
+            ConflictChoice::Skip
+        } else {
+            ConflictChoice::Rename
+        };
+        assert_eq!(worker.join().unwrap(), (expected, answer));
+    }
 }
 
 // Deliberately independent session identities: same host and directory

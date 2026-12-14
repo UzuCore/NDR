@@ -506,17 +506,26 @@ pub fn spawn_folder_watch(
     stop: std::sync::Arc<FolderWatchStop>,
     on_change: impl Fn() + Send + 'static,
 ) {
-    use windows_sys::Win32::System::Threading::{
-        INFINITE, WaitForMultipleObjects, WaitForSingleObject,
-    };
     if crate::wsl_path::is_wsl(&path) {
         return spawn_wsl_folder_watch(path, stop, on_change);
     }
+    // Coalesce invalidations below the UI's 150ms debounce, rather
+    // than continuously rearming a level-triggered watch under load.
+    let _ = start_native_folder_watch(&path, stop, on_change, std::time::Duration::from_millis(25));
+}
+
+fn start_native_folder_watch(
+    path: &Path,
+    stop: std::sync::Arc<FolderWatchStop>,
+    on_change: impl Fn() + Send + 'static,
+    coalesce: std::time::Duration,
+) -> Option<std::thread::JoinHandle<()>> {
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+    };
     // Use the same exact filesystem spelling as the listing. DOS normalization
     // can otherwise watch "folder" while the pane is displaying "folder.".
-    let Ok(path) = crate::fsops::literal_io_path(&path) else {
-        return;
-    };
+    let path = crate::fsops::literal_io_path(path).ok()?;
     let path = wide(path.as_os_str());
     // SAFETY: the path buffer lives through the call; the returned change handle is moved to the watch thread and closed there.
     let handle = unsafe {
@@ -533,40 +542,170 @@ pub fn spawn_folder_watch(
         )
     };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return;
+        return None;
     }
     let raw = handle as usize;
-    std::thread::spawn(move || {
-        let handle = raw as windows_sys::Win32::Foundation::HANDLE;
-        let handles = [handle, stop.event as HANDLE];
-        while !stop.cancelled() {
-            // Both handles remain live until this worker releases its Arc.
-            let result = unsafe {
-                if stop.event != 0 {
-                    WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
-                } else {
-                    WaitForSingleObject(handle, 250)
-                }
-            };
-            match result {
-                WAIT_OBJECT_0 => {
-                    if stop.cancelled() {
-                        break;
+    let worker = std::thread::Builder::new()
+        .name("ndr-native-folder-watch".into())
+        .spawn(move || {
+            let handle = raw as windows_sys::Win32::Foundation::HANDLE;
+            let handles = [handle, stop.event as HANDLE];
+            while !stop.cancelled() {
+                // Both handles remain live until this worker releases its Arc.
+                let result = unsafe {
+                    if stop.event != 0 {
+                        WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
+                    } else {
+                        WaitForSingleObject(handle, 250)
                     }
-                    on_change();
-                    // SAFETY: as above.
-                    if unsafe { FindNextChangeNotification(handle) } == 0 {
-                        break;
+                };
+                match result {
+                    WAIT_OBJECT_0 => {
+                        if stop.cancelled() {
+                            break;
+                        }
+                        if !coalesce.is_zero() {
+                            stop.wait(coalesce);
+                            if stop.cancelled() {
+                                break;
+                            }
+                        }
+                        // Rearm before the callback: the next refresh sees
+                        // changes accumulated before rearm, while subsequent
+                        // changes remain observable on the rearmed handle.
+                        let rearmed = unsafe { FindNextChangeNotification(handle) } != 0;
+                        on_change();
+                        if !rearmed {
+                            break;
+                        }
                     }
+                    WAIT_TIMEOUT => {}
+                    _ => break,
                 }
-                WAIT_TIMEOUT => {}
-                _ => break,
             }
+            // SAFETY: handle came from FindFirstChangeNotificationW and is closed once.
+            unsafe { FindCloseChangeNotification(handle) };
+        });
+    match worker {
+        Ok(worker) => Some(worker),
+        Err(_) => {
+            // No worker took ownership if thread creation failed.
+            unsafe { FindCloseChangeNotification(handle) };
+            None
         }
-        // SAFETY: handle came from FindFirstChangeNotificationW and is closed once.
-        unsafe { FindCloseChangeNotification(handle) };
-    });
+    }
 }
+#[cfg(test)]
+fn native_watch_storm_sample(
+    coalesce: std::time::Duration,
+    iterations: usize,
+) -> (f64, f64, usize) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+    fn cpu_ms(thread: &std::thread::JoinHandle<()>) -> f64 {
+        let (mut created, mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let result = unsafe {
+            GetThreadTimes(
+                thread.as_raw_handle() as HANDLE,
+                &mut created,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        assert_ne!(result, 0);
+        let ticks = |v: FILETIME| ((v.dwHighDateTime as u64) << 32) | v.dwLowDateTime as u64;
+        (ticks(kernel) + ticks(user)) as f64 / 10_000.0
+    }
+    let root = std::env::temp_dir().join(format!(
+        "ndr-watch-storm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    struct Owned(PathBuf);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    std::fs::create_dir(&root).unwrap();
+    let _owned = Owned(root.clone());
+    let a = root.join("one");
+    let b = root.join("two");
+    std::fs::write(&a, b"unchanged").unwrap();
+    let stop = Arc::new(FolderWatchStop::new());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = start_native_folder_watch(
+        &root,
+        stop.clone(),
+        move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(());
+        },
+        coalesce,
+    )
+    .unwrap();
+    let before = cpu_ms(&thread);
+    let start = Instant::now();
+    for _ in 0..iterations {
+        std::fs::rename(&a, &b).unwrap();
+        std::fs::rename(&b, &a).unwrap();
+    }
+    let elapsed = start.elapsed();
+    // Allow the last coalesced notification to be delivered. The next
+    // independent marker must still wake the watcher after the storm.
+    std::thread::sleep(Duration::from_millis(150));
+    let callbacks = count.load(Ordering::Relaxed);
+    let cpu = cpu_ms(&thread) - before;
+    while rx.try_recv().is_ok() {}
+    std::fs::write(root.join("final-marker"), b"final").unwrap();
+    let final_notice = rx.recv_timeout(Duration::from_secs(3));
+    stop.cancel();
+    thread.join().unwrap();
+    assert!(final_notice.is_ok(), "final change was lost");
+    assert_eq!(std::fs::read(&a).unwrap(), b"unchanged");
+    assert!(!b.exists());
+    assert!(callbacks > 0);
+    if !coalesce.is_zero() {
+        assert!(
+            callbacks <= (elapsed.as_millis() / coalesce.as_millis()) as usize + 12,
+            "unbounded notifications: {callbacks} in {elapsed:?}"
+        );
+    }
+    (elapsed.as_secs_f64() * 1000.0, cpu, callbacks)
+}
+
+#[test]
+fn native_folder_watch_coalesces_storm_and_observes_final_change() {
+    native_watch_storm_sample(std::time::Duration::from_millis(25), 512);
+}
+
+#[test]
+#[ignore = "owned NTFS notification storm A/B measurement"]
+fn native_folder_watch_storm_ab() {
+    for delay in [0, 25, 25, 0] {
+        let (wall, cpu, callbacks) =
+            native_watch_storm_sample(std::time::Duration::from_millis(delay), 12_000);
+        eprintln!(
+            "WATCH_STORM delay_ms={delay} operations=24000 wall_ms={wall:.3} watcher_cpu_ms={cpu:.3} notifications={callbacks}"
+        );
+    }
+}
+
 /// Level-triggered recursive change observation for a cached folder total.
 /// Arm before enumerating; a signalled handle is never reset or reused.
 /// A bounded cache owns the handles, without a thread per folder.

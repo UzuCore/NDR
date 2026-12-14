@@ -640,8 +640,8 @@ impl App {
                 .text("NDR.OP_ARCHIVE_COPY_INTO_ARCHIVE", "Copy into archive")
         };
         self.archive_edit_task(title, &file.clone(), move |events, cancel| {
-            let mut conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry| {
-                ask_add_conflict(events, cancel, &file, source, entry)
+            let mut conflicts = |source: &Path, entry: &ndr::archive::ArchiveEntry, retry| {
+                ask_add_conflict(events, cancel, &file, source, entry, retry)
             };
             let transfer = if moving {
                 ndr::archive::move_entries_with
@@ -762,8 +762,8 @@ impl App {
                             ));
                         }
                         let mut add_conflicts =
-                            |source: &Path, entry: &ndr::archive::ArchiveEntry| {
-                                ask_add_conflict(events, cancel, target_file, source, entry)
+                            |source: &Path, entry: &ndr::archive::ArchiveEntry, retry| {
+                                ask_add_conflict(events, cancel, target_file, source, entry, retry)
                             };
                         // Same archive, different panes: preserve the source's
                         // cached password if the other pane has not opened it.
@@ -870,6 +870,7 @@ fn ask_add_conflict(
     archive: &Path,
     source: &Path,
     entry: &ndr::archive::ArchiveEntry,
+    rename_retry: bool,
 ) -> ndr::archive::AddConflict {
     use ndr::archive::AddConflict;
     let shown = archive.join(entry.key.replace('/', "\\"));
@@ -882,8 +883,11 @@ fn ask_add_conflict(
         ),
         remote: false,
     };
-    let choice =
-        super::commands::ask_conflict_snapshot(events, cancel, source, &shown, false, snapshot);
+    let choice = if rename_retry {
+        ConflictChoice::Rename
+    } else {
+        super::commands::ask_conflict_snapshot(events, cancel, source, &shown, false, snapshot)
+    };
     match choice {
         ConflictChoice::Overwrite | ConflictChoice::Resume => AddConflict::Merge,
         ConflictChoice::ReplaceFolder => AddConflict::Replace,
@@ -909,10 +913,22 @@ fn ask_add_conflict(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let (tx, rx) = std::sync::mpsc::channel();
-            if events
-                .send(Event::RenameTarget { name, reply: tx })
-                .is_err()
-            {
+            let event = if rename_retry {
+                Event::RenameTargetRetry {
+                    name,
+                    occupied: entry
+                        .key
+                        .trim_end_matches(['/', '\\'])
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or(&entry.key)
+                        .to_owned(),
+                    reply: tx,
+                }
+            } else {
+                Event::RenameTarget { name, reply: tx }
+            };
+            if events.send(event).is_err() {
                 return AddConflict::Cancel;
             }
             loop {
@@ -920,7 +936,10 @@ fn ask_add_conflict(
                     return AddConflict::Cancel;
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                    Ok(Some(new_name)) if !new_name.trim().is_empty() => {
+                    Ok(Some(new_name))
+                        if !new_name.trim().is_empty()
+                            && compat::validate_name(&new_name).is_ok() =>
+                    {
                         return AddConflict::Rename(new_name);
                     }
                     Ok(_) => return AddConflict::Skip,

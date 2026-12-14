@@ -625,7 +625,7 @@ impl App {
             };
             job.waiting_rename = None;
             match name {
-                Some(name) if !name.trim().is_empty() => {
+                Some(name) if !name.trim().is_empty() && compat::validate_name(&name).is_ok() => {
                     job.destination_name = Some(name);
                     job.replace = false;
                 }
@@ -657,6 +657,17 @@ impl App {
             }
         };
         if let Some(item) = occupied.filter(|_| !job.replace) {
+            if job.destination_name.is_some() {
+                // An explicitly entered alternative must not silently turn
+                // into another replace/merge decision. Keep the same source.
+                let (sender, receiver) = mpsc::channel();
+                self.retry_rename_target(job.names[job.index].clone(), &target_name, sender);
+                job.destination_name = None;
+                job.waiting_rename = Some(receiver);
+                self.vault_transfer = Some(job);
+                ctx.request_repaint();
+                return;
+            }
             let (source, target) = Self::vault_task_paths(&job, &target_name);
             let source_side = if job.kind == VaultTransferKind::Import {
                 fsops::ConflictSide::read(&source)

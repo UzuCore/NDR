@@ -6475,6 +6475,49 @@ fn archive_conflicts_ask_and_drops_into_archive_folders() {
     answer(&mut app, ndr::fsops::ConflictChoice::Overwrite);
     wait_job(&mut app, &ctx);
     assert_eq!(read("a.txt"), "newer");
+    // A second occupied explicit name returns to the original prompt,
+    // not to the overwrite/merge chooser. Test the actual ZIP contents.
+    app.panes[1].cursor = row(&app, 1, "a.txt");
+    app.copy_to_other(1, false, &ctx);
+    wait_conflict(&mut app);
+    answer(&mut app, ndr::fsops::ConflictChoice::Rename);
+    let wait_prompt = |app: &mut App| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.poll(&ctx);
+            if matches!(
+                app.original_dialogs.last().map(|d| &d.kind),
+                Some(DialogKind::Prompt { .. })
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < end && app.msgboxes.is_empty(),
+                "missing retry prompt"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_prompt(&mut app);
+    app.settings.set_flag("ShowCompletionToast", false);
+    app.answer_dialog(DialogResult::Text(Some("keep.txt".into())), &ctx);
+    wait_prompt(&mut app);
+    assert!(app.msgboxes.is_empty());
+    assert!(matches!(&app.original_dialogs.last().unwrap().kind,
+        DialogKind::Prompt { value, .. } if value == "a.txt"));
+    assert!(
+        app.completion_toasts
+            .entries
+            .last()
+            .unwrap()
+            .detail
+            .contains("keep.txt")
+    );
+    app.answer_dialog(DialogResult::Text(Some("a-copy.txt".into())), &ctx);
+    wait_job(&mut app, &ctx);
+    assert_eq!(read("a-copy.txt"), "newer");
+    assert_eq!(read("keep.txt"), "inside");
+    assert_eq!(fs::read(right.join("a.txt")).unwrap(), b"newer");
     // Archive -> local move + skip: the archive item stays.
     app.active = 0;
     app.panes[0].cursor = row(&app, 0, "keep.txt");
