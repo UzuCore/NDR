@@ -775,42 +775,48 @@ fn rename_asks_once_per_item_and_moves_comments() {
     );
     assert!(!comments.contains_key("alpha.txt"));
 
-    // A failed MoveFileW asks whether to continue only while items remain.
+    // A name collision retries the same item without a message box, even
+    // with multiple items. The original stem and extension are restored.
     app.panes[0].selected = [row(&app, 0, "Alphabet.doc"), row(&app, 0, "gamma.log")]
         .into_iter()
         .collect();
     app.dispatch("rename", &ctx);
     app.set_dialog_text("beta", "txt");
     app.submit_rename(&ctx);
-    let expected = format!(
-        "{}\n{}",
-        system_error_text(183),
-        root_text(&app, "MSG_WANTTOCONTINUE2")
+    assert!(app.msgboxes.is_empty());
+    assert!(
+        matches!(&app.original_dialogs[0].kind, DialogKind::Rename { name, extension, .. } if name == "Alphabet" && extension == "doc")
     );
-    assert_eq!(app.msgboxes[0].text, expected);
-    assert_eq!(app.msgboxes[0].flags, MB_YESNO | MB_ICONHAND);
-    assert_eq!(app.msgboxes[0].title, root_text(&app, "TITLE_ERROR"));
-    app.answer_message_box(7, &ctx);
-    assert!(app.original_dialogs.is_empty(), "No stops the loop");
-    wait_listing(&mut app, &ctx);
-    app.panes[0].selected = [row(&app, 0, "Alphabet.doc"), row(&app, 0, "gamma.log")]
-        .into_iter()
-        .collect();
-    app.dispatch("rename", &ctx);
-    app.set_dialog_text("beta", "txt");
-    app.submit_rename(&ctx);
-    app.answer_message_box(6, &ctx);
-    app.set_dialog_text("beta", "txt");
-    app.submit_rename(&ctx);
     assert_eq!(
-        app.msgboxes[0].text,
-        system_error_text(183),
-        "the last item: no continue question"
+        app.completion_toasts.entries.last().unwrap().kind,
+        super::completion_toast::NoticeKind::Error
     );
-    assert_eq!(app.msgboxes[0].flags, MB_OK | MB_ICONHAND);
-    app.answer_message_box(1, &ctx);
+    app.answer_dialog(DialogResult::Rename(None), &ctx);
+    assert!(app.original_dialogs.is_empty(), "Cancel stops the loop");
     wait_listing(&mut app, &ctx);
-    assert!(left.join("Alphabet.doc").exists() && left.join("gamma.log").exists());
+    app.panes[0].selected = [row(&app, 0, "Alphabet.doc"), row(&app, 0, "gamma.log")]
+        .into_iter()
+        .collect();
+    app.dispatch("rename", &ctx);
+    app.set_dialog_text("beta", "txt");
+    app.submit_rename(&ctx);
+    assert!(app.msgboxes.is_empty());
+    app.set_dialog_text("alphabet-renamed", "doc");
+    app.submit_rename(&ctx);
+    app.set_dialog_text("beta", "txt");
+    app.submit_rename(&ctx);
+    assert!(app.msgboxes.is_empty());
+    assert!(
+        matches!(&app.original_dialogs[0].kind, DialogKind::Rename { name, extension, .. } if name == "gamma" && extension == "log")
+    );
+    app.answer_dialog(DialogResult::Rename(None), &ctx);
+    wait_listing(&mut app, &ctx);
+    assert_eq!(
+        fs::read(left.join("alphabet-renamed.doc")).unwrap(),
+        b"Alphabet.doc"
+    );
+    assert_eq!(fs::read(left.join("gamma.log")).unwrap(), b"gamma.log");
+    assert_eq!(fs::read(left.join("beta.txt")).unwrap(), b"beta.txt");
 
     // Folders keep the whole name; the extension box starts empty. Case-only renames are allowed.
     app.panes[0].selected.clear();
@@ -825,6 +831,77 @@ fn rename_asks_once_per_item_and_moves_comments() {
     assert!(app.panes[0].entries.iter().any(|e| e.name == "Folder1"));
     assert_eq!(cursor_name(&app, 0), "Folder1");
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rename_collision_layer_restores_selected_name_and_accepts_immediate_retry() {
+    for (label, size, language) in [
+        ("wide", egui::vec2(1400.0, 850.0), "en"),
+        ("compact", egui::vec2(320.0, 250.0), "ko"),
+    ] {
+        let (root, ctx, mut app) = fixture(label, language);
+        let left = root.join("left");
+        app.settings.set_flag("ShowCompletionToast", false);
+        app.panes[0].cursor = row(&app, 0, "alpha.txt");
+        app.dispatch("rename", &ctx);
+        let mut time = 0.0;
+        let mut run = |app: &mut App, events| {
+            time += 0.08;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.original_dialog_ui(ctx);
+                    app.msgbox_ui(ctx);
+                    app.completion_toasts_ui(ctx);
+                },
+            );
+        };
+        for _ in 0..3 {
+            run(&mut app, vec![]);
+        }
+        run(&mut app, vec![egui::Event::Text("beta".into())]);
+        run(&mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.msgboxes.is_empty());
+        assert_eq!(app.original_dialogs.len(), 1);
+        assert!(
+            matches!(&app.original_dialogs[0].kind, DialogKind::Rename { name, extension, .. } if name == "alpha" && extension == "txt")
+        );
+        assert_eq!(
+            app.completion_toasts.entries.last().unwrap().kind,
+            super::completion_toast::NoticeKind::Error
+        );
+        assert!(
+            app.completion_toasts
+                .entries
+                .last()
+                .unwrap()
+                .detail
+                .contains("beta.txt")
+        );
+        // Render the retried dialog with the error layer active, then type
+        // without any click, dismiss, Tab, or additional focus command.
+        run(&mut app, vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        assert_eq!(app.completion_toasts.entries.len(), 1);
+        run(&mut app, vec![egui::Event::Text("retry".into())]);
+        assert!(
+            matches!(&app.original_dialogs[0].kind, DialogKind::Rename { name, extension, .. } if name == "retry" && extension == "txt")
+        );
+        run(&mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.msgboxes.is_empty() && app.original_dialogs.is_empty());
+        wait_listing(&mut app, &ctx);
+        assert_eq!(fs::read(left.join("retry.txt")).unwrap(), b"alpha.txt");
+        assert_eq!(fs::read(left.join("beta.txt")).unwrap(), b"beta.txt");
+        assert!(!left.join("alpha.txt").exists());
+        assert_eq!(cursor_name(&app, 0), "retry.txt");
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

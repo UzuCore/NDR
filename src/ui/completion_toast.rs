@@ -19,6 +19,9 @@ pub(super) struct Notice {
     pub detail: String,
     pub kind: NoticeKind,
     pub since: Instant,
+    // Actionable validation failures must remain visible even when optional
+    // completion notices are disabled.
+    required: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +49,7 @@ impl Notices {
             detail: trimmed_detail,
             kind,
             since: now,
+            required: false,
         });
     }
 
@@ -81,6 +85,25 @@ impl App {
         self.push_operation_notice(title, detail, NoticeKind::Error);
     }
 
+    /// A rename collision is actionable input feedback, not a completion
+    /// notification. It must never require acknowledging a modal error.
+    pub(super) fn rename_collision_notice(&mut self, target: &str) {
+        let title = self.root_text("TITLE_ERROR", "Error");
+        let detail = self
+            .language_pack
+            .text(
+                "NDR.OP_RENAME_EXISTS",
+                "The target name is already in use: {0}",
+            )
+            .replace("{0}", target);
+        self.completion_toasts
+            .push_at(title, detail, NoticeKind::Error, Instant::now());
+        if let Some(notice) = self.completion_toasts.entries.last_mut() {
+            notice.required = true;
+        }
+        self.egui_ctx.request_repaint();
+    }
+
     #[cfg(test)]
     fn push_notice(&mut self, ko: &str, en: &str, detail: impl Into<String>, kind: NoticeKind) {
         let title = self.tr(ko, en).into_owned();
@@ -105,8 +128,9 @@ impl App {
         let now = Instant::now();
         self.completion_toasts.prune(now);
         if !self.settings.flag("ShowCompletionToast", true) {
-            self.completion_toasts.entries.clear();
-            return;
+            self.completion_toasts
+                .entries
+                .retain(|notice| notice.required);
         }
         let len = self.completion_toasts.entries.len();
         let mut dismiss = None;

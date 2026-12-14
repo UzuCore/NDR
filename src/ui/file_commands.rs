@@ -403,6 +403,17 @@ impl App {
                     run.index += 1;
                     return app.rename_step(run);
                 }
+                // MoveFileW is the authoritative no-overwrite check. Both
+                // collision codes must retry this same item, not advance the
+                // multi-item run or require acknowledging an error box.
+                if matches!(
+                    error,
+                    windows_sys::Win32::Foundation::ERROR_FILE_EXISTS
+                        | windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS
+                ) {
+                    app.rename_collision_notice(&target_name);
+                    return app.rename_step(run);
+                }
                 // The original asks whether to continue only when items remain after the failed one.
                 let ask = count - 1 > run.index;
                 app.show_name_operation_error(error, ask, move |app, go_on, _| {
