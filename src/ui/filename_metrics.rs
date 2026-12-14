@@ -36,8 +36,10 @@ fn measure_filename_width<T>(
     may_saturate: impl Fn(&T) -> bool,
     mut measure: impl FnMut(&T) -> f32,
 ) -> FilenameWidth {
-    // A saturated clamp is an exact answer for Auto. If no sampled name
-    // proves it, run the old full measurement, retaining an exact cache.
+    // A saturated clamp is an exact answer for the caller. The sample
+    // is only a shortcut: an unsampled row can prove the same bound
+    // during the fallback walk. Never measure the remaining names just
+    // to obtain an exact maximum that this caller cannot use.
     if ceiling.is_finite() && rows.len() >= 16_384 {
         for index in super::row_sampling::probe_indices(rows.len()) {
             // Length is only a cheap probe filter, never a width estimate.
@@ -53,10 +55,38 @@ fn measure_filename_width<T>(
                 };
             }
         }
+        let mut width = 0.0f32;
+        for row in rows {
+            width = width.max(measure(row));
+            if width >= ceiling {
+                return FilenameWidth {
+                    width,
+                    exact: false,
+                };
+            }
+        }
+        return FilenameWidth { width, exact: true };
     }
     FilenameWidth {
         width: rows.iter().map(measure).fold(0.0f32, f32::max),
         exact: true,
+    }
+}
+
+pub(super) fn name_grid_columns(available: f32, widest: f32, icons: bool) -> usize {
+    let item = widest + 14.0 + if icons { 16.0 } else { 0.0 };
+    ((available.max(1.0) / item.max(1.0)) as usize).clamp(1, 19)
+}
+
+/// The Names view needs the exact column count, not the unbounded maximum.
+/// Above this ceiling even a larger filename still means one column.
+/// Validate with the original floating point formula at the boundary.
+pub(super) fn name_grid_width_ceiling(available: f32, icons: bool) -> f32 {
+    let cap = (available.max(1.0) * 0.5 + 1.0 - 14.0 - if icons { 16.0 } else { 0.0 }).max(0.0);
+    if cap.is_finite() && name_grid_columns(available, cap, icons) == 1 {
+        cap
+    } else {
+        f32::INFINITY
     }
 }
 
@@ -78,6 +108,7 @@ impl App {
     /// font have identical widths regardless of pointer movement or scrolling.
     /// Cache this expensive measurement for both views, but invalidate it
     /// after sorting/refreshing and when the actual configured font changes.
+    #[cfg(test)]
     pub(super) fn widest_pane_filename(
         &self,
         ui: &egui::Ui,
@@ -111,7 +142,7 @@ impl App {
             measure_filename_width(
                 &pane.entries,
                 ceiling,
-                |entry| entry.name.len() >= 32,
+                |entry| entry.name.len() >= 32 || ceiling < 250.0,
                 |entry| {
                     fonts
                         .layout_no_wrap(entry.name.clone(), font.clone(), Color32::WHITE)
@@ -153,7 +184,8 @@ mod tests {
         assert_eq!(full.resolve(250.0), Some(250.0));
         rows[0] = 100.0;
         let unsampled = measure_filename_width(&rows, 250.0, |_| true, |w| *w);
-        assert_eq!(unsampled.resolve(f32::INFINITY), Some(500.0));
+        assert_eq!(unsampled.resolve(250.0), Some(250.0));
+        assert_eq!(unsampled.resolve(f32::INFINITY), None);
         rows[10] = 100.0;
         assert_eq!(
             measure_filename_width(&rows, 250.0, |_| false, |w| *w).resolve(f32::INFINITY),
@@ -163,6 +195,142 @@ mod tests {
             measure_filename_width::<f32>(&[], 250.0, |_| true, |w| *w).resolve(250.0),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn unsampled_saturation_stops_the_fallback_walk_and_names_columns_stay_exact() {
+        let mut rows = vec![80.0; 100_000];
+        rows[10] = 500.0;
+        rows[90_000] = 1200.0;
+        let mut calls = 0;
+        let cap = measure_filename_width(
+            &rows,
+            250.0,
+            |_| false,
+            |w| {
+                calls += 1;
+                *w
+            },
+        );
+        assert_eq!(calls, 11);
+        assert_eq!(cap.resolve(250.0), Some(250.0));
+        assert_eq!(cap.resolve(700.0), None);
+        assert_eq!(
+            measure_filename_width(&rows, f32::INFINITY, |_| false, |w| *w).resolve(f32::INFINITY),
+            Some(1200.0)
+        );
+        for icons in [false, true] {
+            for available in (1..=4000).map(|i| i as f32 / 2.0) {
+                let ceiling = name_grid_width_ceiling(available, icons);
+                let edge = (available / 2.0 - 14.0 - if icons { 16.0 } else { 0.0 }).max(0.0);
+                for width in [
+                    0.0,
+                    edge.next_down().max(0.0),
+                    edge,
+                    edge.next_up(),
+                    ceiling,
+                    ceiling.next_up(),
+                    100_000.0,
+                ] {
+                    assert_eq!(
+                        name_grid_columns(available, width, icons),
+                        name_grid_columns(available, width.min(ceiling), icons)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "controlled actual-font A/B against previous sampled Auto and exact Names widths"]
+    fn saturated_filename_layout_actual_font_ab() {
+        for kind in [
+            "auto_unsampled",
+            "names_short_narrow",
+            "names_wide",
+            "auto_no_hit",
+        ] {
+            let names: Vec<_> = (0..100_000)
+                .map(|i| {
+                    if kind == "auto_unsampled" && i == 10 {
+                        format!("{}_{}.txt", "W".repeat(80), i)
+                    } else {
+                        format!("file{i:07}.txt")
+                    }
+                })
+                .collect();
+            let is_auto = kind.starts_with("auto");
+            let available = if kind == "names_short_narrow" {
+                220.0
+            } else {
+                960.0
+            };
+            let ceiling = if is_auto {
+                250.0
+            } else {
+                name_grid_width_ceiling(available, true)
+            };
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..5 {
+                let mut expected = None;
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let ctx = egui::Context::default();
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        ctx.fonts_mut(|fonts| {
+                            let font = egui::FontId::proportional(14.0);
+                            let mut measure = |name: &String| {
+                                fonts
+                                    .layout_no_wrap(name.clone(), font.clone(), Color32::WHITE)
+                                    .size()
+                                    .x
+                            };
+                            let _ = measure(&"warmup".to_owned());
+                            let t = Instant::now();
+                            let width = if mode == 0 {
+                                // Previous Auto sample then full fallback.
+                                // Names previously always measured all rows.
+                                let sampled = is_auto
+                                    && super::super::row_sampling::probe_indices(names.len()).any(
+                                        |i| names[i].len() >= 32 && measure(&names[i]) >= ceiling,
+                                    );
+                                if sampled {
+                                    ceiling
+                                } else {
+                                    names.iter().map(&mut measure).fold(0.0f32, f32::max)
+                                }
+                            } else {
+                                measure_filename_width(
+                                    &names,
+                                    ceiling,
+                                    |name| name.len() >= 32 || ceiling < 250.0,
+                                    &mut measure,
+                                )
+                                .width
+                            };
+                            let result = if is_auto {
+                                width.min(ceiling).to_bits() as usize
+                            } else {
+                                name_grid_columns(available, width, true)
+                            };
+                            if round > 0 {
+                                times[mode].push(t.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            if let Some(old) = expected {
+                                assert_eq!(old, result);
+                            } else {
+                                expected = Some(result);
+                            }
+                        });
+                    });
+                }
+            }
+            times.iter_mut().for_each(|t| t.sort_by(f64::total_cmp));
+            let (a, b) = (times[0][2], times[1][2]);
+            println!(
+                "SATURATED_WIDTH_AB kind={kind} old_ms={a:.3} new_ms={b:.3} improvement_pct={:.2}",
+                100.0 * (a - b) / a
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use super::filename_metrics::GlyphMetricsKey;
+use super::filename_metrics::{GlyphMetricsKey, name_grid_columns, name_grid_width_ceiling};
 use super::thumbnail_layout::{
     ThumbnailGlyphMemo, ascii_width_table, should_prime_ascii, should_short_circuit_rows,
     thumbnail_caption, thumbnail_lines, thumbnail_row_max, thumbnail_text_height,
@@ -926,15 +926,15 @@ impl App {
             configured
         } else {
             let font = egui::TextStyle::Body.resolve(ui.style());
-            let widest = self.widest_pane_filename(ui, index, &font);
-            let item = widest
-                + 14.0
-                + if self.settings.flag("ShowIcons", true) {
-                    16.0
-                } else {
-                    0.0
-                };
-            ((ui.available_width().max(1.0) / item.max(1.0)) as usize).clamp(1, 19)
+            let width = ui.available_width();
+            let icons = self.settings.flag("ShowIcons", true);
+            let ceiling = name_grid_width_ceiling(width, icons);
+            let widest = if ceiling == 0.0 {
+                0.0
+            } else {
+                self.pane_filename_width_at_most(ui, index, &font, ceiling)
+            };
+            name_grid_columns(width, widest, icons)
         };
         let gap = if thumbnails {
             0.0

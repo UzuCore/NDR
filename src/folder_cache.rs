@@ -4,7 +4,10 @@
 use crate::{
     cache,
     native::{self, FolderSizeWatch},
-    tools::{FolderEntryProbe, FolderSizeSummary, folder_size_summary_known_directory},
+    tools::{
+        FolderEntryProbe, FolderScanMonitor, FolderSizeSummary,
+        folder_size_summary_known_directory, folder_size_summary_known_directory_monitored,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -338,9 +341,12 @@ struct Checkpoint {
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ScanWork {
+    /// For interrupted scans, the number of records examined before
+    /// abandoning the attempt, not a completed file/folder total.
     pub visited: u64,
     pub reused: u64,
     pub root_stable: bool,
+    pub interrupted: bool,
 }
 
 /// At most 256 useful branches globally and 32 new watches per root scan.
@@ -388,6 +394,7 @@ impl ScanEngine {
             visited: summary.files + summary.folders,
             reused: 0,
             root_stable: !cancel.load(Ordering::Relaxed) && root_watch.matches_path(path),
+            interrupted: false,
         };
         if summary.errors.is_empty() && work.root_stable {
             root_watch.remember_links(&summary.links, summary.link_overflow);
@@ -412,6 +419,7 @@ impl ScanEngine {
     ) -> (FolderSizeSummary, ScanWork) {
         let (summary, work) = &initial;
         if work.root_stable
+            || work.interrupted
             || !summary.errors.is_empty()
             || summary.links.is_empty()
             || summary.link_overflow
@@ -486,6 +494,32 @@ impl ScanEngine {
         root_watch: &FolderSizeWatch,
         media: native::FolderSizeMedia,
     ) -> Option<(FolderSizeSummary, ScanWork)> {
+        self.scan_for_media_inner(path, cancel, force_full, root_watch, media, false)
+    }
+
+    /// Automatic work can yield once a large observation has already
+    /// lost its proof. Manual scans and small alias-retry scans must
+    /// continue to use the original complete enumeration.
+    pub fn scan_automatic_for_media(
+        &mut self,
+        path: &Path,
+        cancel: &AtomicBool,
+        force_full: bool,
+        root_watch: &FolderSizeWatch,
+        media: native::FolderSizeMedia,
+    ) -> Option<(FolderSizeSummary, ScanWork)> {
+        self.scan_for_media_inner(path, cancel, force_full, root_watch, media, true)
+    }
+
+    fn scan_for_media_inner(
+        &mut self,
+        path: &Path,
+        cancel: &AtomicBool,
+        force_full: bool,
+        root_watch: &FolderSizeWatch,
+        media: native::FolderSizeMedia,
+        interrupt_invalidated: bool,
+    ) -> Option<(FolderSizeSummary, ScanWork)> {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -498,7 +532,8 @@ impl ScanEngine {
         let mut staged = Vec::new();
         let mut work = ScanWork::default();
         let mut oldest = Instant::now();
-        let summary = self.branch(
+        let mut monitor = interrupt_invalidated.then(|| FolderScanMonitor::new(root_watch));
+        let result = self.branch(
             path,
             0,
             false,
@@ -509,7 +544,22 @@ impl ScanEngine {
             policy,
             native::folder_size_local_volume(path),
             &mut oldest,
-        )?;
+            &mut monitor,
+        );
+        let summary = match result {
+            Some(summary) => summary,
+            None if !cancel.load(Ordering::Relaxed)
+                && monitor.as_ref().is_some_and(|m| m.interrupted) =>
+            {
+                // Discard every partial total and staged child proof.
+                // Deliver an explicit failed observation so the UI
+                // retires the pending token and applies a real cooldown.
+                work.visited = monitor.as_ref().unwrap().examined;
+                work.interrupted = true;
+                return Some((FolderSizeSummary::default(), work));
+            }
+            None => return None,
+        };
         // The root watch was armed BEFORE enumeration. This lets us arm
         // child watches only AFTER finding useful branches, with no
         // unmonitored gap: discard all staged checkpoints on root changes.
@@ -566,19 +616,24 @@ impl ScanEngine {
         policy: ScanPolicy,
         verify: bool,
         oldest: &mut Instant,
+        monitor: &mut Option<FolderScanMonitor<'_>>,
     ) -> Option<FolderSizeSummary> {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
         if depth > 0 && !force_full {
-            if let Some(previous) = self.checkpoints.get_mut(path)
-                && previous.measured.elapsed() < FULL_AUDIT_AGE
-                && previous.watch.reusable(path)
-            {
-                previous.used = Instant::now();
-                *oldest = (*oldest).min(previous.measured);
-                work.reused += 1;
-                return Some(previous.summary.clone());
+            if let Some(previous) = self.checkpoints.get_mut(path) {
+                if let Some(monitor) = monitor.as_mut() {
+                    // Revalidating a prior alias may itself signal the
+                    // root's watch, even when the checkpoint is rejected.
+                    monitor.observe_aliases(&previous.summary);
+                }
+                if previous.measured.elapsed() < FULL_AUDIT_AGE && previous.watch.reusable(path) {
+                    previous.used = Instant::now();
+                    *oldest = (*oldest).min(previous.measured);
+                    work.reused += 1;
+                    return Some(previous.summary.clone());
+                }
             }
             self.checkpoints.remove(path);
         }
@@ -590,7 +645,11 @@ impl ScanEngine {
         // Root and checkpoint candidates can split at their immediate child
         // directories. Everything else uses the original iterative scan.
         let summary = if depth > 0 && (!eligible || depth == policy.depth) {
-            let summary = folder_size_summary_known_directory(path, cancel, verify)?;
+            let summary = if let Some(monitor) = monitor.as_mut() {
+                folder_size_summary_known_directory_monitored(path, cancel, verify, Some(monitor))
+            } else {
+                folder_size_summary_known_directory(path, cancel, verify)
+            }?;
             work.visited += summary.files + summary.folders;
             summary
         } else {
@@ -642,7 +701,9 @@ impl ScanEngine {
             };
             let mut files = FolderEntryProbe::new(path, verify);
             for entry in entries {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed)
+                    || !monitor.as_mut().is_none_or(FolderScanMonitor::visit)
+                {
                     return None;
                 }
                 let entry = match entry {
@@ -674,11 +735,15 @@ impl ScanEngine {
                         policy,
                         verify,
                         oldest,
+                        monitor,
                     )?;
                     summary.merge(child);
                 } else {
                     work.visited += 1;
                     files.add(&entry, meta.len(), &mut summary);
+                    if let Some(monitor) = monitor.as_mut() {
+                        monitor.observe_aliases(&summary);
+                    }
                 }
             }
             summary
@@ -740,6 +805,189 @@ mod tests {
             assert!(Instant::now() < end, "subtree change not signalled");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    #[test]
+    fn interrupted_automatic_scan_discards_partial_proofs_but_manual_and_quiet_scans_complete() {
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = fixture("interrupted-automatic");
+        let _owned = Owned(root.clone());
+        let leaf = root.join("deep/leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        for i in 0..5000 {
+            fs::write(leaf.join(format!("file-{i:05}.bin")), b"payload").unwrap();
+        }
+        let marker = leaf.join("marker");
+        fs::write(&marker, b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let media = native::FolderSizeMedia::Fast;
+        for path in [&root, &leaf] {
+            let mut engine = ScanEngine::default();
+            let watch = FolderSizeWatch::open(path).unwrap();
+            let bytes = fs::metadata(&marker).unwrap().len() as usize + 1;
+            fs::write(&marker, vec![3u8; bytes]).unwrap();
+            wait_changed(&watch);
+            let (summary, work) = engine
+                .scan_automatic_for_media(path, &cancel, true, &watch, media)
+                .unwrap();
+            assert!(work.interrupted && !work.root_stable);
+            assert_eq!(work.visited, 4096);
+            assert_eq!(summary, FolderSizeSummary::default());
+            assert!(engine.checkpoints.is_empty());
+            let (manual, manual_work) = engine
+                .scan_for_media(path, &cancel, true, &watch, media)
+                .unwrap();
+            assert!(!manual_work.interrupted && !manual_work.root_stable);
+            assert_eq!(manual.files, 5001);
+            assert_eq!(manual.total_bytes, 5000 * 7 + bytes as u64);
+            let fresh = FolderSizeWatch::open(path).unwrap();
+            let (quiet, work) = engine
+                .scan_automatic_for_media(path, &cancel, true, &fresh, media)
+                .unwrap();
+            assert!(work.root_stable && !work.interrupted);
+            assert_eq!(quiet, manual);
+            cancel.store(true, Ordering::Relaxed);
+            assert!(
+                engine
+                    .scan_automatic_for_media(path, &cancel, true, &fresh, media)
+                    .is_none()
+            );
+            cancel.store(false, Ordering::Relaxed);
+        }
+        // A linked filename may signal the root watch through our own
+        // authoritative metadata query. Once an alias is observed, finish
+        // that pass so a huge linked tree can reconcile all its aliases.
+        let early: Vec<_> = fs::read_dir(&leaf)
+            .unwrap()
+            .take(32)
+            .map(|e| e.unwrap().path())
+            .collect();
+        let aliases = root.join("outside-aliases");
+        fs::create_dir(&aliases).unwrap();
+        for (i, path) in early.iter().enumerate() {
+            fs::hard_link(path, aliases.join(format!("link-{i}"))).unwrap();
+        }
+        let watch = FolderSizeWatch::open(&leaf).unwrap();
+        let bytes = fs::metadata(&marker).unwrap().len() as usize + 1;
+        fs::write(&marker, vec![4u8; bytes]).unwrap();
+        wait_changed(&watch);
+        let (summary, work) = ScanEngine::default()
+            .scan_automatic_for_media(&leaf, &cancel, true, &watch, media)
+            .unwrap();
+        assert!(!work.interrupted && !work.root_stable);
+        assert_eq!(summary.files, 5001);
+        assert_eq!(summary.total_bytes, 5000 * 7 + bytes as u64);
+        assert!(summary.link_overflow);
+    }
+
+    #[test]
+    #[ignore = "actual stable and invalidated NTFS full scan A/B"]
+    fn interrupted_automatic_scan_actual_ab() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        fn cpu_ms() -> f64 {
+            let (mut c, mut e, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            assert_ne!(
+                unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) },
+                0
+            );
+            let ticks =
+                |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+            (ticks(k) + ticks(u)) as f64 / 10_000.0
+        }
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = fixture("interrupt-ab");
+        let _owned = Owned(root.clone());
+        let leaf = root.join("deep/leaf");
+        fs::create_dir_all(&leaf).unwrap();
+        const FILES: u64 = 65_536;
+        for i in 0..FILES {
+            fs::write(leaf.join(format!("file-{i:06}.bin")), b"payload").unwrap();
+        }
+        let marker = leaf.join("marker");
+        fs::write(&marker, b"x").unwrap();
+        let cancel = AtomicBool::new(false);
+        let media = native::FolderSizeMedia::Fast;
+        for changed in [false, true] {
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..6 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let mut engine = ScanEngine::default();
+                    let watch = FolderSizeWatch::open(&root).unwrap();
+                    if changed {
+                        let len = fs::metadata(&marker).unwrap().len();
+                        fs::write(&marker, if len == 2 { &b"abc"[..] } else { &b"ab"[..] })
+                            .unwrap();
+                        wait_changed(&watch);
+                    }
+                    let expected = FILES * 7 + fs::metadata(&marker).unwrap().len();
+                    let start = Instant::now();
+                    let cpu = cpu_ms();
+                    let (summary, work) = if mode == 0 {
+                        engine.scan_for_media(&root, &cancel, true, &watch, media)
+                    } else {
+                        engine.scan_automatic_for_media(&root, &cancel, true, &watch, media)
+                    }
+                    .unwrap();
+                    let cpu = cpu_ms() - cpu;
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    if changed && mode == 1 {
+                        assert!(work.interrupted && !work.root_stable);
+                        assert_eq!(work.visited, 4096);
+                        assert_eq!(summary, FolderSizeSummary::default());
+                        assert!(engine.checkpoints.is_empty());
+                    } else {
+                        assert!(!work.interrupted);
+                        assert_eq!(work.root_stable, !changed);
+                        assert_eq!(summary.files, FILES + 1);
+                        assert_eq!(summary.total_bytes, expected);
+                        assert!(summary.errors.is_empty());
+                    }
+                    if round > 0 {
+                        samples[mode].push((ms, cpu));
+                    }
+                    println!(
+                        "INTERRUPT_SCAN_AB changed={changed} mode={mode} round={round} wall_ms={ms:.3} cpu_ms={cpu:.3} examined={}",
+                        work.visited
+                    );
+                }
+            }
+            let mut wall = [0.0; 2];
+            let mut cpu = [0.0; 2];
+            for i in 0..2 {
+                samples[i].sort_by(|a, b| a.0.total_cmp(&b.0));
+                wall[i] = samples[i][2].0;
+                samples[i].sort_by(|a, b| a.1.total_cmp(&b.1));
+                cpu[i] = samples[i][2].1;
+            }
+            println!(
+                "INTERRUPT_SCAN_MEDIAN changed={changed} old_ms={:.3} new_ms={:.3} old_cpu_ms={:.3} new_cpu_ms={:.3}",
+                wall[0], wall[1], cpu[0], cpu[1]
+            );
+        }
+        let watch = FolderSizeWatch::open(&root).unwrap();
+        let (summary, work) = ScanEngine::default()
+            .scan_automatic_for_media(&root, &cancel, true, &watch, media)
+            .unwrap();
+        assert!(work.root_stable && !work.interrupted);
+        assert_eq!(
+            summary.total_bytes,
+            FILES * 7 + fs::metadata(&marker).unwrap().len()
+        );
     }
     #[test]
     fn literal_ntfs_names_have_exact_folder_sizes_and_watch_identities() {

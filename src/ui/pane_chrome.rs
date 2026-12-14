@@ -4,6 +4,7 @@
 //! Difference (HANDOFF): tabs do not keep separate histories (one history per pane). Path segments inside archives have no ⌄ subfolder button.
 //! The "tree" button toggles the Rust folder tree area instead of the C# per-pane folder tree window (the folder tree window is on hold).
 use super::*;
+use ndr::folder_cache::ScanWork;
 #[cfg(test)]
 use std::fs;
 
@@ -3385,9 +3386,11 @@ pub(super) fn expensive_folder_retry(
     complete: bool,
     stable: bool,
     elapsed: Duration,
-    visited: u64,
+    work: ScanWork,
 ) -> bool {
-    (!complete || !stable) && (visited >= 16_384 || elapsed >= Duration::from_millis(500))
+    work.interrupted
+        || ((!complete || !stable)
+            && (work.visited >= 16_384 || elapsed >= Duration::from_millis(500)))
 }
 
 pub(super) fn automatic_folder_result_deadline(
@@ -3397,7 +3400,7 @@ pub(super) fn automatic_folder_result_deadline(
     complete: bool,
     stable: bool,
     elapsed: Duration,
-    visited: u64,
+    work: ScanWork,
 ) -> Instant {
     let interval = if !complete {
         media.verify_interval()
@@ -3406,7 +3409,7 @@ pub(super) fn automatic_folder_result_deadline(
     } else {
         media.check_interval()
     };
-    if expensive_folder_retry(complete, stable, elapsed, visited) {
+    if expensive_folder_retry(complete, stable, elapsed, work) {
         let quiet = elapsed.saturating_mul(4).min(Duration::from_secs(120));
         // Do not align this retry to a common tick: the first tick could
         // be only 150ms away, defeating the minimum recovery period.
@@ -3430,6 +3433,10 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
     use native::FolderSizeMedia::{External, Fast};
     let epoch = Instant::now();
     let now = epoch + Duration::from_millis(14_800);
+    let work = |visited| ScanWork {
+        visited,
+        ..Default::default()
+    };
     for (complete, stable) in [(true, true), (true, false), (false, true), (false, false)] {
         let original = if !complete {
             Fast.verify_interval()
@@ -3446,7 +3453,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
                 complete,
                 stable,
                 Duration::from_millis(10),
-                128
+                work(128)
             ),
             coalesced_folder_deadline(epoch, now, original)
         );
@@ -3459,7 +3466,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             true,
             false,
             Duration::from_millis(20),
-            16_384
+            work(16_384)
         ),
         now + Duration::from_secs(15)
     );
@@ -3471,7 +3478,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             false,
             false,
             Duration::from_secs(9),
-            100
+            work(100)
         ),
         now + Duration::from_secs(36)
     );
@@ -3483,7 +3490,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             true,
             false,
             Duration::from_secs(1),
-            1
+            work(1)
         ),
         now + Duration::from_secs(30)
     );
@@ -3495,7 +3502,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             true,
             false,
             Duration::from_secs(900),
-            1
+            work(1)
         ),
         now + Duration::from_secs(120)
     );
@@ -3507,9 +3514,25 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             true,
             true,
             Duration::from_secs(900),
-            u64::MAX
+            work(u64::MAX)
         ),
         coalesced_folder_deadline(epoch, now, Fast.check_interval())
+    );
+    assert_eq!(
+        automatic_folder_result_deadline(
+            epoch,
+            now,
+            Fast,
+            false,
+            false,
+            Duration::from_millis(15),
+            ScanWork {
+                visited: 4096,
+                interrupted: true,
+                ..Default::default()
+            }
+        ),
+        now + Duration::from_secs(15)
     );
 }
 
@@ -3595,15 +3618,7 @@ fn expensive_folder_retry_actual_scan_ab() {
             attempts += 1;
             let now = Instant::now();
             let due = if adaptive {
-                automatic_folder_result_deadline(
-                    start,
-                    now,
-                    media,
-                    true,
-                    false,
-                    elapsed,
-                    work.visited,
-                )
+                automatic_folder_result_deadline(start, now, media, true, false, elapsed, work)
             } else {
                 coalesced_folder_deadline(start, now, media.check_interval() * 2)
             };
@@ -4406,6 +4421,7 @@ fn folder_size_worker(
                             visited: 0,
                             reused: 1,
                             root_stable: true,
+                            interrupted: false,
                         },
                     )
                 } else if quick {
@@ -4425,9 +4441,17 @@ fn folder_size_worker(
                     stats.quick_completed.fetch_add(1, Ordering::Relaxed);
                     result
                 } else if let Some(watch) = &watch {
-                    let Some(result) =
+                    let Some(result) = (if job.automatic {
+                        engine.scan_automatic_for_media(
+                            &job.path,
+                            &job.cancel,
+                            force_full,
+                            watch,
+                            media,
+                        )
+                    } else {
                         engine.scan_for_media(&job.path, &job.cancel, force_full, watch, media)
-                    else {
+                    }) else {
                         continue;
                     };
                     stats.full_scans.fetch_add(1, Ordering::Relaxed);
@@ -4444,6 +4468,7 @@ fn folder_size_worker(
                         visited: summary.files + summary.folders,
                         reused: 0,
                         root_stable: true,
+                        interrupted: false,
                     };
                     (summary, work)
                 };
@@ -4484,7 +4509,7 @@ fn folder_size_worker(
                 });
                 (
                     summary.total_bytes,
-                    summary.errors.is_empty(),
+                    summary.errors.is_empty() && !work.interrupted,
                     watch,
                     stable,
                     promoted_audit.is_none(),

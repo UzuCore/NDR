@@ -9239,17 +9239,18 @@ fn expensive_folder_retry_preserves_display_and_known_mutation_bypasses_wait() {
         .send(AsyncResult::FolderSizeRow {
             pane: 0,
             path: path.clone(),
-            bytes: 128,
+            bytes: 0,
             automatic: true,
-            complete: true,
+            complete: false,
             watch: None,
             stable: false,
             scanned: true,
             work: ndr::folder_cache::ScanWork {
-                visited: 50_000,
+                visited: 4096,
+                interrupted: true,
                 ..Default::default()
             },
-            elapsed: Duration::from_secs(3),
+            elapsed: Duration::from_millis(20),
             audit_at: Instant::now(),
             media: native::FolderSizeMedia::Fast,
             cancel: token,

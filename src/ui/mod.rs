@@ -3301,15 +3301,11 @@ impl App {
                                 complete,
                                 stable,
                                 elapsed,
-                                work.visited,
+                                work,
                             );
                             self.record_folder_size_time(pane, &path, due);
-                            if pane_chrome::expensive_folder_retry(
-                                complete,
-                                stable,
-                                elapsed,
-                                work.visited,
-                            ) {
+                            if pane_chrome::expensive_folder_retry(complete, stable, elapsed, work)
+                            {
                                 self.panes[pane].folder_auto_backoff.insert(path.clone());
                             }
                             // Automatic displays are last-known-good values.

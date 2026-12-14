@@ -777,8 +777,17 @@ pub(crate) fn folder_size_summary_known_directory(
     cancel: &AtomicBool,
     verify: bool,
 ) -> Option<FolderSizeSummary> {
+    folder_size_summary_known_directory_monitored(root, cancel, verify, None)
+}
+
+pub(crate) fn folder_size_summary_known_directory_monitored(
+    root: &Path,
+    cancel: &AtomicBool,
+    verify: bool,
+    monitor: Option<&mut FolderScanMonitor<'_>>,
+) -> Option<FolderSizeSummary> {
     let mut summary = FolderSizeSummary::default();
-    scan_known_directory(root, cancel, &mut summary, verify, None)?;
+    scan_known_directory_monitored(root, cancel, &mut summary, verify, None, monitor)?;
     Some(summary)
 }
 
@@ -826,12 +835,59 @@ impl FolderScanBudget {
         self.max_folders.is_none_or(|limit| count <= limit)
     }
 }
+/// Only an automatic, notification-backed full scan may abandon work
+/// whose root proof is already invalid. No partial totals are returned.
+/// Leave small scans intact (including the bounded hard-link retry).
+pub(crate) struct FolderScanMonitor<'a> {
+    watch: &'a crate::native::FolderSizeWatch,
+    pub(crate) examined: u64,
+    pub(crate) interrupted: bool,
+    preserve_full: bool,
+}
+impl<'a> FolderScanMonitor<'a> {
+    pub(crate) fn new(watch: &'a crate::native::FolderSizeWatch) -> Self {
+        Self {
+            watch,
+            examined: 0,
+            interrupted: false,
+            preserve_full: false,
+        }
+    }
+    pub(crate) fn observe_aliases(&mut self, summary: &FolderSizeSummary) {
+        // A native stat of a stale hard-link filename can itself signal
+        // the watch. Finish reconciling the aliases in that attempt rather
+        // than refreshing only an early prefix of a large linked tree.
+        self.preserve_full |= !summary.links.is_empty() || summary.link_overflow;
+    }
+    pub(crate) fn visit(&mut self) -> bool {
+        if self.preserve_full {
+            return true;
+        }
+        self.examined += 1;
+        if self.examined >= 4096 && self.examined.is_multiple_of(512) && !self.watch.unchanged() {
+            self.interrupted = true;
+        }
+        !self.interrupted
+    }
+}
+
 fn scan_known_directory(
     root: &Path,
     cancel: &AtomicBool,
     summary: &mut FolderSizeSummary,
     verify: bool,
+    budget: Option<&mut FolderScanBudget>,
+) -> Option<()> {
+    scan_known_directory_monitored(root, cancel, summary, verify, budget, None)
+}
+
+fn scan_known_directory_monitored(
+    root: &Path,
+    cancel: &AtomicBool,
+    summary: &mut FolderSizeSummary,
+    verify: bool,
     mut budget: Option<&mut FolderScanBudget>,
+    mut monitor: Option<&mut FolderScanMonitor<'_>>,
 ) -> Option<()> {
     use std::os::windows::fs::MetadataExt;
     const REPARSE: u32 = 0x400;
@@ -854,6 +910,7 @@ fn scan_known_directory(
     while let Some(folder) = pending.pop() {
         if check_cancel(cancel).is_err()
             || !budget.as_deref_mut().is_none_or(FolderScanBudget::take)
+            || !monitor.as_deref_mut().is_none_or(FolderScanMonitor::visit)
         {
             return None;
         }
@@ -893,6 +950,7 @@ fn scan_known_directory(
             // automatic enumeration without waiting for that whole folder.
             if check_cancel(cancel).is_err()
                 || !budget.as_deref_mut().is_none_or(FolderScanBudget::take)
+                || !monitor.as_deref_mut().is_none_or(FolderScanMonitor::visit)
             {
                 return None;
             }
@@ -925,6 +983,9 @@ fn scan_known_directory(
                 pending.push(folder.join(entry.file_name()));
             } else {
                 files.add(&entry, metadata.len(), summary);
+                if let Some(monitor) = monitor.as_deref_mut() {
+                    monitor.observe_aliases(summary);
+                }
             }
         }
         // It is a stack, so push in reverse to descend in list order.
