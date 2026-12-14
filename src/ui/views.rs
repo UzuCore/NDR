@@ -57,7 +57,7 @@ impl ThumbnailKey {
     }
     pub(super) fn new(entry: &Entry, side: u32) -> Self {
         Self {
-            path: entry.path.clone(),
+            path: entry.path.to_path_buf(),
             side: side.clamp(16, 256),
             size: entry.size,
             modified: entry.modified,
@@ -403,7 +403,7 @@ impl App {
         // folder itself (PathRemoveFileSpecW of the current folder, SHGFI_SYSICONINDEX | SHGFI_ICON | SHGFI_OVERLAYINDEX), so above a drive root it is
         // that drive's icon. Archive and FTP panes (relative paths) keep the folder icon. Previously the folder icon was used everywhere.
         if entry.is_parent() {
-            let path = entry.path.clone();
+            let path = entry.path.to_path_buf();
             let local = self.panes[index].archive.is_none()
                 && self.panes[index].remote.is_none()
                 && path.is_absolute();
@@ -438,7 +438,7 @@ impl App {
             return self.path_icon(ctx, Path::new("A"), true);
         }
         let (path, directory, drive, attributes) = (
-            entry.path.clone(),
+            entry.path.to_path_buf(),
             entry.is_dir,
             entry.drive,
             entry.attributes,
@@ -788,7 +788,7 @@ impl App {
             return false;
         };
         let sftp = pane.remote.as_ref().is_some_and(|r| r.is_sftp());
-        pane.cut_marks.contains(&entry.path)
+        pane.cut_marks.contains(entry.path.as_path().as_ref())
             || entry.attributes & 2 != 0
             || (sftp && entry.name.starts_with('.'))
     }
@@ -967,7 +967,9 @@ impl App {
                             .then(|| ascii_width_table(|c| fonts.glyph_width(&font, c)));
                         let mut measure = |entry: &Entry| {
                             let label = if entry.drive {
-                                pane.drive_infos.get(&entry.path).map(|i| i.0.as_str())
+                                pane.drive_infos
+                                    .get(entry.path.as_path().as_ref())
+                                    .map(|i| i.0.as_str())
                             } else {
                                 None
                             };
@@ -1165,15 +1167,21 @@ impl App {
                             } else if icon.is_some() {
                                 icon.clone()
                             } else {
-                                let fallback =
-                                    self.any_path_icon(ui.ctx(), &entry.path, entry.is_dir);
+                                let fallback = self.any_path_icon(
+                                    ui.ctx(),
+                                    &entry.path.as_path(),
+                                    entry.is_dir,
+                                );
                                 self.row_icon_for_skin(index, row, fallback)
                             };
                             // Original DrawThumbnailItem: for a dimmed item (cut·hidden·SFTP "." name), the preview image uses alpha 0x55.
                             let ghosted = self.row_ghosted(index, row);
                             // Original DrawThumbnailItem(0x7da1c4) kind 4: instead of the name, "%s (%s:)" (volume name, drive letter), with a free-space bar below the text.
                             let drive_info = if thumbnails && entry.drive {
-                                self.panes[index].drive_infos.get(&entry.path).cloned()
+                                self.panes[index]
+                                    .drive_infos
+                                    .get(entry.path.as_path().as_ref())
+                                    .cloned()
                             } else {
                                 None
                             };

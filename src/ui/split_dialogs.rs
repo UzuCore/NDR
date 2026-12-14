@@ -913,7 +913,7 @@ impl App {
             .entries
             .get(pane.cursor)
             .filter(|e| !e.is_dir && !e.drive && !e.is_parent())
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
         else {
             return;
         };

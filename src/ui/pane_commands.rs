@@ -158,7 +158,7 @@ mod invert_marks_tests {
     fn fixture(count: usize) -> Vec<Entry> {
         (0..count)
             .map(|i| Entry {
-                path: PathBuf::new(),
+                path: (PathBuf::new()).into(),
                 name: if i == 0 { "..".into() } else { String::new() },
                 is_dir: i % 13 == 0,
                 drive: i % 97 == 3,
@@ -424,7 +424,7 @@ impl App {
         rows.sort_unstable();
         self.last_selection[self.active] = rows
             .into_iter()
-            .filter_map(|i| pane.entries.get(i).map(|e| e.path.clone()))
+            .filter_map(|i| pane.entries.get(i).map(|e| e.path.to_path_buf()))
             .collect();
     }
 
@@ -552,7 +552,7 @@ impl App {
         }
         self.panes[i].selected.clear();
         for row in rows {
-            let path = self.panes[i].entries[row].path.clone();
+            let path = self.panes[i].entries[row].path.to_path_buf();
             if let Some(token) = self.panes[i].folder_auto_pending.remove(&path) {
                 token.store(true, Ordering::Relaxed);
             }
@@ -680,7 +680,7 @@ impl App {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| processed.contains(e.path.as_path()))
+            .filter(|(_, e)| processed.contains(e.path.as_path().as_ref()))
             .map(|(row, _)| row)
             .collect();
         for row in rows {

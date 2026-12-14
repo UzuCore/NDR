@@ -356,18 +356,19 @@ impl App {
                 if encrypted_folder && !target_name.to_ascii_lowercase().ends_with(".ndr") {
                     target_name.push_str(".ndr");
                 }
-                if !app
-                    .mutation_paths_available(&[entry.path.clone(), directory.join(&target_name)])
-                {
+                if !app.mutation_paths_available(&[
+                    entry.path.to_path_buf(),
+                    directory.join(&target_name),
+                ]) {
                     return app.finish_rename(run);
                 }
                 let target = directory.join(&target_name);
-                let error = names::move_file_path(&entry.path, &target);
+                let error = names::move_file_path(&entry.path.as_path(), &target);
                 if error == 0 {
                     app.invalidate_folder_mutations(
                         &super::pane_chrome::FolderMutationScope::from_operation(
                             &Operation::Rename {
-                                source: entry.path.clone(),
+                                source: entry.path.to_path_buf(),
                                 destination: target,
                             },
                         ),
@@ -443,13 +444,13 @@ impl App {
         else {
             return;
         };
-        let Some(label) = (self.system.volume_label)(&entry.path) else {
+        let Some(label) = (self.system.volume_label)(&entry.path.as_path()) else {
             return;
         };
         let message = self
             .language_pack
             .text("RES.MSG_DRIVELABEL", "Rename Drive. Type a new drive name.");
-        let root = entry.path;
+        let root = entry.path.to_path_buf();
         self.prompt(
             "NDR",
             &message,
@@ -518,14 +519,14 @@ impl App {
             let Some(parent) = entry.path.parent() else {
                 return;
             };
-            (parent.to_path_buf(), entry.path.clone())
+            (parent.to_path_buf(), entry.path.to_path_buf())
         } else {
             (
                 run.directory.clone(),
                 if self.panes[run.pane].vault.is_some() {
                     run.directory.join(&entry.name)
                 } else {
-                    entry.path.clone()
+                    entry.path.to_path_buf()
                 },
             )
         };
@@ -634,7 +635,7 @@ impl App {
             location.prefix = format!("{}/", entry.path.to_string_lossy().replace('\\', "/"));
             self.refresh(pane);
         } else {
-            self.navigate(pane, entry.path, true);
+            self.navigate(pane, entry.path.to_path_buf(), true);
         }
     }
 
@@ -685,7 +686,7 @@ impl App {
         let path = if self.panes[pane].vault.is_some() {
             self.command_directory(pane).join(&focused.name)
         } else {
-            focused.path.clone()
+            focused.path.to_path_buf()
         };
         if let Err(error) = native::validate_shell_path(&path) {
             self.status = error;

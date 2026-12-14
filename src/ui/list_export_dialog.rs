@@ -597,7 +597,10 @@ impl App {
             .filter(|e| !e.drive && !e.is_parent())
             .map(|e| {
                 let size = if e.is_dir {
-                    pane.folder_bytes.get(&e.path).copied().unwrap_or(e.size)
+                    pane.folder_bytes
+                        .get(e.path.as_path().as_ref())
+                        .copied()
+                        .unwrap_or(e.size)
                 } else {
                     e.size
                 };

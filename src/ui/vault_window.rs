@@ -548,7 +548,7 @@ impl App {
             Ok(items) => {
                 let mut rows = vec![Entry::parent_item(parent, None)];
                 rows.extend(items.into_iter().map(|item| Entry {
-                    path: working.as_ref().unwrap_or(&current).join(&item.name),
+                    path: (working.as_ref().unwrap_or(&current).join(&item.name)).into(),
                     name: item.name.clone(),
                     is_dir: item.folder,
                     size: item.size.max(0) as u64,

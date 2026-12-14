@@ -199,7 +199,7 @@ fn cancelled_completed_search_does_not_replace_committed_pane() {
         .unwrap();
     pane.cursor = row;
     pane.selected.insert(row);
-    let paths: Vec<_> = pane.entries.iter().map(|e| e.path.clone()).collect();
+    let paths: Vec<_> = pane.entries.iter().map(|e| e.path.to_path_buf()).collect();
     let generation = pane.generation;
     let history = pane.back.clone();
     let result = pane.entries[row].clone();
@@ -223,7 +223,7 @@ fn cancelled_completed_search_does_not_replace_committed_pane() {
     assert_eq!(
         pane.entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
         paths
     );
@@ -320,7 +320,7 @@ fn delayed_search_cannot_overwrite_new_tab_or_virtual_rows() {
     let before: Vec<_> = app.panes[0]
         .entries
         .iter()
-        .map(|e| e.path.clone())
+        .map(|e| e.path.to_path_buf())
         .collect();
     app.search_done(
         old,
@@ -337,7 +337,7 @@ fn delayed_search_cannot_overwrite_new_tab_or_virtual_rows() {
         app.panes[0]
             .entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
         before
     );
@@ -364,7 +364,7 @@ fn delayed_search_cannot_overwrite_new_tab_or_virtual_rows() {
         app.panes[0]
             .entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
         before
     );
@@ -442,7 +442,7 @@ fn search_presentation_ab(count: usize, rounds: usize) {
                 if i % 3 == 0 { "txt" } else { "log" }
             );
             Entry {
-                path: left.join(format!("folder-{}", i % 2)).join(&name),
+                path: (left.join(format!("folder-{}", i % 2)).join(&name)).into(),
                 name,
                 is_dir: false,
                 size: (i % 7) as u64,
@@ -5188,7 +5188,7 @@ fn my_computer_info_bar_and_crumb_children_follow_the_original() {
     app.panes[0].path = PathBuf::from(super::remote_window::DRIVES);
     app.panes[0].entries = vec![Entry {
         name: "C:".into(),
-        path: PathBuf::from("C:\\"),
+        path: (PathBuf::from("C:\\")).into(),
         is_dir: true,
         size: 0,
         modified: None,
@@ -5337,7 +5337,7 @@ fn drive_properties_never_invoke_shell_for_previous_rows_while_loading() {
     let path = root.join("left");
     let pane = &mut app.panes[0];
     pane.entries.push(Entry {
-        path: path.clone(),
+        path: (path.clone()).into(),
         name: "X:".into(),
         is_dir: true,
         size: 0,

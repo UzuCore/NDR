@@ -3,6 +3,8 @@ use crate::compat::{self, DescriptionTransfer};
 pub(crate) use crate::operation_control::check_cancel;
 use crate::operation_diagnostic::OperationDiagnostic as Diag;
 use std::{
+    borrow::Cow,
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -12,9 +14,276 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+
+/// Exact native filesystem location. Ordinary directory siblings share
+/// the parent allocation. The native basename (including ill-formed
+/// UTF-16 on Windows) is independent of the lossy display name.
+/// Full paths are temporary, never memoized per row.
+pub struct EntryPath {
+    parent: Option<Arc<EntryParent>>,
+    native: Arc<OsStr>,
+}
+impl Clone for EntryPath {
+    fn clone(&self) -> Self {
+        Self {
+            parent: self.parent.clone(),
+            // Full-path rows (including sensitive virtual providers)
+            // preserve the historical independent clone semantics.
+            native: if self.parent.is_some() {
+                self.native.clone()
+            } else {
+                Arc::from(&*self.native)
+            },
+        }
+    }
+}
+/// The source spelling is retained for exactly the original PathBuf::push
+/// operation. Cache the actual joined parent once, including Windows'
+/// special verbatim normalization rules.
+pub struct EntryParent {
+    source: PathBuf,
+    joined: Option<PathBuf>,
+}
+impl EntryPath {
+    pub fn shared_parent(path: &Path) -> Arc<EntryParent> {
+        let joined = listing_child_path(path, OsStr::new("ndr-parent-probe"));
+        Arc::new(EntryParent {
+            source: path.to_path_buf(),
+            joined: joined.parent().map(Path::to_path_buf),
+        })
+    }
+    pub fn child(parent: &Arc<EntryParent>, name: &OsStr) -> Self {
+        // Native enumeration returns one component. A synthetic provider
+        // or unusual Windows prefix must keep the full historical join.
+        let mut components = Path::new(name).components();
+        if !matches!(components.next(),Some(std::path::Component::Normal(n)) if n==name)
+            || components.next().is_some()
+        {
+            return listing_child_path(&parent.source, name).into();
+        }
+        Self {
+            parent: Some(parent.clone()),
+            native: Arc::from(name),
+        }
+    }
+    pub fn as_path(&self) -> Cow<'_, Path> {
+        match &self.parent {
+            Some(parent) => Cow::Owned(listing_child_path(&parent.source, &self.native)),
+            None => Cow::Borrowed(Path::new(&*self.native)),
+        }
+    }
+    pub fn to_path_buf(&self) -> PathBuf {
+        self.as_path().into_owned()
+    }
+    pub fn file_name(&self) -> Option<&OsStr> {
+        match &self.parent {
+            Some(_) => Some(&self.native),
+            None => Path::new(&*self.native).file_name(),
+        }
+    }
+    pub fn parent(&self) -> Option<&Path> {
+        match &self.parent {
+            Some(p) => p.joined.as_deref(),
+            None => Path::new(&*self.native).parent(),
+        }
+    }
+    pub fn extension(&self) -> Option<&OsStr> {
+        Path::new(&*self.native).extension()
+    }
+    pub fn file_stem(&self) -> Option<&OsStr> {
+        Path::new(&*self.native).file_stem()
+    }
+    pub fn is_file(&self) -> bool {
+        self.as_path().is_file()
+    }
+    pub fn is_dir(&self) -> bool {
+        self.as_path().is_dir()
+    }
+    pub fn exists(&self) -> bool {
+        self.as_path().exists()
+    }
+    pub fn to_string_lossy(&self) -> Cow<'_, str> {
+        match self.as_path() {
+            Cow::Borrowed(p) => p.to_string_lossy(),
+            Cow::Owned(p) => Cow::Owned(p.to_string_lossy().into_owned()),
+        }
+    }
+    pub fn display(&self) -> impl std::fmt::Display + '_ {
+        self.to_string_lossy()
+    }
+    /// Equal parent pointers prove equal prefix spelling. Basenames
+    /// originate from native enumeration, so comparing native names
+    /// is equivalent to comparing the joined paths in that case.
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.parent, &other.parent)
+            && (Arc::ptr_eq(a, b) || a.source.as_os_str() == b.source.as_os_str())
+        {
+            self.native == other.native
+        } else {
+            self.as_path().as_os_str() == other.as_path().as_os_str()
+        }
+    }
+}
+impl From<PathBuf> for EntryPath {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            parent: None,
+            native: Arc::from(path.into_os_string()),
+        }
+    }
+}
+impl From<&Path> for EntryPath {
+    fn from(path: &Path) -> Self {
+        Self {
+            parent: None,
+            native: Arc::from(path.as_os_str()),
+        }
+    }
+}
+impl std::fmt::Debug for EntryPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_path().fmt(f)
+    }
+}
+impl PartialEq for EntryPath {
+    fn eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.parent, &other.parent)
+            && (Arc::ptr_eq(a, b) || a.joined == b.joined)
+        {
+            self.native == other.native
+        } else {
+            self.as_path() == other.as_path()
+        }
+    }
+}
+impl Eq for EntryPath {}
+impl PartialEq<PathBuf> for EntryPath {
+    fn eq(&self, other: &PathBuf) -> bool {
+        self.as_path().as_ref() == other.as_path()
+    }
+}
+impl PartialEq<EntryPath> for PathBuf {
+    fn eq(&self, other: &EntryPath) -> bool {
+        other == self
+    }
+}
+impl PartialEq<Path> for EntryPath {
+    fn eq(&self, other: &Path) -> bool {
+        self.as_path().as_ref() == other
+    }
+}
+impl PartialEq<&Path> for EntryPath {
+    fn eq(&self, other: &&Path) -> bool {
+        self.as_path().as_ref() == *other
+    }
+}
+impl std::hash::Hash for EntryPath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(name) = self.file_name() {
+            // Path equality for a normal final component is precisely the
+            // normalized parent and the native filename. Full and split
+            // representations must hash identically.
+            0u8.hash(state);
+            self.parent().hash(state);
+            name.hash(state);
+        } else {
+            1u8.hash(state);
+            self.as_path().as_ref().hash(state);
+        }
+    }
+}
+impl Ord for EntryPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if let (Some(a), Some(b)) = (&self.parent, &other.parent)
+            && Arc::ptr_eq(a, b)
+        {
+            return Path::new(&*self.native).cmp(Path::new(&*other.native));
+        }
+        self.as_path().cmp(&other.as_path())
+    }
+}
+impl PartialOrd for EntryPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[test]
+fn compact_native_paths_preserve_exact_join_identity_and_hash() {
+    use std::{
+        collections::{HashMap, hash_map::DefaultHasher},
+        hash::{Hash, Hasher},
+        os::windows::ffi::OsStringExt,
+    };
+    let names = [
+        std::ffi::OsString::from("file.txt"),
+        std::ffi::OsString::from("CON.txt"),
+        std::ffi::OsString::from("file. "),
+        std::ffi::OsString::from("\u{ac00}\u{1f9ea}.zip"),
+        std::ffi::OsString::from_wide(&[0x61, 0xd800, 0x2e, 0x62]),
+        std::ffi::OsString::from("A:relative"),
+        std::ffi::OsString::from(".."),
+        std::ffi::OsString::from("folder\\child"),
+    ];
+    let hash = |v: &EntryPath| {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+    for parent in [
+        r"C:\",
+        r"D:\deep\folder",
+        r"D:/deep/folder/",
+        r"D:\deep\.\folder\..",
+        r"\\?\D:\deep\folder",
+        r"\\server\share\folder",
+        r"relative\folder",
+        ".",
+        "",
+    ] {
+        let root = Path::new(parent);
+        let shared = EntryPath::shared_parent(root);
+        let separate = EntryPath::shared_parent(root);
+        for name in &names {
+            let expected = listing_child_path(root, name);
+            let split = EntryPath::child(&shared, name);
+            let full = EntryPath::from(expected.clone());
+            assert_eq!(
+                split.as_path().as_os_str(),
+                expected.as_os_str(),
+                "{parent:?} {name:?}"
+            );
+            assert_eq!(split.file_name(), expected.file_name());
+            assert_eq!(split.parent(), expected.parent());
+            assert_eq!(split.extension(), expected.extension());
+            assert_eq!(split.file_stem(), expected.file_stem());
+            assert_eq!(split, full);
+            assert_eq!(split.cmp(&full), std::cmp::Ordering::Equal);
+            assert!(split.exact_eq(&full));
+            assert_eq!(hash(&split), hash(&full));
+            assert_eq!(hash(&split), hash(&EntryPath::child(&separate, name)));
+            let mut map = HashMap::new();
+            map.insert(split.clone(), 17);
+            assert_eq!(map.get(&full), Some(&17));
+            if split.parent.is_some() {
+                assert!(Arc::ptr_eq(split.parent.as_ref().unwrap(), &shared));
+                assert!(Arc::ptr_eq(&split.native, &split.clone().native));
+            }
+        }
+    }
+    let root = EntryPath::shared_parent(Path::new(r"D:\prefix\directory"));
+    let a = EntryPath::child(&root, OsStr::new("a"));
+    let b = EntryPath::child(&root, OsStr::new("b"));
+    assert!(Arc::ptr_eq(
+        a.parent.as_ref().unwrap(),
+        b.parent.as_ref().unwrap()
+    ));
+    assert_eq!(&*a.native, OsStr::new("a"));
+    assert_eq!(&*b.native, OsStr::new("b"));
+}
 #[derive(Debug, Clone)]
 pub struct Entry {
-    pub path: PathBuf,
+    pub path: EntryPath,
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
@@ -35,7 +304,7 @@ impl Entry {
     /// file system's own ".." entry (original GetList 0x45a34c); otherwise the time given here (original GetFolderTime) and attribute 0x10.
     pub fn parent_item(path: PathBuf, modified: Option<SystemTime>) -> Self {
         Self {
-            path,
+            path: path.into(),
             name: "..".into(),
             is_dir: true,
             size: 0,
@@ -60,7 +329,7 @@ fn batch2720_listing_compaction_preserves_native_rows() {
     for i in 0..17000 {
         let name = format!("file-{i}.txt");
         entries.push(Entry {
-            path: PathBuf::from(r"D:\Case").join(&name),
+            path: (PathBuf::from(r"D:\Case").join(&name)).into(),
             name,
             is_dir: false,
             size: i,
@@ -1634,6 +1903,7 @@ pub(crate) fn visit_dir_with_metadata(
         check_cancel(cancel)?;
     }
     let exact = checked_literal_path(path)?;
+    let shared_parent = EntryPath::shared_parent(path);
     for item in fs::read_dir(&exact).map_err(|e| e.to_string())? {
         if let Some(cancel) = cancel {
             check_cancel(cancel)?;
@@ -1660,13 +1930,13 @@ pub(crate) fn visit_dir_with_metadata(
             // Obtain that filename only once, and keep its native spelling
             // for filesystem operations even when the display is lossy.
             let file_name = item.file_name();
-            let item_path = listing_child_path(path, &file_name);
+            let item_path = EntryPath::child(&shared_parent, &file_name);
             let name = file_name
                 .into_string()
                 .unwrap_or_else(|s| s.to_string_lossy().into_owned());
             visit(
                 Entry {
-                    path: item_path,
+                    path: (item_path).into(),
                     name,
                     is_dir: m.is_dir(),
                     size: if m.is_dir() { 0 } else { m.len() },

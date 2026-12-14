@@ -2685,7 +2685,7 @@ fn large_remote_find_rejects_changed_session_and_directory() {
         .map(|i| {
             let name = format!("item-{i:05}.txt");
             Entry {
-                path: PathBuf::from(&name),
+                path: (PathBuf::from(&name)).into(),
                 name,
                 is_dir: false,
                 size: 0,

@@ -82,7 +82,7 @@ fn operation_targets_never_fall_back_to_cursor_when_explicit_marks_are_stale() {
     assert_eq!(
         app.target_entries(0)
             .into_iter()
-            .map(|e| e.path)
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
         expected
     );
@@ -93,7 +93,7 @@ fn operation_targets_never_fall_back_to_cursor_when_explicit_marks_are_stale() {
     assert_eq!(
         app.displayed_target_entries(0)
             .into_iter()
-            .map(|e| e.path)
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
         expected
     );

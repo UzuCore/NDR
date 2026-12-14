@@ -259,7 +259,7 @@ impl App {
                             && e.attributes & 0x400 == 0
                             && e.path.parent() == Some(root.as_path())
                     })
-                    .map(|e| e.path.clone());
+                    .map(|e| e.path.to_path_buf());
                 if let Some(child) = child {
                     self.navigate(0, child, true);
                 } else {

@@ -1,6 +1,7 @@
 //! C# Details list (ConfigureGrid columns, FileNameDisplayConverter, ExtensionColorConverter, group headers).
 //! Column texts are built once when the list is received or rearranged, like C# (date ages use the value at that time).
 use super::*;
+use std::borrow::Borrow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DetailColumn {
@@ -92,6 +93,7 @@ pub(super) struct PaneView {
     // Repeated extension, kind, size, date and attribute texts share
     // immutable allocations. Vault rows deliberately use unique allocations.
     pub cells: super::cell_rows::CellRows,
+    projected: Option<Arc<ProjectedCells>>,
     pub colors: SharedRows<Option<(u8, u8, u8)>>,
     pub rows: DetailRows,
     pub(super) grouping: Option<(String, String, bool)>,
@@ -99,6 +101,42 @@ pub(super) struct PaneView {
 }
 
 impl PaneView {
+    pub(super) fn is_projected(&self) -> bool {
+        self.projected.is_some()
+    }
+    pub(super) fn display_row<'a>(&'a self, row: usize, entry: &Entry) -> DisplayRow<'a> {
+        if let Some(projected) = &self.projected {
+            DisplayRow::Owned(projected.visible(row, entry))
+        } else {
+            DisplayRow::Borrowed(self.cells.row(row))
+        }
+    }
+    /// Exact field widths use bounded transient blocks of the original
+    /// formatter. They never install a million formatted rows.
+    pub(super) fn measurement_block(
+        &self,
+        entries: &[impl Borrow<Entry>],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<PaneView> {
+        let projected = self.projected.as_ref()?;
+        let mut plan = projected.plan.clone();
+        plan.group_mode = "None".into();
+        build_view_at(
+            &plan,
+            entries,
+            &projected.descriptions,
+            &HashMap::new(),
+            None,
+            None,
+            true,
+            true,
+            PaneView::default(),
+            cancel,
+            projected.now,
+            false,
+            Some(&projected.extensions),
+        )
+    }
     pub(super) fn replace_drive_suffix(
         &mut self,
         old: usize,
@@ -107,6 +145,8 @@ impl PaneView {
     ) -> bool {
         let count = tail.cells.len();
         if self.sensitive
+            || self.is_projected()
+            || tail.is_projected()
             || tail.sensitive
             || self.cells.len() != old
             || self.colors.len() != old
@@ -134,6 +174,7 @@ impl PaneView {
         assert!(!self.sensitive, "Vault cells cannot be shared");
         Self {
             cells: self.cells.clone(),
+            projected: self.projected.clone(),
             colors: self.colors.clone(),
             rows: self.rows.clone(),
             grouping: self.grouping.clone(),
@@ -147,6 +188,407 @@ impl PaneView {
             return;
         }
         self.cells.wipe_sensitive();
+    }
+}
+
+pub(super) enum DisplayRow<'a> {
+    Borrowed(super::cell_rows::CellRowRef<'a>),
+    Owned(super::cell_rows::CellRow),
+}
+impl DisplayRow<'_> {
+    pub(super) fn refs(&self) -> super::cell_rows::CellRowRef<'_> {
+        match self {
+            Self::Borrowed(row) => *row,
+            Self::Owned(row) => std::array::from_fn(|i| &row[i]),
+        }
+    }
+}
+
+type ExtDisplay = (Arc<str>, Arc<str>, (u8, u8, u8));
+struct VisibleCell {
+    name: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    attributes: u32,
+    dir: bool,
+    cells: super::cell_rows::CellRow,
+}
+/// Only ordinary large listings use this immutable presentation plan.
+/// No filesystem or shell-type query can occur from a projected paint.
+/// Visible formatted rows are a small, exact, bounded cache.
+struct ProjectedCells {
+    plan: ViewPlan,
+    now: std::time::SystemTime,
+    descriptions: HashMap<String, String>,
+    extensions: HashMap<String, ExtDisplay>,
+    empty: Arc<str>,
+    folder_kind: Arc<str>,
+    dir_size: Arc<str>,
+    visible: Mutex<HashMap<usize, VisibleCell>>,
+}
+
+#[cfg(test)]
+mod projected_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+    fn plan() -> ViewPlan {
+        ViewPlan {
+            attach: false,
+            case: 0,
+            date_format: "yyyy-MM-dd".into(),
+            time_format: "HH:mm:ss".into(),
+            use_age: true,
+            age_labels: ["Today".into(), "Yesterday".into(), "%d days ago".into()],
+            unit: "Auto".into(),
+            thousands: true,
+            folder_size_text: "[Folder]".into(),
+            vault_type: "Vault".into(),
+            folder_type: "Folder".into(),
+            group_mode: "Extension".into(),
+            category_mode: "Auto".into(),
+            show_group_name: true,
+            show_file_type: true,
+            folder: (11, 22, 33),
+            drive: (44, 55, 66),
+            fore: (77, 88, 99),
+            extension_colors: None,
+            group_labels: Arc::new(HashMap::new()),
+        }
+    }
+    fn rows(count: usize) -> Vec<Entry> {
+        let parent = ndr::fsops::EntryPath::shared_parent(Path::new(
+            r"D:\owned-qa\deep\directory\shared\parent\with-a-long-native-path\files",
+        ));
+        (0..count)
+            .map(|i| {
+                let name = format!(
+                    "File-{i:07}-\u{ac00}.{}",
+                    ["TXT", "txt", "zip", "png", "log"][i % 5]
+                );
+                Entry {
+                    path: ndr::fsops::EntryPath::child(&parent, std::ffi::OsStr::new(&name)),
+                    name,
+                    size: (i as u64).saturating_mul(103579) % 9123456789,
+                    is_dir: i % 91 == 0,
+                    modified: if i % 31 == 0 {
+                        None
+                    } else {
+                        Some(UNIX_EPOCH + Duration::from_secs(1700000000 + (i * 3701) as u64))
+                    },
+                    attributes: [0, 1, 2, 4, 32, 16, 0x27][i % 7],
+                    hidden: false,
+                    drive: false,
+                }
+            })
+            .collect()
+    }
+    #[test]
+    fn projected_cells_match_eager_text_color_group_and_bounded_field_blocks() {
+        let rows = rows(PROJECTED_ROWS + 13);
+        let now = UNIX_EPOCH + Duration::from_secs(1800000000);
+        let desc = HashMap::from([(rows[83].name.to_lowercase(), "Special description".into())]);
+        let mut p = plan();
+        let cancel = AtomicBool::new(false);
+        for case in [0, 1, 2, 3] {
+            p.case = case;
+            p.attach = case % 2 != 0;
+            let build = |virtualized| {
+                build_view_at(
+                    &p,
+                    &rows,
+                    &desc,
+                    &HashMap::new(),
+                    None,
+                    None,
+                    true,
+                    true,
+                    PaneView::default(),
+                    Some(&cancel),
+                    now,
+                    virtualized,
+                    None,
+                )
+                .unwrap()
+            };
+            let eager = build(false);
+            let projected = build(true);
+            assert!(projected.is_projected());
+            assert_eq!(projected.cells.len(), rows.len());
+            assert_eq!(projected.cells.capacity(), 0);
+            assert_eq!(projected.colors, eager.colors);
+            assert_eq!(projected.rows.len(), eager.rows.len());
+            assert!((0..projected.rows.len()).all(|i| projected.rows.get(i) == eager.rows.get(i)));
+            for i in (0..rows.len()).step_by(97).chain([83, rows.len() - 1]) {
+                assert_eq!(
+                    projected.display_row(i, &rows[i]).refs(),
+                    eager.cells.row(i)
+                );
+            }
+            let block = projected
+                .measurement_block(&rows[8191..8207], Some(&cancel))
+                .unwrap();
+            assert!(!block.is_projected());
+            for i in 0..16 {
+                assert_eq!(block.cells.row(i), eager.cells.row(8191 + i));
+            }
+            assert!(
+                projected
+                    .projected
+                    .as_ref()
+                    .unwrap()
+                    .visible
+                    .lock()
+                    .unwrap()
+                    .len()
+                    <= PROJECTED_VISIBLE_LIMIT
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "separate-process million-row memory comparison of eager/projected display"]
+    fn projected_memory_actual_ab() {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            Threading::GetCurrentProcess,
+        };
+        fn mem() -> (usize, usize, usize) {
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            m.cb = std::mem::size_of_val(&m) as u32;
+            assert_ne!(
+                unsafe {
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        m.cb,
+                    )
+                },
+                0
+            );
+            (m.PrivateUsage, m.WorkingSetSize, m.PeakPagefileUsage)
+        }
+        let count = 1_000_000;
+        let rows = rows(count);
+        let mode = std::env::var("NDR_QA_PROJECTED_MODE").unwrap_or_else(|_| "new".into());
+        let before = mem();
+        let p = plan();
+        let now = UNIX_EPOCH + Duration::from_secs(1800000000);
+        let t = Instant::now();
+        let view = build_view_at(
+            &p,
+            &rows,
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            None,
+            true,
+            true,
+            PaneView::default(),
+            None,
+            now,
+            mode == "new",
+            None,
+        )
+        .unwrap();
+        let build_ms = t.elapsed().as_secs_f64() * 1000.;
+        assert_eq!(view.is_projected(), mode == "new");
+        for i in [0, 1, 33333, 500000, count - 1] {
+            assert_eq!(
+                view.display_row(i, &rows[i]).refs()[0].as_ref(),
+                &rows[i].name[..rows[i].name.len()
+                    - if rows[i].is_dir {
+                        0
+                    } else {
+                        ndr::parity::list_extension(&rows[i].name).len()
+                    }]
+            );
+        }
+        let after = mem();
+        eprintln!(
+            "PROJECTED_MEMORY mode={mode} rows={count} build_ms={build_ms:.3} before_private={} after_private={} before_ws={} after_ws={} peak_private={}",
+            before.0, after.0, before.1, after.1, after.2
+        );
+    }
+}
+const PROJECTED_ROWS: usize = 100_001;
+const PROJECTED_VISIBLE_LIMIT: usize = 512;
+impl ProjectedCells {
+    fn build(
+        plan: &ViewPlan,
+        entries: &[impl Borrow<Entry>],
+        descriptions: &HashMap<String, String>,
+        now: std::time::SystemTime,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<(Self, Vec<Option<(u8, u8, u8)>>)> {
+        // Special container/drive views retain the old exact builder.
+        // Shell type strings must be available before the UI can paint.
+        if entries.len() < PROJECTED_ROWS || descriptions.len() > 1024 {
+            return None;
+        }
+        let mut extensions = HashMap::new();
+        let mut colors = Vec::with_capacity(entries.len());
+        let basic = |key: &str| match key {
+            "NXFOLDER" => plan.folder,
+            "NXDRIVE" => plan.drive,
+            _ => plan.fore,
+        };
+        let mut last: Option<(&str, (u8, u8, u8))> = None;
+        for (i, entry) in entries.iter().enumerate() {
+            if i % 128 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            let e = entry.borrow();
+            if e.drive
+                || e.is_dir
+                    && e.path
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("ndr"))
+            {
+                return None;
+            }
+            let color = if e.is_dir {
+                plan.folder
+            } else {
+                let ext = ndr::parity::list_extension(&e.name);
+                if let Some((_, color)) = last.filter(|(key, _)| *key == ext) {
+                    color
+                } else {
+                    let color = if let Some((_, _, color)) = extensions.get(ext) {
+                        *color
+                    } else {
+                        if extensions.len() >= 4096 {
+                            return None;
+                        }
+                        let color = ndr::listing::original_item_color(
+                            e,
+                            plan.extension_colors.as_deref(),
+                            basic,
+                        );
+                        let extension =
+                            Arc::from(character_case(ext.trim_start_matches('.'), plan.case));
+                        let kind =
+                            Arc::from(native::shell_type_name(lower_text(ext).as_ref(), false));
+                        extensions.insert(ext.to_owned(), (extension, kind, color));
+                        color
+                    };
+                    last = Some((ext, color));
+                    color
+                }
+            };
+            colors.push(Some(color));
+        }
+        Some((
+            Self {
+                plan: plan.clone(),
+                now,
+                descriptions: descriptions.clone(),
+                extensions,
+                empty: Arc::from(""),
+                folder_kind: Arc::from(plan.folder_type.as_str()),
+                dir_size: Arc::from(plan.folder_size_text.as_str()),
+                visible: Mutex::new(HashMap::new()),
+            },
+            colors,
+        ))
+    }
+    fn format(&self, entry: &Entry) -> super::cell_rows::CellRow {
+        let p = &self.plan;
+        let extension = if entry.is_dir {
+            ""
+        } else {
+            ndr::parity::list_extension(&entry.name)
+        };
+        let stem = if p.attach {
+            entry.name.as_str()
+        } else {
+            &entry.name[..entry.name.len() - extension.len()]
+        };
+        let (ext, kind) = if entry.is_dir {
+            (
+                self.empty.clone(),
+                if entry.is_parent() {
+                    self.empty.clone()
+                } else {
+                    self.folder_kind.clone()
+                },
+            )
+        } else if let Some((ext, kind, _)) = self.extensions.get(extension) {
+            (ext.clone(), kind.clone())
+        } else {
+            // Only an in-memory edit between list rebuilds can introduce
+            // an extension absent from this immutable projection.
+            (
+                Arc::from(character_case(extension.trim_start_matches('.'), p.case)),
+                self.empty.clone(),
+            )
+        };
+        let description = self
+            .descriptions
+            .get(lower_text(&entry.name).as_ref())
+            .filter(|s| !s.is_empty())
+            .map(|s| Arc::from(s.as_str()))
+            .unwrap_or_else(|| {
+                if p.show_file_type {
+                    kind.clone()
+                } else {
+                    self.empty.clone()
+                }
+            });
+        let size = if entry.is_dir {
+            self.dir_size.clone()
+        } else {
+            Arc::from(ndr::parity::size_to_str(entry.size, &p.unit, p.thousands))
+        };
+        let date = Arc::from(ndr::listing::list_date_text(
+            entry.modified,
+            &p.date_format,
+            &p.time_format,
+            p.use_age.then(|| {
+                [
+                    p.age_labels[0].as_str(),
+                    p.age_labels[1].as_str(),
+                    p.age_labels[2].as_str(),
+                ]
+            }),
+            self.now,
+        ));
+        [
+            Arc::from(character_case(stem, p.case)),
+            ext,
+            kind,
+            size,
+            date,
+            Arc::from(ndr::listing::attr_string(entry.attributes)),
+            description,
+        ]
+    }
+    fn visible(&self, row: usize, entry: &Entry) -> super::cell_rows::CellRow {
+        let mut cache = self.visible.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache.get(&row)
+            && c.name == entry.name
+            && c.size == entry.size
+            && c.modified == entry.modified
+            && c.attributes == entry.attributes
+            && c.dir == entry.is_dir
+        {
+            return c.cells.clone();
+        }
+        let cells = self.format(entry);
+        if cache.len() >= PROJECTED_VISIBLE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(
+            row,
+            VisibleCell {
+                name: entry.name.clone(),
+                size: entry.size,
+                modified: entry.modified,
+                attributes: entry.attributes,
+                dir: entry.is_dir,
+                cells: cells.clone(),
+            },
+        );
+        cells
     }
 }
 
@@ -822,7 +1264,7 @@ impl ViewPlan {
     // builder, including the parent row and exact localized captions.
     pub(super) fn build_group_rows(
         &self,
-        entries: &[Entry],
+        entries: &[impl Borrow<Entry>],
         mut rows: DetailRows,
         cancel: Option<&AtomicBool>,
     ) -> Option<DetailRows> {
@@ -833,6 +1275,7 @@ impl ViewPlan {
         }
         let mut keys = ndr::listing::GroupKeyStream::new(&self.group_mode, &self.category_mode);
         for (row, entry) in entries.iter().enumerate() {
+            let entry = entry.borrow();
             if row % 128 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return None;
             }
@@ -881,7 +1324,37 @@ fn batch3581_lowercase_borrows_only_safe_strings() {
 
 pub(super) fn build_view(
     plan: &ViewPlan,
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry>],
+    descriptions: &HashMap<String, String>,
+    drive_infos: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
+    sftp_modes: Option<(String, Arc<super::ftp_pane::RemoteMetadata<u32>>)>,
+    ftp_permissions: Option<(String, Arc<super::ftp_pane::RemoteMetadata<Arc<str>>>)>,
+    local: bool,
+    detect_vault: bool,
+    view: PaneView,
+    cancel: Option<&AtomicBool>,
+) -> Option<PaneView> {
+    build_view_at(
+        plan,
+        entries,
+        descriptions,
+        drive_infos,
+        sftp_modes,
+        ftp_permissions,
+        local,
+        detect_vault,
+        view,
+        cancel,
+        std::time::SystemTime::now(),
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_view_at(
+    plan: &ViewPlan,
+    entries: &[impl Borrow<Entry>],
     descriptions: &HashMap<String, String>,
     drive_infos: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
     sftp_modes: Option<(String, Arc<super::ftp_pane::RemoteMetadata<u32>>)>,
@@ -890,6 +1363,9 @@ pub(super) fn build_view(
     detect_vault: bool,
     mut view: PaneView,
     cancel: Option<&AtomicBool>,
+    now: std::time::SystemTime,
+    allow_projected: bool,
+    projected_extensions: Option<&HashMap<String, ExtDisplay>>,
 ) -> Option<PaneView> {
     let ViewPlan {
         attach,
@@ -930,6 +1406,29 @@ pub(super) fn build_view(
     let sensitive = local && !detect_vault;
     view.wipe_sensitive_cells();
     view.sensitive = sensitive;
+    view.projected = None;
+    if allow_projected
+        && local
+        && detect_vault
+        && sftp_modes.is_none()
+        && ftp_permissions.is_none()
+        && let Some((projected, colors)) =
+            ProjectedCells::build(plan, entries, descriptions, now, cancel)
+    {
+        view.cells.set_virtual(entries.len());
+        view.colors = SharedRows(Arc::new(colors));
+        view.rows = plan.build_group_rows(entries, view.rows, cancel)?;
+        view.grouping = Some((
+            plan.group_mode.clone(),
+            plan.category_mode.clone(),
+            plan.show_group_name,
+        ));
+        view.projected = Some(Arc::new(projected));
+        return Some(view);
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
     let cell = |mut text: String| -> Arc<str> {
         let value = Arc::from(text.as_str());
         if sensitive {
@@ -965,7 +1464,6 @@ pub(super) fn build_view(
         plan.category_mode.clone(),
         plan.show_group_name,
     ));
-    let now = std::time::SystemTime::now();
     let mut date_texts = CellCache::<_, Arc<str>>::default();
     let mut size_texts = CellCache::<_, Arc<str>>::default();
     let mut last_size = None;
@@ -984,7 +1482,6 @@ pub(super) fn build_view(
     );
     // One bounded lookup per exact extension, with a consecutive-hit
     // shortcut for sorted/grouped directories.
-    type ExtDisplay = (Arc<str>, Arc<str>, (u8, u8, u8));
     let mut extension_cells = HashMap::<&str, ExtDisplay>::new();
     let mut last_extension: Option<(&str, ExtDisplay)> = None;
     let mut description_cells = HashMap::<&str, Arc<str>>::new();
@@ -1005,13 +1502,14 @@ pub(super) fn build_view(
     let mut cells = view.cells.writer();
     let colors = &mut *view.colors;
     for (row, entry) in entries.iter().enumerate() {
+        let entry = entry.borrow();
         if row % 128 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
         }
         if entry.drive {
             // Original DrawListItem kind 4: the drive name (item+8) after "%s:". Other cells (extension, size, date, attributes, description) are not drawn.
             let label = drive_infos
-                .get(&entry.path)
+                .get(entry.path.as_path().as_ref())
                 .map(|(name, _, _)| name.as_str())
                 .unwrap_or("");
             let name = if label.is_empty() {
@@ -1058,6 +1556,9 @@ pub(super) fn build_view(
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("ndr"))
             && entry.path.is_file();
         let ext_display = || {
+            if let Some(value) = projected_extensions.and_then(|m| m.get(extension)) {
+                return value.clone();
+            }
             let ext = case_cell(extension.trim_start_matches('.'));
             let kind = if !local {
                 owned(&empty)

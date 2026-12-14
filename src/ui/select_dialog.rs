@@ -51,7 +51,7 @@ fn selection_fixture(count: usize) -> Vec<Entry> {
         .map(|i| {
             let name = format!("file{i:06}.{}", if i % 2 == 0 { "txt" } else { "log" });
             Entry {
-                path: PathBuf::from(&name),
+                path: (PathBuf::from(&name)).into(),
                 name,
                 is_dir: i % 17 == 0,
                 drive: i % 29 == 0,

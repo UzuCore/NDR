@@ -970,7 +970,7 @@ impl App {
             return ListMenu::None;
         };
         if pane.selected.is_empty() && focused.drive {
-            return ListMenu::Shell(vec![focused.path.clone()]);
+            return ListMenu::Shell(vec![focused.path.to_path_buf()]);
         }
         if self.settings.flag("UseExplorerMenu", false) {
             let targets = pane.targets();
@@ -1000,7 +1000,7 @@ impl App {
         let drive_cursor = pane.selected.is_empty() && focused.drive;
         if !self.settings.flag("UseExplorerMenu", false) || drive_cursor {
             if drive_cursor {
-                return ListMenu::Shell(vec![focused.path.clone()]);
+                return ListMenu::Shell(vec![focused.path.to_path_buf()]);
             }
             let targets = pane.targets();
             return if targets.is_empty() {
@@ -1145,12 +1145,14 @@ impl Drop for PendingSort {
     }
 }
 struct SortedSnapshot {
-    entries: Vec<Entry>,
+    // Unique ordinary snapshots can be permuted in place on publication.
+    // Shared snapshots retain the established worker-copy fallback.
+    entries: Option<Vec<Entry>>,
     view: PaneView,
     field: Option<FieldMax>,
     old_to_new: Vec<u32>,
 }
-fn sort_identity(entry: &Entry) -> (&Path, u8) {
+fn sort_identity(entry: &Entry) -> (&ndr::fsops::EntryPath, u8) {
     (
         &entry.path,
         if entry.drive {
@@ -1179,7 +1181,7 @@ impl std::hash::Hash for SortIdentity<'_> {
     }
 }
 
-fn sorted_worker_rows(
+fn sorted_worker_order(
     source: &[Entry],
     options: &ndr::listing::SortOptions,
     color: &dyn Fn(&Entry) -> u32,
@@ -1187,7 +1189,7 @@ fn sorted_worker_rows(
     category: &str,
     group_descending: bool,
     cancel: &AtomicBool,
-) -> Option<(Vec<Entry>, Vec<u32>)> {
+) -> Option<(Vec<u32>, Vec<u32>)> {
     // Duplicate path/role identities still take the historical synchronous
     // path. Retire the validation set before allocating the sorted copy.
     {
@@ -1212,16 +1214,56 @@ fn sorted_worker_rows(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let mut entries = Vec::with_capacity(source.len());
     let mut old_to_new = vec![0u32; source.len()];
-    for (i, old) in order.into_iter().enumerate() {
+    for (i, &old) in order.iter().enumerate() {
         if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
             return None;
         }
         old_to_new[old as usize] = i as u32;
+    }
+    Some((order, old_to_new))
+}
+
+#[cfg(test)]
+fn sorted_worker_rows(
+    source: &[Entry],
+    options: &ndr::listing::SortOptions,
+    color: &dyn Fn(&Entry) -> u32,
+    group_mode: &str,
+    category: &str,
+    group_descending: bool,
+    cancel: &AtomicBool,
+) -> Option<(Vec<Entry>, Vec<u32>)> {
+    let (order, inverse) = sorted_worker_order(
+        source,
+        options,
+        color,
+        group_mode,
+        category,
+        group_descending,
+        cancel,
+    )?;
+    let mut entries = Vec::with_capacity(source.len());
+    for (i, old) in order.into_iter().enumerate() {
+        if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         entries.push(source[old as usize].clone());
     }
-    Some((entries, old_to_new))
+    Some((entries, inverse))
+}
+
+/// old_to_new is a complete bijection established by the sort worker.
+/// Consume it by swapping entries and their destinations together.
+fn apply_sorted_permutation(rows: &mut [Entry], mut old_to_new: Vec<u32>) {
+    debug_assert_eq!(rows.len(), old_to_new.len());
+    for i in 0..rows.len() {
+        while old_to_new[i] as usize != i {
+            let next = old_to_new[i] as usize;
+            rows.swap(i, next);
+            old_to_new.swap(i, next);
+        }
+    }
 }
 #[cfg(test)]
 mod borrowed_sort_tests {
@@ -1231,7 +1273,7 @@ mod borrowed_sort_tests {
             .map(|i| {
                 let name = format!("file-{:07}.{}", i, ["txt", "png", "zip", "log"][i % 4]);
                 Entry {
-                    path: PathBuf::from(r"D:\owned-qa\directory").join(&name),
+                    path: (PathBuf::from(r"D:\owned-qa\directory").join(&name)).into(),
                     name,
                     is_dir: i % 101 == 0,
                     size: ((i * 7919) % 8192) as u64,
@@ -1266,6 +1308,46 @@ mod borrowed_sort_tests {
         drop(positions);
         (entries, inverse)
     }
+    #[test]
+    fn inplace_sort_keeps_owned_payloads_and_exact_selected_destinations() {
+        for mode in [
+            "Name",
+            "Size",
+            "Extension",
+            "Modified",
+            "Attributes",
+            "None",
+        ] {
+            let mut source = rows(20000);
+            let mut opts = options();
+            opts.file_mode = mode.into();
+            let expected = previous(&source, &opts);
+            let cancel = AtomicBool::new(false);
+            let (_, mapping) = sorted_worker_order(
+                &source,
+                &opts,
+                &|_| u32::MAX,
+                "None",
+                "Auto",
+                false,
+                &cancel,
+            )
+            .unwrap();
+            let original_names: Vec<_> = source.iter().map(|e| e.name.as_ptr()).collect();
+            let original_vector = source.as_ptr();
+            let original_order = mapping.clone();
+            apply_sorted_permutation(&mut source, mapping);
+            assert_eq!(source.as_ptr(), original_vector);
+            for (i, &dest) in original_order.iter().enumerate() {
+                let row = &source[dest as usize];
+                assert_eq!(row.name.as_ptr(), original_names[i]);
+                assert_eq!(row.path, expected.0[dest as usize].path);
+                assert_eq!(row.size, expected.0[dest as usize].size);
+            }
+            assert_eq!(original_order, expected.1);
+        }
+    }
+
     #[test]
     fn borrowed_worker_order_matches_exact_identity_mapping_and_refuses_duplicates() {
         let mut rows = rows(20_000);
@@ -1399,6 +1481,7 @@ impl LocalListingPlan {
         descriptions: &HashMap<String, String>,
         drives: &HashMap<PathBuf, (String, u32, Option<(u64, u64)>)>,
         cancel: &AtomicBool,
+        copy_rows: bool,
     ) -> Option<SortedSnapshot> {
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -1412,7 +1495,7 @@ impl LocalListingPlan {
                 )
             });
         let color = |entry: &Entry| palette.as_ref().map_or(u32::MAX, |p| p.key(entry));
-        let (entries, old_to_new) = sorted_worker_rows(
+        let (order, old_to_new) = sorted_worker_order(
             source,
             &self.options,
             &color,
@@ -1421,9 +1504,10 @@ impl LocalListingPlan {
             self.group_descending,
             cancel,
         )?;
+        let ordered: Vec<&Entry> = order.iter().map(|&i| &source[i as usize]).collect();
         let view = super::list_view::build_view(
             &self.view,
-            &entries,
+            &ordered,
             descriptions,
             drives,
             None,
@@ -1433,10 +1517,22 @@ impl LocalListingPlan {
             PaneView::default(),
             Some(cancel),
         )?;
-        let field = self.field.measure(&entries, &view, cancel);
+        let field = self.field.measure(&ordered, &view, cancel);
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
+        let entries = if copy_rows {
+            let mut rows = Vec::with_capacity(source.len());
+            for (i, entry) in ordered.into_iter().enumerate() {
+                if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                rows.push(entry.clone());
+            }
+            Some(rows)
+        } else {
+            None
+        };
         Some(SortedSnapshot {
             entries,
             view,
@@ -1859,7 +1955,7 @@ impl LocalListingPlan {
             let parent = entries
                 .first()
                 .filter(|e| e.is_parent())
-                .map(|e| (e.path.clone(), e.attributes, e.modified));
+                .map(|e| (e.path.to_path_buf(), e.attributes, e.modified));
             match pool.claim(
                 TwinKey {
                     revision,
@@ -1986,7 +2082,7 @@ impl App {
                 } else {
                     root.to_string_lossy().trim_end_matches('\\').to_owned()
                 },
-                path: root.clone(),
+                path: root.clone().into(),
                 is_dir: true,
                 size: 0,
                 modified: None,
@@ -2007,7 +2103,10 @@ impl App {
             // A missing drive record and a known but unnamed volume have
             // different thumbnail captions, even when the list label is empty.
             if entries.iter().all(|e| {
-                pane.drive_infos.get(&e.path).map(|i| &i.0) == infos.get(&e.path).map(|i| &i.0)
+                pane.drive_infos
+                    .get(e.path.as_path().as_ref())
+                    .map(|i| &i.0)
+                    == infos.get(e.path.as_path().as_ref()).map(|i| &i.0)
             }) {
                 self.panes[index].drive_infos = infos;
                 return true;
@@ -2032,7 +2131,7 @@ impl App {
             .entries
             .get(pane.cursor)
             .filter(|e| e.drive)
-            .map(|e| e.path.clone());
+            .map(|e| e.path.to_path_buf());
         if !pane.view.replace_drive_suffix(old, prefix, tail) {
             return false;
         }
@@ -2371,7 +2470,7 @@ impl App {
                     .into_iter()
                     .map(|root| Entry {
                         name: root.to_string_lossy().into_owned(),
-                        path: root,
+                        path: (root).into(),
                         is_dir: true,
                         size: 0,
                         modified: None,
@@ -2413,7 +2512,7 @@ impl App {
                         // The drive item name is "%s:" (letter + ':'), like the original DrawListItem.
                         entries.extend(appended.iter().map(|root| Entry {
                             name: root.to_string_lossy().trim_end_matches('\\').to_owned(),
-                            path: root.clone(),
+                            path: (root.clone()).into(),
                             is_dir: true,
                             size: 0,
                             modified: None,
@@ -2984,7 +3083,7 @@ impl App {
         if self.panes[i].remote.is_none()
             && self.panes[i].archive.is_none()
             && !entry.is_dir
-            && fsops::delete_requires_literal_path(&entry.path)
+            && fsops::delete_requires_literal_path(&entry.path.as_path())
         {
             // External file associations and archive/audio adapters do
             // not all guarantee literal NTFS access. Do not open a
@@ -2998,7 +3097,7 @@ impl App {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ndr"))
             && entry.path.is_file()
         {
-            self.open_vault(entry.path, false);
+            self.open_vault(entry.path.to_path_buf(), false);
             return;
         }
         // Original ".." item: go to the parent location (local/archive/FTP).
@@ -3017,7 +3116,7 @@ impl App {
                 location.prefix = format!("{}/", entry.path.to_string_lossy().replace('\\', "/"));
                 self.refresh(i);
             } else {
-                self.navigate(i, entry.path, true);
+                self.navigate(i, entry.path.to_path_buf(), true);
             }
             return;
         }
@@ -3031,33 +3130,33 @@ impl App {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ndr"))
         {
-            self.open_vault(entry.path, false);
+            self.open_vault(entry.path.to_path_buf(), false);
             return;
         }
         // C# OpenItemAsync: IsArchive (format table) → open the first volume with GetArchiveFirstVolumePath.
         // Unsupported formats are reported without launching another app.
-        if ndr::archive::archive_format(&entry.path).is_some()
-            && !ndr::archive::bundled_can_browse(&entry.path)
+        if ndr::archive::archive_format(&entry.path.as_path()).is_some()
+            && !ndr::archive::bundled_can_browse(&entry.path.as_path())
         {
-            self.warn_unsupported_archive(ndr::archive::first_volume_path(&entry.path));
-        } else if ndr::archive::archive_format(&entry.path).is_some() {
+            self.warn_unsupported_archive(ndr::archive::first_volume_path(&entry.path.as_path()));
+        } else if ndr::archive::archive_format(&entry.path.as_path()).is_some() {
             self.panes[i].archive = Some(ArchiveLocation {
-                file: ndr::archive::first_volume_path(&entry.path),
+                file: ndr::archive::first_volume_path(&entry.path.as_path()),
                 prefix: String::new(),
                 password: String::new(),
             });
             self.refresh(i);
         } else if self.settings.flag("PlayWaveInProgram", true)
-            && ndr::audio_preview::supports(&entry.path)
+            && ndr::audio_preview::supports(&entry.path.as_path())
         {
             // Preserve the existing user's playback preference for all
             // supported audio extensions; the preview owns its device.
-            self.start_audio_preview(entry.path);
+            self.start_audio_preview(entry.path.to_path_buf());
         } else if let Some(folder) = entry
             .path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-            .then(|| (self.system.shortcut_target)(&entry.path))
+            .then(|| (self.system.shortcut_target)(&entry.path.as_path()))
             .flatten()
             .filter(|(_, folder)| *folder)
             .map(|(target, _)| target)
@@ -3071,7 +3170,7 @@ impl App {
             let mut rows = self.settings.strings("ExecutableHistory");
             ndr::command_line::remember_opened_executable(&mut rows, &entry.path.to_string_lossy());
             self.settings.set_strings("ExecutableHistory", rows);
-            if let Err(e) = native::open_default_file(&entry.path) {
+            if let Err(e) = native::open_default_file(&entry.path.as_path()) {
                 self.status = e;
             }
         }
@@ -3294,7 +3393,11 @@ impl App {
                 1
             }
         };
-        let identity = |row: usize| pane.entries.get(row).map(|e| (e.path.clone(), role(e)));
+        let identity = |row: usize| {
+            pane.entries
+                .get(row)
+                .map(|e| (e.path.to_path_buf(), role(e)))
+        };
         let cursor = identity(pane.cursor);
         let anchor = identity(pane.anchor);
         let shift_anchor = pane.shift_anchor.and_then(identity);
@@ -3319,7 +3422,7 @@ impl App {
         if !all_items && !all_files {
             marked.reserve(pane.selected.len());
             for entry in pane.selected.iter().filter_map(|i| pane.entries.get(i)) {
-                *marked.entry(entry.path.clone()).or_default() |= role(entry);
+                *marked.entry(entry.path.to_path_buf()).or_default() |= role(entry);
             }
         }
         // Keep the Entry allocation and preserve parent/drive ordering,
@@ -3349,7 +3452,7 @@ impl App {
                 .enumerate()
                 .filter(|(_, e)| {
                     marked
-                        .get(&e.path)
+                        .get(e.path.as_path().as_ref())
                         .is_some_and(|roles| roles & role(e) != 0)
                 })
                 .map(|(i, _)| i)
@@ -3410,6 +3513,9 @@ impl App {
         )
     }
     fn start_large_sort(&mut self, index: usize) -> bool {
+        self.start_large_sort_with_copy(index, false)
+    }
+    fn start_large_sort_with_copy(&mut self, index: usize, force_copy: bool) -> bool {
         self.cancel_large_sort(index);
         self.cancel_list_find_for(index);
         let pane = &self.panes[index];
@@ -3430,6 +3536,7 @@ impl App {
             return false;
         }
         let plan = LocalListingPlan::capture(self, index);
+        let copy_rows = force_copy || Arc::strong_count(&pane.entries.0) != 1;
         let rows = Arc::clone(&pane.entries.0);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -3448,7 +3555,8 @@ impl App {
             result: rx,
         });
         self.sort_lanes[index].submit(Box::new(move || {
-            let result = worker_plan.sort_snapshot(&rows, &descriptions, &drives, &worker_cancel);
+            let result =
+                worker_plan.sort_snapshot(&rows, &descriptions, &drives, &worker_cancel, copy_rows);
             drop(rows);
             if !worker_cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(result);
@@ -3515,6 +3623,13 @@ impl App {
                     continue;
                 }
             };
+            if result.entries.is_none() && Arc::strong_count(&self.panes[index].entries.0) != 1 {
+                // A reader acquired this snapshot while sorting. Never
+                // clone a large vector synchronously to satisfy COW.
+                self.sort_lanes[index].submit(Box::new(move || drop(result)));
+                self.start_large_sort_with_copy(index, true);
+                continue;
+            }
             self.cancel_list_find_for(index);
             let pane = &mut self.panes[index];
             let old = pane.cursor;
@@ -3525,7 +3640,12 @@ impl App {
             pane.selected = pane.selected.iter().filter_map(|i| position(i)).collect();
             pane.cursor = cursor;
             pane.range_drag = None;
-            let retired = std::mem::replace(&mut pane.entries, result.entries.into());
+            let retired = if let Some(entries) = result.entries {
+                Some(std::mem::replace(&mut pane.entries, entries.into()))
+            } else {
+                apply_sorted_permutation(&mut pane.entries, result.old_to_new);
+                None
+            };
             let retired_view = std::mem::replace(&mut pane.view, result.view);
             pane.advance_listing_revision();
             pane.local_snapshot = None;
@@ -3537,7 +3657,9 @@ impl App {
                 pane.adjust = Some((old.min(pane.entries.len() - 1), false));
                 pane.reveal = true;
             }
-            self.retire_ordinary_listing(retired.0);
+            if let Some(retired) = retired {
+                self.retire_ordinary_listing(retired.0);
+            }
             // This lane has no pending sort while committing the result.
             // Release the old presentation off the UI thread as well.
             self.sort_lanes[index].submit(Box::new(move || drop(retired_view)));
@@ -4116,7 +4238,8 @@ impl App {
                         // the exact visible item interval with run cursors
                         // instead of searching every compressed column.
                         let (item_span, visible) = rows.visible_span(range);
-                        let mut visible_cells = texts.cells.range(item_span);
+                        let mut visible_cells =
+                            (!texts.is_projected()).then(|| texts.cells.range(item_span));
                         for (_, detail_row) in visible {
                             let row = match detail_row {
                                 super::detail_rows::DetailRowRef::Header(label) => {
@@ -4153,7 +4276,13 @@ impl App {
                             };
                             let color = texts.colors[row]
                                 .map_or(default, |(r, g, b)| Color32::from_rgb(r, g, b));
-                            let cells = visible_cells.next().expect("visible item has a cell row");
+                            let display;
+                            let cells = if let Some(visible_cells) = visible_cells.as_mut() {
+                                visible_cells.next().expect("visible item has a cell row")
+                            } else {
+                                display = texts.display_row(row, entry);
+                                display.refs()
+                            };
                             let cursor_row = pane.cursor == row;
                             let bar_slot = original
                                 .filter(|_| cursor_row || selected)
@@ -4171,7 +4300,7 @@ impl App {
                                 if entry.drive {
                                     let info = pane
                                         .drive_infos
-                                        .get(&entry.path)
+                                        .get(entry.path.as_path().as_ref())
                                         .map(|(_, kind, sizes)| (*kind, *sizes));
                                     return super::list_view::drive_row(
                                         ui,
@@ -4192,7 +4321,7 @@ impl App {
                                     let Some(cell) = *cell else { continue };
                                     let folder_size = (*column == DetailColumn::Size
                                         && entry.is_dir)
-                                        .then(|| pane.folder_size_display(&entry.path))
+                                        .then(|| pane.folder_size_display(&entry.path.as_path()))
                                         .flatten();
                                     let text =
                                         folder_size.unwrap_or(cells[column.index()].as_ref());
@@ -4307,7 +4436,7 @@ impl App {
                                 egui::Sense::click_and_drag(),
                             );
                             // C# BeginFileDragTracking: dragging with the left button drags the item. The original also accepts a right-button drag and opens pmDrop on drop.
-                            let folder_path = entry.is_dir.then(|| entry.path.clone());
+                            let folder_path = entry.is_dir.then(|| entry.path.to_path_buf());
                             // Original MouseDown: the skin theme handles the moment of the press (the left 12 pixels of the row are the selection area, Shift is a range drag).
                             let in_press = skin.is_some()
                                 && original_press_input(pane, row, response.rect, ui);
@@ -4669,14 +4798,16 @@ impl App {
             .iter()
             .map(|name| pane.path.join(name))
             .collect();
-        let adding: HashMap<&Path, usize> = changed
+        let adding: HashMap<&ndr::fsops::EntryPath, usize> = changed
             .iter()
             .enumerate()
-            .map(|(i, e)| (e.path.as_path(), i))
+            .map(|(i, e)| (&e.path, i))
             .collect();
         if deleting.len() != partial.removed.len()
             || adding.len() != changed.len()
-            || deleting.iter().any(|p| adding.contains_key(p.as_path()))
+            || deleting
+                .iter()
+                .any(|p| changed.iter().any(|e| e.path == *p))
         {
             return false;
         }
@@ -4684,8 +4815,8 @@ impl App {
         let mut replaces = vec![None; changed.len()];
         let mut deleted_count = 0;
         for (row, entry) in pane.entries.iter().enumerate() {
-            let add = adding.get(entry.path.as_path()).copied();
-            let del = deleting.contains(&entry.path);
+            let add = adding.get(&entry.path).copied();
+            let del = deleting.contains(entry.path.as_path().as_ref());
             if add.is_none() && !del {
                 continue;
             }
@@ -5077,6 +5208,7 @@ impl App {
             || pane.drive_infos != listing.drive_infos
             || !pane.drive_infos.is_empty()
             || pane.entries.len() != pane.view.cells.len()
+            || pane.view.is_projected()
             || pane.entries.len() != pane.view.colors.len()
             || changed.len() != partial.view.cells.len()
             || changed.len() != partial.view.colors.len()
@@ -5138,10 +5270,10 @@ impl App {
             self.smoke_partial_lists += 1;
             return true;
         }
-        let lookup: HashMap<&Path, usize> = changed
+        let lookup: HashMap<&ndr::fsops::EntryPath, usize> = changed
             .iter()
             .enumerate()
-            .map(|(i, e)| (e.path.as_path(), i))
+            .map(|(i, e)| (&e.path, i))
             .collect();
         if lookup.len() != changed.len() {
             return false;
@@ -5150,7 +5282,7 @@ impl App {
         let mut widths = Vec::with_capacity(changed.len() * 4);
         // At most 128 names: one pass over the old list, no cloned paths.
         for (row, old) in pane.entries.iter().enumerate() {
-            let Some(&i) = lookup.get(old.path.as_path()) else {
+            let Some(&i) = lookup.get(&old.path) else {
                 continue;
             };
             let new = &changed[i];

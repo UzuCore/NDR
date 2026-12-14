@@ -384,7 +384,7 @@ pub(super) fn list_local(
             language.code.eq_ignore_ascii_case("ko"),
             now,
         ),
-        path: e.path.clone(),
+        path: e.path.to_path_buf(),
         is_dir: e.is_dir,
         is_parent: false,
         is_drive: false,

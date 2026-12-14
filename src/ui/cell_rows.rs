@@ -294,6 +294,9 @@ impl Column {
 
 #[derive(Clone, Debug)]
 enum Storage {
+    // A large ordinary listing derives its text from Entry on demand.
+    // Only the logical row count is retained here.
+    Virtual(usize),
     Dense(Vec<CellRow>),
     Columns {
         len: usize,
@@ -315,12 +318,21 @@ impl Default for CellRows {
 impl PartialEq for CellRows {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-            || (self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b))
+            || (!self.is_virtual()
+                && !other.is_virtual()
+                && self.len() == other.len()
+                && self.iter().zip(other.iter()).all(|(a, b)| a == b))
     }
 }
 impl Eq for CellRows {}
 
 impl CellRows {
+    pub(super) fn set_virtual(&mut self, count: usize) {
+        self.0 = Arc::new(Storage::Virtual(count));
+    }
+    pub(super) fn is_virtual(&self) -> bool {
+        matches!(&*self.0, Storage::Virtual(_))
+    }
     pub(super) fn reset_for_build(&mut self, count: usize, ordinary_local: bool) {
         if ordinary_local && count >= COMPRESS_ROWS {
             self.0 = Arc::new(Storage::Columns {
@@ -347,6 +359,7 @@ impl CellRows {
     }
     pub(super) fn len(&self) -> usize {
         match self.0.as_ref() {
+            Storage::Virtual(len) => *len,
             Storage::Dense(rows) => rows.len(),
             Storage::Columns { len, .. } => *len,
         }
@@ -357,6 +370,7 @@ impl CellRows {
     }
     pub(super) fn row(&self, row: usize) -> CellRowRef<'_> {
         match self.0.as_ref() {
+            Storage::Virtual(_) => unreachable!("virtual row requires source Entry"),
             Storage::Dense(rows) => std::array::from_fn(|i| &rows[row][i]),
             Storage::Columns { len, columns, .. } => {
                 assert!(row < *len);
@@ -366,6 +380,7 @@ impl CellRows {
     }
     pub(super) fn cell(&self, row: usize, column: usize) -> &Arc<str> {
         match self.0.as_ref() {
+            Storage::Virtual(_) => unreachable!("virtual cell requires source Entry"),
             Storage::Dense(rows) => &rows[row][column],
             Storage::Columns { len, columns, .. } => {
                 assert!(row < *len);
@@ -382,6 +397,7 @@ impl CellRows {
     pub(super) fn range(&self, rows: Range<usize>) -> CellRange<'_> {
         assert!(rows.end <= self.len() && rows.start <= rows.end);
         match self.0.as_ref() {
+            Storage::Virtual(_) => unreachable!("virtual range requires source Entries"),
             Storage::Dense(dense) => CellRange(CellRangeInner::Dense(dense[rows].iter())),
             Storage::Columns { columns, .. }
                 if columns.iter().all(|c| matches!(c, Column::Dense(_))) =>
@@ -438,6 +454,7 @@ impl CellRows {
     /// Do not double a large dense allocation just to append a few drives.
     pub(super) fn reserve_suffix(&mut self, additional: usize) {
         match Arc::make_mut(&mut self.0) {
+            Storage::Virtual(_) => unreachable!("cannot mutate a projected cell array"),
             Storage::Dense(rows) => rows.reserve_exact(additional),
             Storage::Columns {
                 len,
@@ -457,6 +474,7 @@ impl CellRows {
     }
     pub(super) fn insert(&mut self, at: usize, row: CellRow) {
         match Arc::make_mut(&mut self.0) {
+            Storage::Virtual(_) => unreachable!("cannot insert into a projected cell array"),
             Storage::Dense(rows) => rows.insert(at, row),
             Storage::Columns {
                 len,
@@ -473,6 +491,7 @@ impl CellRows {
     }
     pub(super) fn remove(&mut self, at: usize) {
         match Arc::make_mut(&mut self.0) {
+            Storage::Virtual(_) => unreachable!("cannot remove from a projected cell array"),
             Storage::Dense(rows) => {
                 rows.remove(at);
             }
@@ -487,6 +506,7 @@ impl CellRows {
     }
     pub(super) fn set(&mut self, row: usize, column: usize, text: Arc<str>) {
         match Arc::make_mut(&mut self.0) {
+            Storage::Virtual(_) => unreachable!("cannot edit a projected cell array"),
             Storage::Dense(rows) => rows[row][column] = text,
             Storage::Columns { len, columns, .. } => {
                 assert!(row < *len);
@@ -527,6 +547,7 @@ impl CellRows {
     #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
         match self.0.as_ref() {
+            Storage::Virtual(_) => 0,
             Storage::Dense(rows) => rows.capacity(),
             Storage::Columns { reserve, len, .. } => *reserve.max(len),
         }
@@ -534,6 +555,7 @@ impl CellRows {
     #[cfg(test)]
     fn allocation_bytes(&self) -> usize {
         match self.0.as_ref() {
+            Storage::Virtual(_) => 0,
             Storage::Dense(rows) => rows.capacity() * std::mem::size_of::<CellRow>(),
             Storage::Columns { columns, .. } => columns.iter().map(Column::allocation_bytes).sum(),
         }
@@ -546,6 +568,7 @@ impl CellWriter<'_> {
     #[inline]
     pub(super) fn push(&mut self, row: CellRow) {
         match &mut *self.0 {
+            Storage::Virtual(_) => unreachable!("cannot append to a projected cell array"),
             Storage::Dense(rows) => rows.push(row),
             Storage::Columns {
                 len,

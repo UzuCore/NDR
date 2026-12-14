@@ -104,7 +104,7 @@ fn hidden_info_bar_actual_ab() {
         .map(|i| {
             let name = format!("file{i:07}.{}", ["txt", "png", "zip", "log"][i % 4]);
             Entry {
-                path: root.join(&name),
+                path: (root.join(&name)).into(),
                 name,
                 is_dir: i % 51 == 0,
                 size: i as u64,
@@ -161,7 +161,7 @@ fn batch2621_large_exact_rows_share_without_cache_revision() {
         .map(|i| {
             let name = format!("row-{i}.txt");
             Entry {
-                path: path.join(&name),
+                path: (path.join(&name)).into(),
                 name,
                 is_dir: false,
                 size: i,
@@ -241,7 +241,7 @@ fn batch2880_real_thumbnail_decode_and_scroll() {
         }
         let metadata = fs::metadata(&path).unwrap();
         entries.push(Entry {
-            path,
+            path: path.into(),
             name,
             is_dir: false,
             size: metadata.len(),
@@ -313,7 +313,7 @@ fn batch2641_thumbnail_cache_bound_and_stale_generation() {
     let mut previous = None;
     for i in 0..180 {
         let entry = Entry {
-            path: root.join(format!("image-{i}.png")),
+            path: (root.join(format!("image-{i}.png"))).into(),
             name: format!("image-{i}.png"),
             size: 10,
             modified: None,
@@ -335,7 +335,7 @@ fn batch2641_thumbnail_cache_bound_and_stale_generation() {
     }
     assert!(!app.images.contains_key(&previous.unwrap()));
     let entry = Entry {
-        path: root.join("same.png"),
+        path: (root.join("same.png")).into(),
         name: "same.png".into(),
         size: 10,
         modified: None,
@@ -390,7 +390,7 @@ fn sort_keeps_cursor_on_drive_when_parent_has_the_same_path() {
         .iter_mut()
         .find(|entry| entry.is_parent())
         .unwrap();
-    parent.path = drive_path.clone();
+    parent.path = drive_path.clone().into();
     pane.entries.push(Entry {
         name: "Q:".into(),
         drive: true,
@@ -1304,7 +1304,7 @@ fn main_window_frame_info_bars_tabs_and_address_follow_csharp() {
     // C# UseOverlayIcons: the extension icon first; once a separate STA thread reads the overlay icon (a fake 3x3 in the test), that path uses it.
     app.settings.set_flag("UseOverlayIcons", true);
     let row = app.panes[0].entries.iter().position(|e| !e.is_dir).unwrap();
-    let path = app.panes[0].entries[row].path.clone();
+    let path = app.panes[0].entries[row].path.to_path_buf();
     assert_eq!(
         app.file_icon(&ctx, 0, row).map(|t| t.size()),
         Some([2, 2]),
@@ -2942,7 +2942,7 @@ fn large_local_listing_worker_matches_synchronous_rows_and_widths() {
     let expected_paths: Vec<_> = app.panes[0]
         .entries
         .iter()
-        .map(|e| e.path.clone())
+        .map(|e| e.path.to_path_buf())
         .collect();
     let expected_cells = app.panes[0].view.cells.clone();
     let expected_colors = app.panes[0].view.colors.clone();
@@ -2963,7 +2963,7 @@ fn large_local_listing_worker_matches_synchronous_rows_and_widths() {
         app.panes[0]
             .entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
         expected_paths
     );
@@ -3007,9 +3007,12 @@ fn large_local_listing_worker_matches_synchronous_rows_and_widths() {
         app.panes[0]
             .entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect::<Vec<_>>(),
-        original.into_iter().map(|e| e.path).collect::<Vec<_>>()
+        original
+            .into_iter()
+            .map(|e| e.path.to_path_buf())
+            .collect::<Vec<_>>()
     );
     let stopped = AtomicBool::new(true);
     assert!(fsops::list_dir_with_cancel(&left, true, Some(&stopped)).is_err());
@@ -3431,12 +3434,12 @@ fn scrolling_cancels_obsolete_automatic_jobs_but_not_manual_requests() {
         .collect();
     assert_eq!(rows.len(), 80);
     app.enqueue_folder_size(0, rows[79]);
-    let manual = app.panes[0].entries[rows[79]].path.clone();
+    let manual = app.panes[0].entries[rows[79]].path.to_path_buf();
     for &r in &rows[..60] {
         app.queue_folder_size(0, r);
     }
     assert_eq!(app.panes[0].folder_auto_pending.len(), 25);
-    let abandoned = app.panes[0].entries[rows[0]].path.clone();
+    let abandoned = app.panes[0].entries[rows[0]].path.to_path_buf();
     let token = app.panes[0].folder_auto_pending[&abandoned].clone();
     app.panes[0].folder_auto_visible.clear();
     for &r in &rows[60..79] {
@@ -5420,7 +5423,7 @@ fn transient_local_overlay_failure_retries_and_replaces_the_generic_icon() {
         .iter()
         .position(|entry| entry.name == "folder")
         .unwrap();
-    let path = app.panes[0].entries[row].path.clone();
+    let path = app.panes[0].entries[row].path.to_path_buf();
     app.overlay_icons.insert(path.clone(), None);
     app.overlay_icon_failed_at
         .insert(path.clone(), Instant::now());
@@ -5468,7 +5471,7 @@ fn executables_get_their_own_icon_like_the_original_shell_image_list() {
         .iter()
         .position(|e| e.name == "tool.exe")
         .unwrap();
-    let path = app.panes[0].entries[exe].path.clone();
+    let path = app.panes[0].entries[exe].path.to_path_buf();
     assert_eq!(app.file_icon(&ctx, 0, exe).map(|t| t.size()), Some([2, 2]));
     while !app.overlay_icons.contains_key(&path) {
         assert!(Instant::now() < end, "icon timeout");
@@ -5485,7 +5488,7 @@ fn executables_get_their_own_icon_like_the_original_shell_image_list() {
     assert_eq!(app.file_icon(&ctx, 0, txt).map(|t| t.size()), Some([2, 2]));
     assert!(
         !app.overlay_icons
-            .contains_key(&app.panes[0].entries[txt].path)
+            .contains_key(app.panes[0].entries[txt].path.as_path().as_ref())
     );
     // Even outside the fixed list, when HKCR says the icon is per file (DefaultIcon "%1" / IconHandler, a fake hook), read it by the actual path. Each extension is asked once.
     app.system.per_file_icon = |extension| {
@@ -5539,7 +5542,7 @@ fn executables_get_their_own_icon_like_the_original_shell_image_list() {
         .iter()
         .position(|e| e.name == "custom")
         .unwrap();
-    let folder_path = app.panes[0].entries[folder].path.clone();
+    let folder_path = app.panes[0].entries[folder].path.to_path_buf();
     let _ = app.file_icon(&ctx, 0, folder);
     while !app.overlay_icons.contains_key(&folder_path) {
         assert!(Instant::now() < end, "folder icon timeout");
@@ -5558,7 +5561,7 @@ fn executables_get_their_own_icon_like_the_original_shell_image_list() {
     let _ = app.file_icon(&ctx, 0, plain_row);
     assert!(
         !app.overlay_icons
-            .contains_key(&app.panes[0].entries[plain_row].path)
+            .contains_key(app.panes[0].entries[plain_row].path.as_path().as_ref())
     );
     // Original image thread FUN_007dd51c: a local ".." takes the parent folder's own shell icon (with overlays on); until then the folder icon.
     app.settings.set_flag("UseOverlayIcons", true);
@@ -5567,7 +5570,7 @@ fn executables_get_their_own_icon_like_the_original_shell_image_list() {
         .iter()
         .position(|e| e.is_parent())
         .expect("a subfolder lists \"..\"");
-    let up_path = app.panes[0].entries[up].path.clone();
+    let up_path = app.panes[0].entries[up].path.to_path_buf();
     assert_eq!(up_path.as_path(), root.as_path());
     assert_eq!(app.file_icon(&ctx, 0, up).map(|t| t.size()), Some([2, 2]));
     while !app.overlay_icons.contains_key(&up_path) {
@@ -7546,7 +7549,7 @@ fn big_folder_frame_time() {
                 let order: Vec<_> = app.panes[0]
                     .entries
                     .iter()
-                    .map(|e| e.path.clone())
+                    .map(|e| e.path.to_path_buf())
                     .collect();
                 if let Some(previous) = expected.take() {
                     assert_eq!(order, previous);
@@ -7565,13 +7568,13 @@ fn big_folder_frame_time() {
                 let marked: BTreeSet<_> = app.panes[0]
                     .selected
                     .iter()
-                    .map(|i| app.panes[0].entries[i].path.clone())
+                    .map(|i| app.panes[0].entries[i].path.to_path_buf())
                     .collect();
                 assert_eq!(
                     marked,
                     (1..count)
                         .step_by(2)
-                        .map(|i| source[i].path.clone())
+                        .map(|i| source[i].path.to_path_buf())
                         .collect()
                 );
             }
@@ -7722,7 +7725,14 @@ fn big_folder_frame_time() {
     }
     assert_eq!(app.panes[0].entries[app.panes[0].cursor].name, wanted);
     assert_eq!(
-        app.panes[0].view.cells.row(app.panes[0].cursor)[0].as_ref(),
+        app.panes[0]
+            .view
+            .display_row(
+                app.panes[0].cursor,
+                &app.panes[0].entries[app.panes[0].cursor]
+            )
+            .refs()[0]
+            .as_ref(),
         wanted
     );
     eprintln!(
@@ -7852,7 +7862,7 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
         .map(|i| {
             let name = format!("file-{i:05}.txt");
             Entry {
-                path: root.join("left").join(&name),
+                path: (root.join("left").join(&name)).into(),
                 name,
                 is_dir: i % 101 == 0,
                 size: (i % 109) as u64,
@@ -7917,11 +7927,11 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
     assert_eq!(
         pane.selected
             .iter()
-            .map(|i| pane.entries[i].path.clone())
+            .map(|i| pane.entries[i].path.to_path_buf())
             .collect::<BTreeSet<_>>(),
         [7, 301, 17000]
             .into_iter()
-            .map(|i| rows[i].path.clone())
+            .map(|i| rows[i].path.to_path_buf())
             .collect()
     );
     assert!(pane.range_drag.is_none() && pane.reveal);
@@ -7968,7 +7978,7 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
     let dense_paths: BTreeSet<_> = app.panes[0]
         .selected
         .iter()
-        .map(|i| app.panes[0].entries[i].path.clone())
+        .map(|i| app.panes[0].entries[i].path.to_path_buf())
         .collect();
     app.settings.set_flag("LeftSortDescending", true);
     app.resort_pane(0);
@@ -7978,7 +7988,7 @@ fn background_sort_preserves_live_selection_and_ignores_replaced_rows() {
         app.panes[0]
             .selected
             .iter()
-            .all(|i| dense_paths.contains(&app.panes[0].entries[i].path))
+            .all(|i| dense_paths.contains(app.panes[0].entries[i].path.as_path().as_ref()))
     );
     assert_eq!(
         app.panes[0].targets().into_iter().collect::<BTreeSet<_>>(),
@@ -8029,7 +8039,7 @@ fn background_group_and_color_sort_match_sync_and_keep_committed_grouping() {
         .map(|i| {
             let name = format!("file-{i:06}.{}", ["txt", "png", "zip", "log"][i % 4]);
             Entry {
-                path: root.join("left").join(&name),
+                path: (root.join("left").join(&name)).into(),
                 name,
                 is_dir: i % 101 == 0,
                 size: (i % 1024) as u64,
@@ -8061,7 +8071,7 @@ fn background_group_and_color_sort_match_sync_and_keep_committed_grouping() {
         let expected: Vec<_> = app.panes[0]
             .entries
             .iter()
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect();
         let prepared = app.panes[0].view.clone_local_shared();
         app.panes[0].entries = source.clone().into();
@@ -8082,11 +8092,11 @@ fn background_group_and_color_sort_match_sync_and_keep_committed_grouping() {
             app.panes[0]
                 .selected
                 .iter()
-                .map(|i| app.panes[0].entries[i].path.clone())
+                .map(|i| app.panes[0].entries[i].path.to_path_buf())
                 .collect::<BTreeSet<_>>(),
             [7, 117, 19999]
                 .into_iter()
-                .map(|i| source[i].path.clone())
+                .map(|i| source[i].path.to_path_buf())
                 .collect()
         );
     }
@@ -8106,7 +8116,7 @@ fn background_list_find_reveals_only_current_snapshot_and_coalesces_next() {
                     format!("item-{i:05}-{suffix}.txt")
                 };
                 Entry {
-                    path: root.join("left").join(&name),
+                    path: (root.join("left").join(&name)).into(),
                     name,
                     is_dir: false,
                     size: 0,
@@ -9517,7 +9527,7 @@ fn bounded_thumbnail_queue_reuses_keys_and_evicts_only_old_entries() {
     }
     assert_eq!(rx.try_iter().count(), 1);
     for i in 1..40 {
-        entry.path = root.join(format!("image-{i}.png"));
+        entry.path = root.join(format!("image-{i}.png")).into();
         app.thumbnail_for(&ctx, &entry, 120);
     }
     assert_eq!(app.image_requests.len(), 16);
@@ -9544,7 +9554,7 @@ fn bounded_thumbnail_queue_reuses_keys_and_evicts_only_old_entries() {
     // 520 lightweight positive results plus the first entry. The old
     // implementation dropped the entire cache at the 512nd insertion.
     for i in 0..520 {
-        entry.path = root.join(format!("cached-{i}.png"));
+        entry.path = root.join(format!("cached-{i}.png")).into();
         let key = ThumbnailKey::new(&entry, 120);
         let token = Arc::new(AtomicBool::new(false));
         app.image_requests.insert(key.clone(), token.clone());
@@ -9561,7 +9571,7 @@ fn bounded_thumbnail_queue_reuses_keys_and_evicts_only_old_entries() {
     assert_ne!(current, ThumbnailKey::new(&entry, 120));
     // Pixel budget independently bounds oversized provider responses.
     for i in 0..10 {
-        entry.path = root.join(format!("large-{i}.png"));
+        entry.path = root.join(format!("large-{i}.png")).into();
         let key = ThumbnailKey::new(&entry, 256);
         let token = Arc::new(AtomicBool::new(false));
         app.image_requests.insert(key.clone(), token.clone());
@@ -10023,7 +10033,7 @@ fn structural_partial_insert_rename_remove_matches_full_view_and_selection() {
         let order: Vec<_> = pane
             .entries
             .iter()
-            .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+            .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
             .collect();
         let bytes = pane.summary.as_ref().unwrap().bytes;
         app.refresh(0);
@@ -10034,7 +10044,7 @@ fn structural_partial_insert_rename_remove_matches_full_view_and_selection() {
             app.panes[0]
                 .entries
                 .iter()
-                .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                 .collect::<Vec<_>>(),
             order
         );
@@ -10164,7 +10174,7 @@ fn batch801_grouped_structural_patch_matches_full_order_cells_headers_and_marks(
                 let order: Vec<_> = pane
                     .entries
                     .iter()
-                    .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                    .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                     .collect();
                 app.refresh(0);
                 wait(&mut app, &ctx);
@@ -10181,7 +10191,7 @@ fn batch801_grouped_structural_patch_matches_full_order_cells_headers_and_marks(
                 assert_eq!(
                     pane.entries
                         .iter()
-                        .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                        .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                         .collect::<Vec<_>>(),
                     order
                 );
@@ -10380,7 +10390,7 @@ fn batch961_size_and_month_groups_move_edited_rows_like_full_sort() {
                 let order: Vec<_> = pane
                     .entries
                     .iter()
-                    .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                    .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                     .collect();
                 app.refresh(0);
                 wait(&mut app, &ctx);
@@ -10397,7 +10407,7 @@ fn batch961_size_and_month_groups_move_edited_rows_like_full_sort() {
                 assert_eq!(
                     pane.entries
                         .iter()
-                        .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                        .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                         .collect::<Vec<_>>(),
                     order
                 );
@@ -10512,7 +10522,7 @@ fn sorted_partial_edits_match_full_order_in_extension_size_modified_and_attribut
             let order: Vec<_> = pane
                 .entries
                 .iter()
-                .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                 .collect();
             app.refresh(0);
             wait(&mut app, &ctx);
@@ -10522,7 +10532,7 @@ fn sorted_partial_edits_match_full_order_in_extension_size_modified_and_attribut
                 app.panes[0]
                     .entries
                     .iter()
-                    .map(|e| (e.path.clone(), e.size, e.modified, e.attributes))
+                    .map(|e| (e.path.to_path_buf(), e.size, e.modified, e.attributes))
                     .collect::<Vec<_>>(),
                 order
             );
@@ -10984,7 +10994,7 @@ fn auto_folder_admission_interleaves_two_columns_and_prefers_missing_sizes() {
         .collect();
     // Every first-column item has a measured value and an expired check.
     for &row in &rows[..40] {
-        let path = app.panes[0].entries[row].path.clone();
+        let path = app.panes[0].entries[row].path.to_path_buf();
         app.panes[0].folder_auto_paths.insert(path.clone());
         app.panes[0].folder_bytes.insert(path.clone(), 1024);
         app.panes[0]
@@ -11209,7 +11219,7 @@ fn batch8881_failed_navigation_preserves_committed_pane_and_history() {
     let before = app.panes[0]
         .entries
         .iter()
-        .map(|e| e.path.clone())
+        .map(|e| e.path.to_path_buf())
         .collect::<Vec<_>>();
     let back = app.panes[0].back.clone();
     let forward = app.panes[0].forward.clone();

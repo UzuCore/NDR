@@ -1993,7 +1993,10 @@ fn batch2120_drive_snapshot_preserves_file_rows_marks_and_group_headers() {
     app.sort_pane(index);
     let p = &app.panes[index];
     let prefix = p.entries.len() - p.drive_count();
-    let ordinary: Vec<_> = p.entries[..prefix].iter().map(|e| e.path.clone()).collect();
+    let ordinary: Vec<_> = p.entries[..prefix]
+        .iter()
+        .map(|e| e.path.to_path_buf())
+        .collect();
     let group_lines: Vec<_> = p
         .view
         .rows
@@ -2133,7 +2136,7 @@ fn original_listing_is_read_in_place_with_a_parent_item() {
     let before: Vec<_> = app.panes[0]
         .entries
         .iter()
-        .map(|entry| entry.path.clone())
+        .map(|entry| entry.path.to_path_buf())
         .collect();
     app.refresh(0);
     // The foreground wait is deliberately bounded. A busy worker may finish
@@ -2143,7 +2146,7 @@ fn original_listing_is_read_in_place_with_a_parent_item() {
         app.panes[0]
             .entries
             .iter()
-            .map(|entry| entry.path.clone())
+            .map(|entry| entry.path.to_path_buf())
             .collect::<Vec<_>>(),
         before,
         "in-place refresh must retain the displayed rows"
@@ -2771,7 +2774,7 @@ fn original_selection_commands_follow_the_handlers() {
         ["ALPHA.md", "alpha.log", "alpha.txt", "gamma.log"]
     );
     // Original miCalculateSelectedFolderSizeClick (0x4457d4): counts the chosen folders' sizes into the list size cell and clears the marks (no summary box).
-    let folder_path = app.panes[0].entries[folder].path.clone();
+    let folder_path = app.panes[0].entries[folder].path.to_path_buf();
     app.panes[0].selected = [folder, index_of(&app, "beta.txt")].into_iter().collect();
     app.dispatch("calculateFolderSize", &ctx);
     assert!(app.panes[0].selected.is_empty() && app.msgboxes.is_empty() && app.job.is_none());
@@ -2851,7 +2854,7 @@ fn original_ghosted_icons_follow_draw_list_item() {
     assert!(!app.row_ghosted(0, alpha));
     app.panes[0]
         .cut_marks
-        .insert(app.panes[0].entries[alpha].path.clone());
+        .insert(app.panes[0].entries[alpha].path.to_path_buf());
     app.panes[0].entries[beta].attributes |= 2;
     assert!(app.row_ghosted(0, alpha) && app.row_ghosted(0, beta) && !app.row_ghosted(0, gamma));
     let ghost = app.row_icon_for_skin(0, alpha, Some(icon.clone())).unwrap();

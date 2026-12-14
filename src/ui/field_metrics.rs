@@ -1,5 +1,6 @@
 //! Shared file-list font measurement and column geometry for worker and UI paths.
 use super::*;
+use std::borrow::Borrow;
 
 /// Values recorded by the original GetFieldMaxWidth(0x7df9d8): the widest text per column (7 columns in DetailColumn order, list font), sum of name widths (+0x358),
 /// the count of non-drive items (list item count − kind 4, the divisor of GetAdjustedNameWidth/GetAdjustedExtWidth), and the extension average (+0x350).
@@ -35,12 +36,13 @@ impl FieldMaxPlan {
             comma: app.settings.flag("UseThousandsSeparator", true),
         }
     }
-    pub(super) fn size_labels(&self, entries: &[Entry]) -> Vec<String> {
+    pub(super) fn size_labels(&self, entries: &[impl Borrow<Entry>]) -> Vec<String> {
         let mut labels = vec![self.size_header.clone()];
         if self.auto
-            && entries
-                .iter()
-                .any(|e| e.is_dir && !e.drive && !e.is_parent())
+            && entries.iter().any(|e| {
+                let e = e.borrow();
+                e.is_dir && !e.drive && !e.is_parent()
+            })
         {
             let representative = if self.unit.eq_ignore_ascii_case("Auto") {
                 1_099_511_627_776_000
@@ -56,7 +58,7 @@ impl FieldMaxPlan {
     }
     pub(super) fn measure(
         &self,
-        entries: &[Entry],
+        entries: &[impl Borrow<Entry>],
         view: &PaneView,
         cancel: &AtomicBool,
     ) -> Option<FieldMax> {
@@ -84,7 +86,7 @@ impl FieldMaxPlan {
 /// row order of the width accumulation so the layout math remains identical.
 pub(super) const FIELD_MEASURE_ROWS: usize = 16_384;
 fn measure_field_cells(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry>],
     view: &PaneView,
     measure: impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
@@ -93,7 +95,7 @@ fn measure_field_cells(
 }
 
 fn measure_field_cells_impl(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry>],
     view: &PaneView,
     mut measure: impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
@@ -107,7 +109,14 @@ fn measure_field_cells_impl(
     let count = entries.len().min(view.cells.len());
     for offset in (0..count).step_by(FIELD_MEASURE_ROWS) {
         let end = (offset + FIELD_MEASURE_ROWS).min(count);
-        if uniform && let Some(cells) = view.cells.uniform_field_cells(offset..end) {
+        let projected_block;
+        let (cells, range) = if view.is_projected() {
+            projected_block = view.measurement_block(&entries[offset..end], cancel)?;
+            (&projected_block.cells, 0..end - offset)
+        } else {
+            (&view.cells, offset..end)
+        };
+        if uniform && let Some(cells) = cells.uniform_field_cells(range.clone()) {
             measure_uniform_field_block(
                 &entries[offset..end],
                 cells,
@@ -119,7 +128,7 @@ fn measure_field_cells_impl(
         }
         measure_field_block(
             &entries[offset..end],
-            view.cells.range(offset..end),
+            cells.range(range),
             &mut measure,
             cancel,
             &mut fm,
@@ -138,7 +147,7 @@ fn measure_field_cells_impl(
 /// skip repeated per-row hash lookups and run cursor traversal. Preserve
 /// the exact original floating-point name and extension summation order.
 fn measure_uniform_field_block(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry>],
     cells: super::cell_rows::UniformFieldCells<'_>,
     measure: &mut impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
@@ -148,6 +157,7 @@ fn measure_uniform_field_block(
     let mut files = 0;
     let mut needs_size = false;
     for (row, (entry, name)) in entries.iter().zip(cells.names).enumerate() {
+        let entry = entry.borrow();
         if row % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
         }
@@ -210,7 +220,7 @@ fn measure_uniform_field_block(
 }
 
 fn measure_field_block<'a>(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry>],
     cells: impl Iterator<Item = super::cell_rows::CellRowRef<'a>>,
     measure: &mut impl FnMut(&[&str]) -> Option<Vec<f32>>,
     cancel: Option<&AtomicBool>,
@@ -251,6 +261,7 @@ fn measure_field_block<'a>(
         slot
     }
     for (row, (entry, cells)) in entries.iter().zip(cells).enumerate() {
+        let entry = entry.borrow();
         if row % 256 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
         }
@@ -717,12 +728,17 @@ impl App {
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
+            let first = pane
+                .entries
+                .first()
+                .filter(|_| pane.view.cells.len() > 0)
+                .map(|e| pane.view.display_row(0, e));
             (
                 pane.generation,
                 pane.thumb_content_revision,
                 pane.entries.len(),
                 pane.view.cells.len(),
-                pane.view.cells.first().map(|c| c[0].as_ref()),
+                first.as_ref().map(|c| c.refs()[0].as_ref()),
                 &plan,
                 self.list_font_name.as_deref(),
                 ui.ctx().pixels_per_point().to_bits(),

@@ -532,7 +532,7 @@ impl App {
                 let path = if pane.vault.is_some() {
                     directory.join(&e.name)
                 } else {
-                    e.path
+                    e.path.to_path_buf()
                 };
                 (e.name, path)
             })
@@ -786,7 +786,7 @@ impl App {
         else {
             return;
         };
-        let path = entry.path.clone();
+        let path = entry.path.to_path_buf();
         if let Err(error) = native::validate_shell_path(&path) {
             self.status = error;
             return;
@@ -1244,14 +1244,14 @@ impl App {
         let item = self
             .target_entries(i)
             .into_iter()
-            .find(|e| !e.is_dir && ndr::archive::archive_format(&e.path).is_some());
+            .find(|e| !e.is_dir && ndr::archive::archive_format(&e.path.as_path()).is_some());
         let Some(item) = item else {
             return self.warn_operation(&self.language_pack.text(
                 "NDR.UI_TOOLS_ARCHIVE_INSTALL_SELECT",
                 "Select an archive to install.",
             ));
         };
-        if let Err(error) = (self.system.run_verb)(&item.path, "install") {
+        if let Err(error) = (self.system.run_verb)(&item.path.as_path(), "install") {
             self.system_box(
                 "NDR",
                 &error,

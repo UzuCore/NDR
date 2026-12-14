@@ -1,7 +1,7 @@
 //! Bounded, read-only directory snapshot reuse on local Windows volumes.
 //! Never used to authorize an operation: writers still validate each path.
 use crate::{
-    fsops::{self, Entry},
+    fsops::{self, Entry, EntryPath},
     native,
 };
 use std::{
@@ -945,9 +945,9 @@ impl CachedEntry {
             is_dir: entry.is_dir,
         })
     }
-    fn materialize(&self, path: &Path) -> Entry {
+    fn materialize(&self, path: &Arc<fsops::EntryParent>) -> Entry {
         Entry {
-            path: fsops::listing_child_path(path, self.name.as_ref()),
+            path: EntryPath::child(path, self.name.as_ref()),
             name: self.name.to_string_lossy().into_owned(),
             size: self.size,
             modified: self.modified,
@@ -1333,9 +1333,9 @@ fn verify_chunk(
             row.path
                 .file_name()
                 .and_then(|name| probe.fresh(name))
-                .map_or_else(|| fresh_regular_handle(&row.path), Ok)
+                .map_or_else(|| fresh_regular_handle(&row.path.as_path()), Ok)
         } else {
-            fresh_regular(&row.path, &mut wide)
+            fresh_regular(&row.path.as_path(), &mut wide)
         };
         match fresh {
             Ok(fresh) if id == 0 || fresh.id == id => {
@@ -1477,6 +1477,7 @@ fn scan_ids(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Optio
     let header = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
     let mut entries = Vec::new();
     let mut ids = Vec::<u64>::new();
+    let shared_parent = EntryPath::shared_parent(path);
     let mut regulars = 0usize;
     loop {
         fsops::check_cancel(cancel)?;
@@ -1519,7 +1520,7 @@ fn scan_ids(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Optio
                 unsafe { std::slice::from_raw_parts(raw.add(header).cast::<u16>(), length / 2) };
             if units != [46] && units != [46, 46] {
                 let filename = OsString::from_wide(units);
-                let item_path = fsops::listing_child_path(path, &filename);
+                let item_path = EntryPath::child(&shared_parent, &filename);
                 let name = filename
                     .into_string()
                     .unwrap_or_else(|name| name.to_string_lossy().into_owned());
@@ -1528,7 +1529,7 @@ fn scan_ids(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Optio
                 // no-follow FileType semantics for uncommon reparse rows.
                 let (attr, is_dir, size, modified) =
                     if info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        let m = match fs::symlink_metadata(&item_path) {
+                        let m = match fs::symlink_metadata(item_path.as_path()) {
                             Ok(m) => m,
                             Err(_) => return Ok(None),
                         };
@@ -1557,7 +1558,7 @@ fn scan_ids(path: &Path, show_hidden: bool, cancel: &AtomicBool) -> Result<Optio
                 }
                 ids.push(info.FileId as u64);
                 entries.push(Entry {
-                    path: item_path,
+                    path: (item_path).into(),
                     name,
                     is_dir,
                     size,
@@ -2343,10 +2344,11 @@ impl ListingCache {
                     let entries = if partial && changed_names.is_empty() {
                         Vec::new()
                     } else {
+                        let shared_parent = EntryPath::shared_parent(path);
                         old.entries
                             .iter()
                             .filter(|e| !partial || changed_names.contains(e.name.as_ref()))
-                            .map(|e| e.materialize(path))
+                            .map(|e| e.materialize(&shared_parent))
                             .collect()
                     };
                     old.verified = Instant::now();
@@ -2702,7 +2704,7 @@ mod tests {
     fn verification_chunks_balance_actual_regular_file_work() {
         fn row(i: usize, dir: bool, reparse: bool) -> Entry {
             Entry {
-                path: PathBuf::from(format!("item-{i}")),
+                path: (PathBuf::from(format!("item-{i}"))).into(),
                 name: format!("item-{i}"),
                 is_dir: dir,
                 size: 0,
@@ -2776,7 +2778,7 @@ mod tests {
             .entries;
         assert_eq!(first.len(), 3);
         for e in first.iter().filter(|e| e.path == a || e.path == b) {
-            let fresh = fs::symlink_metadata(&e.path).unwrap();
+            let fresh = fs::symlink_metadata(e.path.as_path()).unwrap();
             assert_eq!(e.size, 500);
             assert_eq!(e.modified, fresh.modified().ok());
             assert_eq!(e.attributes, fresh.file_attributes());
@@ -2908,7 +2910,7 @@ mod tests {
         let root = PathBuf::from(r"C:\fixture");
         let native = OsString::from_wide(&[0x0061, 0xd800, 0x002e, 0x0074]);
         let entry = Entry {
-            path: root.join(&native),
+            path: (root.join(&native)).into(),
             name: native.to_string_lossy().into_owned(),
             is_dir: false,
             size: 42,
@@ -2924,7 +2926,7 @@ mod tests {
             2 * std::mem::size_of::<usize>()
         );
         assert!(std::mem::size_of::<Box<OsStr>>() < std::mem::size_of::<OsString>());
-        let rebuilt = compact.materialize(&root);
+        let rebuilt = compact.materialize(&EntryPath::shared_parent(&root));
         assert_eq!(rebuilt.path, entry.path);
         assert_eq!(rebuilt.name, entry.name);
         assert_eq!(rebuilt.size, 42);
@@ -3206,7 +3208,7 @@ mod tests {
     fn batch1361_folder_coverage_matches_f10_visibility() {
         let root = PathBuf::from(r"C:\fixture");
         let entry = |name: &str, is_dir: bool, attributes: u32| Entry {
-            path: root.join(name),
+            path: (root.join(name)).into(),
             name: name.into(),
             is_dir,
             size: 0,

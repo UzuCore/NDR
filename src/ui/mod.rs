@@ -238,7 +238,7 @@ impl PaneEntries {
         Arc::ptr_eq(&self.0, &other.0)
             || (self.len() == other.len()
                 && self.iter().zip(other.iter()).all(|(a, b)| {
-                    a.path.as_os_str() == b.path.as_os_str()
+                    a.path.exact_eq(&b.path)
                         && a.name == b.name
                         && a.size == b.size
                         && a.modified == b.modified
@@ -261,7 +261,7 @@ impl PaneEntries {
 #[test]
 fn batch2620_exact_entry_sharing_detaches_mutations_and_rejects_mismatches() {
     let entry = Entry {
-        path: PathBuf::from(r"C:\Case\file.txt"),
+        path: (PathBuf::from(r"C:\Case\file.txt")).into(),
         name: "file.txt".into(),
         is_dir: false,
         size: 7,
@@ -279,7 +279,7 @@ fn batch2620_exact_entry_sharing_detaches_mutations_and_rejects_mismatches() {
     assert!(!Arc::ptr_eq(&a.0, &b.0));
     assert!(!a.share_if_exact(&b));
     a[0].size = 7;
-    a[0].path = PathBuf::from(r"C:\case\file.txt");
+    a[0].path = PathBuf::from(r"C:\case\file.txt").into();
     assert!(!a.share_if_exact(&b));
     a[0].path = b[0].path.clone();
     assert!(a.share_if_exact(&b));
@@ -593,7 +593,7 @@ impl Pane {
     }
     fn targets(&self) -> Vec<PathBuf> {
         self.operation_entries()
-            .map(|entry| entry.path.clone())
+            .map(|entry| entry.path.to_path_buf())
             .collect()
     }
     /// Number of drive entries at the end of the list (original kind 4).
@@ -2728,24 +2728,29 @@ impl App {
                         // The root's own metadata can change without a
                         // recursive notification (rename/replacement). Drop
                         // only the deadline, not the displayed last value.
-                        let old: HashMap<&Path, _> = pane
+                        let old: HashMap<&ndr::fsops::EntryPath, _> = pane
                             .entries
                             .iter()
-                            .filter(|e| pane.folder_auto_paths.contains(&e.path))
-                            .map(|e| (e.path.as_path(), (e.attributes, e.modified)))
+                            .filter(|e| {
+                                e.is_dir
+                                    && pane.folder_auto_paths.contains(e.path.as_path().as_ref())
+                            })
+                            .map(|e| (&e.path, (e.attributes, e.modified)))
                             .collect();
                         for e in &entries {
                             if old
-                                .get(e.path.as_path())
+                                .get(&e.path)
                                 .is_some_and(|v| *v != (e.attributes, e.modified))
                             {
-                                if !pane.folder_auto_backoff.contains(&e.path) {
-                                    pane.folder_auto_times.remove(&e.path);
+                                if !pane.folder_auto_backoff.contains(e.path.as_path().as_ref()) {
+                                    pane.folder_auto_times.remove(e.path.as_path().as_ref());
                                 }
-                                self.folder_size_hints.remove(&e.path);
-                                self.folder_hint_checked.remove(&e.path);
+                                self.folder_size_hints.remove(e.path.as_path().as_ref());
+                                self.folder_hint_checked.remove(e.path.as_path().as_ref());
                                 self.folder_hint_epoch = self.folder_hint_epoch.wrapping_add(1);
-                                if let Some(observation) = self.folder_size_cache.get_mut(&e.path) {
+                                if let Some(observation) =
+                                    self.folder_size_cache.get_mut(e.path.as_path().as_ref())
+                                {
                                     observation.invalidate_verification();
                                 }
                             }
@@ -2871,7 +2876,7 @@ impl App {
                 // still exist, even if a relist completed while a scan ran.
                 // Do not remove observations just because a filter or the
                 // other pane temporarily hides the same directory.
-                let directories: std::collections::HashMap<&Path, bool> =
+                let directories: std::collections::HashMap<PathBuf, bool> =
                     if pane.folder_sizes.is_empty()
                         && pane.folder_auto_paths.is_empty()
                         && pane.folder_manual_pending.is_empty()
@@ -2881,7 +2886,12 @@ impl App {
                         pane.entries
                             .iter()
                             .filter(|e| e.is_dir && !e.is_parent())
-                            .map(|e| (e.path.as_path(), !e.drive && e.attributes & 0x410 == 0x10))
+                            .map(|e| {
+                                (
+                                    e.path.to_path_buf(),
+                                    !e.drive && e.attributes & 0x410 == 0x10,
+                                )
+                            })
                             .collect()
                     };
                 for path in &pane.folder_auto_paths {

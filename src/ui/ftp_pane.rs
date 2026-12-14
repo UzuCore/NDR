@@ -2004,7 +2004,7 @@ fn to_entry(remote: &PaneRemote, item: &RemoteEntry) -> Entry {
     let dot = item.name.starts_with('.');
     Entry {
         name: item.name.clone(),
-        path: remote.item_path(&item.name),
+        path: (remote.item_path(&item.name)).into(),
         is_dir: item.is_dir,
         size: if item.is_dir { 0 } else { item.size },
         modified: item
@@ -2673,7 +2673,7 @@ impl App {
         let values: Vec<String> = entries
             .iter()
             .filter_map(|entry| {
-                let path = remote.remote_of(&entry.path)?;
+                let path = remote.remote_of(&entry.path.as_path())?;
                 Some(match &part {
                     ndr::parity::PathPart::Name => entry.name.clone(),
                     ndr::parity::PathPart::Folder => remote.url(&parent_path(&path)),
@@ -2694,7 +2694,7 @@ impl App {
         };
         let entries = self.target_entries(index);
         let Some(entry) = entries.first() else { return };
-        let path = remote.remote_of(&entry.path).unwrap_or_default();
+        let path = remote.remote_of(&entry.path.as_path()).unwrap_or_default();
         let label = |key: &str, fallback: &str| self.language_pack.text(key, fallback);
         let title = label("formMain.Menu.mipProperties", "Properties").replace('&', "");
         let mut lines = vec![
@@ -2831,7 +2831,7 @@ impl App {
             .target_entries(index)
             .into_iter()
             .filter_map(|e| {
-                let source = remote.remote_of(&e.path)?;
+                let source = remote.remote_of(&e.path.as_path())?;
                 let name = source.trim_end_matches('/').rsplit('/').next()?.to_owned();
                 Some((source, name, if e.is_dir { 0 } else { e.size }, e.is_dir))
             })
@@ -3671,7 +3671,7 @@ impl App {
         let items: Vec<(String, String)> = self
             .target_entries(index)
             .into_iter()
-            .filter_map(|e| Some((remote.remote_of(&e.path)?, e.name)))
+            .filter_map(|e| Some((remote.remote_of(&e.path.as_path())?, e.name)))
             .collect();
         if items.is_empty() {
             return;
@@ -3768,7 +3768,7 @@ impl App {
         let items: Vec<(String, bool, String)> = self
             .target_entries(index)
             .into_iter()
-            .filter_map(|e| Some((remote.remote_of(&e.path)?, e.is_dir, e.name)))
+            .filter_map(|e| Some((remote.remote_of(&e.path.as_path())?, e.is_dir, e.name)))
             .collect();
         let Some(first) = items.first().map(|(_, _, name)| name.clone()) else {
             return;
@@ -3841,7 +3841,7 @@ impl App {
             .target_entries(index)
             .into_iter()
             .filter_map(|e| {
-                let path = remote.remote_of(&e.path)?;
+                let path = remote.remote_of(&e.path.as_path())?;
                 let mode = remote
                     .modes
                     .lock()

@@ -2265,7 +2265,7 @@ fn list_right_click_menu_follows_the_original_context_popup() {
         "with marks the drive cursor gets pmMain"
     );
     app.settings.set_flag("UseExplorerMenu", true);
-    let a = app.panes[0].entries[file].path.clone();
+    let a = app.panes[0].entries[file].path.to_path_buf();
     assert!(
         matches!(app.list_menu_kind(0), ListMenu::Shell(ref p) if *p == [a.clone()]),
         "explorer menu setting: the marked items"
@@ -2338,7 +2338,7 @@ fn list_right_click_menu_follows_the_original_context_popup() {
     assert_eq!(app.panes[0].drive_count(), app.panes[0].entries.len());
     app.panes[0].selected.clear();
     app.panes[0].cursor = 0;
-    let path = app.panes[0].entries[0].path.clone();
+    let path = app.panes[0].entries[0].path.to_path_buf();
     assert!(matches!(app.list_menu_kind(0), ListMenu::Shell(ref p) if *p == [path.clone()]));
     assert!(matches!(app.rocker_menu_kind(0), ListMenu::Shell(ref p) if *p == [path]));
     fs::remove_dir_all(root).unwrap();
@@ -2446,7 +2446,7 @@ fn drive_items_follow_the_original_list_end() {
         "drives stay at the end after sorting"
     );
     app.panes[0].cursor = 4;
-    let target = app.panes[0].entries[4].path.clone();
+    let target = app.panes[0].entries[4].path.to_path_buf();
     app.open_current();
     wait(&mut app, &ctx);
     assert_eq!(

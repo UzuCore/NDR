@@ -1925,7 +1925,7 @@ impl App {
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| last.contains(&e.path))
+                    .filter(|(_, e)| last.iter().any(|p| e.path == *p))
                     .map(|(j, _)| j)
                     .collect();
             }

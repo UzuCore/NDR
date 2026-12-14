@@ -216,7 +216,7 @@ fn project_rows<'a>(
         }
         let folder = nested || entry.is_dir;
         let slot = rows.entry(name).or_insert_with(|| Entry {
-            path: PathBuf::from(format!("{prefix}{name}")),
+            path: (PathBuf::from(format!("{prefix}{name}"))).into(),
             name: name.to_owned(),
             is_dir: folder,
             size: if folder { 0 } else { entry.size },

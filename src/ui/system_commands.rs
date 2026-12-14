@@ -658,7 +658,7 @@ impl App {
             let actual = if self.panes[i].vault.is_some() {
                 directory.join(&item.name)
             } else {
-                item.path.clone()
+                item.path.to_path_buf()
             };
             if let Err(error) = native::validate_shell_path(&actual) {
                 self.status = error;
@@ -827,7 +827,7 @@ impl App {
         let mut succeeded = 0usize;
         let mut failures = Vec::new();
         for item in &items {
-            match (self.system.create_shortcut)(&item.path, &folder) {
+            match (self.system.create_shortcut)(&item.path.as_path(), &folder) {
                 Ok(()) => succeeded += 1,
                 Err(error) => failures.push(format!("{}: {error}", item.name)),
             }
@@ -942,7 +942,7 @@ impl App {
             return;
         };
         if pane.selected.is_empty() && cursor.drive {
-            if let Err(error) = (self.system.run_verb)(&cursor.path, "properties") {
+            if let Err(error) = (self.system.run_verb)(&cursor.path.as_path(), "properties") {
                 self.status = error;
             }
             return;
@@ -1034,7 +1034,7 @@ impl App {
             return;
         }
         match self.panes[i].archive.clone() {
-            None => self.text_source_ready(Ok(entry.path), edit),
+            None => self.text_source_ready(Ok(entry.path.to_path_buf()), edit),
             Some(location) => {
                 let tx = self.async_tx.clone();
                 let key = entry.path.to_string_lossy().into_owned();

@@ -334,7 +334,7 @@ pub(super) fn summarize(entries: &[Entry]) -> PaneSummary {
 fn batch831_summary_preserves_first_extension_spelling_and_totals() {
     let entries: Vec<_> = (0..2000)
         .map(|i| Entry {
-            path: PathBuf::from(format!("file-{i}")),
+            path: (PathBuf::from(format!("file-{i}"))).into(),
             name: format!(
                 "file-{i}{}",
                 [".TXT", ".txt", ".PNG", ".png", ".\u{00df}", ".\u{0130}", ""][i / 9 % 7]
@@ -459,7 +459,7 @@ fn cached_mark_totals_survive_noops_and_reject_every_row_or_mark_change() {
     let mut pane = Pane::new(PathBuf::from("C:/"), false);
     pane.entries = (0..8192)
         .map(|i| Entry {
-            path: PathBuf::from(format!("entry-{i}")),
+            path: (PathBuf::from(format!("entry-{i}"))).into(),
             name: format!("entry-{i}.txt"),
             is_dir: i % 31 == 0,
             size: i as u64,
@@ -514,7 +514,7 @@ fn cached_mark_totals_actual_ab() {
     let mut pane = Pane::new(PathBuf::from("C:/"), false);
     pane.entries = (0..1_000_000)
         .map(|i| Entry {
-            path: PathBuf::from(format!("entry-{i}")),
+            path: (PathBuf::from(format!("entry-{i}"))).into(),
             name: format!("entry-{i}.txt"),
             is_dir: i % 31 == 0,
             size: i as u64,
@@ -563,7 +563,7 @@ fn cached_mark_totals_actual_ab() {
 fn batch555_selection_totals_match_reference_without_allocating() {
     let mut pane = Pane::new(PathBuf::from("C:/"), false);
     let make = |name: &str, dir: bool, size: u64, drive: bool| Entry {
-        path: PathBuf::from(name),
+        path: (PathBuf::from(name)).into(),
         name: name.into(),
         is_dir: dir,
         size,
@@ -1244,10 +1244,12 @@ impl App {
                 .collect()
         };
         let modified = |row: usize| {
-            pane.view
-                .cells
+            pane.entries
                 .get(row)
-                .map(|c| c[DetailColumn::Modified.index()].to_string())
+                .filter(|_| row < pane.view.cells.len())
+                .map(|e| {
+                    pane.view.display_row(row, e).refs()[DetailColumn::Modified.index()].to_string()
+                })
                 .unwrap_or_default()
         };
         let file = if !shown[1] {
@@ -1437,7 +1439,7 @@ impl App {
         if super::panes::is_drives(&pane.path) || entry.drive {
             // Drive item (+0x3c == 4): a fixed disk shows "%s (%s:)  |  %s  |  %s %s / %s" (DISKFREE), others "%s (%s:)  |  %s".
             // Keep the volume name supplied by Windows, but translate the drive type.
-            let (name, kind, sizes) = pane.drive_infos.get(&entry.path)?;
+            let (name, kind, sizes) = pane.drive_infos.get(entry.path.as_path().as_ref())?;
             let letter = entry.name.chars().next()?.to_ascii_uppercase();
             let kind_name = localized_drive_kind(
                 &self.language_pack,
@@ -1467,7 +1469,7 @@ impl App {
         }
         let size = if entry.is_dir {
             // Original: a counted folder shows the item size (bytes) via FloatToStrF(ffNumber, 0 digits), the same thousands format as files.
-            match pane.folder_bytes.get(&entry.path) {
+            match pane.folder_bytes.get(entry.path.as_path().as_ref()) {
                 Some(bytes) => n0(*bytes as usize),
                 None => self.language_pack.text("RES.FOLDER", "Folder"),
             }

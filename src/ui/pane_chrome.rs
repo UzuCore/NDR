@@ -1249,7 +1249,7 @@ impl App {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| pane.path.clone())
         } else {
-            entry.path.clone()
+            entry.path.to_path_buf()
         };
         let (target, focus) = if entry.is_dir {
             (path.clone(), None)
@@ -2447,7 +2447,8 @@ impl App {
         {
             return false;
         }
-        let path = &entry.path;
+        let owned_path = entry.path.to_path_buf();
+        let path = &owned_path;
         pane.folder_auto_visible.insert(path.clone());
         if pane.loading || pane.error.is_some() {
             return false;
@@ -2670,9 +2671,14 @@ impl App {
                     continue;
                 }
                 if let Some(e) = pane.entries.get(row) {
-                    let measured = pane.folder_sizes.get(&e.path).is_some_and(Option::is_some);
+                    let measured = pane
+                        .folder_sizes
+                        .get(e.path.as_path().as_ref())
+                        .is_some_and(Option::is_some);
                     candidates.push((
-                        !self.folder_mutation_dirty.contains(&e.path),
+                        !self
+                            .folder_mutation_dirty
+                            .contains(e.path.as_path().as_ref()),
                         measured,
                         rank,
                         (index + 2 - self.folder_schedule_turn) % 2,
@@ -3152,8 +3158,13 @@ impl App {
         else {
             return;
         };
-        if pane.folder_manual_pending.contains_key(&entry.path)
-            || automatic && pane.folder_auto_pending.contains_key(&entry.path)
+        if pane
+            .folder_manual_pending
+            .contains_key(entry.path.as_path().as_ref())
+            || automatic
+                && pane
+                    .folder_auto_pending
+                    .contains_key(entry.path.as_path().as_ref())
         {
             return;
         }
@@ -3166,8 +3177,13 @@ impl App {
             return; // The encrypted container is already a file on disk.
         }
         let mut prior = None;
-        let urgent = self.folder_mutation_dirty.contains(&entry.path)
-            || (self.folder_hint_disabled && !self.folder_size_cache.contains_key(&entry.path));
+        let urgent = self
+            .folder_mutation_dirty
+            .contains(entry.path.as_path().as_ref())
+            || (self.folder_hint_disabled
+                && !self
+                    .folder_size_cache
+                    .contains_key(entry.path.as_path().as_ref()));
         if automatic {
             // No automatic enumeration of encrypted virtual folders,
             // reparse points, UNC shares, or mapped network drives.
@@ -3180,7 +3196,11 @@ impl App {
             if !local {
                 return;
             }
-            if !urgent && let Some(observation) = self.folder_size_cache.get_mut(&entry.path) {
+            if !urgent
+                && let Some(observation) = self
+                    .folder_size_cache
+                    .get_mut(entry.path.as_path().as_ref())
+            {
                 let bytes = observation.bytes;
                 observation.last_used = Instant::now();
                 // Last-known-good display is independent of freshness.
@@ -3188,7 +3208,7 @@ impl App {
                 // when the row returns after scrolling or navigation.
                 if !pane
                     .folder_sizes
-                    .get(&entry.path)
+                    .get(entry.path.as_path().as_ref())
                     .is_some_and(Option::is_some)
                 {
                     let text = ndr::parity::size_to_str(
@@ -3196,25 +3216,27 @@ impl App {
                         &self.settings.text("SizeUnit", "Auto"),
                         self.settings.flag("UseThousandsSeparator", true),
                     );
-                    pane.folder_auto_paths.insert(entry.path.clone());
-                    pane.folder_hint_bytes.remove(&entry.path);
-                    pane.folder_bytes.insert(entry.path.clone(), bytes);
-                    pane.folder_sizes.insert(entry.path.clone(), Some(text));
+                    pane.folder_auto_paths.insert(entry.path.to_path_buf());
+                    pane.folder_hint_bytes.remove(entry.path.as_path().as_ref());
+                    pane.folder_bytes.insert(entry.path.to_path_buf(), bytes);
+                    pane.folder_sizes
+                        .insert(entry.path.to_path_buf(), Some(text));
                 }
                 if observation.current() {
-                    if pane.folder_bytes.get(&entry.path) != Some(&bytes) {
+                    if pane.folder_bytes.get(entry.path.as_path().as_ref()) != Some(&bytes) {
                         let text = ndr::parity::size_to_str(
                             bytes,
                             &self.settings.text("SizeUnit", "Auto"),
                             self.settings.flag("UseThousandsSeparator", true),
                         );
-                        pane.folder_auto_paths.insert(entry.path.clone());
-                        pane.folder_bytes.insert(entry.path.clone(), bytes);
-                        pane.folder_sizes.insert(entry.path.clone(), Some(text));
+                        pane.folder_auto_paths.insert(entry.path.to_path_buf());
+                        pane.folder_bytes.insert(entry.path.to_path_buf(), bytes);
+                        pane.folder_sizes
+                            .insert(entry.path.to_path_buf(), Some(text));
                     }
-                    pane.folder_auto_paths.insert(entry.path.clone());
-                    pane.folder_hint_bytes.remove(&entry.path);
-                    let path = entry.path.clone();
+                    pane.folder_auto_paths.insert(entry.path.to_path_buf());
+                    pane.folder_hint_bytes.remove(entry.path.as_path().as_ref());
+                    let path = entry.path.to_path_buf();
                     let interval = if observation.watch.is_some() {
                         observation.media.check_interval()
                     } else {
@@ -3250,31 +3272,33 @@ impl App {
             return;
         }
         // Do not replace a known total with the folder marker while waiting.
-        pane.folder_sizes.entry(entry.path.clone()).or_insert(None);
+        pane.folder_sizes
+            .entry(entry.path.to_path_buf())
+            .or_insert(None);
         let cancel = Arc::new(AtomicBool::new(false));
         if automatic {
             pane.folder_auto_requests += 1;
-            pane.folder_auto_paths.insert(entry.path.clone());
-            pane.folder_auto_visible.insert(entry.path.clone());
+            pane.folder_auto_paths.insert(entry.path.to_path_buf());
+            pane.folder_auto_visible.insert(entry.path.to_path_buf());
             pane.folder_auto_pending
-                .insert(entry.path.clone(), cancel.clone());
+                .insert(entry.path.to_path_buf(), cancel.clone());
         } else {
             pane.folder_manual_pending
-                .insert(entry.path.clone(), cancel.clone());
+                .insert(entry.path.to_path_buf(), cancel.clone());
         }
         let hint_needed = automatic
             && !self.folder_hint_disabled
             && !urgent
             && !pane
                 .folder_sizes
-                .get(&entry.path)
+                .get(entry.path.as_path().as_ref())
                 .is_some_and(Option::is_some);
         let job = FolderSizeJob {
             bulk_only: !automatic,
             urgent,
             hint_needed,
             pane: index,
-            path: entry.path.clone(),
+            path: entry.path.to_path_buf(),
             cancel,
             automatic,
             track: automatic
@@ -3285,7 +3309,7 @@ impl App {
                     && pane.folder_auto_volume.unwrap_or_else(|| {
                         cfg!(test) && native::folder_size_local_volume(&pane.path)
                     })
-                    && native::disk_capacity_root(&entry.path)
+                    && native::disk_capacity_root(&entry.path.as_path())
                         == native::disk_capacity_root(&pane.path)
                     && self.settings.flag(
                         if index == 0 {

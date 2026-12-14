@@ -127,7 +127,7 @@ impl App {
             .iter()
             .filter_map(|r| pane.entries.get(*r))
             .filter(|e| !e.drive && !e.is_parent())
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .filter(|p| p.exists())
         {
             let full = std::path::absolute(&path).unwrap_or(path);

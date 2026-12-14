@@ -154,7 +154,7 @@ fn compare_auto_column(column: &AutoColumn, reference: &[super::detail_rows::Det
 fn batch841_sparse_auto_columns_match_dense_reference() {
     let entries: Vec<_> = (0..2000)
         .map(|i| Entry {
-            path: PathBuf::from(format!("file-{i}")),
+            path: (PathBuf::from(format!("file-{i}"))).into(),
             name: format!(
                 "file-{i}.{}",
                 ["txt", "TXT", "jpg", "ts", "zip", ""][i / 19 % 6]
@@ -182,7 +182,7 @@ fn batch841_sparse_auto_columns_match_dense_reference() {
 fn prepared_group_test_rows(n: usize) -> Vec<Entry> {
     (0..n)
         .map(|i| Entry {
-            path: PathBuf::from(format!("item-{i}")),
+            path: (PathBuf::from(format!("item-{i}"))).into(),
             name: format!(
                 "item-{i:07}.{}",
                 ["txt", "TXT", "zip", "png", "log"][i / 137 % 5]
@@ -309,7 +309,7 @@ fn prepared_auto_group_layout_ab() {
 fn batch841_sparse_auto_column_benchmark() {
     let entries: Vec<_> = (0..100_000)
         .map(|i| Entry {
-            path: PathBuf::from(format!("file-{i}")),
+            path: (PathBuf::from(format!("file-{i}"))).into(),
             name: format!("file-{i}.{}", ["txt", "png", "zip"][i / 500 % 3]),
             is_dir: false,
             size: 100,
@@ -863,7 +863,8 @@ impl App {
                                         let entry = &pane.entries[row];
                                         let marked = pane.selected.contains(&row);
                                         let cursor_row = pane.cursor == row;
-                                        let texts = pane.view.cells.row(row);
+                                        let display = pane.view.display_row(row, entry);
+                                        let texts = display.refs();
                                         let default = if entry.is_dir {
                                             Color32::from_rgb(228, 188, 85)
                                         } else if entry.hidden {
@@ -905,7 +906,11 @@ impl App {
                                             if let Some(w) = widths[metric] {
                                                 let folder_size = (*column == DetailColumn::Size
                                                     && entry.is_dir)
-                                                    .then(|| pane.folder_size_display(&entry.path))
+                                                    .then(|| {
+                                                        pane.folder_size_display(
+                                                            &entry.path.as_path(),
+                                                        )
+                                                    })
                                                     .flatten();
                                                 let text = folder_size
                                                     .unwrap_or(texts[column.index()].as_ref());
@@ -1016,7 +1021,7 @@ impl App {
                                     folder_rows.push((
                                         index,
                                         response.rect.intersect(ui.clip_rect()),
-                                        self.panes[index].entries[row].path.clone(),
+                                        self.panes[index].entries[row].path.to_path_buf(),
                                     ));
                                 }
                                 if response.clicked() || response.secondary_clicked() {
@@ -1314,7 +1319,8 @@ impl App {
                     let entry = &pane.entries[row];
                     let marked = pane.selected.contains(&row);
                     let cursor_row = pane.cursor == row;
-                    let texts = pane.view.cells.row(row);
+                    let display = pane.view.display_row(row, entry);
+                    let texts = display.refs();
                     let default = if entry.is_dir {
                         Color32::from_rgb(228, 188, 85)
                     } else if entry.hidden {
@@ -1346,7 +1352,7 @@ impl App {
                     } else if entry.is_dir {
                         let ext = widths[0].unwrap_or(0.0);
                         let size = widths[2].map_or(0.0, |size_width| {
-                            let counted = pane.folder_size_display(&entry.path);
+                            let counted = pane.folder_size_display(&entry.path.as_path());
                             let size_text =
                                 counted.unwrap_or(texts[DetailColumn::Size.index()].as_ref());
                             (size_width - self.list_text_width(ui, size_text) - 5.0).max(0.0)
@@ -1360,7 +1366,7 @@ impl App {
                     let response = if entry.drive {
                         let info = pane
                             .drive_infos
-                            .get(&entry.path)
+                            .get(entry.path.as_path().as_ref())
                             .map(|(_, kind, sizes)| (*kind, *sizes));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(name_rect));
                         super::list_view::drive_row(
@@ -1403,7 +1409,7 @@ impl App {
                     for (metric, column) in METRICS.iter().enumerate().filter(|_| !entry.drive) {
                         if let Some(w) = widths[metric] {
                             let folder_size = (*column == DetailColumn::Size && entry.is_dir)
-                                .then(|| pane.folder_size_display(&entry.path))
+                                .then(|| pane.folder_size_display(&entry.path.as_path()))
                                 .flatten();
                             let text = folder_size.unwrap_or(texts[column.index()].as_ref());
                             // Original DrawListItem: an uncounted folder's RES DIR text keeps the item color (counted sizes use the size colors).
@@ -1506,7 +1512,7 @@ impl App {
                         folder_rows.push((
                             index,
                             cell.intersect(ui.clip_rect()),
-                            self.panes[index].entries[row].path.clone(),
+                            self.panes[index].entries[row].path.to_path_buf(),
                         ));
                     }
                     if response.clicked() || response.secondary_clicked() {

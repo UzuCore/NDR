@@ -1206,7 +1206,7 @@ impl App {
             .iter()
             .filter_map(|row| pane.entries.get(row))
             .filter(|e| !e.drive && !e.is_parent())
-            .map(|e| e.path.clone())
+            .map(|e| e.path.to_path_buf())
             .collect();
         pane.selected.clear();
     }

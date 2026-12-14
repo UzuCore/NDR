@@ -1226,7 +1226,7 @@ fn stable_priority_buckets(list: &mut [impl Borrow<Entry>]) {
 fn batch437_priority_buckets_match_stable_sort() {
     let mut rows: Vec<Entry> = (0..10001)
         .map(|i| Entry {
-            path: std::path::PathBuf::from(i.to_string()),
+            path: (std::path::PathBuf::from(i.to_string())).into(),
             name: i.to_string(),
             is_dir: false,
             size: i,
@@ -2088,7 +2088,7 @@ mod tests {
 
     fn entry(name: &str, is_dir: bool, size: u64, attributes: u32) -> Entry {
         Entry {
-            path: PathBuf::from(name),
+            path: (PathBuf::from(name)).into(),
             name: name.into(),
             is_dir,
             size,
@@ -2195,7 +2195,7 @@ mod tests {
                         e = Entry::parent_item(PathBuf::from(format!("parent-{i}")), None);
                     } else if n % 7 == 0 {
                         e.drive = true;
-                        e.path = PathBuf::from(format!("drive-{}", n % 3));
+                        e.path = PathBuf::from(format!("drive-{}", n % 3)).into();
                     }
                     e
                 })
@@ -2231,7 +2231,7 @@ mod tests {
                         FILE_ATTRIBUTE_HIDDEN,
                     ][i % 4],
                 );
-                row.path = PathBuf::from(i.to_string());
+                row.path = PathBuf::from(i.to_string()).into();
                 row.modified = (i % 4 != 0).then_some(
                     SystemTime::UNIX_EPOCH + Duration::from_secs((i % 9) as u64 * 3_000_000),
                 );
@@ -2480,7 +2480,7 @@ mod tests {
                         FILE_ATTRIBUTE_HIDDEN,
                     ][i % 4],
                 );
-                e.path = PathBuf::from(format!("unique-{i}"));
+                e.path = PathBuf::from(format!("unique-{i}")).into();
                 e.modified = (i % 5 != 0)
                     .then_some(SystemTime::UNIX_EPOCH + Duration::from_secs((i % 7) as u64));
                 e
@@ -2542,7 +2542,7 @@ mod tests {
                     0,
                     [0, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_OPEN][i % 3],
                 );
-                e.path = PathBuf::from(format!("unique-{i}"));
+                e.path = PathBuf::from(format!("unique-{i}")).into();
                 e
             })
             .collect();
@@ -2606,7 +2606,7 @@ mod tests {
                     (i % 3) as u64,
                     [0, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_OPEN][i % 3],
                 );
-                e.path = PathBuf::from(format!("tie-{i}"));
+                e.path = PathBuf::from(format!("tie-{i}")).into();
                 e
             })
             .collect();
@@ -2665,7 +2665,7 @@ mod tests {
                     value as u64,
                     [0, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_OPEN][i % 3],
                 );
-                e.path = PathBuf::from(format!("unique-{i}"));
+                e.path = PathBuf::from(format!("unique-{i}")).into();
                 e.modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(value as u64));
                 e
             })
@@ -2769,7 +2769,7 @@ mod tests {
     fn metadata_order_fast_path_handles_ties_and_rejects_inversions() {
         let mut rows: Vec<_> = (0..8192u64)
             .map(|i| Entry {
-                path: PathBuf::from(format!("file-{i:05}.txt")),
+                path: (PathBuf::from(format!("file-{i:05}.txt"))).into(),
                 name: format!("file-{i:05}.txt"),
                 is_dir: false,
                 size: i,
@@ -2826,7 +2826,7 @@ mod tests {
                     ][i % 4],
                 );
                 // Unique path detects a reordering of even exactly equal sort keys.
-                row.path = PathBuf::from(i.to_string());
+                row.path = PathBuf::from(i.to_string()).into();
                 row.modified = (i % 4 != 0)
                     .then_some(SystemTime::UNIX_EPOCH + Duration::from_secs((i % 7) as u64));
                 row

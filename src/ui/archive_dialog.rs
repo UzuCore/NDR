@@ -1416,7 +1416,7 @@ impl App {
                     let selected_path = if self.panes[i].vault.is_some() {
                         command_folder.join(&entry.name)
                     } else {
-                        entry.path.clone()
+                        entry.path.to_path_buf()
                     };
                     if archive::archive_format(&selected_path).is_none() {
                         continue;

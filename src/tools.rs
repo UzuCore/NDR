@@ -307,10 +307,11 @@ pub fn search(
                 return Ok(());
             }
             if e.is_dir && recursive {
-                pending.push(e.path.clone());
+                pending.push(e.path.to_path_buf());
             }
             if (masks.is_empty() || masks.iter().any(|m| m.is_match(&e.name)))
-                && (content.is_empty() || (!e.is_dir && search.contains(&e.path, cancel)?))
+                && (content.is_empty()
+                    || (!e.is_dir && search.contains(&e.path.as_path(), cancel)?))
             {
                 found.push(e)
             }
@@ -1536,7 +1537,7 @@ pub fn search_advanced_with_progress(
                     return Ok(());
                 }
                 if entry.is_dir && criteria.recursive {
-                    pending.push(entry.path.clone())
+                    pending.push(entry.path.to_path_buf())
                 }
                 if (entry.is_dir
                     && !criteria.include_folders
@@ -1586,12 +1587,12 @@ pub fn search_advanced_with_progress(
                 if !criteria.content.is_empty()
                     && (entry.is_dir
                         || if let Some(search) = byte_search.as_mut() {
-                            !search.contains(&entry.path, cancel)?
+                            !search.contains(&entry.path.as_path(), cancel)?
                         } else {
                             !folded
                                 .as_mut()
                                 .expect("nonempty folded content")
-                                .contains(&entry.path, cancel)?
+                                .contains(&entry.path.as_path(), cancel)?
                         })
                 {
                     return Ok(());
@@ -2378,7 +2379,7 @@ mod optimized_search_tests {
                     });
                     let entry = Entry {
                         name: "item".into(),
-                        path,
+                        path: path.into(),
                         is_dir,
                         size: 0,
                         modified: None,
