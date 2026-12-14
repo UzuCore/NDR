@@ -3,6 +3,7 @@ use super::thumbnail_layout::{
     ThumbnailGlyphMemo, ascii_width_table, should_prime_ascii, should_short_circuit_rows,
     thumbnail_caption, thumbnail_lines, thumbnail_row_max, thumbnail_text_height,
 };
+use super::tile_geometry::TileGeometry;
 use super::*;
 
 /// Reject empty, malformed and fully transparent icons before installing them
@@ -314,14 +315,6 @@ impl App {
 /// Pane folder tree level width (VCL TCustomTreeView Indent default 19, matching the captured original).
 const TREE_INDENT: f32 = 19.0;
 
-/// Immutable layout shared by the current preview render and thumbnail
-/// keyboard navigation. A cache hit must not copy thousands of row positions.
-pub(super) struct TileGeometry {
-    pub heights: Arc<[f32]>,
-    pub tops: Arc<[f32]>,
-    pub content_height: f32,
-}
-
 #[derive(PartialEq)]
 pub(super) struct TileGeometryKey {
     revision: u64,
@@ -333,22 +326,6 @@ pub(super) struct TileGeometryKey {
     spacing_bits: u32,
     glyphs: GlyphMetricsKey,
     drives: usize,
-}
-
-impl TileGeometry {
-    fn from_heights(heights: Vec<f32>, spacing_y: f32) -> Self {
-        let mut tops = Vec::with_capacity(heights.len());
-        let mut next = 0.0;
-        for height in &heights {
-            tops.push(next);
-            next += *height + spacing_y;
-        }
-        Self {
-            content_height: (next - spacing_y).max(0.0),
-            heights: heights.into(),
-            tops: tops.into(),
-        }
-    }
 }
 
 /// Formats whose shell icon differs per file (executables and icon files whose DefaultIcon is "%1", shortcuts that use the target's icon, etc.).
@@ -976,7 +953,7 @@ impl App {
         let geometry = match &self.panes[index].thumb_heights {
             Some((cached_key, cached)) if *cached_key == key => Arc::clone(cached),
             _ => {
-                let heights: Vec<f32> = if thumbnails {
+                let layout = if thumbnails {
                     let pane = &self.panes[index];
                     // Original GetThumbnailRowHeight (0x7d6920): the tallest GetThumbnailTextHeight (cell width, 2, 4) of the row's items plus the
                     // fixed item height; rows before the last read it from the stored item tops, which come from the same sum.
@@ -1028,20 +1005,19 @@ impl App {
                             })
                             .collect()
                     });
-                    heights
+                    TileGeometry::from_heights(heights, spacing_y)
                 } else {
-                    vec![26.0; rows]
+                    TileGeometry::uniform(rows, 26.0, spacing_y)
                 };
-                let layout = Arc::new(TileGeometry::from_heights(heights, spacing_y));
+                let layout = Arc::new(layout);
                 self.panes[index].thumb_heights = Some((key, Arc::clone(&layout)));
                 layout
             }
         };
-        let heights = &geometry.heights;
-        let tops = &geometry.tops;
         let content_height = geometry.content_height;
         let line_at = |offset: f32| {
-            tops.partition_point(|&t| t <= offset + 0.5)
+            geometry
+                .partition_point(|t| t <= offset + 0.5)
                 .saturating_sub(1)
         };
         // Original UpdateScrollBar: the preview (style 3) uses one line per step regardless of the page setting.
@@ -1056,7 +1032,7 @@ impl App {
         )
         .map_or(0.0, |s| s.offset.y);
         let here = line_at(current);
-        let stride = heights.get(here).map_or(26.0, |h| *h) + spacing_y;
+        let stride = geometry.row(here).map_or(26.0, |(_, h)| h) + spacing_y;
         let wheel = Self::wheel_scroll(
             ui,
             egui::Id::new(("tiles", index)),
@@ -1091,7 +1067,10 @@ impl App {
         let mut offset = match wheel {
             Some(target) if rows > 0 => {
                 let steps = ((target - current) / stride).round() as isize;
-                tops[(here as isize + steps).clamp(0, rows as isize - 1) as usize]
+                geometry
+                    .row((here as isize + steps).clamp(0, rows as isize - 1) as usize)
+                    .unwrap()
+                    .0
             }
             Some(target) => target,
             None => current,
@@ -1101,7 +1080,7 @@ impl App {
         // because the original restores it afterward with SetScrollTop (old position).
         if let Some((item, false)) = self.panes[index].adjust.take() {
             let line = item / columns.max(1);
-            if let (Some(&top), Some(&h)) = (tops.get(line), heights.get(line)) {
+            if let Some((top, h)) = geometry.row(line) {
                 if top + h > offset + height {
                     offset = top + h - height;
                 } else if top < offset {
@@ -1111,7 +1090,7 @@ impl App {
         }
         if std::mem::take(&mut self.panes[index].reveal) && wheel.is_none() {
             let line = self.panes[index].cursor / columns.max(1);
-            if let (Some(&top), Some(&h)) = (tops.get(line), heights.get(line)) {
+            if let Some((top, h)) = geometry.row(line) {
                 if top < offset {
                     offset = top;
                 } else if top + h > offset + height {
@@ -1120,9 +1099,13 @@ impl App {
             }
         }
         offset = offset.min((content_height - height).max(0.0)).max(0.0);
-        let first = tops.partition_point(|&t| t < offset - 0.01);
+        let first = geometry.partition_point(|t| t < offset - 0.01);
         let fully = (first..rows)
-            .take_while(|&r| tops[r] + heights[r] <= offset + height + 0.01)
+            .take_while(|&r| {
+                geometry
+                    .row(r)
+                    .is_some_and(|(top, h)| top + h <= offset + height + 0.01)
+            })
             .count();
         self.panes[index].page = super::list_keys::ListPage {
             style: super::list_keys::ListStyle::Thumbnails,
@@ -1131,15 +1114,8 @@ impl App {
             top: first * columns,
             last: 0,
         };
-        self.panes[index].thumb_rows = thumbnails.then(|| {
-            (
-                Arc::clone(tops),
-                Arc::clone(heights),
-                offset,
-                height,
-                columns,
-            )
-        });
+        self.panes[index].thumb_rows =
+            thumbnails.then(|| (Arc::clone(&geometry), offset, height, columns));
         if (offset - current).abs() > 0.5 {
             area = area.vertical_scroll_offset(offset);
         }
@@ -1148,12 +1124,12 @@ impl App {
             let width = ui.max_rect().width() - bar_reserve;
             ui.set_height(content_height);
             for tile_row in line_at(viewport.min.y)..rows {
-                if tops[tile_row] > viewport.max.y {
+                let (top, row_height) = geometry.row(tile_row).unwrap();
+                if top > viewport.max.y {
                     break;
                 }
-                let row_height = heights[tile_row];
                 let rect = egui::Rect::from_min_size(
-                    origin + egui::vec2(0.0, tops[tile_row]),
+                    origin + egui::vec2(0.0, top),
                     egui::vec2(width, row_height),
                 );
                 ui.scope_builder(

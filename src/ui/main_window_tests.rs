@@ -535,14 +535,24 @@ fn preview_geometry_is_shared_between_frames() {
     app.settings.set_text("LeftViewStyle", "Thumbnails");
     draw(&mut app, &ctx);
     let first = app.panes[0].thumb_heights.as_ref().unwrap().1.clone();
-    let (tops, heights, ..) = app.panes[0].thumb_rows.as_ref().unwrap();
-    assert!(Arc::ptr_eq(tops, &first.tops));
-    assert!(Arc::ptr_eq(heights, &first.heights));
+    let (geometry, ..) = app.panes[0].thumb_rows.as_ref().unwrap();
+    assert!(Arc::ptr_eq(geometry, &first));
     draw(&mut app, &ctx);
     assert!(Arc::ptr_eq(
         &first,
         &app.panes[0].thumb_heights.as_ref().unwrap().1
     ));
+    let old = Arc::downgrade(&first);
+    drop(first);
+    // A new listing must retire old geometry even when the next frame
+    // is Details rather than another thumbnail render.
+    app.settings.set_text("LeftViewStyle", "Details");
+    app.compute_view(0);
+    assert!(app.panes[0].thumb_heights.is_none());
+    assert!(app.panes[0].thumb_rows.is_none());
+    assert!(old.upgrade().is_none());
+    draw(&mut app, &ctx);
+    assert!(app.panes[0].thumb_heights.is_none());
     fs::remove_dir_all(root).unwrap();
 }
 

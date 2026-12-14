@@ -1338,7 +1338,7 @@ impl App {
         p.error = None;
         let count = p.entries.len();
         if let Some(ready) = prepared {
-            p.thumb_content_revision = p.thumb_content_revision.wrapping_add(1);
+            p.advance_listing_revision();
             p.view = ready.view;
             p.summary = Some(ready.summary);
             p.prepared_field_max = ready

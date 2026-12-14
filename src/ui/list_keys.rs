@@ -142,8 +142,7 @@ pub(super) fn arrow_target(page: &ListPage, cursor: usize, count: usize, key: Li
 ///   the row reached while rows stay fully visible below the top. Fixed: the original compared "greater than the top", so it never went to a row exactly at the top (top = 0xdd).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn thumbnail_page_target(
-    tops: &[f32],
-    heights: &[f32],
+    geometry: &super::tile_geometry::TileGeometry,
     columns: usize,
     offset: f32,
     view: f32,
@@ -156,9 +155,9 @@ pub(super) fn thumbnail_page_target(
         return 0;
     }
     let last = count - 1;
-    let row_of = |i: usize| (i / columns).min(tops.len().saturating_sub(1));
-    let top = |i: usize| tops.get(row_of(i)).copied().unwrap_or(0.0);
-    let bottom = |i: usize| top(i) + heights.get(row_of(i)).copied().unwrap_or(0.0);
+    let row_of = |i: usize| (i / columns).min(geometry.len().saturating_sub(1));
+    let top = |i: usize| geometry.row(row_of(i)).map_or(0.0, |(top, _)| top);
+    let bottom = |i: usize| geometry.row(row_of(i)).map_or(0.0, |(top, h)| top + h);
     let cursor = cursor.min(last);
     if down {
         if cursor + columns >= last {
@@ -335,10 +334,12 @@ mod tests {
     #[test]
     fn thumbnail_pages_follow_the_row_pixels() {
         // 3 columns, row heights 100, 150, 100, 100, 100 (tops 0, 100, 250, 350, 450), list height 300, top 0. 14 items (2 in the last row).
-        let tops = [0.0, 100.0, 250.0, 350.0, 450.0];
-        let heights = [100.0, 150.0, 100.0, 100.0, 100.0];
+        let geometry = super::super::tile_geometry::TileGeometry::from_heights(
+            vec![100.0, 150.0, 100.0, 100.0, 100.0],
+            0.0,
+        );
         let page = |cursor, offset, down| {
-            thumbnail_page_target(&tops, &heights, 3, offset, 300.0, cursor, 14, down)
+            thumbnail_page_target(&geometry, 3, offset, 300.0, cursor, 14, down)
         };
         assert_eq!(
             page(1, 0.0, true),

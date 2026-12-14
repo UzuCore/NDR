@@ -904,7 +904,7 @@ impl App {
         pane.drive_infos.clear();
         pane.first_column = 0;
         pane.detail_x = 0.0;
-        pane.thumb_rows = None;
+        pane.advance_listing_revision();
         if let Some(slot) = pane.remote_tabs.get_mut(&key) {
             let RemoteTabState::Parked {
                 remote,

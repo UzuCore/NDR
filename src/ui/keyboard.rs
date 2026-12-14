@@ -1434,12 +1434,11 @@ impl App {
             if let (
                 list_keys::ListStyle::Thumbnails,
                 ListKey::PageUp | ListKey::PageDown,
-                Some((tops, heights, offset, view, columns)),
+                Some((geometry, offset, view, columns)),
             ) = (pane.page.style, list_key, pane.thumb_rows.as_ref())
             {
                 list_keys::thumbnail_page_target(
-                    tops,
-                    heights,
+                    geometry,
                     *columns,
                     *offset,
                     *view,

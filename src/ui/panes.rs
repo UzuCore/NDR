@@ -2065,7 +2065,7 @@ impl App {
             pane.adjust = Some((row.min(last), keep));
         }
         let prior = pane.thumb_content_revision;
-        pane.thumb_content_revision = prior.wrapping_add(1);
+        pane.advance_listing_revision();
         if pane.entry_share_revision == Some(prior) {
             pane.entry_share_revision = Some(pane.thumb_content_revision);
         }
@@ -3527,7 +3527,7 @@ impl App {
             pane.range_drag = None;
             let retired = std::mem::replace(&mut pane.entries, result.entries.into());
             let retired_view = std::mem::replace(&mut pane.view, result.view);
-            pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
+            pane.advance_listing_revision();
             pane.local_snapshot = None;
             pane.entry_share_revision = None;
             pane.prepared_field_max = result
@@ -5023,7 +5023,7 @@ impl App {
         } else {
             pane.summary = Some(super::main_window::summarize(&pane.entries));
         }
-        pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
+        pane.advance_listing_revision();
         pane.prepared_field_max = Some((pane.thumb_content_revision, field_plan, fm));
         pane.local_snapshot = Some(DisplayedSnapshot {
             revision,
@@ -5238,7 +5238,7 @@ impl App {
             }
         }
         pane.summary.as_mut().unwrap().bytes = bytes;
-        pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
+        pane.advance_listing_revision();
         pane.prepared_field_max = Some((pane.thumb_content_revision, field_plan, fm));
         pane.local_snapshot = Some(DisplayedSnapshot {
             revision,

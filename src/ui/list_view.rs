@@ -663,8 +663,7 @@ impl App {
         .expect("uncancellable UI view");
         self.panes[index].view = view;
         self.panes[index].prepared_field_max = None;
-        self.panes[index].thumb_content_revision =
-            self.panes[index].thumb_content_revision.wrapping_add(1);
+        self.panes[index].advance_listing_revision();
     }
 
     /// 0x368 of original UpdateDisplay (0x7e01f8): the widest drive item name text, from the item's left edge to the end of that text

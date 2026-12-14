@@ -149,13 +149,16 @@ pub fn gdi_text_height(face: &str, pixels: i32, style: u8) -> Option<i32> {
 }
 
 struct GlyphWidths {
-    ascii: [i32; 128],
+    // The upper half is permanently missing. It allows a byte-indexed
+    // batch sum without a range check or a second ASCII scan; UTF-8
+    // multibyte strings automatically take the exact Unicode path.
+    ascii: [i32; 256],
     other: HashMap<char, i32>,
 }
 impl Default for GlyphWidths {
     fn default() -> Self {
         Self {
-            ascii: [i32::MIN; 128],
+            ascii: [i32::MIN; 256],
             other: HashMap::new(),
         }
     }
@@ -179,11 +182,41 @@ impl GlyphWidths {
     fn measure<S: AsRef<str>>(
         &mut self,
         texts: &[S],
+        glyph: impl FnMut(char) -> Option<i32>,
+    ) -> Option<Vec<i32>> {
+        let bulk = texts.len() >= 4096
+            && (0..16).all(|i| {
+                let last = texts.len() - 1;
+                texts[i * (last / 15) + i * (last % 15) / 15]
+                    .as_ref()
+                    .is_ascii()
+            });
+        self.measure_impl(texts, glyph, bulk)
+    }
+
+    fn measure_impl<S: AsRef<str>>(
+        &mut self,
+        texts: &[S],
         mut glyph: impl FnMut(char) -> Option<i32>,
+        bulk: bool,
     ) -> Option<Vec<i32>> {
         let mut result = Vec::with_capacity(texts.len());
         for text in texts {
             let text = text.as_ref();
+            if bulk && text.len() <= u32::MAX as usize {
+                // Each missing/negative width contributes at least 2^31.
+                // The u64 sum cannot overflow under the length bound.
+                // A result fitting i32 therefore proves every character
+                // was cached ASCII with a nonnegative width and that
+                // the original checked addition could not overflow.
+                let total = text.as_bytes().iter().fold(0u64, |sum, &byte| {
+                    sum + u64::from(self.ascii[byte as usize] as u32)
+                });
+                if let Ok(total) = i32::try_from(total) {
+                    result.push(total);
+                    continue;
+                }
+            }
             // Retain the cached ASCII fast path and exact Unicode fallback.
             if text.is_ascii() {
                 let mut total = 0i32;
@@ -257,6 +290,77 @@ pub fn gdi_text_widths<S: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bulk_ascii_widths_preserve_missing_negative_overflow_and_unicode_contracts() {
+        let mut old = GlyphWidths::default();
+        let mut new = GlyphWidths::default();
+        for (c, w) in [('a', 7), ('b', 0), ('n', -2), ('W', i32::MAX), ('x', 1)] {
+            old.insert(c, w);
+            new.insert(c, w);
+        }
+        let glyph = |c| match c {
+            'c' => Some(3),
+            '\u{ac00}' => Some(12),
+            '\u{1f680}' => Some(21),
+            '!' => None,
+            _ => panic!("unexpected glyph"),
+        };
+        for texts in [
+            vec!["ab", "bn", "c", "ac", "\u{ac00}a", "\u{1f680}", ""],
+            vec!["W"],
+            vec!["Wn"],
+            vec!["Wx"],
+            vec!["a!"],
+            vec!["a", "abc", "b"],
+        ] {
+            assert_eq!(
+                old.measure_impl(&texts, glyph, false),
+                new.measure_impl(&texts, glyph, true)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "controlled actual GDI large filename width A/B"]
+    fn bulk_ascii_gdi_width_actual_ab() {
+        use std::time::Instant;
+        let font = GdiFont::open("Segoe UI", 13, 0).unwrap();
+        for kind in ["short", "long", "mixed", "unicode"] {
+            let texts: Vec<_> = (0..200_000usize)
+                .map(|i| match kind {
+                    "long" => format!("{}_file{i:07}.txt", "AbcDefgh_".repeat(8)),
+                    "unicode" => format!("\u{ac00}\u{b098}\u{03a3}\u{1f680}-{i:07}.png"),
+                    "mixed" if i % 3 == 0 => format!("\u{ac00}\u{b098}-{i:07}.png"),
+                    _ => format!("file{i:07}.txt"),
+                })
+                .collect();
+            let bulk = (0..16).all(|i| texts[i * (texts.len() - 1) / 15].is_ascii());
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..7 {
+                let mut expected = None;
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let mut cache = GlyphWidths::default();
+                    let started = Instant::now();
+                    let result = cache
+                        .measure_impl(&texts, |c| font.glyph_width(c), mode == 1 && bulk)
+                        .unwrap();
+                    if round > 0 {
+                        samples[mode].push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if let Some(ref old) = expected {
+                        assert_eq!(old, &result);
+                    } else {
+                        expected = Some(result);
+                    }
+                }
+            }
+            samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+            println!(
+                "GDI_BULK_AB kind={kind} enabled={bulk} old_ms={:.3} new_ms={:.3}",
+                samples[0][3], samples[1][3]
+            );
+        }
+    }
     #[test]
     fn batch5281_font_height_cache_is_bounded_and_reuses_style_equivalent_metrics() {
         let mut cache = GdiHeightCache::default();

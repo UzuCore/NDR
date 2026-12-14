@@ -58,6 +58,7 @@ mod skin_pane;
 mod split_dialogs;
 mod system_commands;
 mod thumbnail_layout;
+mod tile_geometry;
 mod toolbar;
 mod tools_dialog;
 mod vault_transfer_ui;
@@ -367,10 +368,10 @@ struct Pane {
     /// Horizontal position of the detail view (original 0x378, pixels). Greater than 0 only when the total column width exceeds the list width.
     detail_x: f32,
     /// Thumbnail row positions from the last paint (per-row top/height, top position, list height, column count). Used by the original PageUp/PageDown in style 3.
-    thumb_rows: Option<(Arc<[f32]>, Arc<[f32]>, f32, f32, usize)>,
+    thumb_rows: Option<(Arc<tile_geometry::TileGeometry>, f32, f32, usize)>,
     /// Cached row heights and starts: immutable data can be shared across
     /// frames and keyboard navigation without allocating or copying arrays.
-    thumb_heights: Option<(views::TileGeometryKey, Arc<views::TileGeometry>)>,
+    thumb_heights: Option<(views::TileGeometryKey, Arc<tile_geometry::TileGeometry>)>,
     /// Bumped whenever the sorted listing is replaced or reordered. This
     /// invalidates thumbnail measurement without hashing every file name on
     /// every animation frame.
@@ -556,6 +557,16 @@ impl Pane {
             item_pressed: false,
         }
     }
+    /// Pixel coordinates belong to the exact displayed listing. Retire
+    /// invalid geometry even if the user never reopens the tile view;
+    /// keyboard input between list application and paint must not use
+    /// positions of the previous directory or row order.
+    fn advance_listing_revision(&mut self) {
+        self.thumb_content_revision = self.thumb_content_revision.wrapping_add(1);
+        self.thumb_heights = None;
+        self.thumb_rows = None;
+    }
+
     /// Only callers that independently verified the displayed location may
     /// use this while refreshing. Explicit marks must never silently fall
     /// back to the cursor when every marked index is stale.
@@ -2761,7 +2772,7 @@ impl App {
             }
             if let Some(prepared) = prepared.take() {
                 let pane = &mut self.panes[listing.pane];
-                pane.thumb_content_revision = pane.thumb_content_revision.wrapping_add(1);
+                pane.advance_listing_revision();
                 pane.entry_share_revision = Some(pane.thumb_content_revision);
                 pane.view = prepared.view;
                 pane.summary = Some(prepared.summary);
