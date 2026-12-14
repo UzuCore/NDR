@@ -389,6 +389,14 @@ fn batch831_summary_preserves_first_extension_spelling_and_totals() {
     );
 }
 
+/// Weak ownership ensures Arc::make_mut detaches the displayed entries
+/// even for an in-place metadata edit. No old directory vector is kept alive.
+pub(super) struct MarkedTotalsCache {
+    entries: std::sync::Weak<Vec<Entry>>,
+    marks: u64,
+    totals: (usize, u64, bool),
+}
+
 /// Full contiguous selection is exactly the existing pane summary.
 /// Arbitrary or invalid selections still use a single allocation-free scan.
 fn marked_totals(pane: &Pane) -> (usize, u64, bool) {
@@ -408,6 +416,27 @@ fn marked_totals(pane: &Pane) -> (usize, u64, bool) {
             return (count, summary.bytes, summary.folders != 0);
         }
     }
+    if pane.selected.len() < 2048 {
+        return scan_marked_totals(pane);
+    }
+    let marks = pane.selected.revision();
+    let mut cache = pane.marked_totals_cache.borrow_mut();
+    if let Some(old) = cache.as_ref()
+        && old.marks == marks
+        && old.entries.as_ptr() == Arc::as_ptr(&pane.entries.0)
+    {
+        return old.totals;
+    }
+    let totals = scan_marked_totals(pane);
+    *cache = Some(MarkedTotalsCache {
+        entries: Arc::downgrade(&pane.entries.0),
+        marks,
+        totals,
+    });
+    totals
+}
+
+fn scan_marked_totals(pane: &Pane) -> (usize, u64, bool) {
     pane.selected
         .iter()
         .filter_map(|i| pane.entries.get(i))
@@ -423,6 +452,111 @@ fn marked_totals(pane: &Pane) -> (usize, u64, bool) {
                 folder || e.is_dir,
             )
         })
+}
+
+#[test]
+fn cached_mark_totals_survive_noops_and_reject_every_row_or_mark_change() {
+    let mut pane = Pane::new(PathBuf::from("C:/"), false);
+    pane.entries = (0..8192)
+        .map(|i| Entry {
+            path: PathBuf::from(format!("entry-{i}")),
+            name: format!("entry-{i}.txt"),
+            is_dir: i % 31 == 0,
+            size: i as u64,
+            modified: None,
+            hidden: false,
+            attributes: 32,
+            drive: false,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    pane.selected = (0..8192).step_by(2).chain([usize::MAX]).collect();
+    let check = |p: &Pane| assert_eq!(marked_totals(p), scan_marked_totals(p));
+    check(&pane);
+    let old_rev = pane.selected.revision();
+    assert!(!pane.selected.insert(2));
+    assert!(!pane.selected.remove(&3));
+    assert_eq!(pane.selected.revision(), old_rev);
+    check(&pane);
+    let old = Arc::downgrade(&pane.entries.0);
+    pane.entries[2].size = u64::MAX - 100;
+    assert!(
+        old.upgrade().is_none(),
+        "weak cache must not pin the old listing"
+    );
+    check(&pane);
+    pane.entries[2].size = 17;
+    pane.entries.swap(2, 3);
+    check(&pane);
+    pane.entries[2].drive = true;
+    check(&pane);
+    pane.entries[4] = Entry::parent_item(PathBuf::from("C:/"), None);
+    check(&pane);
+    pane.selected.remove(&0);
+    pane.selected.insert(1);
+    check(&pane);
+    pane.selected = (1..8192).step_by(2).collect();
+    check(&pane);
+    let previous = pane.entries.clone();
+    pane.entries[1].size = 10_000_000;
+    check(&pane);
+    pane.entries = previous;
+    check(&pane);
+    pane.entries.clear();
+    check(&pane);
+    pane.selected.clear();
+    check(&pane);
+}
+
+#[test]
+#[ignore = "controlled repeated selection status totals for 500k marked rows"]
+fn cached_mark_totals_actual_ab() {
+    let mut pane = Pane::new(PathBuf::from("C:/"), false);
+    pane.entries = (0..1_000_000)
+        .map(|i| Entry {
+            path: PathBuf::from(format!("entry-{i}")),
+            name: format!("entry-{i}.txt"),
+            is_dir: i % 31 == 0,
+            size: i as u64,
+            modified: None,
+            hidden: false,
+            attributes: 32,
+            drive: false,
+        })
+        .collect::<Vec<_>>()
+        .into();
+    pane.selected = (0..1_000_000).step_by(2).collect();
+    let expected = scan_marked_totals(&pane);
+    assert_eq!(marked_totals(&pane), expected);
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..7 {
+        for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            // A new mark set still needs one exact computation.
+            pane.marked_totals_cache.borrow_mut().take();
+            let t = Instant::now();
+            for _ in 0..12 {
+                let result = if mode == 0 {
+                    scan_marked_totals(std::hint::black_box(&pane))
+                } else {
+                    marked_totals(std::hint::black_box(&pane))
+                };
+                assert_eq!(result, expected);
+            }
+            let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+            if round > 0 {
+                samples[mode].push(elapsed);
+            }
+            eprintln!(
+                "STATUS_TOTALS_AB mode={mode} round={round} frames=12 marked=500000 ms={elapsed:.3}"
+            );
+        }
+    }
+    samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+    eprintln!(
+        "STATUS_TOTALS_MEDIAN old_ms={:.3} new_ms={:.3}",
+        (samples[0][2] + samples[0][3]) / 2.0,
+        (samples[1][2] + samples[1][3]) / 2.0
+    );
 }
 
 #[test]
@@ -1035,11 +1169,9 @@ impl App {
         }
     }
 
-    /// C# UpdatePaneInfoBars: (folder/disk, file, extension) texts.
-    pub(super) fn info_texts(&mut self, index: usize) -> [String; 3] {
-        let unit = self.settings.text("SizeUnit", "Auto");
-        let thousands = self.settings.flag("UseThousandsSeparator", true);
-        let size = |bytes: u64| ndr::parity::format_size(bytes, &unit, thousands);
+    /// Preserve the original info-bar preparation without generating
+    /// the text or enumerating marks for rows that are never drawn.
+    pub(super) fn ensure_info_data(&mut self, index: usize) {
         if self.panes[index].summary.is_none() {
             let summary = summarize(&self.panes[index].entries);
             self.panes[index].summary = Some(summary);
@@ -1047,10 +1179,25 @@ impl App {
         if self.panes[index].view.cells.len() != self.panes[index].entries.len() {
             self.compute_view(index);
         }
+    }
+
+    /// C# UpdatePaneInfoBars: (folder/disk, file, extension) texts.
+    #[cfg(test)]
+    pub(super) fn info_texts(&mut self, index: usize) -> [String; 3] {
+        self.info_texts_for(index, [true; 3])
+    }
+
+    pub(super) fn info_texts_for(&mut self, index: usize, shown: [bool; 3]) -> [String; 3] {
+        self.ensure_info_data(index);
+        let unit = self.settings.text("SizeUnit", "Auto");
+        let thousands = self.settings.flag("UseThousandsSeparator", true);
+        let size = |bytes: u64| ndr::parity::format_size(bytes, &unit, thousands);
         let pane = &self.panes[index];
         let empty = PaneSummary::default();
         let summary = pane.summary.as_ref().unwrap_or(&empty);
-        let folder = if super::panes::is_drives(&pane.path) {
+        let folder = if !shown[0] {
+            String::new()
+        } else if super::panes::is_drives(&pane.path) {
             // C# UpdatePaneInfoBars: "::drives::" and N drives (no disk text).
             let count = pane.entries.len();
             format!(
@@ -1068,8 +1215,22 @@ impl App {
             }
         };
         let pane = &self.panes[index];
+        let original_file = if !shown[1] || pane.loading && pane.pending_local_navigation.is_none()
+        {
+            None
+        } else {
+            match self.file_info(index) {
+                Some(text) => Some(text),
+                None if !super::panes::is_drives(&pane.path) => Some(String::new()),
+                None => None,
+            }
+        };
         // DataGrid selection (marked items, otherwise the cursor item).
-        let selected: Vec<usize> = if pane.loading && pane.pending_local_navigation.is_none() {
+        // Most frames use the focused file text and hide extensions. The
+        // old path allocated all marked indices even in that case.
+        let selected: Vec<usize> = if !shown[2] && (!shown[1] || original_file.is_some())
+            || pane.loading && pane.pending_local_navigation.is_none()
+        {
             vec![]
         } else if pane.selected.is_empty() {
             pane.entries
@@ -1089,67 +1250,65 @@ impl App {
                 .map(|c| c[DetailColumn::Modified.index()].to_string())
                 .unwrap_or_default()
         };
-        let original_file = if pane.loading && pane.pending_local_navigation.is_none() {
-            None
+        let file = if !shown[1] {
+            String::new()
         } else {
-            match self.file_info(index) {
-                Some(text) => Some(text),
-                None if !super::panes::is_drives(&pane.path) => Some(String::new()),
-                None => None,
-            }
-        };
-        let file = match selected.as_slice() {
-            _ if original_file.is_some() => original_file.unwrap_or_default(),
-            [] => self.catalog(
-                "NDR.UI_PANE_NO_SELECTION",
-                "선택된 항목 없음",
-                "No selection",
-            ),
-            [row] => {
-                let entry = &pane.entries[*row];
-                let description = pane
-                    .descriptions
-                    .get(&entry.name.to_lowercase())
-                    .filter(|d| !d.trim().is_empty())
-                    .map(|d| format!(" · {d}"))
-                    .unwrap_or_default();
-                if entry.is_dir {
-                    format!(
-                        "{} · {} · {}{description}",
-                        entry.name,
-                        self.catalog("NDR.UI_PANE_FOLDER", "폴더", "Folder"),
-                        modified(*row)
+            match selected.as_slice() {
+                _ if original_file.is_some() => original_file.unwrap_or_default(),
+                [] => self.catalog(
+                    "NDR.UI_PANE_NO_SELECTION",
+                    "선택된 항목 없음",
+                    "No selection",
+                ),
+                [row] => {
+                    let entry = &pane.entries[*row];
+                    let description = pane
+                        .descriptions
+                        .get(&entry.name.to_lowercase())
+                        .filter(|d| !d.trim().is_empty())
+                        .map(|d| format!(" · {d}"))
+                        .unwrap_or_default();
+                    if entry.is_dir {
+                        format!(
+                            "{} · {} · {}{description}",
+                            entry.name,
+                            self.catalog("NDR.UI_PANE_FOLDER", "폴더", "Folder"),
+                            modified(*row)
+                        )
+                    } else {
+                        format!(
+                            "{} · {} · {}{description}",
+                            entry.name,
+                            size(entry.size),
+                            modified(*row)
+                        )
+                    }
+                }
+                rows => {
+                    let files: Vec<&Entry> = rows
+                        .iter()
+                        .map(|r| &pane.entries[*r])
+                        .filter(|e| !e.is_dir)
+                        .collect();
+                    let bytes = files
+                        .iter()
+                        .fold(0u64, |total, e| total.saturating_add(e.size));
+                    let folders = rows.len() - files.len();
+                    self.catalog(
+                        "NDR.UI_PANE_SELECTION_SUMMARY",
+                        "선택 {0}개 · 파일 {1}개 · 폴더 {2}개 · {3}",
+                        "Selected {0} · Files {1} · Folders {2} · {3}",
                     )
-                } else {
-                    format!(
-                        "{} · {} · {}{description}",
-                        entry.name,
-                        size(entry.size),
-                        modified(*row)
-                    )
+                    .replace("{0}", &n0(rows.len()))
+                    .replace("{1}", &n0(files.len()))
+                    .replace("{2}", &n0(folders))
+                    .replace("{3}", &size(bytes))
                 }
             }
-            rows => {
-                let files: Vec<&Entry> = rows
-                    .iter()
-                    .map(|r| &pane.entries[*r])
-                    .filter(|e| !e.is_dir)
-                    .collect();
-                let bytes = files
-                    .iter()
-                    .fold(0u64, |total, e| total.saturating_add(e.size));
-                let folders = rows.len() - files.len();
-                self.catalog(
-                    "NDR.UI_PANE_SELECTION_SUMMARY",
-                    "선택 {0}개 · 파일 {1}개 · 폴더 {2}개 · {3}",
-                    "Selected {0} · Files {1} · Folders {2} · {3}",
-                )
-                .replace("{0}", &n0(rows.len()))
-                .replace("{1}", &n0(files.len()))
-                .replace("{2}", &n0(folders))
-                .replace("{3}", &size(bytes))
-            }
         };
+        if !shown[2] {
+            return [folder, file, String::new()];
+        }
         let count = |n: usize| {
             self.catalog("NDR.UI_PANE_EXTENSION_COUNT", "{0}개", "{0}")
                 .replace("{0}", &n0(n))
@@ -1231,7 +1390,7 @@ impl App {
         if !shown.iter().any(|s| *s) {
             return;
         }
-        let texts = self.info_texts(index);
+        let texts = self.info_texts_for(index, shown);
         let width = ui.available_width() - 6.0;
         ui.add_space(4.0);
         ui.horizontal(|ui| {

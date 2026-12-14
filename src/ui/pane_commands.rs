@@ -50,16 +50,34 @@ impl AttributeRun {
 /// exactly as the original loop did.
 fn inverted_marks(entries: &[Entry], selected: &RowMarks, folders: bool) -> RowMarks {
     let mut marks = selected.iter().peekable();
-    let mut rows = Vec::with_capacity(entries.len().saturating_sub(selected.len()));
-    for (index, entry) in entries.iter().enumerate() {
-        let marked = marks.next_if_eq(&index).is_some();
-        let eligible = !entry.drive && (!entry.is_dir || folders);
-        if marked != eligible {
-            rows.push(index);
+    let estimate = entries.len().saturating_sub(selected.len());
+    // A nearly full selection generally inverts to a sparse result.
+    // Preserve Build235's low-overhead loop instead of allocating a
+    // dense result based solely on the directory size.
+    if estimate < 2048 {
+        let mut rows = Vec::with_capacity(estimate);
+        for (index, entry) in entries.iter().enumerate() {
+            let marked = marks.next_if_eq(&index).is_some();
+            let eligible = !entry.drive && (!entry.is_dir || folders);
+            if marked != eligible {
+                rows.push(index);
+            }
         }
+        rows.extend(marks);
+        return RowMarks::from_rows(rows);
     }
-    rows.extend(marks);
-    RowMarks::from_rows(rows)
+    let mut source = entries.iter().enumerate();
+    let rows = std::iter::from_fn(|| {
+        for (index, entry) in source.by_ref() {
+            let marked = marks.next_if_eq(&index).is_some();
+            let eligible = !entry.drive && (!entry.is_dir || folders);
+            if marked != eligible {
+                return Some(index);
+            }
+        }
+        marks.next()
+    });
+    RowMarks::from_bounded_rows(entries.len(), estimate, rows)
 }
 
 /// Reference implementation retained only for exact regression comparisons.
@@ -119,18 +137,19 @@ fn button_marks(entries: &[Entry], selected: &mut RowMarks, folders_too: bool) {
         }
     };
     let mut marks = selected.iter().peekable();
-    let mut output = Vec::with_capacity(entries.len());
-    for (i, entry) in entries.iter().enumerate() {
-        let marked = marks.next_if_eq(&i).is_some();
-        let eligible = !entry.drive && (!entry.is_dir || (include_folders && !entry.is_parent()));
-        if eligible || (retain_old && marked) {
-            output.push(i);
+    let mut source = entries.iter().enumerate();
+    let rows = std::iter::from_fn(|| {
+        for (i, entry) in source.by_ref() {
+            let marked = marks.next_if_eq(&i).is_some();
+            let eligible =
+                !entry.drive && (!entry.is_dir || (include_folders && !entry.is_parent()));
+            if eligible || (retain_old && marked) {
+                return Some(i);
+            }
         }
-    }
-    if retain_old {
-        output.extend(marks);
-    }
-    *selected = RowMarks::from_rows(output);
+        if retain_old { marks.next() } else { None }
+    });
+    *selected = RowMarks::from_bounded_rows(entries.len(), entries.len(), rows);
 }
 
 #[cfg(test)]
@@ -217,6 +236,53 @@ mod invert_marks_tests {
             }
         }
     }
+    #[test]
+    #[ignore = "actual million-row mark creation against Build235 bulk Vec"]
+    fn direct_bulk_marks_actual_ab() {
+        let rows = fixture(1_000_000);
+        for (label, marks) in [
+            ("empty", RowMarks::default()),
+            ("half", (0..rows.len()).step_by(2).collect()),
+            ("all", (0..rows.len()).collect()),
+        ] {
+            let old = || {
+                let mut marks = marks.iter().peekable();
+                let mut out = Vec::with_capacity(rows.len().saturating_sub(marks.len()));
+                for (i, e) in rows.iter().enumerate() {
+                    let marked = marks.next_if_eq(&i).is_some();
+                    if marked != (!e.drive) {
+                        out.push(i);
+                    }
+                }
+                out.extend(marks);
+                RowMarks::from_rows(out)
+            };
+            let expected = old();
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..7 {
+                for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let t = Instant::now();
+                    let actual = if mode == 0 {
+                        old()
+                    } else {
+                        inverted_marks(&rows, &marks, true)
+                    };
+                    let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(actual, expected);
+                    if round > 0 {
+                        samples[mode].push(elapsed);
+                    }
+                }
+            }
+            samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+            eprintln!(
+                "DIRECT_MARKS_AB kind={label} old_ms={:.3} new_ms={:.3}",
+                (samples[0][2] + samples[0][3]) / 2.0,
+                (samples[1][2] + samples[1][3]) / 2.0
+            );
+        }
+    }
+
     #[test]
     #[ignore = "explicit million-row selection inversion A/B"]
     fn invert_marks_million_ab() {

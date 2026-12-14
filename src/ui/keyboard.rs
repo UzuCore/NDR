@@ -1114,13 +1114,15 @@ impl App {
         let is_folder = |e: &Entry| e.is_dir && !e.drive && !e.is_parent();
         if pane.selected.is_empty() {
             let include_folders = !pane.entries.iter().any(is_file) || (select_folders ^ shift);
-            pane.selected = pane
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| is_file(e) || (include_folders && is_folder(e)))
-                .map(|(i, _)| i)
-                .collect();
+            pane.selected = RowMarks::from_bounded_rows(
+                pane.entries.len(),
+                pane.entries.len(),
+                pane.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| is_file(e) || (include_folders && is_folder(e)))
+                    .map(|(i, _)| i),
+            );
             return;
         }
         // No file/folder index vectors: scan the sorted marks and rows

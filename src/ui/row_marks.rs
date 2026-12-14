@@ -1,7 +1,11 @@
 //! Ordered file-list marks. Keep a sparse tree for ordinary small selections;
 //! large dense selections use a bounded bitset rather than one tree key per
 //! row. Numeric marks never encode a path or survive a listing replacement.
-use std::collections::{BTreeSet, btree_set};
+use std::{
+    cell::Cell,
+    collections::{BTreeSet, btree_set},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 const DENSE_AT: usize = 2048;
 const SPARSE_AT: usize = 512;
@@ -21,11 +25,11 @@ enum Storage {
 }
 
 #[derive(Clone)]
-pub(super) struct RowMarks(Storage);
+pub(super) struct RowMarks(Storage, Cell<u64>);
 
 impl Default for RowMarks {
     fn default() -> Self {
-        Self(Storage::Sparse(BTreeSet::new()))
+        Self(Storage::Sparse(BTreeSet::new()), Cell::new(0))
     }
 }
 impl std::fmt::Debug for RowMarks {
@@ -49,6 +53,20 @@ fn bit_insert(words: &mut [u64], row: usize) -> bool {
 }
 
 impl RowMarks {
+    /// Allocate an identity lazily, only when a derived view needs it.
+    /// Clones may share an identity until their marks actually diverge.
+    /// Replacing a selection or changing any member retires its identity.
+    pub(super) fn revision(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let current = self.1.get();
+        if current != 0 {
+            return current;
+        }
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(next, 0, "selection revision exhausted");
+        self.1.set(next);
+        next
+    }
     pub(super) fn len(&self) -> usize {
         match &self.0 {
             Storage::Sparse(set) => set.len(),
@@ -71,6 +89,13 @@ impl RowMarks {
         }
     }
     pub(super) fn insert(&mut self, row: usize) -> bool {
+        let inserted = self.insert_inner(row);
+        if inserted {
+            self.1.set(0);
+        }
+        inserted
+    }
+    fn insert_inner(&mut self, row: usize) -> bool {
         match &mut self.0 {
             Storage::Sparse(set) => {
                 if !set.insert(row) {
@@ -125,6 +150,13 @@ impl RowMarks {
         }
     }
     pub(super) fn remove(&mut self, row: &usize) -> bool {
+        let removed = self.remove_inner(row);
+        if removed {
+            self.1.set(0);
+        }
+        removed
+    }
+    fn remove_inner(&mut self, row: &usize) -> bool {
         let removed = match &mut self.0 {
             Storage::Sparse(set) => return set.remove(row),
             Storage::Dense { words, count, tail } => match words.get_mut(*row / 64) {
@@ -156,6 +188,7 @@ impl RowMarks {
     /// Drive rows are a sorted suffix. Discard it without constructing a
     /// second selection or changing any mark before the boundary.
     pub(super) fn retain_below(&mut self, limit: usize) {
+        let previous_len = self.len();
         match &mut self.0 {
             Storage::Sparse(set) => {
                 drop(set.split_off(&limit));
@@ -177,6 +210,9 @@ impl RowMarks {
             }
         }
         self.demote();
+        if self.len() != previous_len {
+            self.1.set(0);
+        }
     }
     pub(super) fn first(&self) -> Option<usize> {
         self.iter().next()
@@ -228,11 +264,43 @@ impl RowMarks {
                     }
                 }
                 if count >= DENSE_AT && size <= count / 2 {
-                    return Self(Storage::Dense { words, count, tail });
+                    return Self(Storage::Dense { words, count, tail }, Cell::new(0));
                 }
             }
         }
-        Self(Storage::Sparse(rows.into_iter().collect()))
+        Self(Storage::Sparse(rows.into_iter().collect()), Cell::new(0))
+    }
+
+    /// List operations already know the valid row bound. Build the final
+    /// bitset directly rather than materializing a million usize indices
+    /// and scanning them twice. Keep exact distinct counts and stale
+    /// outliers; a genuinely sparse result still uses the sparse tree.
+    pub(super) fn from_bounded_rows(
+        bound: usize,
+        estimate: usize,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let size = bound.min(MAX_DENSE).div_ceil(64);
+        if estimate >= DENSE_AT && size > 0 && size <= estimate / 2 {
+            let mut words = vec![0; size];
+            let mut count = 0;
+            let mut tail = BTreeSet::new();
+            for row in rows {
+                if row < size * 64 {
+                    count += usize::from(bit_insert(&mut words, row));
+                } else {
+                    tail.insert(row);
+                }
+            }
+            let dense = Self(Storage::Dense { words, count, tail }, Cell::new(0));
+            if count >= DENSE_AT && size <= count / 2 {
+                return dense;
+            }
+            return Self(Storage::Sparse(dense.iter().collect()), Cell::new(0));
+        }
+        let mut collected = Vec::with_capacity(estimate.min(bound));
+        collected.extend(rows);
+        Self::from_rows(collected)
     }
 }
 
@@ -281,7 +349,7 @@ impl FromIterator<usize> for RowMarks {
     fn from_iter<T: IntoIterator<Item = usize>>(iter: T) -> Self {
         let iter = iter.into_iter();
         if iter.size_hint().1.is_some_and(|n| n < DENSE_AT) {
-            Self(Storage::Sparse(iter.collect()))
+            Self(Storage::Sparse(iter.collect()), Cell::new(0))
         } else {
             Self::from_rows(iter.collect())
         }
@@ -302,6 +370,57 @@ impl Extend<usize> for RowMarks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_bulk_marks_match_previous_with_duplicates_and_stale_tails() {
+        for bound in [0, 1, 63, 64, 65, 2048, 4096, 100000, MAX_DENSE + 7] {
+            for (rows, estimate) in [
+                (vec![], bound),
+                (vec![0, 1, 1, 64, usize::MAX], bound),
+                (
+                    (0..bound.min(200000))
+                        .step_by(2)
+                        .chain([usize::MAX, bound])
+                        .collect(),
+                    bound,
+                ),
+                ((0..bound.min(200000)).step_by(191).collect(), 1),
+            ] {
+                let old = RowMarks::from_rows(rows.clone());
+                let actual = RowMarks::from_bounded_rows(bound, estimate, rows);
+                assert_eq!(old, actual);
+            }
+        }
+    }
+    #[test]
+    fn selection_revision_tracks_membership_not_representation_or_noops() {
+        let mut marks: RowMarks = (0..10_000).step_by(2).collect();
+        let original = marks.revision();
+        assert_eq!(marks.revision(), original);
+        assert!(!marks.insert(0));
+        assert!(!marks.remove(&usize::MAX));
+        marks.retain_below(20_000);
+        assert_eq!(marks.revision(), original);
+        let mut copy = marks.clone();
+        assert_eq!(copy.revision(), original);
+        assert!(copy.remove(&2));
+        assert_ne!(copy.revision(), original);
+        assert_eq!(marks.revision(), original);
+        let before = marks.revision();
+        marks.retain_below(8000);
+        assert_ne!(marks.revision(), before);
+        let before = marks.revision();
+        assert!(marks.insert(9));
+        assert_ne!(marks.revision(), before);
+        let before = marks.revision();
+        marks.clear();
+        assert_ne!(marks.revision(), before);
+        let before = marks.revision();
+        marks.extend([2, 4, 6]);
+        assert_ne!(marks.revision(), before);
+        let before = marks.revision();
+        marks = vec![2, 4, 6].into_iter().collect();
+        assert_ne!(marks.revision(), before);
+    }
     fn equal(marks: &RowMarks, reference: &BTreeSet<usize>) {
         assert_eq!(marks.len(), reference.len());
         assert_eq!(marks.first(), reference.first().copied());

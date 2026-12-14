@@ -60,6 +60,99 @@ fn batch7083_wsl_twin_panes_share_watch_and_detach_independently() {
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn hidden_info_bars_preserve_every_visible_text_and_loading_fallback() {
+    let (root, ctx, mut app) = fixture("info-mask");
+    for loading in [false, true] {
+        for drives in [false, true] {
+            app.panes[0].loading = loading;
+            app.panes[0].path = if drives {
+                PathBuf::from("::drives::")
+            } else {
+                root.join("left")
+            };
+            for marks in [vec![], vec![0, 1, 2, usize::MAX], vec![usize::MAX]] {
+                app.panes[0].selected = marks.into_iter().collect();
+                let full = app.info_texts(0);
+                for mask in 0..8 {
+                    let flags = std::array::from_fn(|i| mask & (1 << i) != 0);
+                    let actual = app.info_texts_for(0, flags);
+                    for i in 0..3 {
+                        if flags[i] {
+                            assert_eq!(actual[i], full[i]);
+                        } else {
+                            assert!(actual[i].is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    app.panes[0].loading = false;
+    app.panes[0].path = root.join("left");
+    draw(&mut app, &ctx);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "controlled actual info-bar formatting A/B with 100k marks"]
+fn hidden_info_bar_actual_ab() {
+    let (root, _ctx, mut app) = fixture("info-mask-ab");
+    app.panes[0].entries = (0..200_000)
+        .map(|i| {
+            let name = format!("file{i:07}.{}", ["txt", "png", "zip", "log"][i % 4]);
+            Entry {
+                path: root.join(&name),
+                name,
+                is_dir: i % 51 == 0,
+                size: i as u64,
+                modified: None,
+                hidden: false,
+                attributes: 32,
+                drive: false,
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+    app.panes[0].summary = None;
+    app.panes[0].selected = (0..200_000).step_by(2).collect();
+    app.panes[0].cursor = 1;
+    app.ensure_info_data(0);
+    let expected = app.info_texts(0);
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..7 {
+        for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+            let t = Instant::now();
+            for _ in 0..10 {
+                let flags = if mode == 0 {
+                    [true; 3]
+                } else {
+                    [true, true, false]
+                };
+                let result = app.info_texts_for(0, flags);
+                assert_eq!(&result[..2], &expected[..2]);
+                assert_eq!(result[2], if mode == 0 { expected[2].as_str() } else { "" });
+            }
+            let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+            if round > 0 {
+                samples[mode].push(elapsed);
+            }
+            eprintln!(
+                "INFO_MASK_AB mode={mode} round={round} frames=10 selected=100000 ms={elapsed:.3}"
+            );
+        }
+    }
+    samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+    eprintln!(
+        "INFO_MASK_MEDIAN old_ms={:.3} new_ms={:.3}",
+        (samples[0][2] + samples[0][3]) / 2.0,
+        (samples[1][2] + samples[1][3]) / 2.0
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn batch2621_large_exact_rows_share_without_cache_revision() {
     let (root, ctx, mut app) = fixture("entry-share");

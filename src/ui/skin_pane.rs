@@ -2241,8 +2241,7 @@ impl App {
         if !self.settings.flag("ShowFolderDiskInfoBar", true) {
             return;
         }
-        // info_texts fills in the summary (folder and file counts).
-        let _ = self.info_texts(index);
+        self.ensure_info_data(index);
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), FOLDER_INFO_HEIGHT),
             egui::Sense::hover(),
@@ -3043,7 +3042,8 @@ impl App {
         if height == 0.0 {
             return;
         }
-        let texts = self.info_texts(index);
+        // Only the focused-file line is drawn by this skin.
+        let texts = self.info_texts_for(index, [false, true, false]);
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),

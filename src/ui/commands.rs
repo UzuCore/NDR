@@ -213,13 +213,15 @@ impl App {
                 let i = self.active;
                 let folders = with_folders || self.settings.flag("SelectFolders", false);
                 let pane = &mut self.panes[i];
-                pane.selected = pane
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| !e.drive && !e.is_parent() && (folders || !e.is_dir))
-                    .map(|(j, _)| j)
-                    .collect();
+                pane.selected = RowMarks::from_bounded_rows(
+                    pane.entries.len(),
+                    pane.entries.len(),
+                    pane.entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| !e.drive && !e.is_parent() && (folders || !e.is_dir))
+                        .map(|(j, _)| j),
+                );
             }
             C::SelectCurrentAndMove => self.select_current_and_move(),
             C::SelectCurrent => self.toggle_focused_selection(),

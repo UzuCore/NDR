@@ -270,6 +270,9 @@ impl DiskStore {
         !self.dirty.is_empty()
     }
     pub fn flush(&mut self) -> Result<(), String> {
+        self.flush_impl(true)
+    }
+    fn flush_impl(&mut self, skip_unchanged: bool) -> Result<(), String> {
         if !self.dirty() {
             return Ok(());
         }
@@ -289,12 +292,26 @@ impl DiskStore {
             .open(&lock)
             .map_err(|e| e.to_string())?;
         let mut merged = read_records(&db);
+        let previous_len = merged.len();
+        let mut changed = false;
         for (&k, &r) in &self.dirty {
-            if merged.get(&k).is_none_or(|old| old.seen <= r.seen) {
+            if merged
+                .get(&k)
+                .is_none_or(|old| *old != r && old.seen <= r.seen)
+            {
                 merged.insert(k, r);
+                changed = true;
             }
         }
         trim(&mut merged, now_seconds());
+        // Another instance may already have flushed these exact records,
+        // or newer observations. Keep the merge under the exclusive lock,
+        // but avoid serializing and syncing an identical snapshot.
+        if skip_unchanged && !changed && merged.len() == previous_len {
+            self.records = merged;
+            self.dirty.clear();
+            return Ok(());
+        }
         let payload = encode(&merged);
         // Never truncate a pre-existing file (it could be a hard link).
         match fs::remove_file(&temp) {
@@ -1549,6 +1566,133 @@ mod tests {
         too_large.resize(DISK_MAX_BYTES + 1, 0);
         assert!(decode(&too_large, now).is_none());
     }
+    #[test]
+    fn redundant_cache_flush_keeps_newer_record_and_original_file_identity() {
+        let profile = fixture("identical-disk-flush");
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Owned(profile.clone());
+        let mut first = DiskStore::open(&profile, true);
+        let mut second = DiskStore::open(&profile, true);
+        let k = [7u8; 32];
+        let current = Record {
+            identity: (1, 2, 3),
+            bytes: 456,
+            seen: now_seconds(),
+        };
+        first.dirty.insert(k, current);
+        first.flush().unwrap();
+        let db = profile.join("cache/folder_sizes.db");
+        let before = crate::listing_cache::folder_file_stat(&db, &mut Vec::new())
+            .unwrap()
+            .0;
+        let content = fs::read(&db).unwrap();
+        for r in [
+            current,
+            Record {
+                bytes: 99,
+                seen: current.seen - 1,
+                ..current
+            },
+        ] {
+            second.dirty.insert(k, r);
+            second.flush().unwrap();
+            assert!(!second.dirty());
+            assert_eq!(second.records.get(&k), Some(&current));
+            assert_eq!(
+                crate::listing_cache::folder_file_stat(&db, &mut Vec::new())
+                    .unwrap()
+                    .0,
+                before
+            );
+            assert_eq!(fs::read(&db).unwrap(), content);
+            assert!(!profile.join("cache/folder_sizes.tmp").exists());
+        }
+        // Equal timestamp but changed content keeps the old merge rules.
+        let replacement = Record {
+            bytes: 987,
+            ..current
+        };
+        second.dirty.insert(k, replacement);
+        second.flush().unwrap();
+        assert_eq!(read_records(&db).get(&k), Some(&replacement));
+        assert_ne!(
+            crate::listing_cache::folder_file_stat(&db, &mut Vec::new())
+                .unwrap()
+                .0,
+            before
+        );
+    }
+
+    #[test]
+    #[ignore = "actual 4096-record redundant persisted cache flush A/B"]
+    fn redundant_cache_flush_actual_ab() {
+        let profile = fixture("identical-disk-ab");
+        struct Owned(PathBuf);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Owned(profile.clone());
+        let mut store = DiskStore::open(&profile, true);
+        let now = now_seconds();
+        let records: Records = (0..DISK_RECORD_LIMIT)
+            .map(|i| {
+                let mut key = [0; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (
+                    key,
+                    Record {
+                        identity: (1, i as u64, 2),
+                        bytes: i as u64 * 17,
+                        seen: now,
+                    },
+                )
+            })
+            .collect();
+        store.dirty = records.clone();
+        store.flush().unwrap();
+        let db = profile.join("cache/folder_sizes.db");
+        let bytes = fs::metadata(&db).unwrap().len();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..7 {
+            for mode in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                store.dirty = records.clone();
+                let old = crate::listing_cache::folder_file_stat(&db, &mut Vec::new())
+                    .unwrap()
+                    .0;
+                let t = Instant::now();
+                store.flush_impl(mode == 1).unwrap();
+                let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+                let current = crate::listing_cache::folder_file_stat(&db, &mut Vec::new())
+                    .unwrap()
+                    .0;
+                assert_eq!(old == current, mode == 1);
+                assert_eq!(store.records, records);
+                assert!(!store.dirty());
+                assert_eq!(read_records(&db), records);
+                if round > 0 {
+                    samples[mode].push(elapsed);
+                }
+                eprintln!(
+                    "DISK_NOOP_AB mode={mode} round={round} ms={elapsed:.3} payload_rewritten={}",
+                    if mode == 0 { bytes } else { 0 }
+                );
+            }
+        }
+        samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+        eprintln!(
+            "DISK_NOOP_MEDIAN old_ms={:.3} new_ms={:.3} payload_bytes={bytes}",
+            (samples[0][2] + samples[0][3]) / 2.0,
+            (samples[1][2] + samples[1][3]) / 2.0
+        );
+    }
+
     #[test]
     fn persistence_merges_instances_and_checks_identity_before_hint() {
         let profile = fixture("disk");
