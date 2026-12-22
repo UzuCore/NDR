@@ -44,6 +44,16 @@ const MAX_AGE: Duration = Duration::from_secs(30);
 pub const ALIAS_AUDIT_ROWS: usize = 2048;
 pub const ALIAS_FULL_AUDIT_ROWS: usize = MAX_ROWS;
 const ALIAS_AUDIT_AGE: Duration = Duration::from_secs(10);
+// Directory contents can be briefly unavailable while Windows applies an ACL,
+// finishes a rename, or releases an antivirus/indexer handle. Keep these
+// retries short and bounded so a genuinely denied folder still reports its
+// original diagnostic promptly.
+const TRANSIENT_LISTING_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(40),
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+];
 const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_DIR_NAME
     | FILE_NOTIFY_CHANGE_ATTRIBUTES
@@ -1607,7 +1617,11 @@ fn list_with_alias_check(
     show_hidden: bool,
     cancel: &AtomicBool,
 ) -> Result<Scan, String> {
-    match scan_ids(path, show_hidden, cancel)? {
+    retry_transient_listing(cancel, &TRANSIENT_LISTING_RETRY_DELAYS, || match scan_ids(
+        path,
+        show_hidden,
+        cancel,
+    )? {
         Some(scan) => Ok(scan),
         None => fsops::list_dir_with_cancel(path, show_hidden, Some(cancel)).map(|entries| Scan {
             entries,
@@ -1615,6 +1629,45 @@ fn list_with_alias_check(
             unverified: 0,
             folder_coverage: FolderCoverage::default(),
         }),
+    })
+}
+
+fn transient_listing_error(error: &str) -> bool {
+    let code = error
+        .rsplit_once(" (os error ")
+        .and_then(|(_, tail)| tail.strip_suffix(')'))
+        .and_then(|tail| tail.parse::<u32>().ok());
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+    matches!(code, Some(5 | 32 | 33))
+}
+
+fn retry_transient_listing<T>(
+    cancel: &AtomicBool,
+    delays: &[Duration],
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut retries = 0usize;
+    loop {
+        fsops::check_cancel(cancel)?;
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                fsops::check_cancel(cancel)?;
+                let Some(delay) = delays.get(retries).copied() else {
+                    return Err(error);
+                };
+                if !transient_listing_error(&error) {
+                    return Err(error);
+                }
+                retries += 1;
+                let deadline = Instant::now() + delay;
+                while Instant::now() < deadline {
+                    fsops::check_cancel(cancel)?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+            }
+        }
     }
 }
 fn scan_read(scan: Scan) -> ListingRead {
@@ -2507,6 +2560,7 @@ impl Drop for ListingCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     fn record(action: u32, name: &str) -> Vec<u8> {
         let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         [
@@ -3392,5 +3446,67 @@ mod tests {
         assert!(report["estimatedBytes"].as_u64().unwrap() <= CACHE_BYTES as u64);
         drop(cache);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn directory_access_denied_and_sharing_violations_retry_with_a_bound() {
+        let cancel = AtomicBool::new(false);
+        let attempts = Cell::new(0);
+        let result = retry_transient_listing(&cancel, &[Duration::ZERO; 3], || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                Err("Access is denied. (os error 5)".into())
+            } else {
+                Ok("listed")
+            }
+        });
+        assert_eq!(result, Ok("listed"));
+        assert_eq!(attempts.get(), 3);
+
+        let attempts = Cell::new(0);
+        let result = retry_transient_listing(&cancel, &[Duration::ZERO; 2], || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                Err("The process cannot access the file because it is being used by another process. (os error 32)".into())
+            } else if attempts.get() == 2 {
+                Err("The process cannot access the file because another process has locked a portion of the file. (os error 33)".into())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result, Ok(42));
+        assert_eq!(attempts.get(), 3);
+
+        let attempts = Cell::new(0);
+        let result = retry_transient_listing(&cancel, &[Duration::ZERO; 3], || {
+            attempts.set(attempts.get() + 1);
+            Err::<(), _>("Access is denied. (os error 5)".into())
+        });
+        assert_eq!(result, Err("Access is denied. (os error 5)".into()));
+        assert_eq!(attempts.get(), 4, "initial attempt plus three retries");
+    }
+
+    #[test]
+    fn non_transient_listing_errors_and_cancellation_are_not_retried() {
+        let cancel = AtomicBool::new(false);
+        let attempts = Cell::new(0);
+        let result = retry_transient_listing(&cancel, &[Duration::ZERO; 3], || {
+            attempts.set(attempts.get() + 1);
+            Err::<(), _>("The system cannot find the file specified. (os error 2)".into())
+        });
+        assert_eq!(
+            result,
+            Err("The system cannot find the file specified. (os error 2)".into())
+        );
+        assert_eq!(attempts.get(), 1);
+
+        let attempts = Cell::new(0);
+        let result = retry_transient_listing(&cancel, &[Duration::ZERO; 3], || {
+            attempts.set(attempts.get() + 1);
+            cancel.store(true, Ordering::Relaxed);
+            Err::<(), _>("Access is denied. (os error 5)".into())
+        });
+        assert_eq!(result, Err("Cancelled".into()));
+        assert_eq!(attempts.get(), 1);
     }
 }
