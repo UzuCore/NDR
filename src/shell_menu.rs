@@ -4,6 +4,8 @@ use std::{
     path::{Component, Path, PathBuf},
     ptr,
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -500,6 +502,70 @@ pub struct NativeAltKey {
     pub shift: bool,
 }
 static ALT_KEYS: std::sync::Mutex<Vec<NativeAltKey>> = std::sync::Mutex::new(Vec::new());
+static ALT_Q_WATCH: AtomicBool = AtomicBool::new(false);
+
+fn remember_alt_key(chord: NativeAltKey) {
+    let mut keys = ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    // The Alt-key watcher and the window subclass can both observe the same
+    // press when Windows delivers it normally. Keep one chord for that press.
+    if keys.last() != Some(&chord) && keys.len() < 64 {
+        keys.push(chord);
+    }
+}
+
+/// Windows can swallow Alt+Q in a global hotkey before the window receives
+/// WM_SYSKEYDOWN for Q. The Alt press itself still reaches our subclass, so
+/// briefly sample the physical key state while NDR is foreground. This also
+/// covers IME keys that are delivered as VK_PROCESSKEY or not delivered at
+/// all. The existing window subclass remains the normal path.
+fn watch_alt_q(hwnd: HWND) {
+    if ALT_Q_WATCH
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let target = hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("ndr-alt-q-watch".into())
+        .spawn(move || {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+            };
+            let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            while Instant::now() < deadline {
+                if !down(VK_MENU as i32) {
+                    break;
+                }
+                let foreground = unsafe { GetForegroundWindow() };
+                if foreground.0 as isize != target {
+                    break;
+                }
+                if down(b'Q' as i32) {
+                    if !down(VK_CONTROL as i32) && !down(VK_SHIFT as i32) {
+                        remember_alt_key(NativeAltKey {
+                            vk: b'Q' as u16,
+                            shift: false,
+                        });
+                        unsafe {
+                            windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                                foreground.0,
+                                std::ptr::null(),
+                                0,
+                            );
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            ALT_Q_WATCH.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        ALT_Q_WATCH.store(false, Ordering::Release);
+    }
+}
 
 fn capture_alt_key(
     message: u32,
@@ -558,12 +624,11 @@ unsafe extern "system" fn paste_key_proc(
         let down = |key: u16| unsafe { GetKeyState(key as i32) } < 0;
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
         let key = wparam.0;
+        if message == WM_SYSKEYDOWN && key == 0x12 {
+            watch_alt_q(hwnd);
+        }
         if let Some(chord) = capture_alt_key(message, key, lparam.0, ctrl, shift, alt) {
-            let mut keys = ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-            if keys.len() < 64 {
-                keys.push(chord);
-            }
-            drop(keys);
+            remember_alt_key(chord);
             // An IME-consumed key may never wake the egui event loop.
             // Invalidation schedules a regular WM_PAINT/redraw without
             // activating a window or injecting another key.
@@ -838,6 +903,17 @@ mod tests {
         assert!(validate_owner_identity(7, 9, 7, 9).is_ok());
         assert!(validate_owner_identity(8, 9, 7, 9).is_err());
         assert!(validate_owner_identity(7, 10, 7, 9).is_err());
+    }
+    #[test]
+    fn alt_q_watcher_and_subclass_share_one_press() {
+        take_native_alt_keys();
+        let chord = NativeAltKey {
+            vk: b'Q' as u16,
+            shift: false,
+        };
+        remember_alt_key(chord);
+        remember_alt_key(chord);
+        assert_eq!(take_native_alt_keys(), vec![chord]);
     }
     #[test]
     #[ignore = "Constructs an Explorer menu for an owned fixture; invokes no commands and shows no popup"]
