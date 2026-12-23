@@ -2062,14 +2062,26 @@ fn open_move_directory(path: &Path) -> Result<(File, Result<(), String>), String
         .access_mode(FILE_READ_ATTRIBUTES | DELETE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    let (handle, right) = match options.open(path) {
-        Ok(file) => (file, Ok(())),
-        Err(error) => {
-            options.access_mode(FILE_READ_ATTRIBUTES);
-            (
-                options.open(path).map_err(|e| e.to_string())?,
-                Err(error.to_string()),
-            )
+    #[cfg(test)]
+    let force_denied = FORCE_MOVE_DIRECTORY_DELETE_DENIED.with(|flag| flag.replace(false));
+    #[cfg(not(test))]
+    let force_denied = false;
+    let (handle, right) = if force_denied {
+        options.access_mode(FILE_READ_ATTRIBUTES);
+        (
+            options.open(path).map_err(|e| e.to_string())?,
+            Err("Simulated denied DELETE access".into()),
+        )
+    } else {
+        match options.open(path) {
+            Ok(file) => (file, Ok(())),
+            Err(error) => {
+                options.access_mode(FILE_READ_ATTRIBUTES);
+                (
+                    options.open(path).map_err(|e| e.to_string())?,
+                    Err(error.to_string()),
+                )
+            }
         }
     };
     let meta = handle.metadata().map_err(|e| e.to_string())?;
@@ -2154,25 +2166,52 @@ pub(crate) fn finish_transfer_source(
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FileDispositionInfo,
+            FileDispositionInfoEx, SetFileInformationByHandle,
         };
         let _ = source;
         // Keep the original operating-system error (including the sharing
         // violation or access denial) instead of adding an untranslated UI string.
         delete_right?;
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // The source read handle still excludes competing writes and deletes.
-        // Mark precisely the opened link for deletion after target commit.
-        if unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                std::mem::size_of_val(&disposition) as u32,
-            )
-        } == 0
+        if file
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .readonly()
         {
-            return Err(std::io::Error::last_os_error().to_string());
+            let disposition = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE
+                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            };
+            // A read-only flag is shared by all hardlink names. Ignore it
+            // only for this exact opened link instead of mutating the inode.
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfoEx,
+                    (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        } else {
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // The source read handle still excludes competing writes and deletes.
+            // Mark precisely the opened link for deletion after target commit.
+            if unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
         }
         drop(file);
         Ok(())
@@ -2825,6 +2864,49 @@ fn replacement_receipt(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverwriteDestination {
+    identity: Option<(u32, u64, u64)>,
+    len: u64,
+    modified: Option<SystemTime>,
+    change_time: Option<i64>,
+    attributes: u32,
+}
+
+/// Capture the exact destination file observed at conflict resolution.
+/// Used immediately before an overwrite to reject a destination that was
+/// replaced or modified while the user answered the conflict prompt.
+fn overwrite_destination_state(path: &Path) -> Result<OverwriteDestination, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+
+    let handle = replacement_metadata_handle(path, false)?;
+    let metadata = handle.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err("Overwrite destination is not an ordinary file".into());
+    }
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let change_time_available = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } != 0
+        && info.ChangeTime != 0;
+    Ok(OverwriteDestination {
+        identity: replacement_identity(&handle, is_wsl_unc(path)),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        change_time: change_time_available.then_some(info.ChangeTime),
+        attributes: metadata.file_attributes(),
+    })
+}
+
 struct ReplaceInventory {
     receipts: Vec<ReplaceReceipt>,
     wsl: bool,
@@ -2962,6 +3044,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static REPLACE_AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce(&Path, &Path, &Path)>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_OVERWRITE_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+    static FORCE_MOVE_DIRECTORY_DELETE_DENIED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Atomically replace a file; an existing destination is never truncated first.
@@ -3570,10 +3656,16 @@ impl Job {
         let m = plain_metadata(s)?
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound).to_string())?;
         let existing = plain_metadata(d)?;
+        let observed_overwrite = if m.is_file() && existing.as_ref().is_some_and(|m| m.is_file()) {
+            Some(overwrite_destination_state(d)?)
+        } else {
+            None
+        };
         let description = self.description(s)?;
         let fresh = existing.is_none();
         let mut d = d.to_owned();
         let mut overwrite = false;
+        let mut overwrite_receipt = None;
         if let Some(existing) = existing {
             match self.conflict(s, &d, m.is_file() && existing.is_file())? {
                 ConflictChoice::Skip => {
@@ -3598,6 +3690,7 @@ impl Job {
                         return Ok(false);
                     }
                     overwrite = true;
+                    overwrite_receipt = observed_overwrite;
                 }
                 ConflictChoice::Resume => {
                     if !m.is_file() || !existing.is_file() {
@@ -3606,7 +3699,10 @@ impl Job {
                     self.resolve_inventory(ticket, 1, m.len());
                     return self.resume_file(s, &d, &m, moving, description);
                 }
-                ConflictChoice::Overwrite => overwrite = true,
+                ConflictChoice::Overwrite => {
+                    overwrite = true;
+                    overwrite_receipt = observed_overwrite;
+                }
                 ConflictChoice::ReplaceFolder => {
                     if !m.is_dir() || !d.is_dir() {
                         return Err("ReplaceFolder requires two ordinary directories".into());
@@ -3658,7 +3754,13 @@ impl Job {
             // must not be deleted just because it happens to be empty.
             #[cfg(windows)]
             let pinned_source = if moving {
-                Some(open_move_directory(s)?)
+                let (handle, right) = open_move_directory(s)?;
+                // If DELETE was denied, do not start moving children only
+                // to discover that the now-empty source directory cannot be
+                // removed. The source tree must remain untouched on this
+                // known failure before any destination or child is changed.
+                right.as_ref().map_err(Clone::clone)?;
+                Some((handle, right))
             } else {
                 None
             };
@@ -3869,7 +3971,15 @@ impl Job {
             },
         );
         self.copy_buffer = scratch;
-        self.publish_regular_copy(s, &d, moving, overwrite, description, prepared?)
+        self.publish_regular_copy(
+            s,
+            &d,
+            moving,
+            overwrite,
+            description,
+            overwrite_receipt,
+            prepared?,
+        )
     }
 
     fn publish_regular_copy(
@@ -3879,9 +3989,28 @@ impl Job {
         moving: bool,
         overwrite: bool,
         description: Option<String>,
+        expected_overwrite: Option<OverwriteDestination>,
         mut prepared: PreparedCopy,
     ) -> Result<bool, String> {
         self.check()?;
+        if overwrite {
+            let expected = expected_overwrite
+                .as_ref()
+                .ok_or_else(|| "Overwrite destination identity is unavailable".to_string())?;
+            #[cfg(test)]
+            BEFORE_OVERWRITE_REVALIDATION.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook(d);
+                }
+            });
+            let current = overwrite_destination_state(d)?;
+            if current != *expected {
+                return Err(
+                    "Overwrite destination changed before replacement; existing target retained"
+                        .into(),
+                );
+            }
+        }
         prepared.stage.close();
         // Original FUN_004134e0 (overwrite): clears the existing destination's attributes (SetFileAttributesW 0x20) and replaces it regardless of the setting.
         // Fixed: previously a read-only destination could not be overwritten when the read-only clearing setting was off.
@@ -3997,6 +4126,7 @@ impl Job {
                     false,
                     false,
                     description,
+                    None,
                     prepared,
                 );
             }
@@ -5719,23 +5849,52 @@ pub fn find_protected_delete_items_cancellable(
 ) -> Option<Vec<(PathBuf, u32)>> {
     inspect_protected_delete_items(paths, cancel).map(|(items, _)| items)
 }
+/// Result of the pre-delete protected-item scan. `complete` distinguishes a
+/// completed traversal with an intentionally unknown total (for example an
+/// overlapping selection) from a scan that missed a subtree because of an I/O
+/// error, a depth limit, or a path-key collision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedDeleteScan {
+    pub items: Vec<(PathBuf, u32)>,
+    pub total_items: Option<u64>,
+    pub complete: bool,
+}
+
 /// The same no-follow traversal can supply an advisory progress count for
 /// one completely enumerated root. Never use this count to authorize deletion.
+/// Callers that gate permanent deletion must also require `complete`.
+pub fn inspect_protected_delete_scan(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Option<ProtectedDeleteScan> {
+    inspect_protected_delete_scan_using(paths, cancel, true)
+}
+
+/// Compatibility wrapper for callers that only use the items and advisory count.
 pub fn inspect_protected_delete_items(
     paths: &[PathBuf],
     cancel: &AtomicBool,
 ) -> Option<(Vec<(PathBuf, u32)>, Option<u64>)> {
-    inspect_protected_delete_items_using(paths, cancel, true)
+    inspect_protected_delete_scan(paths, cancel).map(|scan| (scan.items, scan.total_items))
 }
 #[cfg(all(windows, test))]
 thread_local! {
     static PROTECTED_SCAN_SHARDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
+#[cfg(test)]
 fn inspect_protected_delete_items_using(
     paths: &[PathBuf],
     cancel: &AtomicBool,
     parallel: bool,
 ) -> Option<(Vec<(PathBuf, u32)>, Option<u64>)> {
+    inspect_protected_delete_scan_using(paths, cancel, parallel)
+        .map(|scan| (scan.items, scan.total_items))
+}
+fn inspect_protected_delete_scan_using(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    parallel: bool,
+) -> Option<ProtectedDeleteScan> {
     #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
     const PROTECTED: u32 = 0x1 | 0x2 | 0x4;
@@ -5769,13 +5928,20 @@ fn inspect_protected_delete_items_using(
         cancel: &AtomicBool,
         wsl: bool,
         count: &mut Option<u64>,
+        complete: &mut bool,
     ) {
-        if depth > 256 || cancel.load(Ordering::Relaxed) {
+        if depth > 256 {
+            *count = None;
+            *complete = false;
+            return;
+        }
+        if cancel.load(Ordering::Relaxed) {
             *count = None;
             return;
         }
         let Ok(full) = delete_absolute(path) else {
             *count = None;
+            *complete = false;
             return;
         };
         // Windows DirEntry metadata comes from directory enumeration. Ordinary
@@ -5786,6 +5952,7 @@ fn inspect_protected_delete_items_using(
                 Ok(m) => m,
                 Err(_) => {
                     *count = None;
+                    *complete = false;
                     return;
                 }
             },
@@ -5803,6 +5970,7 @@ fn inspect_protected_delete_items_using(
             })
         {
             *count = None;
+            *complete = false;
             return;
         }
         *count = count.and_then(|n| n.checked_add(1));
@@ -5821,6 +5989,7 @@ fn inspect_protected_delete_items_using(
                     }
                     let Ok(child) = child else {
                         *count = None;
+                        *complete = false;
                         continue;
                     };
                     // On non-WSL retain the existing fresh-attribute behavior.
@@ -5834,22 +6003,28 @@ fn inspect_protected_delete_items_using(
                         cancel,
                         wsl,
                         count,
+                        complete,
                     );
                 }
             }
-            Err(_) => *count = None,
+            Err(_) => {
+                *count = None;
+                *complete = false;
+            }
         }
     }
     struct Scan {
         items: Vec<(PathBuf, u32)>,
         visited: std::collections::HashSet<String>,
         count: Option<u64>,
+        complete: bool,
     }
     fn scan(paths: &[PathBuf], cancel: &AtomicBool, disjoint: bool) -> Option<Scan> {
         let mut result = Scan {
             items: Vec::new(),
             visited: Default::default(),
             count: disjoint.then_some(0),
+            complete: true,
         };
         for path in paths {
             if cancel.load(Ordering::Relaxed) {
@@ -5864,6 +6039,7 @@ fn inspect_protected_delete_items_using(
                 cancel,
                 is_wsl_unc(path),
                 &mut result.count,
+                &mut result.complete,
             );
         }
         (!cancel.load(Ordering::Relaxed)).then_some(result)
@@ -5929,6 +6105,7 @@ fn inspect_protected_delete_items_using(
                                 .count
                                 .zip(part.count)
                                 .and_then(|(a, b)| a.checked_add(b));
+                            result.complete &= part.complete;
                         } else {
                             combined = Some(part);
                         }
@@ -5941,14 +6118,22 @@ fn inspect_protected_delete_items_using(
                     #[cfg(test)]
                     PROTECTED_SCAN_SHARDS
                         .with(|n| n.set(paths.len().div_ceil(paths.len().div_ceil(workers))));
-                    return Some((result.items, result.count));
+                    return Some(ProtectedDeleteScan {
+                        items: result.items,
+                        total_items: result.count,
+                        complete: result.complete,
+                    });
                 }
             }
         }
     }
     #[cfg(not(windows))]
     let _ = parallel;
-    scan(paths, cancel, disjoint).map(|result| (result.items, result.count))
+    scan(paths, cancel, disjoint).map(|result| ProtectedDeleteScan {
+        items: result.items,
+        total_items: result.count,
+        complete: result.complete,
+    })
 }
 
 /// Metadata::is_dir() of a link is false, so whether a link is a directory is decided by FILE_ATTRIBUTE_DIRECTORY.

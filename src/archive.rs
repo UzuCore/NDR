@@ -6,7 +6,7 @@ use crate::operation_diagnostic::OperationDiagnostic as Diag;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::AtomicBool,
@@ -86,41 +86,19 @@ pub fn create_configured(
     create_with_progress(sources, output, options, cancel, None)
 }
 fn artifact_name(name: &str, expected: &str) -> bool {
-    let name = name.to_lowercase();
-    let expected = expected.to_lowercase();
-    if name == expected {
+    if name.eq_ignore_ascii_case(expected) {
         return true;
     }
-    if let Some(suffix) = name.strip_prefix(&(expected.clone() + "."))
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    let Some((stem, extension)) = expected.rsplit_once('.') else {
+    // Publication and confirmation must agree on the archive family. Reuse
+    // the same format/base-name rules as output_family so unrelated files
+    // such as report.zip.1 or report.part1.zip are never removed as volumes.
+    let expected_path = Path::new(expected);
+    let name_path = Path::new(name);
+    let Some(expected_format) = archive_format(expected_path) else {
         return false;
     };
-    if let Some(part) = name
-        .strip_prefix(&(stem.to_owned() + ".part"))
-        .and_then(|s| s.strip_suffix(&(".".to_owned() + extension)))
-        && !part.is_empty()
-        && part.bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
-    }
-    let prefix = if extension == "rar" {
-        Some(".r")
-    } else if extension == "arj" {
-        Some(".a")
-    } else {
-        None
-    };
-    if let Some(prefix) = prefix
-        && let Some(number) = name.strip_prefix(&(stem.to_owned() + prefix))
-    {
-        return number.len() == 2 && number.bytes().all(|b| b.is_ascii_digit());
-    }
-    false
+    archive_format(name_path).is_some_and(|format| format.eq_ignore_ascii_case(&expected_format))
+        && base_name(name_path).to_lowercase() == base_name(expected_path).to_lowercase()
 }
 fn commit_artifacts(
     stage: &Path,
@@ -166,10 +144,10 @@ fn commit_artifacts(
                 backup.display()
             ));
         }
-        let _ = fs::remove_dir_all(&backup);
+        let _ = remove_tree_clearing_readonly(&backup);
         return Err(error);
     }
-    fs::remove_dir_all(&backup).map_err(|e| {
+    remove_tree_clearing_readonly(&backup).map_err(|e| {
         format!(
             "Archive committed; previous archive artifacts retained at {}: {e}",
             backup.display()
@@ -271,7 +249,20 @@ pub fn create_with_progress(
     cancel: &AtomicBool,
     progress: Option<ProgressSink>,
 ) -> Result<(), String> {
-    create_with_progress_policy(sources, output, options, cancel, progress, false)
+    create_with_progress_policy(sources, output, options, cancel, progress, false, false)
+}
+
+/// Archive the selected sources and then remove exactly those source objects
+/// that still match the verified snapshot. This replaces the UI's unconditional
+/// post-create path delete for Move to Archive.
+pub fn create_with_progress_for_move(
+    sources: &[PathBuf],
+    output: &Path,
+    options: &crate::commands::ArchiveOptions,
+    cancel: &AtomicBool,
+    progress: Option<ProgressSink>,
+) -> Result<(), String> {
+    create_with_progress_policy(sources, output, options, cancel, progress, false, true)
 }
 
 /// The ordinary archive editor can replace a confirmed archive family.
@@ -283,6 +274,7 @@ fn create_with_progress_policy(
     cancel: &AtomicBool,
     progress: Option<ProgressSink>,
     new_zip_only: bool,
+    moving: bool,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     if new_zip_only
@@ -336,6 +328,7 @@ fn create_with_progress_policy(
     #[cfg(test)]
     let allow_direct = allow_direct && !ARCHIVE_TEST_FORCE_SNAPSHOT.with(|flag| flag.get());
     let direct = if allow_direct
+        && !moving
         && wrapped.is_none()
         && !options.append
         && matches!(
@@ -353,6 +346,7 @@ fn create_with_progress_policy(
         let mut names = HashSet::new();
         let mut source_paths = Vec::with_capacity(sources.len());
         let mut copy_buffer = Vec::new();
+        let mut source_receipts = moving.then(Vec::new);
         let snapshot_canonical = resolve_archive_path(&snapshot)?;
         for (index, source) in sources.iter().enumerate() {
             ensure_plain_path(source)?;
@@ -378,7 +372,13 @@ fn create_with_progress_policy(
                 source_paths.push(canonical);
             } else {
                 let target = snapshot.join(name);
-                copy_tree(source, &target, cancel, &mut copy_buffer)?;
+                copy_tree_recorded(
+                    source,
+                    &target,
+                    cancel,
+                    &mut copy_buffer,
+                    &mut source_receipts,
+                )?;
                 source_paths.push(target);
             }
         }
@@ -406,6 +406,7 @@ fn create_with_progress_policy(
         // Progress reporting only for the bundled 7-Zip (-bsp1: percentage and file name to standard output).
         let sink = progress;
         let bsp: &[&str] = if sink.is_some() { &["-bsp1"] } else { &[] };
+        let mut cmd_input = None;
         if let Some(outer) = wrapped {
             // 1) TAR (for an add, into the TAR extracted from the existing archive), 2) wrap.
             let tar = snapshot_abs.join(".ndr-inner.tar");
@@ -425,7 +426,7 @@ fn create_with_progress_policy(
                     .find(|p| p.is_file())
                     .ok_or("The existing archive holds no TAR")?;
                 fs::rename(&inner, &tar).map_err(|e| e.to_string())?;
-                let _ = fs::remove_dir_all(&unpack);
+                let _ = remove_tree_clearing_readonly(&unpack);
             }
             let mut t = command()?;
             t.current_dir(&snapshot_abs)
@@ -469,7 +470,7 @@ fn create_with_progress_policy(
                 cmd.arg(format!("-v{bytes}b"));
             }
             if !options.password.is_empty() {
-                password_arg(&mut cmd, Some(&options.password))?;
+                cmd_input = password_stdin(&mut cmd, Some(&options.password), true)?;
                 if extension == "7z" {
                     cmd.arg("-mhe=on");
                 } else {
@@ -494,7 +495,7 @@ fn create_with_progress_policy(
                 .arg("--")
                 .arg(&archive);
         }
-        execute_capture_progress(cmd, cancel, sink)?;
+        execute_capture_progress(cmd, cancel, sink, cmd_input)?;
         // Keep direct-source read locks through the integrity test below.
         inspect_tree(&output_stage)?;
         let mut generated = Vec::new();
@@ -528,9 +529,9 @@ fn create_with_progress_policy(
         let _entries = list_cancel(first, password, cancel)?;
         let mut verify = command()?;
         verify.args(["t", "-sccUTF-8"]);
-        password_arg(&mut verify, password)?;
+        let verify_input = password_stdin(&mut verify, password, false)?;
         verify.arg("--").arg(first);
-        execute(verify, cancel)?;
+        execute_with_input(verify, cancel, verify_input)?;
         check_cancel(cancel)?;
         drop(direct);
         if new_zip_only {
@@ -552,10 +553,16 @@ fn create_with_progress_policy(
             rename_new(&staged, output)
         } else {
             commit_artifacts(&output_stage, parent, expected, cancel)
+        }?;
+        if let Some(receipts) = source_receipts {
+            let mut buffers = (Vec::new(), Vec::new());
+            remove_moved_sources(receipts, cancel, &mut buffers)
+                .map_err(|error| format!("Archive created; source removal incomplete: {error}"))?;
         }
+        Ok(())
     })();
-    let _ = fs::remove_dir_all(&snapshot);
-    let _ = fs::remove_dir_all(&output_stage);
+    let _ = remove_tree_clearing_readonly(&snapshot);
+    let _ = remove_tree_clearing_readonly(&output_stage);
     result
 }
 /// UzuCore 7zip CompressFilesEach / GUI a-each: one independent ZIP
@@ -661,6 +668,7 @@ pub fn create_each_zip(
             cancel,
             None,
             true,
+            false,
         )?;
         created.push(output);
         if let Some(sink) = &progress {
@@ -709,6 +717,13 @@ fn command() -> Result<Command, String> {
 fn execute(command: Command, cancel: &AtomicBool) -> Result<String, String> {
     execute_capture(command, cancel)
 }
+fn execute_with_input(
+    command: Command,
+    cancel: &AtomicBool,
+    input: Option<Vec<u8>>,
+) -> Result<String, String> {
+    execute_capture_polled(command, cancel, None, &mut || {}, input)
+}
 /// Receiver of archive progress: (percentage 0-100, current file name (the relative name 7-Zip reported)).
 pub type ProgressSink = std::sync::Arc<dyn Fn(u8, &str) + Send + Sync>;
 
@@ -735,15 +750,24 @@ pub fn parse_seven_zip_progress(segment: &str) -> Option<(u8, String)> {
 }
 
 fn execute_capture(command: Command, cancel: &AtomicBool) -> Result<String, String> {
-    execute_capture_progress(command, cancel, None)
+    execute_capture_polled(command, cancel, None, &mut || {}, None)
 }
 
 fn execute_capture_progress(
     command: Command,
     cancel: &AtomicBool,
     progress: Option<ProgressSink>,
+    input: Option<Vec<u8>>,
 ) -> Result<String, String> {
-    execute_capture_polled(command, cancel, progress, &mut || {})
+    execute_capture_polled(command, cancel, progress, &mut || {}, input)
+}
+
+fn execute_capture_with_input(
+    command: Command,
+    cancel: &AtomicBool,
+    input: Option<Vec<u8>>,
+) -> Result<String, String> {
+    execute_capture_polled(command, cancel, None, &mut || {}, input)
 }
 
 #[cfg(test)]
@@ -758,6 +782,7 @@ fn execute_capture_polled(
     cancel: &AtomicBool,
     progress: Option<ProgressSink>,
     poll_progress: &mut dyn FnMut(),
+    input: Option<Vec<u8>>,
 ) -> Result<String, String> {
     check_cancel(cancel)?;
     let mut child = command.spawn().map_err(|e| e.to_string())?;
@@ -765,6 +790,15 @@ fn execute_capture_polled(
     ARCHIVE_PROCESS_COUNT.with(|count| count.set(count.get() + 1));
     let stdout = child.stdout.take().ok_or("Missing stdout")?;
     let stderr = child.stderr.take().ok_or("Missing stderr")?;
+    if let Some(input) = input
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        // A short-lived 7-Zip process may exit before consuming an unused
+        // password (for example when listing an unencrypted archive). The
+        // process status remains authoritative; a broken pipe is not fatal.
+        let _ = stdin.write_all(&input);
+        let _ = stdin.flush();
+    }
     let read = |mut pipe: Box<dyn Read + Send>, progress: Option<ProgressSink>| {
         thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -898,16 +932,36 @@ fn decode_tool_output(out: Vec<u8>) -> Result<String, String> {
     }
     String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 from archive tool: {e}"))
 }
-fn password_arg(command: &mut Command, password: Option<&str>) -> Result<(), String> {
-    if let Some(p) = password {
-        if p.contains('\0') || p.contains('\n') || p.contains('\r') {
-            return Err("Invalid archive password".into());
-        }
-        command.arg(format!("-p{p}"));
-    } else {
+/// Supply a password through non-echoed stdin rather than the process command
+/// line. `set_password` adds `-p` without a value, which asks 7-Zip for a new
+/// password while creating/updating an archive. Read-only operations omit the
+/// switch: 7-Zip prompts automatically when the archive needs a password.
+fn password_stdin(
+    command: &mut Command,
+    password: Option<&str>,
+    set_password: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(password) = password.filter(|password| !password.is_empty()) else {
+        return Ok(None);
+    };
+    if password.contains(['\0', '\n', '\r']) {
+        return Err("Invalid archive password".into());
+    }
+    if set_password {
         command.arg("-p");
     }
-    Ok(())
+    command.stdin(Stdio::piped());
+    // A create/update with -p can prompt twice when the existing archive also
+    // has an encrypted header: once to open it and once for the new password.
+    // Supplying two identical lines covers that case; an unused trailing line
+    // is harmlessly ignored because 7-Zip does not read input data from stdin.
+    let repeats = if set_password { 2 } else { 1 };
+    let mut input = Vec::with_capacity((password.len() + 1) * repeats);
+    for _ in 0..repeats {
+        input.extend_from_slice(password.as_bytes());
+        input.push(b'\n');
+    }
+    Ok(Some(input))
 }
 /// Each prefix is checked before any descendant is admitted. Keep
 /// malformed syntax distinct from a reserved device: a reserved parent
@@ -1173,9 +1227,9 @@ fn rpm_member_name(
 ) -> Result<String, String> {
     let mut cmd = command()?;
     cmd.args(["l", "-slt", "-sccUTF-8"]);
-    password_arg(&mut cmd, password)?;
+    let input = password_stdin(&mut cmd, password, false)?;
     cmd.arg("--").arg(archive);
-    let listing = execute(cmd, cancel)?;
+    let listing = execute_with_input(cmd, cancel, input)?;
     let archive_name = archive.to_string_lossy();
     let inner = listing
         .lines()
@@ -1236,13 +1290,13 @@ fn list_details(
     let archive = resolve_archive_path(archive).map_err(|e| e.to_string())?;
     let mut cmd = command()?;
     cmd.args(["l", "-slt", "-ba", "-sccUTF-8"]);
-    password_arg(&mut cmd, password)?;
+    let input = password_stdin(&mut cmd, password, false)?;
     cmd.arg("--").arg(&archive);
     // Some real ISO9660/UDF hybrid discs have a broken UDF header. 7zip+
     // autodetects UDF and returns exit 2 even when ISO9660 is perfectly
     // readable. Retry *only .iso files*, and only after autodetect fails.
     // Extraction must use the same handler as the successful listing.
-    let (text, iso9660_fallback) = match execute(cmd, cancel) {
+    let (text, iso9660_fallback) = match execute_with_input(cmd, cancel, input) {
         Ok(text) => (text, false),
         Err(first)
             if archive_format(&archive).as_deref() == Some("iso") && !password_failure(&first) =>
@@ -1250,10 +1304,10 @@ fn list_details(
             check_cancel(cancel)?;
             let mut retry = command()?;
             retry.args(["l", "-tiso", "-slt", "-ba", "-sccUTF-8"]);
-            password_arg(&mut retry, password)?;
+            let input = password_stdin(&mut retry, password, false)?;
             retry.arg("--").arg(&archive);
             (
-                execute(retry, cancel)
+                execute_with_input(retry, cancel, input)
                     .map_err(|error| format!("{first}; ISO9660 fallback failed: {error}"))?,
                 true,
             )
@@ -1617,9 +1671,63 @@ fn remove_moved_sources(
     Ok(())
 }
 
+/// Verified move snapshots used by callers that publish an archive themselves
+/// (for example the multi-volume rebuild path). Keep the snapshot directory
+/// alive until `remove` runs: source files are compared byte-for-byte against
+/// it before deletion.
+pub struct MoveSnapshot {
+    receipts: Vec<MoveReceipt>,
+}
+
+impl MoveSnapshot {
+    pub fn remove(self, cancel: &AtomicBool) -> Result<(), String> {
+        let mut buffers = (Vec::new(), Vec::new());
+        remove_moved_sources(self.receipts, cancel, &mut buffers)
+    }
+}
+
+/// Copy `sources` under `destination` and return the receipts that authorize
+/// their later verified removal. The caller owns and must keep `destination`
+/// until the returned snapshot is removed or dropped.
+pub fn snapshot_sources_for_move(
+    sources: &[PathBuf],
+    destination: &Path,
+    cancel: &AtomicBool,
+) -> Result<MoveSnapshot, String> {
+    check_cancel(cancel)?;
+    ensure_plain_path(destination)?;
+    fs::create_dir(destination).map_err(|e| e.to_string())?;
+    let mut receipts = Some(Vec::new());
+    let mut names = HashSet::new();
+    let mut buffer = Vec::new();
+    for source in sources {
+        check_cancel(cancel)?;
+        ensure_plain_path(source)?;
+        let name = source.file_name().ok_or("Cannot move a filesystem root")?;
+        let text = name
+            .to_str()
+            .ok_or("Archive source filename must be Unicode")?;
+        validate_key(text)?;
+        if !names.insert(text.to_lowercase()) {
+            return Err("Duplicate archive source names".into());
+        }
+        copy_tree_recorded(
+            source,
+            &destination.join(name),
+            cancel,
+            &mut buffer,
+            &mut receipts,
+        )?;
+    }
+    Ok(MoveSnapshot {
+        receipts: receipts.unwrap_or_default(),
+    })
+}
+
 /// The snapshot owns its destination and never changes the original.
 /// Depth-first iteration avoids queuing every file/path pair in wide
 /// directories; restore directory metadata immediately after its children.
+#[cfg(test)]
 fn copy_tree(
     source: &Path,
     target: &Path,
@@ -1760,6 +1868,90 @@ fn copy_tree_recorded(
         }
     }
     Ok(())
+}
+
+fn set_readonly(path: &Path, readonly: bool) -> std::io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    if permissions.readonly() != readonly {
+        permissions.set_readonly(readonly);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn remove_file_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_reparse(&metadata) || !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a plain file",
+        ));
+    }
+    if !metadata.permissions().readonly() {
+        return fs::remove_file(path);
+    }
+    set_readonly(path, false)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = set_readonly(path, true);
+            Err(error)
+        }
+    }
+}
+
+fn remove_dir_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_reparse(&metadata) || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a plain directory",
+        ));
+    }
+    if !metadata.permissions().readonly() {
+        return fs::remove_dir(path);
+    }
+    set_readonly(path, false)?;
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = set_readonly(path, true);
+            Err(error)
+        }
+    }
+}
+
+/// Best-effort removal for staging/backup trees owned by archive operations.
+/// Read-only attributes are cleared only on ordinary files/directories and
+/// restored if removal fails. Reparse points are never traversed.
+fn remove_tree_clearing_readonly(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if is_reparse(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "reparse point in archive staging tree",
+        ));
+    }
+    if metadata.is_dir() {
+        for child in fs::read_dir(path)? {
+            remove_tree_clearing_readonly(&child?.path())?;
+        }
+        remove_dir_clearing_readonly(path)
+    } else if metadata.is_file() {
+        remove_file_clearing_readonly(path)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-file in archive staging tree",
+        ))
+    }
+}
+
+/// Remove an archive-owned staging tree without following reparse points.
+/// Read-only attributes copied from extracted files must not leave plaintext
+/// or source snapshots behind.
+pub fn remove_staging_tree(path: &Path) -> Result<(), String> {
+    remove_tree_clearing_readonly(path).map_err(|e| e.to_string())
 }
 
 struct Commit {
@@ -1953,13 +2145,13 @@ impl Commit {
     fn rollback(&self) -> Result<(), String> {
         let mut errors = Vec::new();
         for p in self.installed.iter().rev() {
-            let result = fs::remove_file(p);
+            let result = remove_file_clearing_readonly(p);
             if let Err(e) = result {
                 errors.push(e.to_string())
             }
         }
         for p in self.dirs.iter().rev() {
-            if let Err(e) = fs::remove_dir(p) {
+            if let Err(e) = remove_dir_clearing_readonly(p) {
                 errors.push(e.to_string())
             }
         }
@@ -2035,10 +2227,10 @@ fn commit_checked_aggregate(
                 backup.display()
             ));
         }
-        let _ = fs::remove_dir_all(&backup);
+        let _ = remove_tree_clearing_readonly(&backup);
         return Err(error);
     }
-    fs::remove_dir_all(&backup).map_err(|e| {
+    remove_tree_clearing_readonly(&backup).map_err(|e| {
         format!(
             "Extraction committed; backup retained at {}: {e}",
             backup.display()
@@ -2087,9 +2279,9 @@ pub fn extract_with_conflicts(
         for name in &skipped_devices {
             cmd.arg(format!("-x!{name}"));
         }
-        password_arg(&mut cmd, password)?;
+        let input = password_stdin(&mut cmd, password, false)?;
         cmd.arg("--").arg(archive);
-        execute(cmd, cancel)?;
+        execute_with_input(cmd, cancel, input)?;
         inspect_tree(&stage)?;
         for entry in &entries {
             let target = stage.join(entry.key.replace('\\', "/"));
@@ -2125,10 +2317,10 @@ pub fn extract_with_conflicts(
                     backup.display()
                 ));
             }
-            let _ = fs::remove_dir_all(&backup);
+            let _ = remove_tree_clearing_readonly(&backup);
             return Err(error);
         }
-        fs::remove_dir_all(&backup).map_err(|e| {
+        remove_tree_clearing_readonly(&backup).map_err(|e| {
             format!(
                 "Extraction committed; backup cleanup failed at {}: {e}",
                 backup.display()
@@ -2136,7 +2328,7 @@ pub fn extract_with_conflicts(
         })?;
         Ok(())
     })();
-    let _ = fs::remove_dir_all(&stage);
+    let _ = remove_tree_clearing_readonly(&stage);
     result
 }
 /// C# FileSystemService.ArchiveExtensions.
@@ -2736,21 +2928,20 @@ fn modify_archive_transaction(
             .as_ref()
             .and_then(|file| archive_handle_revision(file).ok()))
     })();
-    let _ = fs::remove_dir_all(&stage);
+    let _ = remove_tree_clearing_readonly(&stage);
     result
 }
 
-fn edit_command(verb: &str, archive: &Path, password: Option<&str>) -> Result<Command, String> {
+fn edit_command(
+    verb: &str,
+    archive: &Path,
+    password: Option<&str>,
+) -> Result<(Command, Option<Vec<u8>>), String> {
     let mut command = command()?;
     command.args([verb, "-y", "-sccUTF-8"]);
-    if let Some(p) = password.filter(|p| !p.is_empty()) {
-        if p.contains('\0') || p.contains('\n') || p.contains('\r') {
-            return Err("Invalid archive password".into());
-        }
-        command.arg(format!("-p{p}"));
-    }
+    let input = password_stdin(&mut command, password, verb == "a")?;
     command.arg("--").arg(archive);
-    Ok(command)
+    Ok((command, input))
 }
 
 fn entry_arg(key: &str) -> Result<String, String> {
@@ -2815,9 +3006,9 @@ fn delete_staged_entries(
         .iter()
         .map(|k| entry_arg(k))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut command = edit_command("d", copy, password)?;
+    let (mut command, input) = edit_command("d", copy, password)?;
     command.args(&arguments);
-    execute(command, cancel)?;
+    execute_with_input(command, cancel, input)?;
     let after = list_cancel(copy, password, cancel)?;
     let after_index = ExistingArchiveIndex::new(&after);
     if let Some(key) = keys.iter().find(|key| after_index.find(key).is_some()) {
@@ -2897,9 +3088,9 @@ pub fn rename_entries(
     }
     modify_archive_from_revision(archive, cancel, &revision, |copy| {
         for (source, target, from_arg, to_arg) in &validated {
-            let mut command = edit_command("rn", copy, password)?;
+            let (mut command, input) = edit_command("rn", copy, password)?;
             command.arg(from_arg).arg(to_arg);
-            execute(command, cancel)?;
+            execute_with_input(command, cancel, input)?;
             let actual = list_cancel(copy, password, cancel)?;
             let actual_index = ExistingArchiveIndex::new(&actual);
             if actual_index.find(target).is_none() {
@@ -3411,13 +3602,13 @@ fn add_entries_with_impl(
             within.as_ref().is_some_and(|transfer| transfer.moving),
             |copy| {
                 if !removals.is_empty() {
-                    let mut command = edit_command("d", copy, password)?;
+                    let (mut command, input) = edit_command("d", copy, password)?;
                     command.args(&removals);
-                    execute(command, cancel)?;
+                    execute_with_input(command, cancel, input)?;
                 }
-                let mut command = edit_command("a", copy, password)?;
+                let (mut command, input) = edit_command("a", copy, password)?;
                 command.current_dir(&snapshot_abs).args(&tops);
-                execute(command, cancel)?;
+                execute_with_input(command, cancel, input)?;
                 // A successful tool exit alone is not authority to remove
                 // original members. Verify staged output names/types/sizes.
                 if !moved_keys.is_empty() || moving {
@@ -3446,7 +3637,7 @@ fn add_entries_with_impl(
         }
         Ok((skipped, published_revision))
     })();
-    let _ = fs::remove_dir_all(&snapshot);
+    let _ = remove_tree_clearing_readonly(&snapshot);
     result
 }
 
@@ -3523,7 +3714,7 @@ pub fn add_folder(
         fs::create_dir(holder.join(name)).map_err(|e| e.to_string())?;
         add_entries(archive, prefix, &[holder.join(name)], password, cancel)
     })();
-    let _ = fs::remove_dir_all(&holder);
+    let _ = remove_tree_clearing_readonly(&holder);
     result
 }
 
@@ -3671,9 +3862,9 @@ pub fn extract_entry_to_temp(
         if iso9660_fallback {
             cmd.arg("-tiso");
         }
-        password_arg(&mut cmd, password)?;
+        let input = password_stdin(&mut cmd, password, false)?;
         cmd.arg("--").arg(archive).arg(key);
-        execute(cmd, cancel)?;
+        execute_with_input(cmd, cancel, input)?;
         inspect_tree(&folder)?;
         let extracted = folder.join(key.replace('/', "\\"));
         if !extracted.is_file() {
@@ -3685,7 +3876,7 @@ pub fn extract_entry_to_temp(
         Ok(extracted)
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(&folder);
+        let _ = remove_tree_clearing_readonly(&folder);
     } else if !cfg!(test) {
         crate::cache::schedule_maintenance();
     }
@@ -4147,7 +4338,7 @@ fn extract_batch(
             write_archive_listfile(&exclude, skipped_devices.iter())?;
             cmd.arg(format!("-x@{}", exclude.display()));
         }
-        password_arg(&mut cmd, password)?;
+        let input = password_stdin(&mut cmd, password, false)?;
         cmd.arg("--").arg(archive);
         let latest = std::sync::Arc::new(std::sync::Mutex::new(None::<(u8, String)>));
         let writer = latest.clone();
@@ -4166,7 +4357,7 @@ fn extract_batch(
                 }
             }
         };
-        match execute_capture_polled(cmd, cancel, Some(sink), &mut poll) {
+        match execute_capture_polled(cmd, cancel, Some(sink), &mut poll, input) {
             Ok(_) => {}
             Err(error) => {
                 // Preserve per-member password recovery and legacy handling
@@ -4209,7 +4400,7 @@ fn extract_batch(
         progress(total, total, last);
         Ok(BatchExtraction::Complete)
     })();
-    let _ = fs::remove_dir_all(&work);
+    let _ = remove_tree_clearing_readonly(&work);
     result
 }
 
@@ -4422,6 +4613,7 @@ pub fn extract_prepared_with_locale(
     let mut known = vec![header_password];
     let mut completed = 0usize;
     let mut stopped = None;
+    let mut password_request_cancelled = false;
     for (entry, placed) in entries.iter().zip(&placements) {
         if let Err(error) = check_cancel(cancel) {
             stopped = Some(error);
@@ -4468,9 +4660,9 @@ pub fn extract_prepared_with_locale(
                 if iso9660_fallback {
                     cmd.arg("-tiso");
                 }
-                password_arg(&mut cmd, password.as_deref())?;
+                let input = password_stdin(&mut cmd, password.as_deref(), false)?;
                 cmd.arg("--").arg(&archive).arg(&entry.key);
-                execute_capture(cmd, cancel)?;
+                execute_capture_with_input(cmd, cancel, input)?;
                 inspect_tree(&attempt)?;
                 let source = attempt.join(&relative);
                 let metadata = fs::symlink_metadata(&source)
@@ -4484,7 +4676,7 @@ pub fn extract_prepared_with_locale(
                 fs::create_dir_all(target_parent).map_err(|e| e.to_string())?;
                 rename_new(&source, &target)
             })();
-            let _ = fs::remove_dir_all(&attempt);
+            let _ = remove_tree_clearing_readonly(&attempt);
             match decoded {
                 Ok(()) => {
                     if !known.contains(&password) {
@@ -4501,6 +4693,7 @@ pub fn extract_prepared_with_locale(
                     match passwords(&archive, Some(&entry.key)) {
                         Some(value) => supplied = Some(value),
                         None => {
+                            password_request_cancelled = true;
                             cancel.store(true, Ordering::Relaxed);
                             stopped = Some("Archive password request cancelled".into());
                             break;
@@ -4518,7 +4711,13 @@ pub fn extract_prepared_with_locale(
         }
     }
     let result = (|| {
+        // A user/operator Cancel must not publish a partially completed
+        // extraction. Password-decline still intentionally preserves entries
+        // that were decoded before the unknown-password member.
+        let operation_cancelled = cancel.load(Ordering::Relaxed) && !password_request_cancelled;
+        let mut preserved = 0;
         if completed > 0
+            && !operation_cancelled
             && !(new_destination && stopped.as_deref().and_then(missing_volume).is_some())
         {
             let finish_cancel = AtomicBool::new(false);
@@ -4535,19 +4734,20 @@ pub fn extract_prepared_with_locale(
             } else {
                 commit_aggregate(&aggregate, destination, commit_cancel, conflicts)?;
             }
+            preserved = completed;
         }
         if let Some(error) = stopped {
             let preserved = if new_destination && missing_volume(&error).is_some() {
                 0
             } else {
-                completed
+                preserved
             };
             Err(Diag::ArchivePartial(&error, preserved).render(language))
         } else {
             Ok(())
         }
     })();
-    let _ = fs::remove_dir_all(&aggregate);
+    let _ = remove_tree_clearing_readonly(&aggregate);
     result
 }
 
@@ -4638,3 +4838,6 @@ mod safety_tests;
 
 #[cfg(test)]
 mod entry_tests;
+
+#[cfg(test)]
+mod regression_tests;

@@ -445,14 +445,25 @@ impl MountData {
         if !self.dirty {
             return Ok(());
         }
-        self.vault.reload_after_mount()?;
+        if let Err(error) = self.vault.reload_after_mount() {
+            self.last_error = Some(error.clone());
+            return Err(error);
+        }
+        if self.vault.backing_removed() {
+            let error =
+                "Encrypted container was removed or replaced; unsaved edits retained".to_owned();
+            self.last_error = Some(error.clone());
+            return Err(error);
+        }
         // Do not replace a different file that happens to occupy this name.
         if self
             .vault
             .find_child(self.parent, &self.name)?
             .is_none_or(|item| item.id != self.id)
         {
-            return Err("Encrypted file changed while open; unsaved edits retained".into());
+            let error = "Encrypted file changed while open; unsaved edits retained".to_owned();
+            self.last_error = Some(error.clone());
+            return Err(error);
         }
         // The transaction's old authenticated index supplies original
         // references. No full index fork or second writer cursor is needed.
@@ -1220,6 +1231,100 @@ mod tests {
         let third = vault.stream_read_chunk(file.id, 2).unwrap().unwrap();
         assert_eq!(&third[4..13], b"preserved");
         assert!(third[13..].iter().all(|&b| b == 0));
+        drop((file, vault));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backing_removal_rejects_mount_commit_without_publishing_dirty_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "ndr-winfsp-backing-delete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("removed.ndr");
+        let mut vault = Vault::create(&path, "backing removal test password".into()).unwrap();
+        let id = vault.add_file(1, "edited.txt", b"before").unwrap();
+        let mut file = MountData {
+            vault: vault.fork_for_mount().unwrap(),
+            id,
+            parent: 1,
+            name: "edited.txt".into(),
+            size: 6,
+            original_size: 6,
+            pages: BTreeMap::new(),
+            staged_pages: BTreeMap::new(),
+            read_cache: None,
+            previous_read: None,
+            truncate_floor: None,
+            dirty: false,
+            last_error: None,
+            saved_revision: 0,
+            open_files: 0,
+            closing: false,
+            writer_gate: Arc::new(Mutex::new(())),
+        };
+        file.write_at(b"edited", 0).unwrap();
+        assert!(file.dirty);
+
+        std::fs::remove_file(&path).unwrap();
+        let error = file.commit().unwrap_err();
+        assert!(error.contains("removed or replaced"), "{error}");
+        assert_eq!(file.saved_revision, 0);
+        assert!(file.dirty, "failed save must retain the edited plaintext");
+        assert_eq!(file.last_error.as_deref(), Some(error.as_str()));
+
+        drop((file, vault));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replaced_backing_path_rejects_mount_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "ndr-winfsp-backing-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("replaced.ndr");
+        let moved = root.join("moved.ndr");
+        let mut vault = Vault::create(&path, "backing replacement test password".into()).unwrap();
+        let id = vault.add_file(1, "edited.txt", b"before").unwrap();
+        let mut file = MountData {
+            vault: vault.fork_for_mount().unwrap(),
+            id,
+            parent: 1,
+            name: "edited.txt".into(),
+            size: 6,
+            original_size: 6,
+            pages: BTreeMap::new(),
+            staged_pages: BTreeMap::new(),
+            read_cache: None,
+            previous_read: None,
+            truncate_floor: None,
+            dirty: false,
+            last_error: None,
+            saved_revision: 0,
+            open_files: 0,
+            closing: false,
+            writer_gate: Arc::new(Mutex::new(())),
+        };
+        file.write_at(b"edited", 0).unwrap();
+
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"unrelated replacement").unwrap();
+        let error = file.commit().unwrap_err();
+        assert!(error.contains("removed or replaced"), "{error}");
+        assert_eq!(file.saved_revision, 0);
+        assert!(file.dirty);
+
         drop((file, vault));
         std::fs::remove_dir_all(root).unwrap();
     }

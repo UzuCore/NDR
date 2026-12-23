@@ -39,6 +39,51 @@ struct TreeData {
 }
 
 impl TreeData {
+    /// Close has no way to report a failed final save to the application that
+    /// supplied the handle. Retry those closed-but-dirty file objects before
+    /// unmount admission so a transient failure does not strand edits behind
+    /// an `open_handles` count that can never reach the failed object again.
+    fn retry_closed_dirty_files(&mut self) -> Result<(), String> {
+        let candidates: Vec<_> = self
+            .files
+            .values()
+            .filter(|file| {
+                file.lock()
+                    .is_ok_and(|file| file.open_files == 0 && file.dirty)
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        if self.transfer_active.load(Ordering::Acquire) {
+            let error = "Cannot save closed encrypted files during an active transfer".to_owned();
+            self.last_error = Some(error.clone());
+            return Err(error);
+        }
+        // Callers hold the tree lock, which prevents a new open or transfer
+        // reservation from racing this recovery. Keep the existing lock order:
+        // TreeData -> writer gate -> per-file MountData.
+        let gate = Arc::clone(&self.gate);
+        let _writer = gate.lock().map_err(|error| error.to_string())?;
+        let mut first_error = None;
+        for file in candidates {
+            let mut file = file.lock().map_err(|error| error.to_string())?;
+            if file.open_files != 0 || !file.dirty {
+                continue;
+            }
+            if let Err(error) = file.commit_with_gate() {
+                let message = format!("Unsaved encrypted file {}: {error}", file.name);
+                self.last_error = Some(message.clone());
+                first_error.get_or_insert(message);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     fn check_disconnect(&self) -> Result<(), String> {
         if self.open_handles != 0 {
             return Err("Close external applications using the encrypted drive".into());
@@ -1086,7 +1131,7 @@ impl VaultTreeMount {
     pub fn prepare_shutdown(trees: &[Self], legacy: &[VaultMount]) -> Result<(), String> {
         // Keep every open guard until all mounts pass. A busy mount leaves
         // the others usable, including any already-revoked sessions.
-        let trees = trees
+        let mut trees = trees
             .iter()
             .map(|mount| mount.state.lock().map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
@@ -1094,6 +1139,9 @@ impl VaultTreeMount {
             .iter()
             .map(|mount| mount.state.lock().map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
+        for tree in &mut trees {
+            tree.retry_closed_dirty_files()?;
+        }
         for tree in &trees {
             tree.check_disconnect()?;
         }
@@ -1142,7 +1190,8 @@ impl VaultTreeMount {
             .and_then(|mut s| s.last_error.take())
     }
     pub fn finish(&mut self) -> Result<(), String> {
-        let state = self.state.lock().map_err(|e| e.to_string())?;
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        state.retry_closed_dirty_files()?;
         state.check_disconnect()?;
         state.revoked.store(true, Ordering::Release);
         drop(state);
@@ -1174,6 +1223,59 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn closed_dirty_tree(
+        owned: &OwnedMountTest,
+    ) -> (TreeData, Arc<Mutex<MountData>>, std::path::PathBuf) {
+        let path = owned.0.join("closed-dirty.ndr");
+        let mut source = Vault::create(&path, "closed dirty recovery password".into()).unwrap();
+        let id = source.add_file(1, "edited.txt", b"before").unwrap();
+        let item = source.entry_info(id).unwrap();
+        let tree_vault = source.fork_for_mount().unwrap();
+        let file_vault = tree_vault.fork_for_mount().unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let file = Arc::new(Mutex::new(MountData {
+            vault: file_vault,
+            id,
+            parent: 1,
+            name: item.name.clone(),
+            size: item.size as u64,
+            original_size: item.size as u64,
+            pages: std::collections::BTreeMap::new(),
+            staged_pages: std::collections::BTreeMap::new(),
+            read_cache: None,
+            previous_read: None,
+            truncate_floor: None,
+            dirty: false,
+            last_error: None,
+            saved_revision: 0,
+            open_files: 0,
+            closing: false,
+            writer_gate: Arc::clone(&gate),
+        }));
+        {
+            let mut file = file.lock().unwrap();
+            file.write_at(b"edited", 0).unwrap();
+            assert!(file.dirty && file.open_files == 0);
+        }
+        let mut files = HashMap::new();
+        files.insert(key_for("\\edited.txt"), Arc::clone(&file));
+        (
+            TreeData {
+                vault: tree_vault,
+                gate,
+                transfer_active: Arc::new(AtomicBool::new(false)),
+                revoked: Arc::new(AtomicBool::new(false)),
+                files,
+                revision: 0,
+                open_handles: 0,
+                pending_deletes: 0,
+                last_error: None,
+            },
+            file,
+            path,
+        )
     }
 
     #[test]
@@ -1947,7 +2049,7 @@ mod tests {
 
     #[test]
     #[ignore = "Real WinFsp: external backing rename with uncommitted mounted data"]
-    fn batch391_renamed_backing_retains_open_writer_edits() {
+    fn batch391_replaced_backing_rejects_open_writer_edits() {
         use std::io::{Read, Seek, SeekFrom, Write};
         let base = std::env::var_os("NDR_QA_VAULT_ROOT")
             .map(std::path::PathBuf::from)
@@ -1999,7 +2101,10 @@ mod tests {
         );
         file.seek(SeekFrom::Start(PAGE + 17)).unwrap();
         file.write_all(b"edited").unwrap();
-        file.sync_all().unwrap();
+        assert!(
+            file.sync_all().is_err(),
+            "a replaced backing container must reject encrypted commits"
+        );
         let mut check = [0u8; 6];
         file.seek(SeekFrom::Start(PAGE + 17)).unwrap();
         file.read_exact(&mut check).unwrap();
@@ -2014,7 +2119,10 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        mount.finish().unwrap();
+        assert!(
+            mount.finish().is_err(),
+            "failed closed-file recovery must preserve edits and block finish"
+        );
         drop(mount);
         drop(db);
         assert!(!disk.exists());
@@ -2025,15 +2133,10 @@ mod tests {
         assert_eq!(reopened.stream_file_size(id).unwrap(), 3 * PAGE);
         for i in 0..3 {
             let b = reopened.stream_read_chunk(id, i).unwrap().unwrap();
-            if i == 1 {
-                assert_eq!(&b[17..23], b"edited");
-                assert!(b[..17].iter().chain(b[23..].iter()).all(|&v| v == 0x62));
-            } else {
-                assert!(b.iter().all(|&v| v == 0x62));
-            }
+            assert!(b.iter().all(|&v| v == 0x62));
         }
         println!(
-            "DIRTY_RENAME_PASS close_ms={:.3}",
+            "DIRTY_REPLACED_REJECT_PASS close_ms={:.3}",
             start.elapsed().as_secs_f64() * 1000.
         );
         drop(reopened);
@@ -2579,5 +2682,50 @@ mod tests {
         );
         drop(original);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closed_dirty_file_is_retried_before_finish_admission() {
+        let owned = OwnedMountTest::new("closed-dirty-recovery");
+        let (mut tree, file, _path) = closed_dirty_tree(&owned);
+
+        tree.retry_closed_dirty_files().unwrap();
+
+        let file = file.lock().unwrap();
+        assert!(!file.dirty);
+        assert_eq!(file.open_files, 0);
+        assert_eq!(file.saved_revision, 1);
+        assert!(file.last_error.is_none());
+        drop(file);
+        tree.check_disconnect().unwrap();
+        tree.vault.reload_after_mount().unwrap();
+        let item = tree.vault.find_child(1, "edited.txt").unwrap().unwrap();
+        assert_eq!(tree.vault.read_file(item.id).unwrap(), b"edited");
+        drop(tree);
+    }
+
+    #[test]
+    fn failed_closed_dirty_retry_preserves_edits_and_blocks_finish() {
+        let owned = OwnedMountTest::new("closed-dirty-failure");
+        let (mut tree, file, path) = closed_dirty_tree(&owned);
+        std::fs::remove_file(path).unwrap();
+
+        let error = tree.retry_closed_dirty_files().unwrap_err();
+        assert!(error.contains("removed or replaced"), "{error}");
+        assert!(tree.last_error.is_some());
+        assert!(tree.check_disconnect().is_err());
+
+        let file = file.lock().unwrap();
+        assert!(file.dirty, "failed retry must retain edited plaintext");
+        assert_eq!(file.open_files, 0);
+        assert_eq!(file.saved_revision, 0);
+        assert!(file.last_error.is_some());
+        drop(file);
+
+        // A second recovery attempt must keep reporting the still-unsaved
+        // state instead of treating the closed file as disposable.
+        assert!(tree.retry_closed_dirty_files().is_err());
+        assert!(tree.check_disconnect().is_err());
+        drop(tree);
     }
 }

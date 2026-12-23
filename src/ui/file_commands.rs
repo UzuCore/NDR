@@ -634,6 +634,8 @@ impl App {
         if let Some(location) = self.panes[pane].archive.as_mut() {
             location.prefix = format!("{}/", entry.path.to_string_lossy().replace('\\', "/"));
             self.refresh(pane);
+        } else if self.panes[pane].remote.is_some() {
+            self.ftp_open_dir(pane, &entry.name);
         } else {
             self.navigate(pane, entry.path.to_path_buf(), true);
         }
@@ -1046,7 +1048,7 @@ impl App {
             return;
         }
         if tree_target.is_none() {
-            self.original_take_marks(&paths);
+            self.original_take_marks(self.active, &paths);
         }
         if recycle {
             let mut progress = super::file_operation::delete_progress(&paths, false);
@@ -1087,16 +1089,16 @@ impl App {
         let spawned = thread::Builder::new()
             .name("ndr-delete-prepare".into())
             .spawn(move || {
-                if let Some((items, total_items)) =
-                    fsops::inspect_protected_delete_items(&paths, &worker_cancel)
+                if let Some(scan) = fsops::inspect_protected_delete_scan(&paths, &worker_cancel)
+                    && scan.complete
                 {
                     if tx
                         .send(AsyncResult::ProtectedItems(DeleteRun {
                             scan: Some(worker_cancel),
                             tree_target,
                             paths,
-                            items,
-                            total_items,
+                            items: scan.items,
+                            total_items: scan.total_items,
                             index: 0,
                             approve_all: false,
                             skipped: vec![],
@@ -1105,6 +1107,9 @@ impl App {
                     {
                         repaint.request_repaint();
                     }
+                } else if !worker_cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(AsyncResult::ProtectedScanIncomplete(worker_cancel));
+                    repaint.request_repaint();
                 }
             });
         if spawned.is_err() {
@@ -1112,6 +1117,22 @@ impl App {
             self.status = self
                 .language_pack
                 .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed");
+        }
+    }
+
+    /// Abort before opening any protected-item dialogs when the scan could not
+    /// prove that every selected descendant was inspected.
+    pub(super) fn protected_scan_incomplete(&mut self, cancel: &Arc<AtomicBool>) {
+        if self.close_delete_preparing(cancel) && !cancel.load(Ordering::Relaxed) {
+            let title = self
+                .language_pack
+                .text("NDR.OP_TRANSFER_OPERATION_FAILED", "Operation failed");
+            let detail = self.catalog(
+                "NDR.OP_DELETE_PROTECTED_SCAN_FAILED",
+                "보호 항목을 모두 확인하지 못해 삭제를 시작하지 않았습니다.",
+                "Could not verify all protected items, so deletion was not started.",
+            );
+            self.error_notice_operation(title, detail);
         }
     }
 
@@ -1233,7 +1254,7 @@ impl App {
             &first,
             move |app, choice, _| {
                 if choice == DeleteWarningChoice::Yes {
-                    app.original_take_marks(&paths);
+                    app.original_take_marks(pane, &paths);
                     let progress = super::file_operation::delete_progress(&paths, true);
                     app.start_job(
                         "Shred".into(),

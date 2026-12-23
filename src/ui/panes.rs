@@ -2187,6 +2187,26 @@ impl App {
         self.refresh_inner(index, true, false, false, None);
     }
 
+    /// A completed file operation refreshes idle panes, but it must not
+    /// cancel a navigation the user already has in flight. That navigation's
+    /// own listing will replace the displayed rows when it arrives.
+    pub(super) fn has_pending_user_navigation(&self, index: usize) -> bool {
+        let pane = &self.panes[index];
+        pane.pending_local_navigation.is_some()
+            || self
+                .navigation_auth_pending
+                .iter()
+                .any(|(pending_pane, generation, _)| {
+                    *pending_pane == index && *generation == pane.generation
+                })
+    }
+
+    pub(super) fn refresh_after_file_operation(&mut self, index: usize) {
+        if !self.has_pending_user_navigation(index) {
+            self.refresh(index);
+        }
+    }
+
     pub(super) fn refresh_after_startup(&mut self, index: usize) {
         self.refresh_inner(index, false, false, false, None);
     }

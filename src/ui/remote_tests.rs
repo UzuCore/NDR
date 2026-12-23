@@ -1173,6 +1173,46 @@ fn ftp_clipboard_fixture(label: &str) -> (PathBuf, egui::Context, App) {
 }
 
 #[test]
+fn open_with_parameters_enters_the_remote_twin_without_disconnecting() {
+    let _lock = REMOTE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (root, ctx, mut app) = ftp_clipboard_fixture("open-parameters-remote-twin");
+    FAKE_FTP
+        .lock()
+        .unwrap()
+        .insert("/pub/folder1".into(), (true, Vec::new()));
+    app.refresh(1);
+    wait_until(&mut app, &ctx, |app| !app.panes[1].loading);
+    app.active = 0;
+    app.panes[0].cursor = app.panes[0]
+        .entries
+        .iter()
+        .position(|entry| entry.name == "folder1")
+        .unwrap();
+    app.dispatch("openWithParameters", &ctx);
+    wait_until(&mut app, &ctx, |app| {
+        !app.panes[0].loading
+            && !app.panes[1].loading
+            && app.panes[1]
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.path == "/pub/folder1")
+    });
+    assert_eq!(app.panes[0].path, root.join("left/folder1"));
+    assert_eq!(
+        app.panes[1]
+            .remote
+            .as_ref()
+            .map(|remote| remote.path.as_str()),
+        Some("/pub/folder1"),
+        "the remote pane enters its own folder instead of being disconnected"
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn remote_permissions_apply_all_is_flat_and_stale_confirmation_does_not_edit() {
     let _lock = REMOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, ctx, mut app) = ftp_clipboard_fixture("permission-plan");

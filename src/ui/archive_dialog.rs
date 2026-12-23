@@ -1151,7 +1151,6 @@ impl App {
             recursive: choice.recursive,
             append: matches!(kind, ArchiveKind::Add | ArchiveKind::Move),
         };
-        let recycle = self.settings.flag("UseRecycleBin", true);
         let name = output
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1178,12 +1177,6 @@ impl App {
                 &[&count, &name],
             ),
         };
-        let stopped = super::file_commands::operation_format(
-            &self.language_pack,
-            "NDR.OP_ARCHIVE_THE_ARCHIVE_WAS_CREATED_BUT_DELETING_THE_ORIGINALS_STOPPED",
-            "The archive was created but deleting the originals stopped: {0}",
-            &[&name],
-        );
         let title = match kind {
             ArchiveKind::Create => super::file_commands::operation_format(
                 &self.language_pack,
@@ -1219,10 +1212,6 @@ impl App {
         } else {
             None
         };
-        let rebuild_cancelled = self.language_pack.text(
-            "NDR.OP_ARCHIVE_THE_MULTI_VOLUME_ARCHIVE_UPDATE_WAS_CANCELLED_THE_EXISTING",
-            "The multi-volume archive update was cancelled. The existing archive was kept.",
-        );
         // Creation uses the bundled engine's cancellable progress task.
         // Progress window: like the original TfProgress, lFrom = source folder, lTo = archive folder, lFileName = file 7-Zip is adding, bar = 7-Zip percentage.
         // Fixed: previously only "preparing the job" showed until 7-Zip finished and the bar did not move.
@@ -1278,12 +1267,17 @@ impl App {
                     &options,
                     &events,
                     &cancel,
+                    moving,
                 );
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(AsyncResult::ArchiveStatus(rebuild_cancelled));
-                    return Ok(());
-                }
                 result?;
+            } else if moving {
+                archive::create_with_progress_for_move(
+                    &paths,
+                    &output,
+                    &options,
+                    &cancel,
+                    Some(sink),
+                )?;
             } else {
                 archive::create_with_progress(&paths, &output, &options, &cancel, Some(sink))?;
             }
@@ -1292,21 +1286,6 @@ impl App {
                 bytes: 0,
                 files: paths.len() as u64,
             });
-            if moving {
-                let deleted = super::commands::run_nested(
-                    Operation::Delete {
-                        sources: paths,
-                        recycle,
-                    },
-                    &events,
-                    &cancel,
-                );
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(AsyncResult::ArchiveStatus(stopped));
-                    return Ok(());
-                }
-                deleted?;
-            }
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
         };
@@ -3408,6 +3387,7 @@ fn rebuild_multivolume(
     options: &ndr::commands::ArchiveOptions,
     events: &Sender<Event>,
     cancel: &Arc<AtomicBool>,
+    moving: bool,
 ) -> Result<(), String> {
     let parent = first_volume.parent().ok_or("Invalid archive path")?;
     let mut random = [0u8; 16];
@@ -3458,12 +3438,21 @@ fn rebuild_multivolume(
                 error
             }
         })?;
+        let incoming = stage.join("incoming");
+        let move_snapshot = moving
+            .then(|| archive::snapshot_sources_for_move(paths, &incoming, cancel))
+            .transpose()?;
         for path in paths {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
             let name = path.file_name().ok_or("Cannot archive a filesystem root")?;
-            merge_tree(path, &existing.join(name))?;
+            let source = if moving {
+                incoming.join(name)
+            } else {
+                path.to_path_buf()
+            };
+            merge_tree(&source, &existing.join(name))?;
         }
         let roots: Vec<PathBuf> = std::fs::read_dir(&existing)
             .map_err(|e| e.to_string())?
@@ -3492,10 +3481,16 @@ fn rebuild_multivolume(
             recursive: true,
             ..options.clone()
         };
-        archive::create_configured(&roots, &base, &rebuilt, cancel)
+        archive::create_configured(&roots, &base, &rebuilt, cancel)?;
+        if let Some(snapshot) = move_snapshot {
+            snapshot
+                .remove(cancel)
+                .map_err(|error| format!("Archive updated; source removal incomplete: {error}"))?;
+        }
+        Ok(())
     })();
     if stage.exists() {
-        if let Err(error) = std::fs::remove_dir_all(&stage) {
+        if let Err(error) = archive::remove_staging_tree(&stage) {
             let _ = events.send(Event::Error { path: stage.clone(), message: super::file_commands::operation_format(language, "NDR.OP_ARCHIVE_STAGE_CLEANUP_FAILED", "The archive was updated, but its temporary files could not be removed. Check the folder. {0}", &[&error]) });
         }
     }

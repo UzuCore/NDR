@@ -603,14 +603,23 @@ impl State {
     }
 }
 
-/// A single shared raw directory observation supplies both the filtered
-/// F10 names and the restart proof. Failed/cancelled reads publish neither.
-pub fn read_branch(
+const BRANCH_READ_ATTEMPTS: usize = 4;
+
+#[derive(Debug)]
+enum BranchRead {
+    Stable(Branch),
+    /// A change was observed between the two directory stamps. The partial
+    /// name list is deliberately discarded; the caller must not publish it.
+    Retry,
+}
+
+fn read_branch_once(
     path: &Path,
     options: &ScanOptions,
     cancel: &AtomicBool,
     fresh: bool,
-) -> Option<(Vec<String>, Option<Stamp>)> {
+    after_read: &mut dyn FnMut(&Path),
+) -> Option<BranchRead> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -624,8 +633,12 @@ pub fn read_branch(
         folder_index::shared().read(path, cancel, false)
     }
     .ok()?;
-    let names = folder_tree::names_from_directories(path, options, &raw)?;
+    after_read(path);
     let after = branch_stamp(path, local)?;
+    if before != after {
+        return (!cancel.load(Ordering::Relaxed)).then_some(BranchRead::Retry);
+    }
+    let names = folder_tree::names_from_directories(path, options, &raw)?;
     let proof_bytes = raw.iter().fold(
         path.as_os_str().len().saturating_mul(2).saturating_add(128),
         |bytes, d| {
@@ -634,7 +647,7 @@ pub fn read_branch(
                 .saturating_add(std::mem::size_of::<(String, u32)>())
         },
     );
-    let stamp = if proof_bytes <= MAX_STAMP_BYTES && local && before.is_some() && before == after {
+    let stamp = if proof_bytes <= MAX_STAMP_BYTES && local && before.is_some() {
         let children = raw
             .iter()
             .map(|d| Some((d.name.to_str()?.to_owned(), d.attributes)))
@@ -649,7 +662,51 @@ pub fn read_branch(
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    Some((names, stamp))
+    Some(BranchRead::Stable((names, stamp)))
+}
+
+fn read_branch_with_hook(
+    path: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    fresh: bool,
+    after_read: &mut dyn FnMut(&Path),
+) -> Option<BranchRead> {
+    for attempt in 0..BRANCH_READ_ATTEMPTS {
+        let result = read_branch_once(path, options, cancel, fresh, after_read)?;
+        match result {
+            BranchRead::Retry if attempt + 1 < BRANCH_READ_ATTEMPTS => {
+                crate::fsops::check_cancel(cancel).ok()?;
+            }
+            result => return Some(result),
+        }
+    }
+    None
+}
+
+fn read_branch_result(
+    path: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    fresh: bool,
+) -> Option<BranchRead> {
+    let mut no_hook = |_: &Path| {};
+    read_branch_with_hook(path, options, cancel, fresh, &mut no_hook)
+}
+
+/// A single shared raw directory observation supplies both the filtered
+/// F10 names and the restart proof. Failed/cancelled/unstable reads publish
+/// neither.
+pub fn read_branch(
+    path: &Path,
+    options: &ScanOptions,
+    cancel: &AtomicBool,
+    fresh: bool,
+) -> Option<(Vec<String>, Option<Stamp>)> {
+    match read_branch_result(path, options, cancel, fresh)? {
+        BranchRead::Stable(branch) => Some(branch),
+        BranchRead::Retry => None,
+    }
 }
 
 pub fn preview(
@@ -1943,47 +2000,54 @@ fn reconcile_covered_paths(
                 if scratch != path {
                     return None;
                 }
-                if let Some((names, stamp)) = result {
-                    let before = tree.items.len();
-                    let (changed, renamed) = tree.reconcile_children_with_renames(i, names)?;
-                    spelling_changed |= renamed;
-                    if changed {
-                        stats.changed += 1;
-                    }
-                    state.record(path, stamp);
-                    if let Some(known) = partial.as_mut() {
-                        for n in before..tree.items.len() {
-                            tree.items.set_expanded(n, false);
+                match result {
+                    Some(BranchRead::Stable((names, stamp))) => {
+                        let before = tree.items.len();
+                        let (changed, renamed) = tree.reconcile_children_with_renames(i, names)?;
+                        spelling_changed |= renamed;
+                        if changed {
+                            stats.changed += 1;
                         }
-                        known.insert(i);
-                    } else if tree.items.len() > before {
-                        *partial = Some(
-                            (0..before)
+                        state.record(path, stamp);
+                        if let Some(known) = partial.as_mut() {
+                            for n in before..tree.items.len() {
+                                tree.items.set_expanded(n, false);
+                            }
+                            known.insert(i);
+                        } else if tree.items.len() > before {
+                            *partial = Some(
+                                (0..before)
+                                    .filter(|&n| {
+                                        tree.is_live(n)
+                                            && options
+                                                .max_level
+                                                .is_none_or(|d| d == 0 || tree.items[n].level < d)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                    // The branch changed while it was being read. Abort this
+                    // worker result instead of publishing a partial name list
+                    // or weakening the previously verified model.
+                    Some(BranchRead::Retry) => return None,
+                    None => {
+                        state.forget(&path);
+                        failed = true;
+                        stats.unreadable += 1;
+                        // Do not turn a failed observation into verified coverage.
+                        let covered = partial.get_or_insert_with(|| {
+                            (0..tree.items.len())
                                 .filter(|&n| {
                                     tree.is_live(n)
                                         && options
                                             .max_level
                                             .is_none_or(|d| d == 0 || tree.items[n].level < d)
                                 })
-                                .collect(),
-                        );
+                                .collect()
+                        });
+                        covered.remove(&i);
                     }
-                } else {
-                    state.forget(&path);
-                    failed = true;
-                    stats.unreadable += 1;
-                    // Do not turn a failed observation into verified coverage.
-                    let covered = partial.get_or_insert_with(|| {
-                        (0..tree.items.len())
-                            .filter(|&n| {
-                                tree.is_live(n)
-                                    && options
-                                        .max_level
-                                        .is_none_or(|d| d == 0 || tree.items[n].level < d)
-                            })
-                            .collect()
-                    });
-                    covered.remove(&i);
                 }
             }
         }
@@ -2478,7 +2542,7 @@ fn extend_frontier_inner(
                 return None;
             }
             match result {
-                Some((names, stamp)) => {
+                Some(BranchRead::Stable((names, stamp))) => {
                     let changed = tree.reconcile_children(i, names)?;
                     if changed && let Some(stats) = refresh_stats.as_deref_mut() {
                         stats.changed += 1;
@@ -2486,6 +2550,10 @@ fn extend_frontier_inner(
                     state.record(path, stamp);
                     known.insert(i);
                 }
+                // The directory changed while its children were read.
+                // Leaving the branch unverified and aborting keeps the
+                // previous complete snapshot authoritative.
+                Some(BranchRead::Retry) => return None,
                 None => {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
@@ -2532,7 +2600,7 @@ fn extend_frontier_inner(
 type Branch = (Vec<String>, Option<Stamp>);
 struct BranchWorker {
     tx: std::sync::mpsc::SyncSender<PathBuf>,
-    rx: std::sync::mpsc::Receiver<Option<Branch>>,
+    rx: std::sync::mpsc::Receiver<Option<BranchRead>>,
 }
 fn with_branch_workers<T>(
     options: &ScanOptions,
@@ -2552,7 +2620,7 @@ fn with_branch_workers<T>(
                 .spawn_scoped(scope, move || {
                     while let Ok(path) = paths.recv() {
                         if results
-                            .send(read_branch(&path, options, cancel, fresh))
+                            .send(read_branch_result(&path, options, cancel, fresh))
                             .is_err()
                         {
                             break;
@@ -2583,7 +2651,7 @@ fn read_batch(
     cancel: &AtomicBool,
     fresh: bool,
     workers: &[BranchWorker],
-) -> Option<[Option<Branch>; 4]> {
+) -> Option<[Option<BranchRead>; 4]> {
     if batch.is_empty() || batch.len() > 4 || cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -2591,10 +2659,10 @@ fn read_batch(
     for (worker, (_, path)) in workers.iter().zip(batch.iter().skip(1)).take(helpers) {
         worker.tx.send(path.clone()).ok()?;
     }
-    let mut results: [Option<Branch>; 4] = std::array::from_fn(|_| None);
-    results[0] = read_branch(&batch[0].1, options, cancel, fresh);
+    let mut results: [Option<BranchRead>; 4] = std::array::from_fn(|_| None);
+    results[0] = read_branch_result(&batch[0].1, options, cancel, fresh);
     for n in helpers + 1..batch.len() {
-        results[n] = read_branch(&batch[n].1, options, cancel, fresh);
+        results[n] = read_branch_result(&batch[n].1, options, cancel, fresh);
     }
     for (n, worker) in workers.iter().take(helpers).enumerate() {
         results[n + 1] = worker.rx.recv().ok()?;
@@ -2613,6 +2681,10 @@ fn read_frontier(
             read_batch(batch, options, cancel, fresh, workers)?
                 .into_iter()
                 .take(batch.len())
+                .map(|result| match result {
+                    Some(BranchRead::Stable(branch)) => Some(branch),
+                    Some(BranchRead::Retry) | None => None,
+                })
                 .collect(),
         )
     })

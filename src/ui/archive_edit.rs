@@ -257,7 +257,7 @@ impl App {
                 .map_err(|e| e.to_string())
             })();
             if prepared.is_err() {
-                let _ = std::fs::remove_dir_all(&stage);
+                let _ = ndr::archive::remove_staging_tree(&stage);
             }
             prepared
         });
@@ -279,7 +279,7 @@ impl App {
         revision: Option<ndr::archive::ArchiveEditRevision>,
     ) {
         if !cfg!(test) && native::clipboard_sequence_number() != sequence_before {
-            let _ = std::fs::remove_dir_all(stage);
+            let _ = ndr::archive::remove_staging_tree(&stage);
             self.status = self.language_pack.text(
                 "NDR.OP_ARCHIVE_THE_CLIPBOARD_CHANGED_WHILE_EXTRACTING_ARCHIVE_COPY_WAS_CANCELLED",
                 "The clipboard changed while extracting; archive copy was cancelled.",
@@ -294,7 +294,7 @@ impl App {
         // files cannot safely remove items from the originating archive. NDR
         // itself uses `moving` and removes the archive entries only on success.
         if let Err(error) = (self.file_clipboard)(&files, false) {
-            let _ = std::fs::remove_dir_all(stage);
+            let _ = ndr::archive::remove_staging_tree(&stage);
             self.status = error;
             return;
         }
@@ -307,7 +307,7 @@ impl App {
             revision,
         };
         if let Some(previous) = self.archive_clipboard.replace(latest) {
-            let _ = std::fs::remove_dir_all(previous.stage);
+            let _ = ndr::archive::remove_staging_tree(&previous.stage);
         }
         self.clipboard = None;
         self.clipboard_sequence = None;
@@ -357,7 +357,7 @@ impl App {
             // advertise these staged file paths. Do not delete the files until
             // the clipboard can be cleared or replaced.
             if can_remove_stage {
-                let _ = std::fs::remove_dir_all(clip.stage);
+                let _ = ndr::archive::remove_staging_tree(&clip.stage);
             }
         }
     }
@@ -589,7 +589,7 @@ impl App {
                             cancel,
                         )
                     });
-                let _ = std::fs::remove_dir_all(&holder);
+                let _ = ndr::archive::remove_staging_tree(&holder);
                 result
             });
         });
@@ -808,7 +808,7 @@ impl App {
                                 .collect(),
                         )
                     })();
-                    let _ = std::fs::remove_dir_all(&stage);
+                    let _ = ndr::archive::remove_staging_tree(&stage);
                     result?
                 }
                 None => {

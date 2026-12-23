@@ -211,6 +211,50 @@ fn directory_stamp_rejects_reparse_leaf_and_replaced_ancestor() {
 }
 
 #[test]
+fn changed_branch_is_retried_and_never_published_as_a_stable_partial_list() {
+    use std::cell::Cell;
+
+    let fixture = Fixture::new();
+    let options = ScanOptions::default();
+    let cancel = AtomicBool::new(false);
+    let started = SystemTime::now();
+
+    // Change the directory after the first enumeration. The first attempt
+    // must be discarded, and the retry must read a complete stable list.
+    let changed = Cell::new(false);
+    let mut once = |path: &Path| {
+        if !changed.replace(true) {
+            fs::create_dir(path.join("created-during-read")).unwrap();
+            set_directory_modified(path, started + std::time::Duration::from_secs(60));
+        }
+    };
+    let result = read_branch_with_hook(&fixture.root, &options, &cancel, true, &mut once).unwrap();
+    let BranchRead::Stable((names, _)) = result else {
+        panic!("a one-shot change must be retried to a stable observation");
+    };
+    assert!(names.iter().any(|name| name == "created-during-read"));
+
+    // Keep changing the directory on every attempt. No partial name list or
+    // stable result may escape after the retry budget is exhausted.
+    let sequence = Cell::new(0usize);
+    let mut every = |path: &Path| {
+        let next = sequence.get();
+        sequence.set(next + 1);
+        fs::create_dir(path.join(format!("race-{next}"))).unwrap();
+        set_directory_modified(
+            path,
+            started + std::time::Duration::from_secs(60 * (next as u64 + 2)),
+        );
+    };
+    let result = read_branch_with_hook(&fixture.root, &options, &cancel, true, &mut every).unwrap();
+    assert!(
+        matches!(result, BranchRead::Retry),
+        "unstable observation leaked as {result:?}"
+    );
+    assert_eq!(sequence.get(), BRANCH_READ_ATTEMPTS);
+}
+
+#[test]
 fn parallel_cached_audit_matches_serial_with_dirty_missing_and_cancelled_proofs() {
     let fixture = Fixture::new();
     let root = &fixture.root;
@@ -365,7 +409,7 @@ fn persistent_partial_restart_enumerates_only_changed_known_parent() {
     );
 }
 
-fn restore_directory_modified(path: &Path, modified: std::time::SystemTime) {
+fn set_directory_modified(path: &Path, modified: std::time::SystemTime) {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
@@ -377,6 +421,10 @@ fn restore_directory_modified(path: &Path, modified: std::time::SystemTime) {
         .unwrap();
     file.set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
+}
+
+fn restore_directory_modified(path: &Path, modified: std::time::SystemTime) {
+    set_directory_modified(path, modified);
 }
 
 #[test]

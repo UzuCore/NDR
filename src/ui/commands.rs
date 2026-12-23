@@ -2155,7 +2155,7 @@ impl App {
             }
             return self.extract_keys_to(i, sources, destination);
         }
-        self.local_transfer(sources, destination, moving, kind);
+        self.local_transfer_from(i, sources, destination, moving, kind);
     }
     /// Copy/move to the other pane when an archive is involved (user request, not in the original): if the destination is inside an archive, add into that folder;
     /// if the source is inside an archive, extract (or add to the destination archive) and on a move delete from the original archive. False when no archive is involved.
@@ -2379,30 +2379,6 @@ pub(super) fn wait_while_paused(pause: &AtomicBool, cancel: &AtomicBool) {
         thread::sleep(Duration::from_millis(50));
     }
 }
-pub(super) fn run_nested(
-    operation: Operation,
-    events: &Sender<Event>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
-    let flag = cancel.clone();
-    thread::spawn(move || fsops::run(operation, tx, flag));
-    let mut failure = None;
-    for event in rx {
-        match event {
-            Event::Finished { .. } => {}
-            Event::Error { ref message, .. } => {
-                failure = Some(message.clone());
-                let _ = events.send(event);
-            }
-            _ => {
-                let _ = events.send(event);
-            }
-        }
-    }
-    failure.map_or(Ok(()), Err)
-}
-
 pub(super) fn ask_conflict(
     events: &Sender<Event>,
     cancel: &AtomicBool,

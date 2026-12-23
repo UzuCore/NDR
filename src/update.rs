@@ -609,11 +609,11 @@ pub fn evaluate(body: &[u8], current: &[u32]) -> Result<Manifest, String> {
     if compare_versions(&latest, current) != std::cmp::Ordering::Greater {
         return Ok(Manifest::UpToDate);
     }
-    match json
-        .get("url")
-        .and_then(|v| v.as_str())
-        .filter(|u| u.len() > 8 && u[..8].eq_ignore_ascii_case("https://"))
-    {
+    match json.get("url").and_then(|v| v.as_str()).filter(|u| {
+        u.len() > 8
+            && u.get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    }) {
         Some(url) => Ok(Manifest::Newer(version_text(&latest), url.to_owned())),
         None => Ok(Manifest::Invalid("InvalidDownloadUrl")),
     }
@@ -1036,6 +1036,35 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
         );
         assert!(evaluate(b"NXUPDATEINFO1\n12\n5.4\n", &current).is_err());
         assert!(evaluate(b"not json", &current).is_err());
+    }
+
+    #[test]
+    fn evaluate_checks_https_prefix_without_slicing_inside_utf8() {
+        let current = [2, 0, 0];
+        for url in [
+            "1234567é",
+            "1234567X",
+            "http://example.invalid/ndr",
+            "https://",
+        ] {
+            let body = format!(r#"{{"version":"2.1","url":"{url}"}}"#);
+            assert_eq!(
+                evaluate(body.as_bytes(), &current),
+                Ok(Manifest::Invalid("InvalidDownloadUrl")),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            evaluate(
+                br#"{"version":"2.1","url":"HTTPS://example.invalid/ndr"}"#,
+                &current
+            ),
+            Ok(Manifest::Newer(
+                "2.1".into(),
+                "HTTPS://example.invalid/ndr".into()
+            )),
+            "the accepted prefix remains ASCII case-insensitive"
+        );
     }
 }
 

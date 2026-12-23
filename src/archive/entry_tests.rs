@@ -318,9 +318,9 @@ fn real_zip_7z_tar_rename_and_delete_check_updates_and_preserve_originals() {
         // A later failure after a successful staged rename must not
         // commit a partially renamed original archive.
         let forced_failure = modify_archive(&archive, &cancel, |staged| {
-            let mut cmd = edit_command("rn", staged, None)?;
+            let (mut cmd, input) = edit_command("rn", staged, None)?;
             cmd.arg("a.txt").arg("first-change.txt");
-            execute(cmd, &cancel)?;
+            execute_with_input(cmd, &cancel, input)?;
             Err("simulated second rename failure".into())
         });
         assert!(forced_failure.is_err());

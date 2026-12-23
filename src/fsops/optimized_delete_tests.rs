@@ -165,6 +165,57 @@ fn protected_parallel_scan_preserves_order_counts_aliases_and_links() {
 
 #[cfg(windows)]
 #[test]
+fn protected_scan_reports_completeness_separately_from_total() {
+    let fixture = protected_scan_fixture(40, false);
+    let cancel = AtomicBool::new(false);
+    let scan = inspect_protected_delete_scan(&fixture.paths, &cancel).unwrap();
+    assert!(scan.complete);
+    assert_eq!(scan.total_items, Some(fixture.expected_count));
+    assert_eq!(
+        scan.items,
+        inspect_protected_delete_items(&fixture.paths, &cancel)
+            .unwrap()
+            .0
+    );
+
+    let mut duplicate = fixture.paths.clone();
+    duplicate.push(fixture.paths.last().unwrap().clone());
+    let collision = inspect_protected_delete_scan(&duplicate, &cancel).unwrap();
+    assert!(
+        !collision.complete,
+        "a visited-key collision is not a complete scan"
+    );
+    assert_eq!(collision.total_items, None);
+
+    let mut missing = fixture.paths.clone();
+    missing.push(fixture.root.join("selection/missing.txt"));
+    let failed = inspect_protected_delete_scan(&missing, &cancel).unwrap();
+    assert!(
+        !failed.complete,
+        "an unreadable or missing path is not a complete scan"
+    );
+    assert_eq!(failed.total_items, None);
+
+    // Different parents make the total intentionally unavailable, but the
+    // complete traversal must still be reported as complete.
+    let left = fixture.root.join("left");
+    let right = fixture.root.join("right");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    let a = left.join("a.txt");
+    let b = right.join("b.txt");
+    fs::write(&a, b"a").unwrap();
+    fs::write(&b, b"b").unwrap();
+    crate::native::set_attributes(&a, false, true).unwrap();
+    crate::native::set_attributes(&b, false, true).unwrap();
+    let overlapping = inspect_protected_delete_scan(&[a, b], &cancel).unwrap();
+    assert!(overlapping.complete);
+    assert_eq!(overlapping.total_items, None);
+    assert_eq!(overlapping.items.len(), 2);
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "owned real protected-selection preflight A/B on confirmed fast storage"]
 fn protected_parallel_scan_actual_ab_benchmark() {
     for size in [800, 3200] {

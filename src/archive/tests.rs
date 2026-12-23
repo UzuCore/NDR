@@ -1234,7 +1234,8 @@ fn archive_each_zip_atomic_publication_refuses_existing_output() {
             &options,
             &AtomicBool::new(false),
             None,
-            true
+            true,
+            false
         )
         .is_err()
     );

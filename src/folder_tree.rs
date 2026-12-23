@@ -159,6 +159,13 @@ fn name_order(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+/// Case-insensitive order with an exact-case tie-break. Windows names are
+/// normally case-insensitive, but a directory can opt into case sensitivity;
+/// two valid siblings such as `Foo` and `foo` still need a stable total order.
+fn name_order_total(a: &str, b: &str) -> std::cmp::Ordering {
+    name_order(a, b).then_with(|| a.cmp(b))
+}
+
 fn ascii_name_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     for (&x, &y) in a.iter().zip(b) {
@@ -390,7 +397,8 @@ impl Tree {
             } else {
                 let (parent, tail, needs_sort) = &mut parents[relative - 1];
                 if let Some(t) = *tail {
-                    if !*needs_sort && !name_order(&items[t].name, &items[item].name).is_lt() {
+                    if !*needs_sort && !name_order_total(&items[t].name, &items[item].name).is_lt()
+                    {
                         *needs_sort = true;
                         unsorted.push(*parent);
                     }
@@ -414,12 +422,13 @@ impl Tree {
         };
         for parent in unsorted {
             let mut children: Vec<_> = tree.children(parent).collect();
-            children
-                .sort_by_cached_key(|&i| (tree.items[i].name.to_lowercase(), std::cmp::Reverse(i)));
+            children.sort_by(|&a, &b| {
+                name_order_total(&tree.items[a].name, &tree.items[b].name).then_with(|| a.cmp(&b))
+            });
             if reject_duplicates
                 && children
                     .windows(2)
-                    .any(|w| same_name(&tree.items[w[0]].name, &tree.items[w[1]].name))
+                    .any(|w| tree.items[w[0]].name == tree.items[w[1]].name)
             {
                 return None;
             }
@@ -733,9 +742,30 @@ impl Tree {
         }
         let mut at = root;
         for part in rest.split('\\').filter(|p| !p.is_empty()) {
-            at = self
-                .children(at)
-                .find(|c| same_name(&self.items[*c].name, part))?;
+            // Exact-case names win. A case-insensitive fallback is safe only
+            // when it is unambiguous, so a case-sensitive directory holding
+            // both `Foo` and `foo` never resolves either through the other.
+            let mut folded = None;
+            let mut ambiguous = false;
+            for c in self.children(at) {
+                let name = self.items[c].name.as_ref();
+                if name == part {
+                    folded = Some(c);
+                    ambiguous = false;
+                    break;
+                }
+                if same_name(name, part) {
+                    if folded.is_some() {
+                        ambiguous = true;
+                    } else {
+                        folded = Some(c);
+                    }
+                }
+            }
+            if ambiguous {
+                return None;
+            }
+            at = folded?;
         }
         Some(at)
     }
@@ -844,7 +874,7 @@ impl Tree {
                 stack.pop();
                 continue;
             };
-            match name_order(&self.items[c].name, &previous.items[o].name) {
+            match name_order_total(&self.items[c].name, &previous.items[o].name) {
                 std::cmp::Ordering::Less => *child = self.items[c].next,
                 std::cmp::Ordering::Greater => *old = previous.items[o].next,
                 std::cmp::Ordering::Equal => {
@@ -925,10 +955,10 @@ impl Tree {
         }
         // Most observations are identical. Avoid the temporary index,
         // cloned lowercase names and relinking work on a clean refresh.
-        // Strictly ordered names also exclude ambiguous case-folded ties.
+        // The exact-case tie-break keeps valid `Foo`/`foo` siblings distinct.
         let names_ordered = names
             .windows(2)
-            .all(|pair| name_order(&pair[0], &pair[1]).is_lt());
+            .all(|pair| name_order_total(&pair[0], &pair[1]).is_lt());
         if names_ordered
             && self
                 .children(parent)
@@ -938,42 +968,87 @@ impl Tree {
             return Some((false, false));
         }
         let existing: Vec<_> = self.children(parent).collect();
-        if names_ordered
-            && existing.windows(2).all(|pair| {
-                name_order(&self.items[pair[0]].name, &self.items[pair[1]].name).is_lt()
-            })
-        {
+        let existing_ordered = existing.windows(2).all(|pair| {
+            name_order_total(&self.items[pair[0]].name, &self.items[pair[1]].name).is_lt()
+        });
+        if names_ordered && existing_ordered && !self.casefold_rename_between(&existing, &names) {
             return self.merge_children(parent, existing, names);
         }
-        let mut by_name: HashMap<String, usize> = existing
-            .iter()
-            .map(|&i| (self.items[i].name.to_lowercase(), i))
-            .collect();
-        if by_name.len() != existing.len() {
+
+        let mut seen = std::collections::HashSet::with_capacity(names.len());
+        if names.iter().any(|name| !seen.insert(name.as_str())) {
             return None;
         }
+        let mut by_name: HashMap<String, usize> = HashMap::with_capacity(existing.len());
+        let mut by_fold: HashMap<String, Vec<usize>> = HashMap::new();
+        for &i in &existing {
+            let name = self.items[i].name.to_string();
+            if by_name.insert(name.clone(), i).is_some() {
+                return None;
+            }
+            by_fold.entry(name.to_lowercase()).or_default().push(i);
+        }
+        let mut used = std::collections::HashSet::with_capacity(existing.len());
+        let mut assigned: Vec<Option<usize>> = vec![None; names.len()];
+        for (index, name) in names.iter().enumerate() {
+            if let Some(i) = by_name.remove(name) {
+                assigned[index] = Some(i);
+                used.insert(i);
+            }
+        }
+        let mut unmatched: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, name) in names.iter().enumerate() {
+            if assigned[index].is_none() {
+                unmatched
+                    .entry(name.to_lowercase())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        for (fold, indexes) in unmatched {
+            let Some(old) = by_fold.get(&fold) else {
+                continue;
+            };
+            let old: Vec<_> = old
+                .iter()
+                .copied()
+                .filter(|id| !used.contains(id))
+                .collect();
+            // A one-to-one case-fold match is the existing case-only rename
+            // behavior. Larger groups are ambiguous on a case-sensitive
+            // directory: never guess which exact node a new spelling means.
+            if old.len() == 1 && indexes.len() == 1 {
+                assigned[indexes[0]] = Some(old[0]);
+                used.insert(old[0]);
+            }
+        }
+        let retired: Vec<_> = existing
+            .iter()
+            .copied()
+            .filter(|id| !used.contains(id))
+            .collect();
         let mut ordered = Vec::with_capacity(names.len());
         let mut changed = false;
         let mut renamed = false;
-        for name in names {
-            let i = if let Some(i) = by_name.remove(&name.to_lowercase()) {
+        for (index, name) in names.iter().enumerate() {
+            let i = if let Some(i) = assigned[index] {
                 if self.items[i].name.as_ref() != name {
-                    self.items[i].name = name.into();
+                    self.items[i].name = Arc::from(name.as_str());
                     changed = true;
                     renamed = true;
                 }
                 i
             } else {
                 changed = true;
-                let i = self.push_owned(name, self.items[parent].level + 1, true);
+                let i = self.push_owned(name.clone(), self.items[parent].level + 1, true);
                 self.items[i].parent = Some(parent);
                 i
             };
             ordered.push(i);
         }
-        if existing != ordered {
+        if !retired.is_empty() || existing != ordered {
             changed = true;
-            self.retire_subtrees(by_name.into_values().collect());
+            self.retire_subtrees(retired);
             let first = ordered.first().copied();
             if self.items[parent].child != first {
                 self.items[parent].child = first;
@@ -986,6 +1061,29 @@ impl Tree {
             }
         }
         Some((changed, renamed))
+    }
+
+    /// Detect a case-fold-equal old/new pair whose spellings differ. The two
+    /// streams must already be ordered by `name_order_total`.
+    fn casefold_rename_between(&self, existing: &[usize], names: &[String]) -> bool {
+        let mut old = 0;
+        let mut new = 0;
+        while old < existing.len() && new < names.len() {
+            let old_name = self.items[existing[old]].name.as_ref();
+            let new_name = names[new].as_str();
+            match name_order(old_name, new_name) {
+                std::cmp::Ordering::Less => old += 1,
+                std::cmp::Ordering::Greater => new += 1,
+                std::cmp::Ordering::Equal => {
+                    if old_name != new_name {
+                        return true;
+                    }
+                    old += 1;
+                    new += 1;
+                }
+            }
+        }
+        false
     }
 
     /// Sorted physical names and existing links form two monotonic streams.
@@ -1004,7 +1102,7 @@ impl Tree {
         let mut renamed = false;
         for name in names {
             while let Some(i) = old.peek().copied() {
-                if name_order(&self.items[i].name, &name) != Less {
+                if name_order_total(&self.items[i].name, &name) != Less {
                     break;
                 }
                 retired.push(old.next().unwrap());
@@ -1012,7 +1110,7 @@ impl Tree {
             let i = match old
                 .peek()
                 .copied()
-                .map(|i| name_order(&self.items[i].name, &name))
+                .map(|i| name_order_total(&self.items[i].name, &name))
             {
                 Some(Equal) => {
                     let i = old.next().unwrap();
@@ -1433,7 +1531,8 @@ pub(crate) fn names_from_directories(
 
 // NTFS and a warm sorted listing often already return names in order. Avoid
 // allocating a lowercase sort key for every entry in that common ASCII case.
-// Unsorted and Unicode input still uses exactly the old stable key ordering.
+// Case-fold-equal names use an exact-case tie-break so they can coexist on a
+// case-sensitive directory.
 fn sort_unique_child_names(names: &mut [String]) -> bool {
     if names.iter().all(|s| s.is_ascii())
         && names
@@ -1442,25 +1541,29 @@ fn sort_unique_child_names(names: &mut [String]) -> bool {
     {
         return true;
     }
-    names.sort_by_cached_key(|s| s.to_lowercase());
-    !names.windows(2).any(|w| same_name(&w[0], &w[1]))
+    names.sort_by(|a, b| name_order_total(a, b));
+    // Exact duplicates are corrupt input. Case-distinct names are valid in a
+    // directory with per-directory case sensitivity enabled.
+    !names.windows(2).any(|w| w[0] == w[1])
 }
 
 #[test]
-fn sorted_child_names_fast_path_preserves_unicode_order_and_duplicate_rejection() {
+fn sorted_child_names_keep_case_distinct_names_and_reject_exact_duplicates() {
     for input in [
         vec![],
         vec!["a"],
         vec!["A", "b", "C"],
         vec!["Z", "b", "a"],
         vec!["a", "A"],
+        vec!["Foo", "foo"],
+        vec!["a", "a"],
         vec!["\u{212a}", "k"],
         vec!["\u{ac00}", "Z", "\u{0130}", "i"],
     ] {
         let mut names: Vec<_> = input.into_iter().map(str::to_owned).collect();
         let mut expected = names.clone();
-        expected.sort_by_cached_key(|s| s.to_lowercase());
-        let unique = !expected.windows(2).any(|w| same_name(&w[0], &w[1]));
+        expected.sort_by(|a, b| name_order_total(a, b));
+        let unique = !expected.windows(2).any(|w| w[0] == w[1]);
         assert_eq!(sort_unique_child_names(&mut names), unique);
         assert_eq!(names, expected);
     }
@@ -2186,6 +2289,101 @@ mod tests {
     }
 
     #[test]
+    fn case_distinct_siblings_reconcile_and_lookup_by_exact_case() {
+        let mut tree = Tree::with_root("C:\\");
+        let root = tree.root.unwrap();
+        assert_eq!(
+            tree.reconcile_children_with_renames(root, vec!["Foo".into(), "foo".into()]),
+            Some((true, false))
+        );
+        let foo = tree.find_path("C:\\Foo").unwrap();
+        let lower = tree.find_path("C:\\foo").unwrap();
+        assert_ne!(foo, lower);
+        assert!(tree.find_path("C:\\FOO").is_none());
+        assert_eq!(names(&tree, tree.children(root)), vec!["Foo", "foo"]);
+
+        // A one-to-one case-only rename still retains its ID, while the
+        // other exact-case sibling remains a distinct live node.
+        assert_eq!(
+            tree.reconcile_children_with_renames(root, vec!["Foo".into(), "fOo".into()]),
+            Some((true, true))
+        );
+        assert_eq!(tree.find_path("C:\\fOo"), Some(lower));
+        assert!(tree.find_path("C:\\foo").is_none());
+        assert_eq!(tree.find_path("C:\\Foo"), Some(foo));
+        assert_eq!(names(&tree, tree.children(root)), vec!["Foo", "fOo"]);
+
+        let lines = tree.to_lines();
+        let restored = Tree::from_cache_lines(lines.clone()).unwrap();
+        assert_eq!(restored.to_lines(), lines);
+    }
+
+    #[test]
+    fn case_sensitive_directory_children_are_read_and_restored() {
+        use std::{os::windows::fs::OpenOptionsExt, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+            SetFileInformationByHandle,
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "ndr-case-sensitive-tree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let enabled = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&base)
+            .is_ok_and(|handle| {
+                let info: u32 = 1;
+                unsafe {
+                    SetFileInformationByHandle(
+                        handle.as_raw_handle(),
+                        23, // FileCaseSensitiveInfo
+                        (&info as *const u32).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    ) != 0
+                }
+            });
+        if !enabled
+            || fs::create_dir(base.join("Foo")).is_err()
+            || fs::create_dir(base.join("foo")).is_err()
+        {
+            eprintln!(
+                "per-directory case-sensitive fixture unavailable; helper assertions still ran"
+            );
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let options = ScanOptions::default();
+        let cancel = AtomicBool::new(false);
+        let names = read_child_names(&base, &options, &cancel, None).unwrap();
+        assert_eq!(names, vec!["Foo", "foo"]);
+        let (tree, _) = preview_path_coverage(&base, &base, &options, &cancel, None).unwrap();
+        assert!(
+            tree.find_path(&base.join("Foo").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            tree.find_path(&base.join("foo").to_string_lossy())
+                .is_some()
+        );
+        assert!(
+            tree.find_path(&base.join("FOO").to_string_lossy())
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn repeated_duplicate_insertion_preserves_storage_links_and_ids() {
         let mut tree = Tree::with_root("C:\\");
         let root = tree.root.unwrap();
@@ -2488,7 +2686,7 @@ mod tests {
         fresh.add_child(fresh.root.unwrap(), "Extra").unwrap();
         assert!(!fresh.same_membership(&previous));
         assert_restore_equal(&baseline, &previous);
-        records.push((true, 1, Arc::from("branch-000")));
+        records.push((true, 1, Arc::from("Branch-000")));
         assert!(restore_records(&records, true).is_none());
         assert!(restore_records(&records, false).is_none());
         for records in [
@@ -2868,7 +3066,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_linking_rejects_duplicates_and_keeps_original_ids() {
+    fn cache_linking_rejects_exact_duplicates_and_keeps_case_distinct_names() {
         let lines = vec![
             (true, 0, "C:\\".into()),
             (true, 1, "Zulu".into()),
@@ -2887,8 +3085,14 @@ mod tests {
         assert!(tree.same_membership(&previous));
         tree.remove(2);
         assert!(!tree.same_membership(&previous));
+        let mut case_distinct = lines.clone();
+        case_distinct.push((false, 1, "ALPHA".into()));
+        let tree = Tree::from_cache_lines(case_distinct).unwrap();
+        assert!(tree.find_path("C:\\Alpha").is_some());
+        assert!(tree.find_path("C:\\ALPHA").is_some());
+        assert!(tree.find_path("C:\\alpha").is_none());
         let mut duplicate = lines;
-        duplicate.push((false, 1, "ALPHA".into()));
+        duplicate.push((false, 1, "Alpha".into()));
         assert!(Tree::from_cache_lines(duplicate).is_none());
     }
 

@@ -5,7 +5,10 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::windows::fs::MetadataExt,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::SystemTime,
@@ -231,6 +234,73 @@ struct Item {
     dir: bool,
 }
 
+struct Index {
+    entries: HashMap<String, (String, Item)>,
+    directories: HashMap<String, bool>,
+}
+
+const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Query the per-directory case sensitivity that controls names directly inside it.
+/// Older systems or unavailable handles fall back to the normal Windows behavior.
+fn directory_case_sensitive(directory: &Path) -> bool {
+    let Ok(handle) = OpenOptions::new()
+        .read(true)
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(directory)
+    else {
+        return false;
+    };
+    let mut info = windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: the handle is live for the call and info is a writable buffer of the reported size.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            windows_sys::Win32::Storage::FileSystem::FileCaseSensitiveInfo,
+            (&mut info as *mut windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO)
+                .cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    ok != 0 && info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0
+}
+
+/// Whether two relative paths can name the same item, allowing a spelling difference
+/// only in components whose parent directory is case-insensitive on at least one side.
+fn path_matches_case(
+    left: &str,
+    right: &str,
+    left_directories: &HashMap<String, bool>,
+    right_directories: &HashMap<String, bool>,
+) -> bool {
+    let left_parts: Vec<&str> = left.split('\\').collect();
+    let right_parts: Vec<&str> = right.split('\\').collect();
+    if left_parts.len() != right_parts.len() {
+        return false;
+    }
+    for index in 0..left_parts.len() {
+        if left_parts[index] == right_parts[index] {
+            continue;
+        }
+        if left_parts[index].to_lowercase() != right_parts[index].to_lowercase() {
+            return false;
+        }
+        let left_parent = left_parts[..index].join("\\");
+        let right_parent = right_parts[..index].join("\\");
+        let left_sensitive = left_directories.get(&left_parent).copied().unwrap_or(false);
+        let right_sensitive = right_directories
+            .get(&right_parent)
+            .copied()
+            .unwrap_or(false);
+        if left_sensitive && right_sensitive {
+            return false;
+        }
+    }
+    true
+}
+
 /// Index: skips reparse points (not descending either), depth first when subfolders are included. Relative path -> entry, unreadable ones go to issues.
 /// Reports progress every 256 checked entries (including errors) and at the end.
 fn index(
@@ -239,16 +309,23 @@ fn index(
     left: bool,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(CompareProgress),
-) -> Result<(HashMap<String, (String, Item)>, Vec<String>), String> {
+) -> Result<(Index, Vec<String>), String> {
     if !root.is_dir() {
         return Err(format!("폴더를 찾을 수 없습니다: {}", root.display()));
     }
-    let mut result = HashMap::new();
+    let mut result = Index {
+        entries: HashMap::new(),
+        directories: HashMap::new(),
+    };
     let mut issues = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
+    let mut pending = vec![(root.to_path_buf(), String::new())];
     let mut scanned = 0usize;
-    while let Some(directory) = pending.pop() {
+    while let Some((directory, directory_relative)) = pending.pop() {
         cancelled(cancel)?;
+        let case_sensitive = directory_case_sensitive(&directory);
+        result
+            .directories
+            .insert(directory_relative.clone(), case_sensitive);
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) => {
@@ -281,31 +358,30 @@ fn index(
             if metadata.file_attributes() & 0x400 != 0 {
                 continue;
             }
-            let relative = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let relative = if directory_relative.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{directory_relative}\\{name}")
+            };
             let dir = metadata.is_dir();
-            result.insert(
-                relative.to_lowercase(),
-                (
-                    relative,
-                    Item {
-                        length: if dir { 0 } else { metadata.len() },
-                        modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        dir,
-                    },
-                ),
-            );
+            let item = Item {
+                length: if dir { 0 } else { metadata.len() },
+                modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                dir,
+            };
+            result
+                .entries
+                .insert(relative.clone(), (relative.clone(), item));
             if dir && recursive {
-                pending.push(path);
+                pending.push((path, relative));
             }
         }
     }
     progress(CompareProgress::Scanned {
         left,
-        count: result.len(),
+        count: result.entries.len(),
         scanned,
     });
     Ok((result, issues))
@@ -358,20 +434,62 @@ pub fn compare(
 ) -> Result<(Vec<Difference>, Vec<String>), String> {
     let (left, right) = (full(left), full(right));
     ensure_distinct_roots(&left, &right)?;
-    let (a, issues_left) = index(&left, recursive, true, cancel, progress)?;
-    let (b, issues_right) = index(&right, recursive, false, cancel, progress)?;
+    let (left_index, issues_left) = index(&left, recursive, true, cancel, progress)?;
+    let (right_index, issues_right) = index(&right, recursive, false, cancel, progress)?;
     let mut issues = [issues_left, issues_right].concat();
-    let mut keys: Vec<_> = a
-        .iter()
-        .map(|(key, (name, item))| (wide(name), name, Some(item), b.get(key)))
-        .collect();
-    for (key, row @ (name, _)) in &b {
-        if !a.contains_key(key) {
-            keys.push((wide(name), name, None, Some(row)));
+    let mut right_matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut rows: Vec<(&str, Option<&(String, Item)>, Option<&(String, Item)>)> = Vec::new();
+    let mut left_unmatched: Vec<&(String, Item)> = Vec::new();
+    for (key, left_row) in &left_index.entries {
+        if let Some(right_row) = right_index.entries.get(key) {
+            rows.push((left_row.0.as_str(), Some(left_row), Some(right_row)));
+        } else {
+            left_unmatched.push(left_row);
         }
     }
-    keys.sort_by(|x, y| compare_wide(&x.0, &y.0, false));
-    let total = keys.len();
+    let mut right_unmatched: Vec<&(String, Item)> = right_index
+        .entries
+        .iter()
+        .filter(|(key, _)| !left_index.entries.contains_key(*key))
+        .map(|(_, row)| row)
+        .collect();
+    left_unmatched.sort_by(|x, y| compare_wide(&wide(&x.0), &wide(&y.0), false));
+    right_unmatched.sort_by(|x, y| compare_wide(&wide(&x.0), &wide(&y.0), false));
+    let mut right_groups: HashMap<String, Vec<&(String, Item)>> = HashMap::new();
+    for row in &right_unmatched {
+        right_groups
+            .entry(row.0.to_lowercase())
+            .or_default()
+            .push(*row);
+    }
+    for left_row in left_unmatched {
+        let matched = right_groups
+            .get(&left_row.0.to_lowercase())
+            .and_then(|candidates| {
+                candidates.iter().copied().find(|right_row| {
+                    !right_matched.contains(right_row.0.as_str())
+                        && path_matches_case(
+                            &left_row.0,
+                            &right_row.0,
+                            &left_index.directories,
+                            &right_index.directories,
+                        )
+                })
+            });
+        if let Some(right_row) = matched {
+            right_matched.insert(right_row.0.as_str());
+            rows.push((left_row.0.as_str(), Some(left_row), Some(right_row)));
+        } else {
+            rows.push((left_row.0.as_str(), Some(left_row), None));
+        }
+    }
+    for right_row in right_unmatched {
+        if !right_matched.contains(right_row.0.as_str()) {
+            rows.push((right_row.0.as_str(), None, Some(right_row)));
+        }
+    }
+    rows.sort_by(|x, y| compare_wide(&wide(x.0), &wide(y.0), false));
+    let total = rows.len();
     let mut results = Vec::with_capacity(total);
     progress(CompareProgress::Comparing {
         completed: 0,
@@ -379,14 +497,17 @@ pub fn compare(
     });
     // Allocate scratch buffers only if content is read, then reuse them.
     let mut buffers = None;
-    for (index, (_, name, left_item, right_row)) in keys.into_iter().enumerate() {
+    for (index, (name, left_row, right_row)) in rows.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
-        let right_name = right_row.map_or_else(|| name.clone(), |(n, _)| n.clone());
-        let difference = match (left_item, right_row.map(|(_, item)| item)) {
+        let right_name = right_row.map_or_else(|| name.to_owned(), |(n, _)| n.clone());
+        let difference = match (
+            left_row.map(|(_, item)| item),
+            right_row.map(|(_, item)| item),
+        ) {
             (None, Some(r)) => Difference {
-                relative: name.clone(),
+                relative: name.to_owned(),
                 right_relative: right_name,
                 kind: DifferenceKind::RightOnly,
                 left_size: 0,
@@ -397,7 +518,7 @@ pub fn compare(
                 right_dir: r.dir,
             },
             (Some(l), None) => Difference {
-                relative: name.clone(),
+                relative: name.to_owned(),
                 right_relative: right_name,
                 kind: DifferenceKind::LeftOnly,
                 left_size: l.length,
@@ -419,7 +540,12 @@ pub fn compare(
                     } else {
                         let buffers = buffers
                             .get_or_insert_with(|| (vec![0; 128 * 1024], vec![0; 128 * 1024]));
-                        match contents_equal(&left.join(name), &right.join(name), cancel, buffers) {
+                        match contents_equal(
+                            &left.join(name),
+                            &right.join(&right_name),
+                            cancel,
+                            buffers,
+                        ) {
                             Ok(same) => same,
                             Err(error) => {
                                 if cancel.load(Ordering::Relaxed) {
@@ -437,7 +563,7 @@ pub fn compare(
                     l.modified == r.modified
                 };
                 Difference {
-                    relative: name.clone(),
+                    relative: name.to_owned(),
                     right_relative: right_name,
                     kind: if same {
                         DifferenceKind::Same
@@ -1159,6 +1285,19 @@ fn create_directories(
     Ok(created)
 }
 
+fn safe_relative(value: &str) -> Option<String> {
+    let relative = value.replace('/', "\\");
+    if Path::new(&relative).is_absolute()
+        || relative
+            .split('\\')
+            .any(|part| part.is_empty() || part == "..")
+    {
+        None
+    } else {
+        Some(relative)
+    }
+}
+
 /// CopyDifferencesAsync: copies differing items and items only on the source side (temp file -> rename, modification time kept). Extra files in the destination are not deleted.
 pub fn copy_differences(
     source_root: &Path,
@@ -1189,17 +1328,25 @@ pub fn copy_differences(
         if !wanted {
             continue;
         }
-        let relative = item.relative.replace('/', "\\");
-        if Path::new(&relative).is_absolute()
-            || relative.split('\\').any(|p| p.is_empty() || p == "..")
-        {
+        let Some(left_relative) = safe_relative(&item.relative) else {
             return Err(format!(
                 "Unsafe relative path in comparison result: {}",
                 item.relative
             ));
-        }
-        let source = source_root.join(&relative);
-        let destination = destination_root.join(&relative);
+        };
+        let Some(right_relative) = safe_relative(&item.right_relative) else {
+            return Err(format!(
+                "Unsafe relative path in comparison result: {}",
+                item.right_relative
+            ));
+        };
+        let (source_relative, destination_relative) = if source_is_left {
+            (&left_relative, &right_relative)
+        } else {
+            (&right_relative, &left_relative)
+        };
+        let source = source_root.join(source_relative);
+        let destination = destination_root.join(destination_relative);
         let outcome = (|| -> Result<(), String> {
             let source_dir = if source_is_left {
                 item.left_dir
@@ -1676,5 +1823,198 @@ mod tests {
         assert!(html.contains("<html lang=\"de\">"));
         assert!(html.contains("<th>Kopieren  &lt;ja&gt;</th>"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn enable_case_sensitive(directory: &Path) -> bool {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        let Ok(handle) = OpenOptions::new()
+            .read(true)
+            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(directory)
+        else {
+            return false;
+        };
+        let info = windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO {
+            Flags: FILE_CS_FLAG_CASE_SENSITIVE_DIR,
+        };
+        // SAFETY: the handle is live for the call and info has the reported size.
+        unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                handle.as_raw_handle(),
+                windows_sys::Win32::Storage::FileSystem::FileCaseSensitiveInfo,
+                (&info as *const windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO)
+                    .cast(),
+                std::mem::size_of_val(&info) as u32,
+            ) != 0
+        }
+    }
+
+    #[test]
+    fn case_insensitive_matching_allows_differences_only_on_insensitive_directories() {
+        let insensitive = HashMap::from([(String::new(), false)]);
+        let sensitive = HashMap::from([(String::new(), true)]);
+        assert!(path_matches_case(
+            "Foo.txt",
+            "foo.txt",
+            &insensitive,
+            &insensitive
+        ));
+        assert!(path_matches_case(
+            "Foo.txt",
+            "foo.txt",
+            &sensitive,
+            &insensitive
+        ));
+        assert!(path_matches_case(
+            "Foo.txt",
+            "foo.txt",
+            &insensitive,
+            &sensitive
+        ));
+        assert!(!path_matches_case(
+            "Foo.txt", "foo.txt", &sensitive, &sensitive
+        ));
+        assert!(!path_matches_case(
+            "Foo.txt",
+            "bar.txt",
+            &insensitive,
+            &insensitive
+        ));
+
+        let left = HashMap::from([(String::new(), false), ("Dir".to_owned(), true)]);
+        let right = HashMap::from([(String::new(), false), ("dir".to_owned(), true)]);
+        assert!(
+            path_matches_case("Dir\\Foo.txt", "dir\\Foo.txt", &left, &right),
+            "a case difference in an insensitive parent is allowed"
+        );
+        assert!(
+            !path_matches_case("Dir\\Foo.txt", "dir\\foo.txt", &left, &right),
+            "the child name is still exact in two case-sensitive directories"
+        );
+        let right_child_insensitive =
+            HashMap::from([(String::new(), false), ("dir".to_owned(), false)]);
+        assert!(path_matches_case(
+            "Dir\\Foo.txt",
+            "dir\\foo.txt",
+            &left,
+            &right_child_insensitive
+        ));
+    }
+
+    #[test]
+    fn case_sensitive_fixture_keeps_exact_names_and_uses_each_sides_spelling() {
+        let root = unique(&std::env::temp_dir(), "ndr-compare-case");
+        let (left, right) = (root.join("left"), root.join("right"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        // Enabling per-directory case sensitivity needs a supporting Windows
+        // version and an empty directory; older/restricted hosts keep the
+        // regular case-insensitive fixture coverage.
+        if !enable_case_sensitive(&right) {
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        fs::write(left.join("Pair.txt"), b"same").unwrap();
+        fs::write(right.join("Pair.txt"), b"same").unwrap();
+        fs::write(right.join("pair.txt"), b"right only").unwrap();
+        fs::write(left.join("Same.txt"), b"same").unwrap();
+        fs::write(right.join("same.txt"), b"same").unwrap();
+        fs::write(left.join("Diff.txt"), b"left").unwrap();
+        fs::write(right.join("diff.txt"), b"rght").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (rows, issues) = compare(&left, &right, false, true, &cancel, &mut |_| {}).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        let row = |name: &str| {
+            rows.iter()
+                .find(|difference| difference.relative == name)
+                .unwrap_or_else(|| panic!("missing row: {name}"))
+        };
+        assert_eq!(rows.len(), 4, "{rows:#?}");
+        assert_eq!(row("Pair.txt").kind, DifferenceKind::Same);
+        assert_eq!(row("Pair.txt").right_relative, "Pair.txt");
+        assert_eq!(row("pair.txt").kind, DifferenceKind::RightOnly);
+        assert_eq!(row("pair.txt").right_relative, "pair.txt");
+        assert_eq!(row("Same.txt").kind, DifferenceKind::Same);
+        assert_eq!(row("Same.txt").right_relative, "same.txt");
+        assert_eq!(row("Diff.txt").kind, DifferenceKind::Different);
+        assert_eq!(row("Diff.txt").right_relative, "diff.txt");
+
+        let different = vec![row("Diff.txt").clone()];
+        let right_to_left = copy_differences(
+            &right,
+            &left,
+            &different,
+            false,
+            ExistingBehavior::Overwrite,
+            false,
+            &cancel,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(
+            right_to_left.errors.is_empty(),
+            "{:?}",
+            right_to_left.errors
+        );
+        assert_eq!(fs::read(left.join("Diff.txt")).unwrap(), b"rght");
+
+        fs::write(left.join("Diff.txt"), b"left").unwrap();
+        let left_to_right = copy_differences(
+            &left,
+            &right,
+            &different,
+            true,
+            ExistingBehavior::Overwrite,
+            false,
+            &cancel,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(
+            left_to_right.errors.is_empty(),
+            "{:?}",
+            left_to_right.errors
+        );
+        assert_eq!(fs::read(right.join("diff.txt")).unwrap(), b"left");
+        assert!(
+            !right.join("Diff.txt").exists(),
+            "copying must use the right spelling instead of creating a second case variant"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn case_sensitive_roots_compare_exact_names_only() {
+        let root = unique(&std::env::temp_dir(), "ndr-compare-case-roots");
+        let (left, right) = (root.join("left"), root.join("right"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        if !(enable_case_sensitive(&left) && enable_case_sensitive(&right)) {
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        fs::write(left.join("Foo.txt"), b"left foo").unwrap();
+        fs::write(left.join("foo.txt"), b"left lower").unwrap();
+        fs::write(right.join("Foo.txt"), b"left foo").unwrap();
+        fs::write(right.join("foo.txt"), b"right lower").unwrap();
+        fs::write(left.join("Case.txt"), b"only left").unwrap();
+        fs::write(right.join("case.txt"), b"only right").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (rows, issues) = compare(&left, &right, false, true, &cancel, &mut |_| {}).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        let row = |name: &str| {
+            rows.iter()
+                .find(|difference| difference.relative == name)
+                .unwrap_or_else(|| panic!("missing row: {name}"))
+        };
+        assert_eq!(rows.len(), 4, "{rows:#?}");
+        assert_eq!(row("Foo.txt").kind, DifferenceKind::Same);
+        assert_eq!(row("foo.txt").kind, DifferenceKind::Different);
+        assert_eq!(row("Case.txt").kind, DifferenceKind::LeftOnly);
+        assert_eq!(row("case.txt").kind, DifferenceKind::RightOnly);
+        fs::remove_dir_all(root).unwrap();
     }
 }

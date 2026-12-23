@@ -1176,23 +1176,22 @@ impl App {
     }
     /// Original FUN_0042bdc4 (copy/move) and FUN_0042c734 (delete): when a job is made from the marks (not drag-and-drop or paste), the pane's marks are
     /// saved to the "last selection" (+0xd08, CopySelection) and cleared (ClearSelection). Without marks the last selection becomes empty. Skin theme.
-    pub(super) fn original_take_marks(&mut self, sources: &[PathBuf]) {
+    pub(super) fn original_take_marks(&mut self, source: usize, sources: &[PathBuf]) {
         let Some(parent) = sources.first().and_then(|p| p.parent()) else {
             return;
         };
-        let order = [self.active, 1 - self.active];
-        let Some(i) = order.into_iter().find(|&i| {
-            let pane = &self.panes[i];
-            pane.archive.is_none()
+        if source < self.panes.len() {
+            let pane = &self.panes[source];
+            if pane.archive.is_none()
                 && pane.remote.is_none()
                 && ndr::names::equals_ignore_case(
                     &pane.path.to_string_lossy(),
                     &parent.to_string_lossy(),
                 )
-        }) else {
-            return;
-        };
-        self.original_take_pane_marks(i);
+            {
+                self.original_take_pane_marks(source);
+            }
+        }
     }
 
     /// Variant of original_take_marks that knows the pane (drag-and-drop: original FUN_004856d8 does CopySelection + ClearSelection on the dragging list after the drop). Skin theme.
@@ -1220,6 +1219,18 @@ impl App {
         moving: bool,
         kind: TransferKind,
     ) {
+        let source = self.active;
+        self.local_transfer_from(source, sources, destination, moving, kind);
+    }
+
+    pub(super) fn local_transfer_from(
+        &mut self,
+        source: usize,
+        sources: Vec<PathBuf>,
+        destination: PathBuf,
+        moving: bool,
+        kind: TransferKind,
+    ) {
         let program = self
             .settings
             .flag("UseCopyHandler", false)
@@ -1233,7 +1244,7 @@ impl App {
             return;
         }
         if matches!(kind, TransferKind::OtherPane | TransferKind::Folder) {
-            self.original_take_marks(&sources);
+            self.original_take_marks(source, &sources);
         }
         self.remember_destination(&destination);
         if let Some(program) = program {
@@ -1930,13 +1941,14 @@ impl App {
                 && output.exists()
                 && in_pane
                 && self.panes[pane].archive.is_none()
+                && !self.has_pending_user_navigation(pane)
             {
                 self.pending_focus[pane] =
                     output.file_name().map(|n| n.to_string_lossy().into_owned());
             }
         }
-        self.refresh(0);
-        self.refresh(1);
+        self.refresh_after_file_operation(0);
+        self.refresh_after_file_operation(1);
         self.ftp_queue_done();
         // Match the actual terminal outcome, not a merely started task or a
         // completion sound (which users may disable). One notice per batch.
@@ -2442,8 +2454,8 @@ impl App {
             self.invalidate_folder_mutations(&scope);
         }
         self.sync_folder_size_activity();
-        self.refresh(0);
-        self.refresh(1);
+        self.refresh_after_file_operation(0);
+        self.refresh_after_file_operation(1);
         match result {
             Ok(()) => {
                 if clipboard_sequence.is_some() && clipboard_sequence == self.clipboard_sequence {

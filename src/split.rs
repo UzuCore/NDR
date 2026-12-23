@@ -5,7 +5,7 @@ use crate::operation_control::check_cancel as cancelled;
 use crate::operation_diagnostic::OperationDiagnostic as Diag;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -15,6 +15,9 @@ use std::{
 use std::sync::atomic::Ordering;
 
 const BUFFER: usize = 131_072;
+// Keep the text reader's buffer odd. This exercises partial UTF-16 units and
+// makes malformed/fragmented code-unit handling part of normal production I/O.
+const TEXT_BUFFER: usize = BUFFER - 1;
 
 fn temporary_suffix() -> String {
     let nanos = std::time::SystemTime::now()
@@ -296,10 +299,23 @@ pub fn write_split_metadata(
     source_size: u64,
     crc32: &str,
 ) -> Result<Option<PathBuf>, String> {
+    write_split_metadata_with(first_part, source, source_size, crc32, |_| {})
+}
+
+fn write_split_metadata_with(
+    first_part: &Path,
+    source: &Path,
+    source_size: u64,
+    crc32: &str,
+    before_commit: impl FnOnce(&Path),
+) -> Result<Option<PathBuf>, String> {
     let path = std::path::absolute(metadata_path(first_part)).map_err(|e| e.to_string())?;
     let source_full = std::path::absolute(source).map_err(|e| e.to_string())?;
     if names::equals_ignore_case_native(path.as_os_str(), source_full.as_os_str()) {
         return Ok(None);
+    }
+    if fs::symlink_metadata(&path).is_ok() {
+        return Err(format!("Split metadata already exists: {}", path.display()));
     }
     let name = source
         .file_name()
@@ -308,7 +324,27 @@ pub fn write_split_metadata(
     let text = format!("filename={name}\r\nsize={source_size}\r\ncrc32={crc32}\r\n");
     let bytes =
         ansi_bytes(&text).unwrap_or_else(|| [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat());
-    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = crate::fsops::unique_path(parent, "split-crc");
+    let result = (|| -> Result<(), String> {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+            .map_err(|error| error.to_string())?;
+        output
+            .write_all(&bytes)
+            .map_err(|error| error.to_string())?;
+        output.sync_all().map_err(|error| error.to_string())?;
+        drop(output);
+        before_commit(&path);
+        crate::fsops::commit_file(&stage, &path, false)
+    })();
+    let _ = fs::remove_file(&stage);
+    result?;
     Ok(Some(path))
 }
 
@@ -429,7 +465,7 @@ pub fn suggest_joined_file_name(input: &Path) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextKind {
-    Ascii,
+    Ansi,
     Utf8,
     Utf16Le,
     Utf16Be,
@@ -485,16 +521,13 @@ fn inspect_text(path: &Path) -> Result<(TextKind, usize), String> {
     } else if looks_like_legacy_utf8(bytes) {
         (TextKind::Utf8, 0)
     } else {
-        (TextKind::Ascii, 0)
+        (TextKind::Ansi, 0)
     })
 }
 
 fn decode(bytes: &[u8], kind: TextKind) -> String {
     match kind {
-        TextKind::Ascii => bytes
-            .iter()
-            .map(|b| if *b < 0x80 { *b as char } else { '?' })
-            .collect(),
+        TextKind::Ansi => ansi_text(bytes),
         TextKind::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
         TextKind::Utf16Le | TextKind::Utf16Be => {
             let units = bytes.as_chunks::<2>().0.iter().map(|&pair| {
@@ -511,57 +544,341 @@ fn decode(bytes: &[u8], kind: TextKind) -> String {
     }
 }
 
-fn write_text_line(
-    output: &mut impl Write,
-    line: &str,
-    kind: TextKind,
-    scratch: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    if kind == TextKind::Utf8 {
-        output.write_all(line.as_bytes())?;
-        return output.write_all(b"\r\n");
+fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
+    let length = bytes.len();
+    if length == 0 {
+        return 0;
     }
-    scratch.clear();
-    if kind == TextKind::Ascii {
-        scratch.extend(
-            line.chars()
-                .map(|c| if c.is_ascii() { c as u8 } else { b'?' }),
-        );
-        scratch.extend_from_slice(b"\r\n");
-    } else {
-        scratch.extend(
-            line.encode_utf16()
-                .chain([13, 10])
-                .flat_map(u16::to_le_bytes),
-        );
+    let mut start = length - 1;
+    if bytes[start] & 0xC0 == 0x80 {
+        let mut continuation = 1;
+        while start > 0 && continuation < 3 && bytes[start - 1] & 0xC0 == 0x80 {
+            start -= 1;
+            continuation += 1;
+        }
+        if start == 0 {
+            return 0;
+        }
+        start -= 1;
     }
-    output.write_all(scratch)
+    let expected = match bytes[start] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 0,
+    };
+    let available = length - start;
+    if available < expected { available } else { 0 }
 }
 
-/// StreamReader.ReadLine: splits at "\r\n", "\r", "\n" with no trailing empty line.
-/// Borrow each line on demand instead of allocating an entry for every line.
-fn read_lines(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let line = match rest.find(['\r', '\n']) {
-            Some(at) => {
-                let line = &rest[..at];
-                let skip = if rest[at..].starts_with("\r\n") { 2 } else { 1 };
-                rest = &rest[at + skip..];
-                line
+fn ansi_incomplete_suffix(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let code_page = unsafe { windows_sys::Win32::Globalization::GetACP() };
+    if code_page == 65001 {
+        return incomplete_utf8_suffix(bytes);
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        if unsafe { windows_sys::Win32::Globalization::IsDBCSLeadByteEx(code_page, bytes[index]) }
+            != 0
+        {
+            if index + 1 == bytes.len() {
+                return 1;
             }
-            None => std::mem::take(&mut rest),
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    0
+}
+
+enum TextDecoder {
+    Ansi {
+        pending: Vec<u8>,
+    },
+    Utf8 {
+        pending: Vec<u8>,
+    },
+    Utf16 {
+        little_endian: bool,
+        pending_byte: Option<u8>,
+        pending_high: Option<u16>,
+    },
+}
+
+impl TextDecoder {
+    fn new(kind: TextKind) -> Self {
+        match kind {
+            TextKind::Ansi => Self::Ansi {
+                pending: Vec::new(),
+            },
+            TextKind::Utf8 => Self::Utf8 {
+                pending: Vec::new(),
+            },
+            TextKind::Utf16Le => Self::Utf16 {
+                little_endian: true,
+                pending_byte: None,
+                pending_high: None,
+            },
+            TextKind::Utf16Be => Self::Utf16 {
+                little_endian: false,
+                pending_byte: None,
+                pending_high: None,
+            },
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], eof: bool, output: &mut String) {
+        match self {
+            Self::Ansi { pending } => {
+                pending.extend_from_slice(bytes);
+                let keep = if eof {
+                    0
+                } else {
+                    ansi_incomplete_suffix(pending)
+                };
+                let complete = pending.len() - keep;
+                if complete > 0 {
+                    output.push_str(&ansi_text(&pending[..complete]));
+                    pending.drain(..complete);
+                }
+            }
+            Self::Utf8 { pending } => {
+                pending.extend_from_slice(bytes);
+                let keep = if eof {
+                    0
+                } else {
+                    incomplete_utf8_suffix(pending)
+                };
+                let complete = pending.len() - keep;
+                if complete > 0 {
+                    output.push_str(&String::from_utf8_lossy(&pending[..complete]));
+                    pending.drain(..complete);
+                }
+            }
+            Self::Utf16 {
+                little_endian,
+                pending_byte,
+                pending_high,
+            } => {
+                let mut index = 0;
+                if let Some(first) = pending_byte.take() {
+                    if bytes.is_empty() {
+                        *pending_byte = Some(first);
+                    } else {
+                        let unit = if *little_endian {
+                            u16::from_le_bytes([first, bytes[0]])
+                        } else {
+                            u16::from_be_bytes([first, bytes[0]])
+                        };
+                        decode_utf16_unit(unit, pending_high, output);
+                        index = 1;
+                    }
+                }
+                while index + 1 < bytes.len() {
+                    let unit = if *little_endian {
+                        u16::from_le_bytes([bytes[index], bytes[index + 1]])
+                    } else {
+                        u16::from_be_bytes([bytes[index], bytes[index + 1]])
+                    };
+                    decode_utf16_unit(unit, pending_high, output);
+                    index += 2;
+                }
+                if index < bytes.len() {
+                    *pending_byte = Some(bytes[index]);
+                }
+                if eof {
+                    if pending_high.take().is_some() {
+                        output.push('\u{fffd}');
+                    }
+                    *pending_byte = None;
+                }
+            }
+        }
+    }
+}
+
+fn decode_utf16_unit(unit: u16, pending_high: &mut Option<u16>, output: &mut String) {
+    if let Some(high) = pending_high.take() {
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            let scalar = 0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+            output.push(char::from_u32(scalar).unwrap_or('\u{fffd}'));
+            return;
+        }
+        output.push('\u{fffd}');
+    }
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending_high = Some(unit);
+    } else if (0xDC00..=0xDFFF).contains(&unit) {
+        output.push('\u{fffd}');
+    } else if let Some(character) = char::from_u32(u32::from(unit)) {
+        output.push(character);
+    }
+}
+
+struct TextJoinWriter<'a, W: Write> {
+    output: &'a mut W,
+    kind: TextKind,
+    scratch: Vec<u8>,
+    pending_cr: bool,
+    line_open: bool,
+}
+
+impl<'a, W: Write> TextJoinWriter<'a, W> {
+    fn new(output: &'a mut W, kind: TextKind) -> Self {
+        Self {
+            output,
+            kind,
+            scratch: Vec::new(),
+            pending_cr: false,
+            line_open: false,
+        }
+    }
+
+    fn write_text(&mut self, text: &str) -> std::io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        match self.kind {
+            TextKind::Utf8 => self.output.write_all(text.as_bytes())?,
+            TextKind::Ansi => {
+                self.scratch.clear();
+                if let Some(bytes) = ansi_bytes(text) {
+                    self.scratch.extend_from_slice(&bytes);
+                } else {
+                    for character in text.chars() {
+                        let mut unit = [0u8; 4];
+                        let encoded = character.encode_utf8(&mut unit);
+                        if let Some(bytes) = ansi_bytes(encoded) {
+                            self.scratch.extend_from_slice(&bytes);
+                        } else {
+                            self.scratch.push(b'?');
+                        }
+                    }
+                }
+                self.output.write_all(&self.scratch)?
+            }
+            TextKind::Utf16Le | TextKind::Utf16Be => {
+                self.scratch.clear();
+                for unit in text.encode_utf16() {
+                    if self.kind == TextKind::Utf16Le {
+                        self.scratch.extend_from_slice(&unit.to_le_bytes());
+                    } else {
+                        self.scratch.extend_from_slice(&unit.to_be_bytes());
+                    }
+                }
+                self.output.write_all(&self.scratch)?
+            }
+        }
+        self.line_open = true;
+        Ok(())
+    }
+
+    fn write_newline(&mut self) -> std::io::Result<()> {
+        self.write_text("\r\n")?;
+        self.line_open = false;
+        Ok(())
+    }
+
+    fn push(&mut self, text: &str) -> std::io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut start = 0;
+        if self.pending_cr {
+            if text.starts_with('\n') {
+                start = 1;
+            }
+            self.write_newline()?;
+            self.pending_cr = false;
+        }
+        let bytes = text.as_bytes();
+        while start < bytes.len() {
+            let Some(relative) = bytes[start..]
+                .iter()
+                .position(|byte| *byte == b'\r' || *byte == b'\n')
+            else {
+                self.write_text(&text[start..])?;
+                break;
+            };
+            let at = start + relative;
+            if at > start {
+                self.write_text(&text[start..at])?;
+            }
+            if bytes[at] == b'\r' {
+                if at + 1 == bytes.len() {
+                    self.pending_cr = true;
+                    break;
+                }
+                start = if bytes[at + 1] == b'\n' {
+                    at + 2
+                } else {
+                    at + 1
+                };
+            } else {
+                start = at + 1;
+            }
+            self.write_newline()?;
+        }
+        Ok(())
+    }
+
+    fn finish_source(&mut self) -> std::io::Result<()> {
+        if self.pending_cr {
+            self.write_newline()?;
+            self.pending_cr = false;
+        } else if self.line_open {
+            self.write_newline()?;
+        }
+        Ok(())
+    }
+}
+
+fn copy_text_source<W: Write>(
+    path: &Path,
+    kind: TextKind,
+    bom: usize,
+    cancel: &AtomicBool,
+    writer: &mut TextJoinWriter<'_, W>,
+) -> Result<u64, String> {
+    let mut input = File::open(path).map_err(|error| error.to_string())?;
+    input
+        .seek(SeekFrom::Start(bom as u64))
+        .map_err(|error| error.to_string())?;
+    let mut decoder = TextDecoder::new(kind);
+    let mut raw = vec![0u8; TEXT_BUFFER];
+    let mut decoded = String::new();
+    let mut bytes = bom as u64;
+    loop {
+        cancelled(cancel)?;
+        let read = match input.read(&mut raw) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|error| error.to_string())?,
         };
-        Some(line)
-    })
+        decoded.clear();
+        if read == 0 {
+            decoder.push(&[], true, &mut decoded);
+            if !decoded.is_empty() {
+                writer.push(&decoded).map_err(|error| error.to_string())?;
+            }
+            break;
+        }
+        bytes += read as u64;
+        decoder.push(&raw[..read], false, &mut decoded);
+        if !decoded.is_empty() {
+            writer.push(&decoded).map_err(|error| error.to_string())?;
+        }
+    }
+    cancelled(cancel)?;
+    Ok(bytes)
 }
 
 /// C# JoinOrderedFiles: concatenates the inputs in order into a temp file, then moves it to the result name (overwrite only with explicit consent).
-/// Joining text files: rewrites every line with CRLF; the output encoding is the last file's (UTF-16BE becomes UTF-16LE), except that when a non-ASCII file exists
-/// and the last one is ASCII, UTF-16LE. The BOM follows the output encoding (none for ASCII). Progress is (files done, input bytes processed).
+/// Joining text files: rewrites every line with CRLF; the output encoding is the last file's (UTF-16BE becomes UTF-16LE), except that when a non-ANSI file exists
+/// and the last one uses the system ANSI code page, UTF-16LE. The BOM follows the output encoding (none for ANSI). Progress is (files done, input bytes processed).
 /// Original text join FUN_00465588: each file goes through TStringList.LoadFromFile with the encoding from FUN_0046541c and AddStrings, then
 /// SaveToFile with the last encoding, or TEncoding.Unicode when some file was not the default and the last one is. Fixed: FUN_0046541c gives
 /// FF FE and FE FF the same encoding (FUN_00523990, little-endian Unicode), so a big-endian file comes out garbled; NDR decodes it as UTF-16BE.
@@ -646,33 +963,28 @@ pub fn join_ordered_files_with_locale(
     let result = write_staged_file(&temporary, &destination, allow_overwrite, cancel, |out| {
         let mut processed = 0u64;
         if let Some(kinds) = &kinds {
-            let non_default = kinds.iter().any(|(k, _)| *k != TextKind::Ascii);
-            let last = kinds.last().map(|(k, _)| *k).unwrap_or(TextKind::Ascii);
+            let non_default = kinds.iter().any(|(k, _)| *k != TextKind::Ansi);
+            let last = kinds.last().map(|(k, _)| *k).unwrap_or(TextKind::Ansi);
             let output_kind = match (non_default, last) {
-                (true, TextKind::Ascii) => TextKind::Utf16Le,
+                (true, TextKind::Ansi) => TextKind::Utf16Le,
                 (_, TextKind::Utf16Be) => TextKind::Utf16Le,
                 (_, kind) => kind,
             };
             let preamble: &[u8] = match output_kind {
-                TextKind::Ascii => &[],
+                TextKind::Ansi => &[],
                 TextKind::Utf8 => &[0xEF, 0xBB, 0xBF],
                 _ => &[0xFF, 0xFE],
             };
             let mut text_output = std::io::BufWriter::with_capacity(BUFFER, &mut *out);
             text_output.write_all(preamble).map_err(|e| e.to_string())?;
-            let mut scratch = Vec::new();
+            let mut writer = TextJoinWriter::new(&mut text_output, output_kind);
             for (index, (source, (kind, bom))) in sources.iter().zip(kinds).enumerate() {
                 cancelled(cancel)?;
-                let bytes = fs::read(source).map_err(|e| e.to_string())?;
-                let text = decode(&bytes[(*bom).min(bytes.len())..], *kind);
-                for line in read_lines(&text) {
-                    cancelled(cancel)?;
-                    write_text_line(&mut text_output, line, output_kind, &mut scratch)
-                        .map_err(|e| e.to_string())?;
-                }
-                processed += bytes.len() as u64;
+                processed += copy_text_source(source, *kind, *bom, cancel, &mut writer)?;
+                writer.finish_source().map_err(|error| error.to_string())?;
                 progress(index as u64 + 1, processed, source);
             }
+            drop(writer);
             text_output.flush().map_err(|e| e.to_string())?;
         } else {
             // Original join engine FUN_00464d2c: opens the result with CREATE_ALWAYS and copies each piece in order (progress kinds 4/3 = totals,
@@ -945,6 +1257,37 @@ mod tests {
         assert!(!has_continuous_numbered_parts(&find_numbered_parts(
             &root.join("data.001")
         )));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_metadata_refuses_existing_and_racing_collisions_without_leftovers() {
+        let root = fixture("metadata-collision");
+        let source = root.join("data.bin");
+        let first = root.join("data.001");
+        let metadata = root.join("data.crc");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&first, b"part").unwrap();
+        fs::write(&metadata, b"existing metadata").unwrap();
+
+        let error = write_split_metadata(&first, &source, 6, "12345678").unwrap_err();
+        assert!(error.contains("already exists"));
+        assert_eq!(fs::read(&metadata).unwrap(), b"existing metadata");
+
+        fs::remove_file(&metadata).unwrap();
+        let error = write_split_metadata_with(&first, &source, 6, "12345678", |path| {
+            fs::write(path, b"competitor metadata").unwrap();
+        })
+        .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(fs::read(&metadata).unwrap(), b"competitor metadata");
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().contains("split-crc")),
+            "the staged metadata is removed after a failed commit"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1307,6 +1650,110 @@ mod tests {
         );
         assert_eq!(fs::read(&out8).unwrap(), b"preserved output");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_join_reads_and_writes_the_system_ansi_code_page() {
+        let Some(first) = ansi_bytes("한글\n테스트") else {
+            return;
+        };
+        let Some(second) = ansi_bytes("끝") else {
+            return;
+        };
+        let expected = ansi_bytes("한글\r\n테스트\r\n끝\r\n").unwrap();
+        let root = fixture("text-cp949");
+        let first_path = root.join("first.txt");
+        let second_path = root.join("second.txt");
+        fs::write(&first_path, first).unwrap();
+        fs::write(&second_path, second).unwrap();
+        let cancel = AtomicBool::new(false);
+        let output = root.join("joined.txt");
+        join_ordered_files(
+            &[first_path, second_path],
+            &output,
+            true,
+            false,
+            &cancel,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), expected);
+        assert!(!fs::read(&output).unwrap().contains(&b'?'));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_join_streams_across_utf8_and_utf16_chunk_boundaries() {
+        let root = fixture("text-chunk-boundaries");
+        let cancel = AtomicBool::new(false);
+
+        let prefix = "A".repeat(TEXT_BUFFER - 1);
+        let utf8_text = format!("{prefix}한\nend\n");
+        let utf8_path = root.join("utf8.txt");
+        let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+        utf8_bytes.extend_from_slice(utf8_text.as_bytes());
+        fs::write(&utf8_path, utf8_bytes).unwrap();
+        let utf8_output = root.join("utf8-joined.txt");
+        join_ordered_files(
+            &[utf8_path],
+            &utf8_output,
+            true,
+            false,
+            &cancel,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        let mut expected_utf8 = vec![0xEF, 0xBB, 0xBF];
+        expected_utf8.extend_from_slice(format!("{prefix}한\r\nend\r\n").as_bytes());
+        assert_eq!(fs::read(&utf8_output).unwrap(), expected_utf8);
+
+        // The odd-sized reader ends the second block immediately after a
+        // surrogate, so both a UTF-16 unit and a surrogate pair cross reads.
+        let prefix_units = TEXT_BUFFER - 1;
+        let utf16_text = format!("{}😀\nZ\n", "A".repeat(prefix_units));
+        let utf16_path = root.join("utf16.txt");
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        utf16_bytes.extend(utf16_text.encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(&utf16_path, utf16_bytes).unwrap();
+        let utf16_output = root.join("utf16-joined.txt");
+        join_ordered_files(
+            &[utf16_path],
+            &utf16_output,
+            true,
+            false,
+            &cancel,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        let mut expected_utf16 = vec![0xFF, 0xFE];
+        expected_utf16.extend(
+            format!("{}😀\r\nZ\r\n", "A".repeat(prefix_units))
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert_eq!(fs::read(&utf16_output).unwrap(), expected_utf16);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_join_keeps_a_double_byte_ansi_character_across_chunk_boundary() {
+        let Some(korean) = ansi_bytes("한") else {
+            return;
+        };
+        let prefix = "A".repeat(TEXT_BUFFER - 1);
+        let mut content = prefix.as_bytes().to_vec();
+        content.extend_from_slice(&korean);
+        content.extend_from_slice(&ansi_bytes("\n끝\n").unwrap());
+        let expected = ansi_bytes(&format!("{prefix}한\r\n끝\r\n")).unwrap();
+
+        let root = fixture("text-ansi-boundary");
+        let input = root.join("ansi.txt");
+        fs::write(&input, content).unwrap();
+        let cancel = AtomicBool::new(false);
+        let output = root.join("joined.txt");
+        join_ordered_files(&[input], &output, true, false, &cancel, &mut |_, _, _| {}).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), expected);
         fs::remove_dir_all(root).unwrap();
     }
 

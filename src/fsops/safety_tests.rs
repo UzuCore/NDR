@@ -1674,3 +1674,199 @@ fn copy_preserves_hidden_and_modified_metadata() {
     }
     fs::remove_dir_all(p).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn overwrite_revalidates_replaced_destination_and_cleans_stage() {
+    let p = tests::fixture();
+    fs::create_dir(p.join("in")).unwrap();
+    fs::create_dir(p.join("out")).unwrap();
+    let source = p.join("in/a");
+    let target = p.join("out/a");
+    fs::write(&source, b"source payload").unwrap();
+    fs::write(&target, b"old target").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker_source = source.clone();
+    let worker_destination = p.join("out");
+    let worker = std::thread::spawn(move || {
+        BEFORE_OVERWRITE_REVALIDATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|target: &Path| {
+                let old = target.with_file_name("old-target");
+                fs::rename(target, &old).unwrap();
+                fs::write(target, b"replacement").unwrap();
+            }));
+        });
+        run(
+            Operation::Copy {
+                sources: vec![worker_source],
+                destination: worker_destination,
+                move_files: true,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+    });
+    let mut conflict = false;
+    let mut error = false;
+    for event in rx {
+        match event {
+            Event::Conflict { reply, .. } => {
+                conflict = true;
+                reply.send(ConflictChoice::Overwrite).unwrap();
+            }
+            Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. } => error = true,
+            _ => {}
+        }
+    }
+    worker.join().unwrap();
+    assert!(conflict);
+    assert!(
+        error,
+        "changed destination must fail instead of being overwritten"
+    );
+    assert_eq!(fs::read(&source).unwrap(), b"source payload");
+    assert_eq!(fs::read(&target).unwrap(), b"replacement");
+    assert_eq!(fs::read(p.join("out/old-target")).unwrap(), b"old target");
+    assert!(
+        fs::read_dir(p.join("out")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ndr-copy-")
+        }),
+        "failed validation must clean its stage"
+    );
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn overwrite_revalidates_changed_metadata_of_observed_destination() {
+    let p = tests::fixture();
+    fs::create_dir(p.join("in")).unwrap();
+    fs::create_dir(p.join("out")).unwrap();
+    let source = p.join("in/a");
+    let target = p.join("out/a");
+    fs::write(&source, b"source payload").unwrap();
+    fs::write(&target, b"old").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker_source = source.clone();
+    let worker_destination = p.join("out");
+    let worker = std::thread::spawn(move || {
+        BEFORE_OVERWRITE_REVALIDATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|target: &Path| {
+                fs::write(target, b"same file, changed metadata and length").unwrap();
+            }));
+        });
+        run(
+            Operation::Copy {
+                sources: vec![worker_source],
+                destination: worker_destination,
+                move_files: true,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+    });
+    let mut conflict = false;
+    let mut error = false;
+    for event in rx {
+        match event {
+            Event::Conflict { reply, .. } => {
+                conflict = true;
+                reply.send(ConflictChoice::Overwrite).unwrap();
+            }
+            Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. } => error = true,
+            _ => {}
+        }
+    }
+    worker.join().unwrap();
+    assert!(conflict);
+    assert!(
+        error,
+        "metadata changes after conflict must fail revalidation"
+    );
+    assert_eq!(fs::read(&source).unwrap(), b"source payload");
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"same file, changed metadata and length"
+    );
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn move_directory_aborts_when_source_delete_right_is_denied() {
+    let p = tests::fixture();
+    let source = p.join("source");
+    let target = p.join("out/source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("child.txt"), b"kept").unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker_source = source.clone();
+    let worker_destination = p.join("out");
+    let worker = std::thread::spawn(move || {
+        FORCE_MOVE_DIRECTORY_DELETE_DENIED.with(|flag| flag.set(true));
+        run(
+            Operation::Copy {
+                sources: vec![worker_source],
+                destination: worker_destination,
+                move_files: true,
+            },
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+    });
+    let mut conflict = false;
+    let mut error = false;
+    for event in rx {
+        match event {
+            Event::Conflict { reply, .. } => {
+                conflict = true;
+                reply.send(ConflictChoice::Overwrite).unwrap();
+            }
+            Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. } => error = true,
+            _ => {}
+        }
+    }
+    worker.join().unwrap();
+    assert!(conflict);
+    assert!(error);
+    assert_eq!(fs::read(source.join("child.txt")).unwrap(), b"kept");
+    assert!(!target.join("child.txt").exists());
+    fs::remove_dir_all(p).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn overwrite_move_removes_readonly_source_after_commit() {
+    let p = tests::fixture();
+    fs::create_dir(p.join("in")).unwrap();
+    fs::create_dir(p.join("out")).unwrap();
+    let source = p.join("in/a");
+    let target = p.join("out/a");
+    fs::write(&source, b"new source").unwrap();
+    fs::write(&target, b"old target").unwrap();
+    let mut permissions = fs::metadata(&source).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&source, permissions).unwrap();
+
+    let events = tests::copy(&p, true, false, ConflictChoice::Overwrite);
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Event::Error { .. } | Event::Fatal(_) | Event::Failure { .. }
+        )),
+        "{events:?}"
+    );
+    assert!(!source.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"new source");
+    assert!(fs::metadata(&target).unwrap().permissions().readonly());
+
+    let mut permissions = fs::metadata(&target).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(&target, permissions).unwrap();
+    fs::remove_dir_all(p).unwrap();
+}

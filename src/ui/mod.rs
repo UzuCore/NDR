@@ -1083,6 +1083,7 @@ enum AsyncResult {
         queued: Arc<AtomicBool>,
     },
     ProtectedItems(file_commands::DeleteRun),
+    ProtectedScanIncomplete(Arc<AtomicBool>),
     DeleteRoute {
         request: file_commands::DeleteRouteRequest,
         available: bool,
@@ -3111,6 +3112,9 @@ impl App {
                     self.folder_changed(pane, &path, &watch);
                 }
                 AsyncResult::ProtectedItems(run) => self.protected_step(run),
+                AsyncResult::ProtectedScanIncomplete(cancel) => {
+                    self.protected_scan_incomplete(&cancel)
+                }
                 AsyncResult::DeleteRoute { request, available } => {
                     self.apply_delete_route(request, available)
                 }

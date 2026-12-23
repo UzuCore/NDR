@@ -468,6 +468,145 @@ fn wait(app: &mut App, ctx: &egui::Context, done: impl Fn(&App) -> bool) {
 fn finished(app: &App) -> bool {
     app.job.as_ref().is_none_or(|j| j.finished) && app.panes.iter().all(|p| !p.loading)
 }
+
+#[test]
+fn operation_completion_keeps_an_inflight_navigation_and_refreshes_idle_panes() {
+    let (root, ctx, mut app) = fixture("operation-refresh-navigation");
+    app.settings.set_flag("ShowCompletionToast", false);
+    app.active = 0;
+    app.shortcut_routing = true;
+    app.defer_test_new_tab(0, root.join("left/folder"));
+
+    let (_tx, rx) = mpsc::channel();
+    let mut job = Job::new(rx, Arc::new(AtomicBool::new(false)), "copy".into());
+    job.finished = true;
+    job.custom_status = true;
+    app.job = Some(job);
+
+    app.defer_test_new_tab(1, root.join("right/folder"));
+    let generations = app.panes.each_ref().map(|pane| pane.generation);
+    assert!(
+        app.panes
+            .iter()
+            .all(|pane| pane.loading && pane.pending_local_navigation.is_some())
+    );
+    app.report_job(false);
+    assert!(
+        app.panes
+            .iter()
+            .all(|pane| pane.pending_local_navigation.is_some()),
+        "report_job must preserve both pending navigations"
+    );
+    assert_eq!(
+        app.panes.each_ref().map(|pane| pane.generation),
+        generations
+    );
+    wait(&mut app, &ctx, |app| {
+        app.panes.iter().all(|pane| !pane.loading)
+    });
+    assert_eq!(app.panes[0].path, root.join("left/folder"));
+    assert_eq!(app.panes[1].path, root.join("right/folder"));
+
+    let right_generation = app.panes[1].generation;
+    app.report_job(false);
+    assert_ne!(
+        app.panes[1].generation, right_generation,
+        "an idle pane still refreshes"
+    );
+
+    app.defer_test_new_tab(0, root.join("left"));
+    app.defer_test_new_tab(1, root.join("right"));
+    let generations = app.panes.each_ref().map(|pane| pane.generation);
+    app.external_copy_done(Ok(()), None, None);
+    assert!(
+        app.panes
+            .iter()
+            .all(|pane| pane.pending_local_navigation.is_some()),
+        "external completion must preserve both pending navigations"
+    );
+    assert_eq!(
+        app.panes.each_ref().map(|pane| pane.generation),
+        generations
+    );
+    wait(&mut app, &ctx, |app| {
+        app.panes.iter().all(|pane| !pane.loading)
+    });
+    assert_eq!(app.panes[0].path, root.join("left"));
+    assert_eq!(app.panes[1].path, root.join("right"));
+
+    let right_generation = app.panes[1].generation;
+    app.external_copy_done(Ok(()), None, None);
+    assert_ne!(
+        app.panes[1].generation, right_generation,
+        "external completion refreshes an idle pane"
+    );
+
+    app.defer_test_new_tab(0, root.join("left"));
+    let request = app.panes[0].pending_local_navigation.take().unwrap();
+    app.panes[0].generation = app.panes[0].generation.wrapping_add(1);
+    let auth_generation = app.panes[0].generation;
+    app.panes[0].loading = false;
+    app.navigation_auth_pending
+        .push((0, auth_generation, request));
+    app.report_job(false);
+    assert!(
+        app.navigation_auth_pending
+            .iter()
+            .any(|(pane, generation, _)| *pane == 0 && *generation == auth_generation),
+        "an auth-pending navigation is not refreshed away"
+    );
+    assert_eq!(app.panes[0].generation, auth_generation);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn same_folder_transfer_clears_marks_in_the_explicit_source_pane() {
+    let (root, ctx, mut app) = fixture("same-folder-source-marks");
+    let shared = root.join("left");
+    app.navigate(1, shared.clone(), true);
+    wait(&mut app, &ctx, |app| {
+        app.panes.iter().all(|pane| !pane.loading)
+    });
+    assert_eq!(app.panes[0].path, shared);
+    assert_eq!(app.panes[1].path, shared);
+
+    let row = |pane: &Pane, name: &str| {
+        pane.entries
+            .iter()
+            .position(|entry| entry.name == name)
+            .unwrap()
+    };
+    let source_a = row(&app.panes[0], "a.txt");
+    let source_b = row(&app.panes[0], "b.txt");
+    let target_folder = row(&app.panes[1], "folder");
+    app.panes[0].selected = [source_a, source_b].into_iter().collect();
+    app.panes[1].selected = [target_folder].into_iter().collect();
+    let destination = root.join("target");
+    fs::create_dir_all(&destination).unwrap();
+    app.active = 1;
+    let sources = app.panes[0].targets();
+    app.transfer_from(
+        0,
+        sources,
+        destination,
+        false,
+        super::file_operation::TransferKind::OtherPane,
+    );
+    assert!(
+        app.panes[0].selected.is_empty(),
+        "the explicit non-active source pane loses its marks"
+    );
+    assert_eq!(
+        app.panes[1].selected.len(),
+        1,
+        "the active destination pane keeps its marks"
+    );
+    wait(&mut app, &ctx, finished);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn select(app: &mut App, names: &[&str]) {
     assert!(
         app.panes.iter().all(|p| !p.loading),
