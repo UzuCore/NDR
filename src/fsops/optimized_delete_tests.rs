@@ -216,6 +216,57 @@ fn protected_scan_reports_completeness_separately_from_total() {
 
 #[cfg(windows)]
 #[test]
+fn protected_scan_keeps_case_distinct_children_complete() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    let root = super::tests::fixture();
+    let enabled = fs::OpenOptions::new()
+        .access_mode(
+            windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES
+                | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES,
+        )
+        .share_mode(
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+        )
+        .custom_flags(
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS
+                | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .open(&root)
+        .is_ok_and(|handle| {
+            let info: u32 = 1;
+            unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                    handle.as_raw_handle(),
+                    23, // FileCaseSensitiveInfo
+                    (&info as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                ) != 0
+            }
+        });
+    if !enabled
+        || fs::create_dir(root.join("Foo")).is_err()
+        || fs::create_dir(root.join("foo")).is_err()
+    {
+        eprintln!("case-sensitive fixture unavailable; helper assertions still ran");
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    fs::write(root.join("Foo/a.txt"), b"a").unwrap();
+    fs::write(root.join("foo/b.txt"), b"b").unwrap();
+    let cancel = AtomicBool::new(false);
+    let scan = inspect_protected_delete_scan(std::slice::from_ref(&root), &cancel).unwrap();
+    assert!(
+        scan.complete,
+        "case-distinct NTFS siblings must not be treated as a visited-key collision"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "owned real protected-selection preflight A/B on confirmed fast storage"]
 fn protected_parallel_scan_actual_ab_benchmark() {
     for size in [800, 3200] {

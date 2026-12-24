@@ -24,6 +24,11 @@ on:
         default: false
         type: boolean
 
+# Weekly full validation runs the complete Rust release suite, locale layout
+# audit and million-node index benchmark without publishing a release.
+  schedule:
+    - cron: '0 18 * * 0'
+
 # GitHub Releases use the built-in GITHUB_TOKEN; no personal token or secret is needed.
 permissions:
   contents: write
@@ -39,11 +44,15 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       NDR_RESOURCE_DIR: ${{ github.workspace }}\Resources
       NDR_BUILD_NUMBER: ${{ github.run_number }}
+      FULL_VALIDATION: ${{ inputs.full_validation || github.event_name == 'schedule' }}
+      LAYOUT_AUDIT: ${{ inputs.full_validation || inputs.layout_audit || github.event_name == 'schedule' }}
     steps:
       - name: Check out complete source and runtime resources
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Install stable Rust MSVC toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -98,21 +107,21 @@ jobs:
           Write-Host "Validated $($required.Count) required bundled resource files"
 
       - name: Test NDR library, UI and native components
-        if: inputs.full_validation
+        if: inputs.full_validation || github.event_name == 'schedule'
         shell: pwsh
         run: |
           cargo test --release --locked --features layout-audit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Audit all 40 locale layouts and compact viewports
-        if: inputs.full_validation || inputs.layout_audit
+        if: inputs.full_validation || inputs.layout_audit || github.event_name == 'schedule'
         shell: pwsh
         env:
           NDR_LAYOUT_QA_DIR: ${{ github.workspace }}\target\locale-layout-ci
         run: cargo test --release --locked --features layout-audit --bin ndr all_locale_dialog_layout_sweep -- --ignored --nocapture --test-threads=1
 
       - name: Measure million-node folder name index on the optimized Windows runner
-        if: inputs.full_validation
+        if: inputs.full_validation || github.event_name == 'schedule'
         shell: pwsh
         run: |
           # Keep the existing exact-posting and search-result assertions.
@@ -138,8 +147,8 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/package-ci.ps1 -OutputDir target/ci-release `
-            -FullValidation:('${{ inputs.full_validation }}' -eq 'true') `
-            -LayoutAudit:('${{ inputs.full_validation || inputs.layout_audit }}' -eq 'true') `
+            -FullValidation:($env:FULL_VALIDATION -eq 'true') `
+            -LayoutAudit:($env:LAYOUT_AUDIT -eq 'true') `
             -ArchiveBenchmark:('${{ inputs.archive_benchmark }}' -eq 'true')
 
       - name: Upload workflow build artifacts
@@ -150,6 +159,7 @@ jobs:
             target/ci-release/NDR-windows-x64.zip
             target/ci-release/SHA256SUMS.txt
             target/ci-release/build-manifest.json
+            target/ci-release/RELEASE-NOTES.md
           if-no-files-found: error
           retention-days: 30
 

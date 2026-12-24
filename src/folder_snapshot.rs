@@ -1388,32 +1388,7 @@ fn decode_payload(
     finish_decoded(data, tree, identity, root, proof_ids_validated, cancel)
 }
 fn same_snapshot_root(stored: &Path, root: &Path) -> bool {
-    if stored == root {
-        return true;
-    }
-    let normalize = |path: &Path| {
-        let text = path.to_string_lossy().into_owned();
-        if text.len() > 3 {
-            text.trim_end_matches(['\\', '/']).to_owned()
-        } else {
-            text
-        }
-    };
-    let stored_text = normalize(stored);
-    let root_text = normalize(root);
-    if stored_text == root_text {
-        return true;
-    }
-    if !crate::names::equals_ignore_case(&stored_text, &root_text) {
-        return false;
-    }
-    // Same spelling under case-insensitive rules. Resolve existing paths so
-    // case-sensitive NTFS siblings remain distinct while drive-letter/folder
-    // casing differences still reuse the same snapshot.
-    match (fs::canonicalize(stored), fs::canonicalize(root)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => true,
-    }
+    crate::path_identity::same_path(stored, root)
 }
 
 fn validate_header(

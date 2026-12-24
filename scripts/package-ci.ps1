@@ -186,26 +186,9 @@ $validationNotes = @(
     $(if ($ArchiveBenchmark) { '- Archive decoder benchmark: passed.' } else { '- Archive decoder benchmark: not run in this workflow.' })
 ) -join "`n"
 
-@"
-# NDR Windows x64 automatic build
-
-This release was built automatically from commit ``$commit`` using ``$rust``.
-
-**Installation:** download and extract the **entire NDR-windows-x64.zip** to a folder, then run **NDR.exe** from inside that folder. Keep the included ``Colors``, ``Languages``, ``Skins``, ``Tools`` and ``complete.wav`` beside the executable. The executable is not distributed separately.
-
-Build: ``$env:GITHUB_RUN_NUMBER`` | Cargo version: ``$version`` | Target: ``x86_64-pc-windows-msvc``
-
-- Complete portable package: **NDR-windows-x64.zip** ($($entries.Count) files)
-- WinFsp is optional for ordinary file management. Opening a file within an encrypted folder requires its system driver. On first use, NDR offers to install the digitally signed WinFsp MSI that is embedded in **NDR.exe**: no separate download is necessary, but Windows administrator approval is required. If installation is declined, encrypted-file external opening is unavailable until WinFsp is installed.
-- Verify package integrity using the SHA-256 checksum recorded by the workflow
-- Original license notices and bundled 7zip+ license files are inside the ZIP.
-
-## Workflow validation
-
-$validationNotes
-
-Optional user-owned archive/ISO fixtures are not included in public CI.
-"@ | Set-Content -LiteralPath (Join-Path $output 'RELEASE-NOTES.md') -Encoding UTF8
+$releaseNotes = Join-Path $output 'RELEASE-NOTES.md'
+& (Join-Path $project 'scripts/release-notes.ps1') -OutputPath $releaseNotes -Project $project -BuildNumber $env:GITHUB_RUN_NUMBER -Commit $commit -RustVersion $rust -Version $version -FileCount $entries.Count -ValidationNotes $validationNotes
+if (-not (Test-Path -LiteralPath $releaseNotes) -or (Get-Item -LiteralPath $releaseNotes).Length -eq 0) { throw 'Release notes generation failed' }
 
 Remove-Item -LiteralPath $stage -Recurse -Force
 Write-Host "CI_PACKAGE_OK files=$($entries.Count)"

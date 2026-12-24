@@ -4,13 +4,24 @@
 *.tmp
 
 # 빌드에 쓰지 않는 파일(디스크에는 남김: 배포 스크립트·실행 자원·시험)
-/docs/
+/docs/*
+!/docs/ARCHITECTURE.md
+!/docs/QA_MATRIX.md
+!/docs/RELEASE_PROCESS.md
+!/docs/SECURITY_MODEL.md
+!/docs/PERFORMANCE.md
+!/docs/releases/
+!/docs/releases/**
 /scripts/*
 !/scripts/package-ci.ps1
 !/scripts/import-toolbar-boards.py
 !/scripts/release.ps1
 !/scripts/build-and-deploy-local.ps1
 !/scripts/archive_web_corpus.ps1
+!/scripts/release-notes.ps1
+!/scripts/qa-nightly.ps1
+!/scripts/dependency-audit.ps1
+!/scripts/perf-gate.ps1
 /tests/*
 !/tests/archive_web_corpus.rs
 !/tests/archive_web_corpus_operations.rs

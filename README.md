@@ -203,6 +203,8 @@ main 브랜치에서 선택한 검증과 필수 패키징 검증을 통과하면
 
 동일 실행을 재시도할 때는 커밋이 일치하는 기존 릴리즈를 갱신합니다. 게시된 파일을 다시 다운로드해 SHA-256을 비교합니다. 검증 전용 빌드는 `publish_release=false`로 실행할 수 있습니다.
 
+매주 일요일(UTC 18:00) 예약 실행은 전체 Rust 릴리즈 테스트, 40개 언어 레이아웃 검사, 100만 노드 이름 인덱스 벤치마크를 실행하지만 릴리즈를 게시하지 않습니다. 릴리즈 설명은 이전 `build-*` 태그 이후 커밋 목록으로 자동 생성됩니다. 상세 절차는 `docs/RELEASE_PROCESS.md`, `docs/QA_MATRIX.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY_MODEL.md`, `docs/PERFORMANCE.md`를 참고하세요.
+
 ### 로컬 개발 설치
 
 개발 환경에서만 다음 스크립트를 사용합니다.

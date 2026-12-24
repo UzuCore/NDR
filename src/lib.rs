@@ -26,6 +26,7 @@ pub mod native;
 mod operation_control;
 mod operation_diagnostic;
 pub mod parity;
+pub mod path_identity;
 pub mod remote;
 pub mod rename_macros;
 pub mod settings;
