@@ -2202,7 +2202,9 @@ impl App {
     }
 
     pub(super) fn refresh_after_file_operation(&mut self, index: usize) {
-        if !self.has_pending_user_navigation(index) {
+        if self.has_pending_user_navigation(index) {
+            self.panes[index].deferred_refresh = true;
+        } else {
             self.refresh(index);
         }
     }
@@ -2253,6 +2255,7 @@ impl App {
             }
         }
         self.panes[index].pending_local_navigation = None;
+        self.panes[index].deferred_refresh = false;
         self.listing_lanes[index].cancel_pending();
         self.network_navigation_lanes[index].cancel_pending();
         // A superseded credential prompt must not cancel a later refresh.
@@ -2864,9 +2867,14 @@ impl App {
             pane.pending_local_navigation = None;
             pane.loading = false;
             pane.address = pane.path.to_string_lossy().into_owned();
+            let deferred = pane.deferred_refresh;
+            pane.deferred_refresh = false;
             self.listing_lanes[index].cancel_pending();
             self.network_navigation_lanes[index].cancel_pending();
             self.navigation_auth_pending.retain(|(i, _, _)| *i != index);
+            if deferred {
+                self.refresh(index);
+            }
         }
     }
 

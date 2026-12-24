@@ -352,13 +352,16 @@ impl App {
         let can_remove_stage = cfg!(test)
             || native::clipboard_sequence_number() != sequence
             || native::clipboard_text("").is_ok();
-        if let Some(clip) = self.archive_clipboard.take() {
-            // If another program holds the clipboard open, Windows may still
-            // advertise these staged file paths. Do not delete the files until
-            // the clipboard can be cleared or replaced.
-            if can_remove_stage {
+        if can_remove_stage {
+            if let Some(clip) = self.archive_clipboard.take() {
                 let _ = ndr::archive::remove_staging_tree(&clip.stage);
             }
+        } else if let Some(clip) = self.archive_clipboard.as_mut() {
+            // If another program holds the clipboard open, Windows may still
+            // advertise these staged file paths. Keep ownership of the stage
+            // so a later copy/paste can retry instead of leaking it forever.
+            clip.keys.clear();
+            clip.moving = false;
         }
     }
 

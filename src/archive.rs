@@ -1924,7 +1924,7 @@ fn remove_dir_clearing_readonly(path: &Path) -> std::io::Result<()> {
 /// Best-effort removal for staging/backup trees owned by archive operations.
 /// Read-only attributes are cleared only on ordinary files/directories and
 /// restored if removal fails. Reparse points are never traversed.
-fn remove_tree_clearing_readonly(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_tree_clearing_readonly(path: &Path) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if is_reparse(&metadata) {
         return Err(std::io::Error::new(
@@ -4694,7 +4694,6 @@ pub fn extract_prepared_with_locale(
                         Some(value) => supplied = Some(value),
                         None => {
                             password_request_cancelled = true;
-                            cancel.store(true, Ordering::Relaxed);
                             stopped = Some("Archive password request cancelled".into());
                             break;
                         }
@@ -4715,13 +4714,16 @@ pub fn extract_prepared_with_locale(
         // extraction. Password-decline still intentionally preserves entries
         // that were decoded before the unknown-password member.
         let operation_cancelled = cancel.load(Ordering::Relaxed) && !password_request_cancelled;
+        if operation_cancelled && stopped.is_none() {
+            return Err("Cancelled".into());
+        }
         let mut preserved = 0;
         if completed > 0
             && !operation_cancelled
             && !(new_destination && stopped.as_deref().and_then(missing_volume).is_some())
         {
             let finish_cancel = AtomicBool::new(false);
-            let commit_cancel = if cancel.load(Ordering::Relaxed) {
+            let commit_cancel = if password_request_cancelled {
                 &finish_cancel
             } else {
                 cancel

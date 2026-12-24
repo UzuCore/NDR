@@ -1813,7 +1813,7 @@ impl App {
                             self.clipboard = Some((targets.clone(), id == "cut"));
                             self.clipboard_sequence = Some(native::clipboard_sequence_number());
                             if let Some(previous) = self.archive_clipboard.take() {
-                                let _ = std::fs::remove_dir_all(previous.stage);
+                                let _ = ndr::archive::remove_staging_tree(&previous.stage);
                             }
                             // Original 0x433dd8: cut items have dimmed icons until a new listing.
                             if id == "cut" && self.panes[i].remote.is_none() {
@@ -1824,10 +1824,10 @@ impl App {
                 }
             }
             "paste" => {
-                let archive_copy = self
-                    .archive_clipboard
-                    .clone()
-                    .filter(|c| cfg!(test) || native::clipboard_sequence_number() == c.sequence);
+                let archive_copy = self.archive_clipboard.clone().filter(|c| {
+                    !c.keys.is_empty()
+                        && (cfg!(test) || native::clipboard_sequence_number() == c.sequence)
+                });
                 if let Some(clip) = archive_copy {
                     if self.panes[i].remote.is_some() {
                         let files = clip
@@ -1846,7 +1846,14 @@ impl App {
                     }
                 } else {
                     if let Some(stale) = self.archive_clipboard.take() {
-                        let _ = std::fs::remove_dir_all(stale.stage);
+                        let can_remove_stage = cfg!(test)
+                            || native::clipboard_sequence_number() != stale.sequence
+                            || native::clipboard_text("").is_ok();
+                        if can_remove_stage {
+                            let _ = ndr::archive::remove_staging_tree(&stale.stage);
+                        } else {
+                            self.archive_clipboard = Some(stale);
+                        }
                     }
                     let now = native::clipboard_sequence_number();
                     let internal = self
@@ -2378,6 +2385,31 @@ pub(super) fn wait_while_paused(pause: &AtomicBool, cancel: &AtomicBool) {
     while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(50));
     }
+}
+/// Run a nested filesystem operation on the archive worker while forwarding
+/// its progress/conflict events to the same progress window.
+pub(super) fn run_nested(
+    operation: Operation,
+    events: &Sender<Event>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let flag = cancel.clone();
+    thread::spawn(move || fsops::run(operation, tx, flag));
+    let mut failure = None;
+    for event in rx {
+        match event {
+            Event::Finished { .. } => {}
+            Event::Error { ref message, .. } => {
+                failure = Some(message.clone());
+                let _ = events.send(event);
+            }
+            _ => {
+                let _ = events.send(event);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 pub(super) fn ask_conflict(
     events: &Sender<Event>,

@@ -48,11 +48,10 @@ const ALIAS_AUDIT_AGE: Duration = Duration::from_secs(10);
 // finishes a rename, or releases an antivirus/indexer handle. Keep these
 // retries short and bounded so a genuinely denied folder still reports its
 // original diagnostic promptly.
-const TRANSIENT_LISTING_RETRY_DELAYS: [Duration; 4] = [
+const TRANSIENT_LISTING_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(40),
     Duration::from_millis(100),
     Duration::from_millis(250),
-    Duration::from_millis(500),
 ];
 const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_DIR_NAME

@@ -1067,9 +1067,27 @@ impl Vault {
         let mut handle = exclusive(&mut options)
             .open(path)
             .map_err(|e| e.to_string())?;
-        let gate = VaultGate::acquire(path)?;
-        let creation_guard = protect_backing_name(&handle, path)?;
-        let cleanup_handle = handle.try_clone().map_err(|e| e.to_string())?;
+        let cleanup_handle = match handle.try_clone() {
+            Ok(clone) => clone,
+            Err(error) => {
+                discard_failed_creation(&handle, path);
+                return Err(error.to_string());
+            }
+        };
+        let gate = match VaultGate::acquire(path) {
+            Ok(gate) => gate,
+            Err(error) => {
+                discard_failed_creation(&cleanup_handle, path);
+                return Err(error);
+            }
+        };
+        let creation_guard = match protect_backing_name(&handle, path) {
+            Ok(guard) => guard,
+            Err(error) => {
+                discard_failed_creation(&cleanup_handle, path);
+                return Err(error);
+            }
+        };
         let result = (|| {
             let mut header = [0u8; 128];
             header[..8].copy_from_slice(MAGIC);

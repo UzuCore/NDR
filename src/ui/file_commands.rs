@@ -635,7 +635,11 @@ impl App {
             location.prefix = format!("{}/", entry.path.to_string_lossy().replace('\\', "/"));
             self.refresh(pane);
         } else if self.panes[pane].remote.is_some() {
-            self.ftp_open_dir(pane, &entry.name);
+            if entry.name == ".." {
+                self.ftp_parent(pane);
+            } else {
+                self.ftp_open_dir(pane, &entry.name);
+            }
         } else {
             self.navigate(pane, entry.path.to_path_buf(), true);
         }
@@ -1047,10 +1051,10 @@ impl App {
         if !self.delete_paths_available(&paths, recycle) {
             return;
         }
-        if tree_target.is_none() {
-            self.original_take_marks(self.active, &paths);
-        }
         if recycle {
+            if tree_target.is_none() {
+                self.original_take_marks(self.active, &paths);
+            }
             let mut progress = super::file_operation::delete_progress(&paths, false);
             // Recycling reports completed selected roots, not their descendants.
             progress.total_files = Some(paths.len() as u64);
@@ -1192,6 +1196,9 @@ impl App {
         // another progress-only scan of the protected tree.
         if skipped == 0 {
             progress.total_files = run.total_items;
+        }
+        if run.tree_target.is_none() {
+            self.original_take_marks(self.active, &run.paths);
         }
         let operation = if run.skipped.is_empty() {
             Operation::Delete {

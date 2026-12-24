@@ -213,16 +213,33 @@ fn trimmed(path: &Path) -> String {
     }
 }
 
-fn is_within(root: &str, candidate: &str) -> bool {
+fn is_within(root: &str, candidate: &str, exact_case: bool) -> bool {
     let prefix = format!("{}\\", root.trim_end_matches('\\'));
-    candidate.to_lowercase().starts_with(&prefix.to_lowercase())
-        || candidate.eq_ignore_ascii_case(root.trim_end_matches('\\'))
+    if exact_case {
+        candidate.starts_with(&prefix) || candidate == root.trim_end_matches('\\')
+    } else {
+        candidate.to_lowercase().starts_with(&prefix.to_lowercase())
+            || candidate.eq_ignore_ascii_case(root.trim_end_matches('\\'))
+    }
 }
 
 /// EnsureDistinctRoots: Err when equal or nested.
 pub fn ensure_distinct_roots(first: &Path, second: &Path) -> Result<(), String> {
-    let (a, b) = (trimmed(first), trimmed(second));
-    if crate::names::equals_ignore_case(&a, &b) || is_within(&a, &b) || is_within(&b, &a) {
+    // Canonical paths preserve the actual on-disk spelling, so case-sensitive
+    // NTFS siblings such as `A` and `a` stay distinct while `C:\Dir` and
+    // `c:\dir` still resolve to the same existing folder.
+    let (a, b, exact_case) = match (fs::canonicalize(first), fs::canonicalize(second)) {
+        (Ok(canonical_first), Ok(canonical_second)) => {
+            (trimmed(&canonical_first), trimmed(&canonical_second), true)
+        }
+        _ => (trimmed(first), trimmed(second), false),
+    };
+    let equal = if exact_case {
+        a == b
+    } else {
+        crate::names::equals_ignore_case(&a, &b)
+    };
+    if equal || is_within(&a, &b, exact_case) || is_within(&b, &a, exact_case) {
         return Err("비교하거나 동기화할 두 폴더는 서로 같거나 포함 관계일 수 없습니다.".into());
     }
     Ok(())
@@ -1286,11 +1303,16 @@ fn create_directories(
 }
 
 fn safe_relative(value: &str) -> Option<String> {
+    use std::path::Component;
     let relative = value.replace('/', "\\");
-    if Path::new(&relative).is_absolute()
+    let path = Path::new(&relative);
+    if path.is_absolute()
+        || !path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
         || relative
             .split('\\')
-            .any(|part| part.is_empty() || part == "..")
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         None
     } else {

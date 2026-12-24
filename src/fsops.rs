@@ -2716,7 +2716,7 @@ impl DirectoryStage {
 }
 impl Drop for DirectoryStage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = crate::archive::remove_tree_clearing_readonly(&self.path);
     }
 }
 
@@ -4455,6 +4455,7 @@ impl Job {
             self.flush_deleted_descriptions();
             self.prepare_description_delete(p);
         }
+        let was_readonly = !is_reparse(&m) && m.permissions().readonly();
         if !is_reparse(&m) {
             clear_read_only(&io, &m);
         }
@@ -4465,69 +4466,81 @@ impl Job {
             return Ok(Disposition::Deleted);
         }
         if m.is_dir() {
-            let mut kept = None;
-            // Snapshot the names before deleting (mutating a live directory
-            // enumeration can skip entries), but do not duplicate the full
-            // parent path for every child or ignore cancellation while reading.
-            let mut children = DeleteChildren::new(wsl);
-            for item in fs::read_dir(&io).map_err(|e| e.to_string())? {
-                self.check()?;
-                let item = item.map_err(|e| e.to_string())?;
-                let listed = if wsl { item.metadata().ok() } else { None };
-                // DirEntry::file_type is supplied by Windows enumeration.
-                // Count known leaves now, but leave directories unresolved.
-                let entry = if self.inventory.is_some()
-                    && item.file_type().is_ok_and(|kind| !kind.is_dir())
-                {
-                    InventoryEntry::File(0)
-                } else {
-                    InventoryEntry::Unknown
-                };
-                children.push(item.file_name(), listed, entry);
-            }
-            let count = children.entries.len();
-            if let Some(inventory) = self.inventory.as_mut() {
-                inventory.expanded = inventory.expanded.saturating_add(1);
-                for (_, entry) in &children.entries {
-                    inventory.add(*entry);
+            let result = (|| -> Result<Disposition, String> {
+                let mut kept = None;
+                // Snapshot the names before deleting (mutating a live directory
+                // enumeration can skip entries), but do not duplicate the full
+                // parent path for every child or ignore cancellation while reading.
+                let mut children = DeleteChildren::new(wsl);
+                for item in fs::read_dir(&io).map_err(|e| e.to_string())? {
+                    self.check()?;
+                    let item = item.map_err(|e| e.to_string())?;
+                    let listed = if wsl { item.metadata().ok() } else { None };
+                    // DirEntry::file_type is supplied by Windows enumeration.
+                    // Count known leaves now, but leave directories unresolved.
+                    let entry = if self.inventory.is_some()
+                        && item.file_type().is_ok_and(|kind| !kind.is_dir())
+                    {
+                        InventoryEntry::File(0)
+                    } else {
+                        InventoryEntry::Unknown
+                    };
+                    children.push(item.file_name(), listed, entry);
                 }
-            }
-            for (index, (name, listed, entry)) in children.into_children().enumerate() {
-                let child = p.join(name);
-                let child_boundary = boundary || index + 1 < count;
-                match self.delete_filtered_listed(
-                    &child,
-                    skipped,
-                    depth + 1,
-                    child_boundary,
-                    listed,
-                    wsl,
-                    entry,
-                ) {
-                    Ok(Disposition::Deleted) => {}
-                    Ok(other) => {
-                        kept =
-                            Some(kept.map_or(other, |k| {
+                let count = children.entries.len();
+                if let Some(inventory) = self.inventory.as_mut() {
+                    inventory.expanded = inventory.expanded.saturating_add(1);
+                    for (_, entry) in &children.entries {
+                        inventory.add(*entry);
+                    }
+                }
+                for (index, (name, listed, entry)) in children.into_children().enumerate() {
+                    let child = p.join(name);
+                    let child_boundary = boundary || index + 1 < count;
+                    match self.delete_filtered_listed(
+                        &child,
+                        skipped,
+                        depth + 1,
+                        child_boundary,
+                        listed,
+                        wsl,
+                        entry,
+                    ) {
+                        Ok(Disposition::Deleted) => {}
+                        Ok(other) => {
+                            kept = Some(kept.map_or(other, |k| {
                                 if k == Disposition::Failed { k } else { other }
                             }))
-                    }
-                    Err(message) => {
-                        if self.cancel.load(Ordering::Relaxed) {
-                            return Err(message);
                         }
-                        self.report(child, message, child_boundary)?;
-                        kept = Some(Disposition::Failed);
+                        Err(message) => {
+                            if self.cancel.load(Ordering::Relaxed) {
+                                return Err(message);
+                            }
+                            self.report(child, message, child_boundary)?;
+                            kept = Some(Disposition::Failed);
+                        }
                     }
                 }
+                if let Some(disposition) = kept {
+                    return Ok(disposition);
+                }
+                self.check()?;
+                fs::remove_dir(&io).map_err(|e| e.to_string())?;
+                Ok(Disposition::Deleted)
+            })();
+            if was_readonly && !matches!(result, Ok(Disposition::Deleted)) {
+                restore_read_only(&io);
             }
-            if let Some(disposition) = kept {
-                return Ok(disposition);
+            match result? {
+                Disposition::Deleted => self.files += 1,
+                other => return Ok(other),
             }
-            self.check()?;
-            fs::remove_dir(&io).map_err(|e| e.to_string())?;
-            self.files += 1;
         } else {
-            fs::remove_file(&io).map_err(|e| e.to_string())?;
+            let result = fs::remove_file(&io).map_err(|e| e.to_string());
+            if result.is_err() && was_readonly {
+                restore_read_only(&io);
+            }
+            result?;
             self.files += 1;
             self.bytes += m.len();
         }
@@ -4801,6 +4814,13 @@ impl Job {
         let parent = target
             .parent()
             .ok_or("Replacement destination has no parent")?;
+        // ReplaceFolder must honour the same known-failure precheck as the
+        // ordinary directory merge path before the destination is touched.
+        #[cfg(windows)]
+        if moving {
+            let (_source_handle, right) = open_move_directory(source)?;
+            right.as_ref().map_err(Clone::clone)?;
+        }
         let mut original_target = replacement_inventory(target, &self.cancel, true)?;
         let mut original_source = if moving {
             Some(replacement_inventory(source, &self.cancel, true)?)
@@ -5792,6 +5812,16 @@ fn clear_read_only(path: &Path, metadata: &fs::Metadata) {
     }
 }
 
+fn restore_read_only(path: &Path) {
+    if let Ok(metadata) = fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if !permissions.readonly() {
+            permissions.set_readonly(true);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
 /// C# FindProtectedDeleteItems: finds items with read-only, system or hidden attributes depth first (selection order).
 /// Links are not followed. Results are (path, those attribute bits).
 pub fn find_protected_delete_items(paths: &[PathBuf]) -> Vec<(PathBuf, u32)> {
@@ -5962,13 +5992,10 @@ fn inspect_protected_delete_scan_using(
         #[cfg(not(windows))]
         let attributes = 0u32;
         let important = attributes & PROTECTED;
-        if (m.is_dir() || important != 0)
-            && !visited.insert(if wsl {
-                full.to_string_lossy().into_owned()
-            } else {
-                full.to_string_lossy().to_lowercase()
-            })
-        {
+        // Keep the observed spelling: a case-sensitive NTFS directory can
+        // contain distinct siblings such as `Foo` and `foo`. Collapsing them
+        // with to_lowercase() would reject a complete scan as a key collision.
+        if (m.is_dir() || important != 0) && !visited.insert(full.to_string_lossy().into_owned()) {
             *count = None;
             *complete = false;
             return;

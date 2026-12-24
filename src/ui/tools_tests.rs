@@ -1641,7 +1641,7 @@ fn archive_create_add_move_and_extract_follow_the_csharp_flows() {
         boxed(&app),
         (
             "압축 후 이동".to_owned(),
-            "압축 파일을 만든 뒤 원본을 휴지통으로 이동할까요?".to_owned()
+            "아카이브를 만든 뒤 원본을 영구 삭제할까요?".to_owned()
         )
     );
     app.answer_message_box(6, &ctx);

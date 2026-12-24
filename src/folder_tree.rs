@@ -249,7 +249,7 @@ impl Tree {
         let mut before = None;
         let mut cursor = Some(first);
         while let Some(at) = cursor {
-            if name_order(&self.items[item].name, &self.items[at].name)
+            if name_order_total(&self.items[item].name, &self.items[at].name)
                 != std::cmp::Ordering::Greater
             {
                 break;
@@ -287,9 +287,11 @@ impl Tree {
     pub fn add_child(&mut self, parent: usize, name: &str) -> Option<usize> {
         // Reject duplicate membership before allocating a node or copying
         // its name. No caller has received an ID for a rejected insertion.
+        // Exact duplicates are rejected; case-distinct siblings are valid in
+        // a directory with per-directory case sensitivity enabled.
         if self
             .children(parent)
-            .any(|c| same_name(&self.items[c].name, name))
+            .any(|c| self.items[c].name.as_ref() == name)
         {
             return None;
         }
@@ -2290,6 +2292,17 @@ mod tests {
 
     #[test]
     fn case_distinct_siblings_reconcile_and_lookup_by_exact_case() {
+        let mut inserted = Tree::with_root("C:\\");
+        let inserted_root = inserted.root.unwrap();
+        let inserted_upper = inserted.add_child(inserted_root, "Foo").unwrap();
+        let inserted_lower = inserted.add_child(inserted_root, "foo").unwrap();
+        assert_ne!(inserted_upper, inserted_lower);
+        assert!(inserted.add_child(inserted_root, "foo").is_none());
+        assert_eq!(
+            names(&inserted, inserted.children(inserted_root)),
+            vec!["Foo", "foo"]
+        );
+
         let mut tree = Tree::with_root("C:\\");
         let root = tree.root.unwrap();
         assert_eq!(
@@ -2398,7 +2411,7 @@ mod tests {
         let bytes = tree.estimated_bytes();
         let count = tree.count();
         for _ in 0..512 {
-            for name in ["Alpha", "alpha", "ALPHA", "Ärger", "ärger"] {
+            for name in ["Alpha", "Beta", "Ärger"] {
                 assert!(tree.add_child(root, name).is_none());
             }
         }

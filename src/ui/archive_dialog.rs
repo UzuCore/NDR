@@ -1116,10 +1116,18 @@ impl App {
                 "NDR.OP_ARCHIVE_MOVE_AFTER_ARCHIVING",
                 "Move after archiving",
             );
-            let text = self.language_pack.text(
-                "NDR.OP_ARCHIVE_MOVE_THE_ORIGINALS_TO_THE_RECYCLE_BIN_AFTER_CREATING",
-                "Move the originals to the Recycle Bin after creating the archive?",
-            );
+            let text = if self.settings.flag("UseRecycleBin", true) {
+                self.language_pack.text(
+                    "NDR.OP_ARCHIVE_MOVE_THE_ORIGINALS_TO_THE_RECYCLE_BIN_AFTER_CREATING",
+                    "Move the originals to the Recycle Bin after creating the archive?",
+                )
+            } else {
+                self.catalog(
+                    "NDR.OP_ARCHIVE_MOVE_THE_ORIGINALS_PERMANENTLY_AFTER_CREATING",
+                    "아카이브를 만든 뒤 원본을 영구 삭제할까요?",
+                    "Permanently delete the originals after creating the archive?",
+                )
+            };
             return self.system_box(
                 &caption,
                 &text,
@@ -1196,6 +1204,14 @@ impl App {
         };
         let tx = self.async_tx.clone();
         let moving = kind == ArchiveKind::Move;
+        let recycle = moving && self.settings.flag("UseRecycleBin", true);
+        let permanent_move = moving && !recycle;
+        let stopped = super::file_commands::operation_format(
+            &self.language_pack,
+            "NDR.OP_ARCHIVE_THE_ARCHIVE_WAS_CREATED_BUT_DELETING_THE_ORIGINALS_STOPPED",
+            "The archive was created but deleting the originals stopped: {0}",
+            &[&name],
+        );
         let focus_output = output.clone();
         let rebuild = options.append && archive::output_family(&output).len() > 1;
         // Only fresh single-volume ZIP/7z creation has the narrowly
@@ -1258,6 +1274,7 @@ impl App {
                     });
                 })
             };
+            let item_count = paths.len() as u64;
             if rebuild {
                 // C# "prepare existing split archive": extract everything into a hidden work folder, overlay the chosen items, then rebuild with the same split size.
                 let result = rebuild_multivolume(
@@ -1267,10 +1284,10 @@ impl App {
                     &options,
                     &events,
                     &cancel,
-                    moving,
+                    permanent_move,
                 );
                 result?;
-            } else if moving {
+            } else if permanent_move {
                 archive::create_with_progress_for_move(
                     &paths,
                     &output,
@@ -1281,10 +1298,25 @@ impl App {
             } else {
                 archive::create_with_progress(&paths, &output, &options, &cancel, Some(sink))?;
             }
+            if recycle {
+                let deleted = super::commands::run_nested(
+                    Operation::Delete {
+                        sources: paths,
+                        recycle: true,
+                    },
+                    &events,
+                    &cancel,
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(AsyncResult::ArchiveStatus(stopped));
+                    return Ok(());
+                }
+                deleted?;
+            }
             let _ = events.send(Event::Progress {
                 path: output.clone(),
                 bytes: 0,
-                files: paths.len() as u64,
+                files: item_count,
             });
             let _ = tx.send(AsyncResult::ArchiveStatus(done));
             Ok(())
@@ -3404,8 +3436,11 @@ fn rebuild_multivolume(
         std::fs::create_dir_all(&existing).map_err(|e| e.to_string())?;
         let _ = native::set_attributes(&stage, false, true);
         let mut overwrite = |_: &Path, _: &Path| ndr::fsops::ConflictChoice::Overwrite;
+        let mut prompted_password: Option<String> = None;
         let mut passwords = |archive: &Path, _: Option<&str>| {
-            super::commands::ask_password(events, cancel, archive)
+            let value = super::commands::ask_password(events, cancel, archive)?;
+            prompted_password = Some(value.clone());
+            Some(value)
         };
         let initial = (!options.password.is_empty()).then_some(options.password.as_str());
         archive::extract_entries(
@@ -3438,6 +3473,7 @@ fn rebuild_multivolume(
                 error
             }
         })?;
+        drop(passwords);
         let incoming = stage.join("incoming");
         let move_snapshot = moving
             .then(|| archive::snapshot_sources_for_move(paths, &incoming, cancel))
@@ -3476,9 +3512,15 @@ fn rebuild_multivolume(
             }
             _ => first_volume.to_path_buf(),
         };
+        let rebuilt_password = if options.password.is_empty() {
+            prompted_password.unwrap_or_default()
+        } else {
+            options.password.clone()
+        };
         let rebuilt = ndr::commands::ArchiveOptions {
             append: false,
             recursive: true,
+            password: rebuilt_password,
             ..options.clone()
         };
         archive::create_configured(&roots, &base, &rebuilt, cancel)?;

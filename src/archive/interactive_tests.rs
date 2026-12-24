@@ -485,12 +485,18 @@ fn password_cancel_commits_only_successes_without_placeholders() {
         &p.join("out"),
         Some("first"),
         &cancel,
-        &mut |_, _| ConflictChoice::Overwrite,
+        &mut |_, _| {
+            assert!(
+                !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                "declining a password must not make the partial commit look cancelled"
+            );
+            ConflictChoice::Overwrite
+        },
         &mut |_, _| None,
     );
     assert!(result.is_err());
     assert_eq!(fs::read(p.join("out/folder/one")).unwrap(), b"first");
     assert_eq!(fs::read(p.join("out/folder/two")).unwrap(), b"old second");
-    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
     fs::remove_dir_all(p).unwrap();
 }

@@ -67,15 +67,25 @@ impl TreeData {
         let gate = Arc::clone(&self.gate);
         let _writer = gate.lock().map_err(|error| error.to_string())?;
         let mut first_error = None;
+        let mut committed = false;
         for file in candidates {
             let mut file = file.lock().map_err(|error| error.to_string())?;
             if file.open_files != 0 || !file.dirty {
                 continue;
             }
-            if let Err(error) = file.commit_with_gate() {
-                let message = format!("Unsaved encrypted file {}: {error}", file.name);
-                self.last_error = Some(message.clone());
-                first_error.get_or_insert(message);
+            match file.commit_with_gate() {
+                Ok(()) => committed = true,
+                Err(error) => {
+                    let message = format!("Unsaved encrypted file {}: {error}", file.name);
+                    self.last_error = Some(message.clone());
+                    first_error.get_or_insert(message);
+                }
+            }
+        }
+        if committed {
+            self.revision = self.revision.wrapping_add(1);
+            if first_error.is_none() {
+                self.last_error = None;
             }
         }
         match first_error {
@@ -248,9 +258,12 @@ impl TreeData {
             if transfer.load(Ordering::Acquire) {
                 return Err(fs_error(SHARING_VIOLATION));
             }
-            self.vault
-                .reload_after_mount()
-                .and_then(|()| f(&mut self.vault))
+            self.vault.reload_after_mount().and_then(|()| {
+                if self.vault.backing_removed() {
+                    return Err("Encrypted container was removed or replaced".into());
+                }
+                f(&mut self.vault)
+            })
         };
         let result = result.map_err(|error| {
             self.last_error = Some(error.clone());

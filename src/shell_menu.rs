@@ -502,13 +502,24 @@ pub struct NativeAltKey {
     pub shift: bool,
 }
 static ALT_KEYS: std::sync::Mutex<Vec<NativeAltKey>> = std::sync::Mutex::new(Vec::new());
+static ALT_LAST: std::sync::Mutex<Option<(NativeAltKey, Instant)>> = std::sync::Mutex::new(None);
 static ALT_Q_WATCH: AtomicBool = AtomicBool::new(false);
 
 fn remember_alt_key(chord: NativeAltKey) {
-    let mut keys = ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let mut last = ALT_LAST.lock().unwrap_or_else(|e| e.into_inner());
     // The Alt-key watcher and the window subclass can both observe the same
-    // press when Windows delivers it normally. Keep one chord for that press.
-    if keys.last() != Some(&chord) && keys.len() < 64 {
+    // press when Windows delivers it normally. Deduplicate only observations
+    // close in time, so two deliberate rapid presses are both delivered.
+    if last.as_ref().is_some_and(|(previous, at)| {
+        *previous == chord && now.duration_since(*at) < Duration::from_millis(80)
+    }) {
+        return;
+    }
+    *last = Some((chord, now));
+    drop(last);
+    let mut keys = ALT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.len() < 64 {
         keys.push(chord);
     }
 }
@@ -518,7 +529,7 @@ fn remember_alt_key(chord: NativeAltKey) {
 /// briefly sample the physical key state while NDR is foreground. This also
 /// covers IME keys that are delivered as VK_PROCESSKEY or not delivered at
 /// all. The existing window subclass remains the normal path.
-fn watch_alt_q(hwnd: HWND) {
+fn watch_alt_q(hwnd: HWND, q_held_at_alt_press: bool) {
     if ALT_Q_WATCH
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -534,6 +545,9 @@ fn watch_alt_q(hwnd: HWND) {
             };
             let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
             let deadline = Instant::now() + Duration::from_millis(1200);
+            // Only a Q press edge after Alt went down counts. If Q was already
+            // held when Alt was pressed, it must be released and pressed again.
+            let mut q_was_down = q_held_at_alt_press;
             while Instant::now() < deadline {
                 if !down(VK_MENU as i32) {
                     break;
@@ -542,7 +556,8 @@ fn watch_alt_q(hwnd: HWND) {
                 if foreground.0 as isize != target {
                     break;
                 }
-                if down(b'Q' as i32) {
+                let q_down = down(b'Q' as i32);
+                if q_down && !q_was_down {
                     if !down(VK_CONTROL as i32) && !down(VK_SHIFT as i32) {
                         remember_alt_key(NativeAltKey {
                             vk: b'Q' as u16,
@@ -558,6 +573,7 @@ fn watch_alt_q(hwnd: HWND) {
                     }
                     break;
                 }
+                q_was_down = q_down;
                 std::thread::sleep(Duration::from_millis(8));
             }
             ALT_Q_WATCH.store(false, Ordering::Release);
@@ -625,7 +641,10 @@ unsafe extern "system" fn paste_key_proc(
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
         let key = wparam.0;
         if message == WM_SYSKEYDOWN && key == 0x12 {
-            watch_alt_q(hwnd);
+            let q_held = unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(b'Q' as i32)
+            } < 0;
+            watch_alt_q(hwnd, q_held);
         }
         if let Some(chord) = capture_alt_key(message, key, lparam.0, ctrl, shift, alt) {
             remember_alt_key(chord);

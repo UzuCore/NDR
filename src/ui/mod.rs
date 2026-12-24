@@ -306,6 +306,9 @@ struct Pane {
     show_hidden: bool,
     loading: bool,
     pending_local_navigation: Option<panes::LocalNavigation>,
+    /// A file operation completed while navigation was in flight; replay the
+    /// skipped refresh once that navigation succeeds, fails or is cancelled.
+    deferred_refresh: bool,
     generation: u64,
     listing_cancel: Arc<AtomicBool>,
     error: Option<String>,
@@ -486,6 +489,7 @@ impl Pane {
             show_hidden,
             loading: false,
             pending_local_navigation: None,
+            deferred_refresh: false,
             generation: 0,
             listing_cancel: Arc::new(AtomicBool::new(false)),
             error: None,
@@ -2526,6 +2530,10 @@ impl App {
                         .push((index, listing.generation, request));
                 } else {
                     self.local_navigation_failed(&request.target, error);
+                    if self.panes[index].deferred_refresh {
+                        self.panes[index].deferred_refresh = false;
+                        self.refresh(index);
+                    }
                 }
                 return;
             }
@@ -2536,6 +2544,11 @@ impl App {
                 return;
             }
             self.commit_local_navigation(index, request);
+            if self.panes[index].deferred_refresh {
+                self.panes[index].deferred_refresh = false;
+                self.refresh(index);
+                return;
+            }
         }
         if let Ok(entries) = listing.result.as_ref() {
             let pane = &self.panes[index];
@@ -2996,10 +3009,16 @@ impl App {
                     self.retry_local_navigation(index, request);
                 }
                 1223 => {}
-                code => self.local_navigation_failed(
-                    &request.target,
-                    &std::io::Error::from_raw_os_error(code as i32).to_string(),
-                ),
+                code => {
+                    self.local_navigation_failed(
+                        &request.target,
+                        &std::io::Error::from_raw_os_error(code as i32).to_string(),
+                    );
+                    if self.panes[index].deferred_refresh {
+                        self.panes[index].deferred_refresh = false;
+                        self.refresh(index);
+                    }
+                }
             }
         }
         // C# RefreshPaneAsync(allowNetworkAuthPrompt): when a UNC listing fails on credentials, the connect window -> one more read on success, a "network connection" warning on failure.

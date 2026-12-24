@@ -1387,6 +1387,35 @@ fn decode_payload(
     let (tree, identity) = validate_topology(&mut data, root, options, cancel)?;
     finish_decoded(data, tree, identity, root, proof_ids_validated, cancel)
 }
+fn same_snapshot_root(stored: &Path, root: &Path) -> bool {
+    if stored == root {
+        return true;
+    }
+    let normalize = |path: &Path| {
+        let text = path.to_string_lossy().into_owned();
+        if text.len() > 3 {
+            text.trim_end_matches(['\\', '/']).to_owned()
+        } else {
+            text
+        }
+    };
+    let stored_text = normalize(stored);
+    let root_text = normalize(root);
+    if stored_text == root_text {
+        return true;
+    }
+    if !crate::names::equals_ignore_case(&stored_text, &root_text) {
+        return false;
+    }
+    // Same spelling under case-insensitive rules. Resolve existing paths so
+    // case-sensitive NTFS siblings remain distinct while drive-letter/folder
+    // casing differences still reuse the same snapshot.
+    match (fs::canonicalize(stored), fs::canonicalize(root)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => true,
+    }
+}
+
 fn validate_header(
     data: &Disk,
     root: &Path,
@@ -1396,7 +1425,7 @@ fn validate_header(
     if data.legacy_privileged_index
         || cancel.load(Ordering::Relaxed)
         || data.version != VERSION
-        || data.root != root
+        || !same_snapshot_root(&data.root, root)
         || data.serial != crate::native::volume_serial(root)
         || data.show_hidden != options.show_hidden
         || data.excluded != rules(options)
@@ -2070,7 +2099,7 @@ pub fn refresh(
     if cancel.load(Ordering::Relaxed)
         || !tree
             .root
-            .is_some_and(|i| Path::new(tree.items[i].name.as_ref()) == root)
+            .is_some_and(|i| same_snapshot_root(Path::new(tree.items[i].name.as_ref()), root))
     {
         return None;
     }
@@ -2162,7 +2191,7 @@ pub fn refresh_subtree(
     if cancel.load(Ordering::Relaxed)
         || !tree
             .root
-            .is_some_and(|i| Path::new(tree.items[i].name.as_ref()) == root)
+            .is_some_and(|i| same_snapshot_root(Path::new(tree.items[i].name.as_ref()), root))
     {
         return None;
     }
