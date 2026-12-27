@@ -3,6 +3,12 @@
 NDR uses the manually dispatched `Windows build and release` workflow
 (`.github/workflows/windows-release.yml`) on `main`. Pushing does not publish.
 
+**Bug-fix policy:** when the change is a bug fix rather than a new feature or
+improvement, complete local verification, commit and push, then immediately
+dispatch the standard release workflow (`publish_release=true`), verify the
+published assets, install the verified executable to `D:\NDR` and confirm the
+running hash. Feature/improvement changes wait for an explicit release request.
+
 ## Standard release
 
 1. Verify the change locally:
