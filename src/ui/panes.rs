@@ -2187,6 +2187,39 @@ impl App {
         self.refresh_inner(index, true, false, false, None);
     }
 
+    /// Explicit user refresh (F5 / toolbar / address action): relist the pane
+    /// and force currently tracked folder-size totals to be rescanned once.
+    pub(super) fn refresh_explicit(&mut self, index: usize) {
+        let root = self.panes[index].path.clone();
+        let mut paths: Vec<PathBuf> = self.panes[index]
+            .folder_auto_paths
+            .iter()
+            .chain(self.panes[index].folder_auto_visible.iter())
+            .filter(|path| native::folder_paths_related(path, &root))
+            .cloned()
+            .collect();
+        paths.extend(
+            self.folder_size_cache
+                .keys()
+                .filter(|path| native::folder_paths_related(path, &root))
+                .cloned(),
+        );
+        paths.sort();
+        paths.dedup();
+        if self.folder_refresh_requested.len() + paths.len() > 2048 {
+            self.folder_refresh_requested.clear();
+        }
+        for path in &paths {
+            self.folder_refresh_requested.insert(path.clone());
+        }
+        let pane = &mut self.panes[index];
+        for path in &paths {
+            pane.folder_auto_times.remove(path);
+            pane.folder_auto_backoff.remove(path);
+        }
+        self.refresh(index);
+    }
+
     /// A completed file operation refreshes idle panes, but it must not
     /// cancel a navigation the user already has in flight. That navigation's
     /// own listing will replace the displayed rows when it arrives.

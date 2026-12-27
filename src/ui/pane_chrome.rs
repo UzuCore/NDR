@@ -1516,7 +1516,7 @@ impl App {
         let Some(action) = action else { return };
         self.active = index;
         match action {
-            AddressAction::Refresh => self.refresh(index),
+            AddressAction::Refresh => self.refresh_explicit(index),
             AddressAction::History(position) => self.show_history_menu(index, Some(position)),
             AddressAction::BeginEdit => self.begin_address_edit(index, ctx),
             AddressAction::EndEdit => self.end_address_edit(index),
@@ -2800,6 +2800,7 @@ impl App {
     }
 
     pub(super) fn clear_automatic_folder_sizes(&mut self, index: usize) {
+        self.folder_refresh_requested.clear();
         let pane = &mut self.panes[index];
         pane.cancel_automatic_folder_jobs();
         for path in pane.folder_auto_paths.drain() {
@@ -3178,8 +3179,11 @@ impl App {
         }
         let mut prior = None;
         let urgent = self
-            .folder_mutation_dirty
+            .folder_refresh_requested
             .contains(entry.path.as_path().as_ref())
+            || self
+                .folder_mutation_dirty
+                .contains(entry.path.as_path().as_ref())
             || (self.folder_hint_disabled
                 && !self
                     .folder_size_cache
@@ -3434,7 +3438,10 @@ pub(super) fn automatic_folder_result_deadline(
         media.check_interval()
     };
     if expensive_folder_retry(complete, stable, elapsed, work) {
-        let quiet = elapsed.saturating_mul(4).min(Duration::from_secs(120));
+        // Keep the quiet interval bounded: a huge folder that keeps changing
+        // during every scan must still refresh within half a minute, while
+        // ordinary small unstable folders keep the verify-interval floor.
+        let quiet = elapsed.saturating_mul(4).min(Duration::from_secs(30));
         // Do not align this retry to a common tick: the first tick could
         // be only 150ms away, defeating the minimum recovery period.
         now + interval.max(media.verify_interval()).max(quiet)
@@ -3504,7 +3511,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             Duration::from_secs(9),
             work(100)
         ),
-        now + Duration::from_secs(36)
+        now + Duration::from_secs(30)
     );
     assert_eq!(
         automatic_folder_result_deadline(
@@ -3528,7 +3535,7 @@ fn expensive_folder_retry_uses_a_real_bounded_quiet_interval() {
             Duration::from_secs(900),
             work(1)
         ),
-        now + Duration::from_secs(120)
+        now + Duration::from_secs(30)
     );
     assert_eq!(
         automatic_folder_result_deadline(

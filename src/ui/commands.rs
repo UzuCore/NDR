@@ -1464,7 +1464,7 @@ impl App {
                     return self.open_current();
                 }
                 "goParent" => return self.parent(),
-                "refresh" => return self.refresh(self.active),
+                "refresh" => return self.refresh_explicit(self.active),
                 // These commands operate on pane rows/marks or the UI, not
                 // physical entry paths. The exact same keyboard shortcuts
                 // must continue to work after authenticating a vault.
@@ -1767,7 +1767,7 @@ impl App {
             "exit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             "refresh" => {
                 super::panes::DriveListCache::invalidate(&self.drive_list);
-                self.refresh(i)
+                self.refresh_explicit(i)
             }
             "goParent" => self.parent(),
             "goRoot" => self.go_root(),

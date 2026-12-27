@@ -2770,6 +2770,48 @@ fn automatic_folder_sizes_cache_navigation_and_foreground_priority() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn explicit_refresh_forces_fresh_folder_size_scan_and_clears_backoff() {
+    let (root, ctx, mut app) = fixture("explicit-folder-refresh");
+    let left = root.join("left");
+    let folder = left.join("folder");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.bin"), vec![1u8; 1024]).unwrap();
+    app.settings.set_flag("LeftAutoFolderSize", true);
+    app.refresh(0);
+    wait(&mut app, &ctx);
+    let row = |app: &App| {
+        app.panes[0]
+            .entries
+            .iter()
+            .position(|e| e.path == folder)
+            .unwrap()
+    };
+    let r = row(&app);
+    app.queue_folder_size(0, r);
+    wait_for_folder_idle(&mut app, &ctx, 0);
+    let scans = app.panes[0].folder_auto_scans;
+    assert_eq!(app.panes[0].folder_bytes.get(&folder), Some(&1024));
+    app.panes[0]
+        .folder_auto_times
+        .insert(folder.clone(), Instant::now() + Duration::from_secs(120));
+    app.panes[0].folder_auto_backoff.insert(folder.clone());
+    app.refresh_explicit(0);
+    wait(&mut app, &ctx);
+    assert!(!app.panes[0].folder_auto_times.contains_key(&folder));
+    assert!(!app.panes[0].folder_auto_backoff.contains(&folder));
+    let r = row(&app);
+    app.queue_folder_size(0, r);
+    wait_for_folder_idle(&mut app, &ctx, 0);
+    assert!(
+        app.panes[0].folder_auto_scans > scans,
+        "explicit refresh must force a fresh scan even when the watch is unchanged"
+    );
+    assert_eq!(app.panes[0].folder_bytes.get(&folder), Some(&1024));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn wait_for_folder_idle(app: &mut App, ctx: &egui::Context, pane: usize) {
     let end = Instant::now() + Duration::from_secs(15);
     while !app.panes[pane].folder_auto_pending.is_empty() {

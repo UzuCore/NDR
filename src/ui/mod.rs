@@ -1525,6 +1525,9 @@ pub struct App {
     folder_size_hints: HashMap<PathBuf, (u64, Instant)>,
     /// Known mutations invalidate old totals and hints until a fresh scan.
     folder_mutation_dirty: HashSet<PathBuf>,
+    /// Explicit F5/refresh requests force one fresh full scan even when the
+    /// notification handle still looks unchanged or a retry backoff is armed.
+    folder_refresh_requested: HashSet<PathBuf>,
     /// Once the bounded mutation history can no longer identify every
     /// affected path, do not trust any prior-session hint in this session.
     folder_hint_disabled: bool,
@@ -1904,6 +1907,7 @@ impl App {
             folder_size_cache: HashMap::new(),
             folder_size_hints: HashMap::new(),
             folder_mutation_dirty: HashSet::new(),
+            folder_refresh_requested: HashSet::new(),
             folder_hint_disabled: false,
             folder_hint_checked: HashMap::new(),
             folder_hint_pending: false,
@@ -3316,6 +3320,7 @@ impl App {
                             .is_some_and(|token| Arc::ptr_eq(token, &cancel))
                     };
                     if valid && !cancel.load(Ordering::Relaxed) {
+                        self.folder_refresh_requested.remove(&path);
                         let auto_enabled = self.settings.flag(
                             if pane == 0 {
                                 "LeftAutoFolderSize"
